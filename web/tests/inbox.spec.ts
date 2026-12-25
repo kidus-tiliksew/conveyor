@@ -345,10 +345,19 @@ function decisionsFixture(): Fixture {
   }
 }
 
-// Decision rows follow server order; detail shows the selection.
-const decisionRows = (page: Page) => page.getByRole('region', { name: 'Decisions' }).locator('[data-inbox-row]')
+// The review list, whose rows follow server order: the region is named after
+// the bands it shows. The detail shows the selection.
+const reviewRegion = (page: Page) => page.getByRole('region', { name: /^(Decisions and feedback|Decisions|Feedback)$/ })
+const decisionRows = (page: Page) => reviewRegion(page).locator('[data-inbox-row]')
 // The whole row item: the selection link plus the meta line beside it.
-const rowItems = (page: Page) => page.getByRole('region', { name: 'Decisions' }).locator('[data-inbox-row-item]')
+const rowItems = (page: Page) => reviewRegion(page).locator('[data-inbox-row-item]')
+// Each band heading of the review list with its count, in the order shown.
+const reviewHeadings = (page: Page) =>
+  reviewRegion(page)
+    .locator('[data-review-band]')
+    .evaluateAll((bands) =>
+      bands.map((band) => `${band.querySelector('h2')?.textContent} ${band.querySelectorAll('li').length}`),
+    )
 const decisionDetail = (page: Page) => page.locator('[data-inbox-detail] [data-inbox-item]')
 
 // Selects the row whose text matches and waits for its detail view.
@@ -379,14 +388,16 @@ test('bands render in server order with the decision detail the server states', 
     'acme/conveyor PR #77',
   )
   const bands = page.locator(
-    'section[aria-label="Decisions"], section[aria-label="Blocked"], section[aria-label="Automatic"]',
+    'section[aria-label="Decisions and feedback"], section[aria-label="Blocked"], section[aria-label="Automatic"]',
   )
   await expect(bands).toHaveCount(3)
   expect(await bands.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label')))).toEqual([
-    'Decisions',
+    'Decisions and feedback',
     'Blocked',
     'Automatic',
   ])
+  // Without a report, no empty Feedback heading shows.
+  expect(await reviewHeadings(page)).toEqual(['Decisions 3'])
 
   // The automatic band splits by the server's flag alone, each group in the
   // server's order: one-act items first, then the factory's own work with the
@@ -1872,6 +1883,10 @@ test('with no decisions the header and the automatic groups follow the band, and
     oneAct: RegExp[]
     factory: RegExp[]
     logs: number
+    // What the review list says when it is empty, or the reports it holds.
+    empty?: [title: string, text: string]
+    reports?: string[]
+    query?: string
     // Run the visibility checks at every width.
     widths?: boolean
   }[] = [
@@ -1917,6 +1932,44 @@ test('with no decisions the header and the automatic groups follow the band, and
       logs: 1,
     },
     { name: 'empty', items: [], acts: [], header: nothing, headings: [], oneAct: [], factory: [], logs: 0 },
+    // While only feedback waits, no view says that nothing needs the person.
+    ...(
+      [
+        { query: '', header: 'Nothing urgent', reports: [REPORT_A] },
+        { query: '?band=feedback', header: 'No urgent feedback', reports: [REPORT_A] },
+        {
+          query: '?band=decisions',
+          header: 'Nothing urgent',
+          empty: ['No decisions are waiting.', 'Open Feedback to see what waits for you.'],
+        },
+        {
+          query: '?document=req-gone&tier=requirement',
+          header: 'Nothing urgent',
+          empty: ['Nothing matches this filter', 'Select Show all to see every item.'],
+        },
+      ] as { query: string; header: string; reports?: string[]; empty?: [string, string] }[]
+    ).map((view) => ({
+      ...view,
+      name: `feedback only ${view.query}`,
+      items: [reportItem(servedReport(REPORT_A), '2026-11-27T11:00:00Z')],
+      acts: [],
+      headings: [],
+      oneAct: [],
+      factory: [],
+      logs: 0,
+    })),
+    {
+      name: 'decisions only, feedback view',
+      query: '?band=feedback',
+      items: full.items.filter((item) => item.band === 'decisions'),
+      acts: [],
+      header: 'No urgent feedback',
+      headings: [],
+      oneAct: [],
+      factory: [],
+      logs: 0,
+      empty: ['No feedback is waiting.', 'Open Decisions to see what waits for you.'],
+    },
   ]
   for (const entry of cases) {
     await test.step(entry.name, async () => {
@@ -1927,15 +1980,25 @@ test('with no decisions the header and the automatic groups follow the band, and
       fixture.acts = entry.acts
       fixture.operatorDecisions = 0
       await serve(page, fixture)
-      await page.goto('/w/demo/inbox')
+      await page.goto(`/w/demo/inbox${entry.query ?? ''}`)
 
       // The header is visible, not merely mounted.
       const summary = page.locator('[data-inbox-summary]')
       await expect(summary).toHaveText(entry.header)
       await expect(summary).toBeVisible()
       const empty = page.locator('[data-no-decisions]')
-      await expect(empty).toContainText("You're clear")
-      await expect(empty).toContainText('No decisions are waiting. Conveyor will put the next one here.')
+      if (entry.reports) {
+        await expect(decisionRows(page)).toHaveCount(entry.reports.length)
+        expect(await reviewHeadings(page)).toEqual([`Feedback ${entry.reports.length}`])
+        await expect(reportDetail(page).locator(`[data-report-card="${entry.reports[0]}"]`)).toBeVisible()
+        await expect(empty).toHaveCount(0)
+      } else {
+        const [title, text] = entry.empty ?? [
+          "You're clear",
+          'No decisions or feedback are waiting. Conveyor will put the next one here.',
+        ]
+        await expect(empty.locator('p')).toHaveText([title, text])
+      }
       await expect(page.getByRole('region', { name: 'Blocked' })).toHaveCount(
         entry.items.some((item) => item.band === 'blocked') ? 1 : 0,
       )
@@ -2278,6 +2341,7 @@ const fivePlanSections =
 // served report; the detail renders the shared report card with its acts.
 const REPORT_A = 'rpt-261127-a0a0a1'
 const REPORT_B = 'rpt-261127-b0b0b2'
+const REPORT_C = 'rpt-261127-c0c0c3'
 const reportRow = (page: Page, id: string) => page.locator(`[data-inbox-row="${id}"]`)
 const reportDetail = (page: Page) => page.locator('[data-inbox-detail] [data-inbox-item="feedback_report"]')
 
@@ -2286,11 +2350,11 @@ function servedReport(id: string, overrides: Record<string, unknown> = {}) {
 }
 
 function reportItem(served: Record<string, unknown>, at: string) {
-  return { kind: 'feedback_report', band: 'decisions', report: served, last_event_at: at }
+  return { kind: 'feedback_report', band: 'feedback', report: served, last_event_at: at }
 }
 
-// Server order: T-zeta, T-alpha, report A, T-mid, report B, then the other
-// bands.
+// Server order: the decisions T-zeta, T-alpha and T-mid, the feedback reports A
+// and B, then the other bands.
 function reportsFixture(): Fixture {
   const fixture = decisionsFixture()
   const a = servedReport(REPORT_A, {
@@ -2300,14 +2364,7 @@ function reportsFixture(): Fixture {
   const b = servedReport(REPORT_B, { kind: 'alert', summary: 'Payment queue depth is above 10,000' })
   const decisions = fixture.items.filter((item) => item.band === 'decisions')
   const rest = fixture.items.filter((item) => item.band !== 'decisions')
-  fixture.items = [
-    decisions[0],
-    decisions[1],
-    reportItem(a, '2026-11-27T11:00:00Z'),
-    decisions[2],
-    reportItem(b, '2026-11-27T11:30:00Z'),
-    ...rest,
-  ]
+  fixture.items = [...decisions, reportItem(a, '2026-11-27T11:00:00Z'), reportItem(b, '2026-11-27T11:30:00Z'), ...rest]
   fixture.operatorDecisions = 5
   fixture.reports = { [REPORT_A]: a, [REPORT_B]: b }
   return fixture
@@ -2448,7 +2505,7 @@ const actsSent = (harness: Harness) =>
   harness.posts.filter((request) => new URL(request.url()).pathname.startsWith('/v1/feedback-reports/'))
 
 test.describe('reports from production in the Inbox', () => {
-  test('a report is one decision row with its kind, plain first line, age, and why it is back, and its card in the detail', async ({
+  test('a report is one feedback row with its kind, plain first line, age, and why it is back, and its card in the detail', async ({
     page,
   }) => {
     const fixture = reportsFixture()
@@ -2456,7 +2513,11 @@ test.describe('reports from production in the Inbox', () => {
     await page.goto('/w/demo/inbox')
     await expect(decisionRows(page)).toHaveCount(5)
     const keys = await decisionRows(page).evaluateAll((rows) => rows.map((row) => row.getAttribute('data-inbox-row')))
-    expect(keys).toEqual(['T-zeta', 'T-alpha', REPORT_A, 'T-mid', REPORT_B])
+    expect(keys).toEqual(['T-zeta', 'T-alpha', 'T-mid', REPORT_A, REPORT_B])
+    // One list and one detail, with a heading where each band starts.
+    expect(await reviewHeadings(page)).toEqual(['Decisions 3', 'Feedback 2'])
+    await expect(page.locator('[data-inbox-detail]')).toHaveCount(1)
+    await expect(page.getByRole('list', { name: 'Feedback list' }).locator('[data-inbox-row]')).toHaveCount(2)
     const row = reportRow(page, REPORT_A)
     await expect(row.locator('[data-row-kind]')).toHaveText('Production error')
     await expect(reportRow(page, REPORT_B).locator('[data-row-kind]')).toHaveText('Production alert')
@@ -2592,13 +2653,123 @@ test.describe('reports from production in the Inbox', () => {
     })
   })
 
-  test('the address selects a report by its ID, also after a reload', async ({ page }) => {
-    await serve(page, reportsFixture())
-    await page.goto(`/w/demo/inbox?selected=${REPORT_B}`)
-    await expect(reportDetail(page).locator(`[data-report-card="${REPORT_B}"]`)).toBeVisible()
-    await expect(reportRow(page, REPORT_B)).toHaveAttribute('aria-current', /.+/)
-    await page.reload()
-    await expect(reportDetail(page).locator(`[data-report-card="${REPORT_B}"]`)).toBeVisible()
+  test('the address selects a report by its ID and one band, and the chips, keys and Back link follow it', async ({
+    page,
+  }) => {
+    const fixture = reportsFixture()
+    const harness = await serve(page, fixture)
+    const reportCard = (id: string) => reportDetail(page).locator(`[data-report-card="${id}"]`)
+    const selected = () => new URL(page.url()).searchParams.get('selected')
+    const chips = page.locator('[data-band-chip]')
+
+    await test.step('while the first read loads, each of the four bands has a placeholder', async () => {
+      let release = () => {}
+      harness.holdInbox = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      await page.goto(`/w/demo/inbox?selected=${REPORT_B}`)
+      await expect(page.locator('[data-band-count-placeholder]')).toHaveCount(4)
+      await expect(page.locator('[data-inbox-skeleton]')).toBeVisible()
+      harness.holdInbox = undefined
+      release()
+      await expect(page.locator('[data-band-count-placeholder]')).toHaveCount(0)
+    })
+    await test.step('a link without a band opens the report, also after a reload', async () => {
+      await expect(reportCard(REPORT_B)).toBeVisible()
+      await expect(reportRow(page, REPORT_B)).toHaveAttribute('aria-current', /.+/)
+      await page.reload()
+      await expect(reportCard(REPORT_B)).toBeVisible()
+    })
+    await test.step('each band shows its own items, and every chip keeps the full count', async () => {
+      const urgent = '2 urgent'
+      for (const view of [
+        { chip: 'all', headings: ['Decisions 3', 'Feedback 2'], header: urgent, sections: 2 },
+        { chip: 'decisions', headings: ['Decisions 3'], header: urgent, sections: 0 },
+        { chip: 'feedback', headings: ['Feedback 2'], header: 'No urgent feedback', sections: 0 },
+        { chip: 'blocked', headings: [], header: urgent, sections: 1 },
+        { chip: 'automatic', headings: [], header: urgent, sections: 1 },
+      ]) {
+        await page.locator(`[data-band-chip="${view.chip}"]`).click()
+        await expect(page.locator(`[data-band-chip="${view.chip}"]`), view.chip).toHaveAttribute('aria-current', 'page')
+        await expect(chips).toHaveText(['Everything', 'Decisions3', 'Feedback2', 'Waiting1', 'Automatic4'])
+        await expect(reviewRegion(page), view.chip).toHaveCount(view.headings.length > 0 ? 1 : 0)
+        expect(await reviewHeadings(page), view.chip).toEqual(view.headings)
+        await expect(page.locator('[data-inbox-summary]'), view.chip).toHaveText(view.header)
+        await expect(page.locator('section[aria-label="Blocked"], section[aria-label="Automatic"]')).toHaveCount(
+          view.sections,
+        )
+      }
+      await expect(page.locator('[data-inbox-order]')).toHaveText(
+        'Decisions first, then feedback, waiting and automatic work. In each band, blockers first, then nearest deadline',
+      )
+    })
+    await test.step('the keys cross the band boundary in Everything and stop at the ends of the rows shown', async () => {
+      const walks: { query: string; start: string; keys: string[]; ends: string[] }[] = [
+        {
+          query: '',
+          start: 'T-mid',
+          keys: ['j', 'j', 'j', 'k', 'ArrowUp', 'ArrowDown'],
+          ends: [REPORT_A, REPORT_B, REPORT_B, REPORT_A, 'T-mid', REPORT_A],
+        },
+        { query: 'band=feedback&', start: REPORT_A, keys: ['k', 'j', 'j'], ends: [REPORT_A, REPORT_B, REPORT_B] },
+        { query: 'band=decisions&', start: 'T-mid', keys: ['j', 'k'], ends: ['T-mid', 'T-alpha'] },
+      ]
+      for (const walk of walks) {
+        await page.goto(`/w/demo/inbox?${walk.query}selected=${walk.start}`)
+        await expect(reportRow(page, walk.start)).toHaveAttribute('aria-current', /.+/)
+        for (const [index, key] of walk.keys.entries()) {
+          await page.keyboard.press(key)
+          await expect.poll(selected, `${walk.query} ${index} ${key}`).toBe(walk.ends[index])
+          await expect(reportRow(page, walk.ends[index])).toHaveAttribute('aria-current', /.+/)
+        }
+        // The last move put the focus on the row it selected.
+        await expect(reportRow(page, walk.ends[walk.ends.length - 1])).toBeFocused()
+      }
+    })
+    await test.step('on a phone a link opens the report detail, and Back returns to the list shown', async () => {
+      await page.setViewportSize({ width: 375, height: 900 })
+      for (const view of [
+        { query: '', back: 'Back to the Inbox', rows: 5 },
+        { query: 'band=feedback&', back: 'Back to feedback', rows: 2 },
+        { query: 'band=decisions&', back: 'Back to decisions', rows: 3 },
+      ]) {
+        const id = view.query.includes('decisions') ? 'T-mid' : REPORT_B
+        await page.goto(`/w/demo/inbox?${view.query}selected=${id}`)
+        await expect(decisionDetail(page).locator('[data-detail-title]')).toBeFocused()
+        await expect(reportRow(page, id)).toBeHidden()
+        const back = page.locator('[data-inbox-back]')
+        await expect(back).toHaveText(view.back)
+        await back.click()
+        await expect(decisionRows(page)).toHaveCount(view.rows)
+        await expect(reportRow(page, id)).toBeVisible()
+        expect(selected()).toBeNull()
+        await expect(page.locator('[data-inbox-detail]')).toBeHidden()
+      }
+      // Every chip stays in view and nothing scrolls sideways, also with
+      // counts of three digits.
+      const nav = page.getByRole('navigation', { name: 'Inbox bands' })
+      const fits = async () => {
+        for (const chip of await chips.all()) await expect(chip).toBeInViewport({ ratio: 1 })
+        expect(await nav.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0)
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        ).toBeLessThanOrEqual(0)
+      }
+      await fits()
+      // A report past the first page of the read opens in the same way.
+      const mid = fixture.items[2]
+      const more = Array.from({ length: 120 }, (_, index) => ({
+        ...mid,
+        task: task(`T-more-${index}`, `More ${index}`),
+      }))
+      fixture.items.splice(3, 0, ...more)
+      const reads = harness.inboxRequests.length
+      await page.goto(`/w/demo/inbox?selected=${REPORT_B}`)
+      await expect(reportCard(REPORT_B)).toBeVisible()
+      expect(harness.inboxRequests.slice(reads)).toContain('?limit=100&offset=100&workspace_id=demo')
+      await expect(chips.nth(1)).toHaveText('Decisions123')
+      await fits()
+    })
   })
 
   test('closing the selected report records one act, reads the Inbox and the badge again, and selects the next item', async ({
@@ -2616,9 +2787,9 @@ test.describe('reports from production in the Inbox', () => {
     const inboxBefore = harness.inboxRequests.length
     const badgeBefore = harness.badgeReads
     await closeSelectedReport(page)
-    // The next item in the server's order (AC-2.10).
-    await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText('Mid item without a deadline')
-    await expect(page).toHaveURL(/selected=T-mid/)
+    // The next item in the server's order.
+    await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText('Payment queue depth is above 10,000')
+    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_B}`))
     await expect(reportRow(page, REPORT_A)).toHaveCount(0)
     expect(actsSent(harness).map((request) => `${request.method()} ${new URL(request.url()).pathname}`)).toEqual([
       `POST /v1/feedback-reports/${REPORT_A}/close`,
@@ -2629,20 +2800,34 @@ test.describe('reports from production in the Inbox', () => {
     await expect(badge.getByText('4', { exact: true })).toBeVisible()
   })
 
-  test('an act on the last item selects the one before it', async ({ page }) => {
+  test('an act on the last item selects the one before it in the list shown', async ({ page }) => {
     const fixture = reportsFixture()
-    await serve(page, fixture, (_request, path) =>
-      path === `/v1/feedback-reports/${REPORT_B}/close`
-        ? leaveInbox(fixture, REPORT_B, closedChange('Done.'))
-        : undefined,
-    )
+    await serve(page, fixture, (_request, path) => {
+      const id = path.match(/^\/v1\/feedback-reports\/([^/]+)\/close$/)?.[1]
+      return id ? leaveInbox(fixture, id, closedChange('Done.')) : undefined
+    })
     await page.goto(`/w/demo/inbox?selected=${REPORT_B}`)
     await closeSelectedReport(page, 'Done.')
-    await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText('Mid item without a deadline')
+    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_A}`))
+    await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
+    // No report is left, so the one before it is the last decision.
+    await closeSelectedReport(page, 'Done.')
     await expect(page).toHaveURL(/selected=T-mid/)
+    await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText('Mid item without a deadline')
+    expect(await reviewHeadings(page)).toEqual(['Decisions 3'])
+
+    // The Feedback view never moves to a decision that it does not show.
+    const only = reportsFixture().items.filter((item) => item.kind === 'feedback_report')[0]
+    fixture.items.splice(3, 0, only)
+    fixture.reports = { ...fixture.reports, [REPORT_A]: only.report as Record<string, unknown> }
+    await page.goto(`/w/demo/inbox?band=feedback&selected=${REPORT_A}`)
+    await closeSelectedReport(page, 'Done.')
+    await expect(page.locator('[data-no-decisions]')).toContainText('No feedback is waiting.')
+    expect(new URL(page.url()).searchParams.get('selected')).toBeNull()
+    await expect(page.locator('[data-band-chip="decisions"]')).toHaveText('Decisions3')
   })
 
-  test('when the last decision goes, the Inbox shows the empty state', async ({ page }) => {
+  test('when the last item goes, the Inbox shows the empty state', async ({ page }) => {
     const fixture = reportsFixture()
     fixture.items = fixture.items.filter(
       (item) => item.kind === 'feedback_report' && (item.report as { id: string }).id === REPORT_A,
@@ -2693,8 +2878,8 @@ test.describe('reports from production in the Inbox', () => {
         }),
       )
     }
-    // Task decisions for the action key, after the reports so that the report
-    // keeps its neighbours. Choices stand in the order the server lists them.
+    // Task decisions for the action key, listed after the other decisions and
+    // before the reports. Choices stand in the order the server lists them.
     const head = 'feedfacecafebeef00112233445566778899aabb'
     const pull = { url: 'https://github.com/acme/conveyor/pull/88', number: 88, repository: 'acme/conveyor' }
     const mergeable = { merge_readiness: { state: 'MERGEABLE', head_sha: head, number: pull.number, url: pull.url } }
@@ -2832,7 +3017,8 @@ test.describe('reports from production in the Inbox', () => {
       }
       const pullRequest = row.kind === 'parked' ? {} : { pull_request: pull }
       const stated = task(row.id, row.title, row.state)
-      fixture.items.push({ band: 'decisions', task: stated, next_action: action, ...pullRequest })
+      const reports = fixture.items.findIndex((item) => item.band === 'feedback')
+      fixture.items.splice(reports, 0, { band: 'decisions', task: stated, next_action: action, ...pullRequest })
       fixture.actions[row.id] = {
         ...action,
         choices: row.choices.map(([id, label, route]) => ({
@@ -2865,9 +3051,9 @@ test.describe('reports from production in the Inbox', () => {
     await expect(detail.locator('[data-shortcut]')).toHaveCount(0)
     // j and k still move the selection.
     await page.keyboard.press('j')
-    await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText('Mid item without a deadline')
+    await expect(detail.locator(`[data-report-card="${REPORT_B}"]`)).toBeVisible()
     await page.keyboard.press('k')
-    await expect(reportDetail(page)).toBeVisible()
+    await expect(detail.locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
     expect(harness.posts).toHaveLength(0)
 
     // The same key on task decisions. The rows where it acts prove that a
@@ -2903,9 +3089,9 @@ test.describe('reports from production in the Inbox', () => {
 
 // The order of events on the Inbox page for a selected report (review
 // finding 2; component-next-action invariant 37; req-operator-next-action
-// AC-2.10). The report is the middle decision: T-zeta, T-alpha, report A,
-// T-mid, report B. Its next surviving neighbour in the order the person saw
-// is T-mid; the stale-selection fallback is the first item, T-zeta; the
+// AC-2.10). The report follows the decisions: T-zeta, T-alpha, T-mid, report
+// A, report B. Its next surviving neighbour in the order the person saw is
+// report B; the stale-selection fallback is the first item, T-zeta; the
 // selection a person makes meanwhile is T-alpha. Every act request waits
 // until the `answer` step.
 type OrderStep = 'send' | 'answer 200' | 'answer 409'
@@ -2953,8 +3139,8 @@ async function runOrderRow(page: Page, row: { steps: OrderStep[]; end: OrderEnd 
   const title = decisionDetail(page).locator('[data-detail-title]')
   switch (row.end) {
     case 'neighbour':
-      await expect(page).toHaveURL(/selected=T-mid/)
-      await expect(title).toHaveText('Mid item without a deadline')
+      await expect(page).toHaveURL(new RegExp(`selected=${REPORT_B}`))
+      await expect(title).toHaveText('Payment queue depth is above 10,000')
       break
     case 'fallback':
       await expect(reportRow(page, REPORT_A)).toHaveCount(0)
@@ -2978,7 +3164,7 @@ test.describe('the order of events for a selected report', () => {
 
 // The rule for the selection after an act on a report, line by line (see
 // `ReportHold` in web/src/pages/inbox.tsx). The list is T-zeta, T-alpha,
-// report A, T-mid, report B unless a case says otherwise; report A is
+// T-mid, report A, report B unless a case says otherwise; report A is
 // selected and closed.
 test.describe('the selection rule after an act on a report', () => {
   type Setup = {
@@ -2991,7 +3177,7 @@ test.describe('the selection rule after an act on a report', () => {
   const without = (fixture: Fixture, keys: string[]) => {
     fixture.items = fixture.items.filter((item) => {
       const key = (item.report as { id?: string } | undefined)?.id ?? item.task?.id ?? ''
-      return item.band !== 'decisions' || !keys.includes(key)
+      return (item.band !== 'decisions' && item.band !== 'feedback') || !keys.includes(key)
     })
   }
   async function start(page: Page, arrange?: (fixture: Fixture) => void): Promise<Setup> {
@@ -3036,15 +3222,20 @@ test.describe('the selection rule after an act on a report', () => {
   test('line 3: the deciding read drops the report and the next item, so the next surviving item is selected', async ({
     page,
   }) => {
-    const setup = await start(page)
-    await close(page, setup, (fixture) => without(fixture, [REPORT_A, 'T-mid']))
-    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_B}`))
-    await expect(reportDetail(page).locator(`[data-report-card="${REPORT_B}"]`)).toBeVisible()
+    const third = servedReport(REPORT_C, { summary: 'Search index is stale' })
+    const setup = await start(page, (fixture) => {
+      const last = fixture.items.findLastIndex((item) => item.band === 'feedback')
+      fixture.items.splice(last + 1, 0, reportItem(third, '2026-11-27T11:45:00Z'))
+      fixture.reports = { ...fixture.reports, [REPORT_C]: third }
+    })
+    await close(page, setup, (fixture) => without(fixture, [REPORT_A, REPORT_B]))
+    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_C}`))
+    await expect(reportDetail(page).locator(`[data-report-card="${REPORT_C}"]`)).toBeVisible()
   })
 
-  // Lines 2 and 4: while the deciding read is on its way the report stays
-  // selected and in view; a selection made then stays.
-  test('lines 2 and 4: nothing moves until the deciding read, and a selection made meanwhile stays', async ({
+  // Lines 2, 4 and 5: while the deciding read is on its way the report stays
+  // selected and in view; a selection or a band chosen then stays.
+  test('lines 2, 4 and 5: nothing moves until the deciding read, and a selection or band chosen meanwhile stays', async ({
     page,
   }) => {
     const setup = await start(page)
@@ -3053,7 +3244,7 @@ test.describe('the selection rule after an act on a report', () => {
       release = resolve
     })
     const reads = setup.harness.inboxRequests.length
-    without(setup.fixture, [REPORT_A, 'T-mid'])
+    without(setup.fixture, [REPORT_A])
     await closeSelectedReport(page, 'Fixed.')
     await expect.poll(() => actsSent(setup.harness).length).toBe(1)
     await expect.poll(() => setup.harness.inboxRequests.length).toBeGreaterThan(reads)
@@ -3066,6 +3257,55 @@ test.describe('the selection rule after an act on a report', () => {
     await expect(reportRow(page, REPORT_A)).toHaveCount(0)
     await expect(page).toHaveURL(/selected=T-alpha/)
     await expect(title(page)).toHaveText('Alpha agent question')
+
+    // The same for a band chosen during the read, after an act on a report
+    // and after an act on a task. The switch ends the rule: the first item of
+    // the chosen band shows, and the address keeps the old selection.
+    for (const row of [
+      {
+        selected: REPORT_B,
+        act: () => closeSelectedReport(page, 'Fixed.'),
+        band: 'decisions',
+        shows: 'Zeta plan everyone waits on',
+      },
+      {
+        selected: 'T-zeta',
+        act: () => decisionDetail(page).getByRole('button', { name: 'Approve plan' }).click(),
+        band: 'feedback',
+        shows: 'Search index is stale',
+      },
+    ]) {
+      const third = servedReport(REPORT_C, { summary: 'Search index is stale' })
+      if (row.selected === 'T-zeta') {
+        const last = setup.fixture.items.findLastIndex((item) => item.band === 'decisions')
+        setup.fixture.items.splice(last + 1, 0, reportItem(third, '2026-11-27T11:45:00Z'))
+        setup.fixture.reports = { ...setup.fixture.reports, [REPORT_C]: third }
+      }
+      await page.goto(`/w/demo/inbox?selected=${row.selected}`)
+      await expect(reportRow(page, row.selected)).toHaveAttribute('aria-current', /.+/)
+      setup.answer[`/v1/feedback-reports/${REPORT_B}/close`] = () => ({
+        ...(setup.fixture.reports?.[REPORT_B] as Record<string, unknown>),
+        ...closedChange('Fixed.'),
+      })
+      setup.harness.holdInbox = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const [posts, before] = [setup.harness.posts.length, setup.harness.inboxRequests.length]
+      without(setup.fixture, [row.selected])
+      await row.act()
+      await expect.poll(() => setup.harness.posts.length).toBe(posts + 1)
+      await expect.poll(() => setup.harness.inboxRequests.length).toBeGreaterThan(before)
+      await page.locator(`[data-band-chip="${row.band}"]`).click()
+      await expect(title(page)).toHaveText(row.shows)
+      setup.harness.holdInbox = undefined
+      release()
+      // The count of the band that lost its item shows that the read arrived.
+      await expect(page.locator(`[data-band-chip="${row.band === 'feedback' ? 'decisions' : 'feedback'}"]`)).toHaveText(
+        row.band === 'feedback' ? 'Decisions2' : 'Feedback0',
+      )
+      await expect(title(page)).toHaveText(row.shows)
+      expect(new URL(page.url()).searchParams.get('selected')).toBe(row.selected)
+    }
   })
 
   // Line 2: reads after the answer that still list the report keep it
@@ -3088,7 +3328,7 @@ test.describe('the selection rule after an act on a report', () => {
   // same confirmation, and the server answers 200 with the served report as
   // already recorded. (A closed report refuses every act but reopening with
   // 409, so a repeated close is a refusal, not a 200.)
-  test('an accepted act that changed nothing counts as resolving: the read that drops the report selects T-mid, not the first item', async ({
+  test('an accepted act that changed nothing counts as resolving: the read that drops the report selects the next item, not the first item', async ({
     page,
   }) => {
     const possible = {
@@ -3122,8 +3362,8 @@ test.describe('the selection rule after an act on a report', () => {
     without(setup.fixture, [REPORT_A])
     await frame(setup)
     await expect(reportRow(page, REPORT_A)).toHaveCount(0)
-    await expect(page).toHaveURL(/selected=T-mid/)
-    await expect(title(page)).toHaveText('Mid item without a deadline')
+    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_B}`))
+    await expect(title(page)).toHaveText('Payment queue after the act')
   })
 
   // The other half of invariant 37: a cancelled act sends nothing and
@@ -3478,7 +3718,7 @@ test('the selection rule after an act on a task or a document proposal', async (
         },
         async (setup) => {
           await actAndRead(kind, setup)
-          await expect(setup.page.locator('[data-no-decisions]')).toContainText('No decisions are waiting.')
+          await expect(setup.page.locator('[data-no-decisions]')).toContainText('No decisions or feedback are waiting.')
           expect(setup.acts()).toBe(1)
         },
       ))
@@ -3508,6 +3748,36 @@ test.describe('screenshots of reports back in the Inbox', () => {
         await expect(reportDetail(page).locator('[data-report-inbox-reason]')).toBeVisible()
         await page.screenshot({ path: `${reportScreenshotDir}/${name}-${width}.png`, fullPage: true })
       }
+      // Each view of one band, and what each says when only the other band has
+      // items.
+      await page.goto('/w/demo/inbox?band=feedback')
+      await expect(decisionRows(page)).toHaveCount(2)
+      await page.screenshot({ path: `${reportScreenshotDir}/inbox-band-feedback-${width}.png`, fullPage: true })
+      await page.goto('/w/demo/inbox?band=decisions')
+      await expect(decisionRows(page)).toHaveCount(3)
+      await page.screenshot({ path: `${reportScreenshotDir}/inbox-band-decisions-${width}.png`, fullPage: true })
+      const items = fixture.items
+      fixture.items = items.filter((item) => item.band === 'feedback')
+      fixture.operatorDecisions = 2
+      for (const [name, query] of [
+        ['inbox-feedback-only', ''],
+        ['inbox-decisions-empty', '?band=decisions'],
+      ]) {
+        await page.goto(`/w/demo/inbox${query}`)
+        await expect(page.locator('[data-band-chip="decisions"]')).toHaveText('Decisions0')
+        await page.screenshot({ path: `${reportScreenshotDir}/${name}-${width}.png`, fullPage: true })
+      }
+      fixture.items = items.filter((item) => item.band === 'decisions')
+      fixture.operatorDecisions = 3
+      await page.goto('/w/demo/inbox?band=feedback')
+      await expect(page.locator('[data-no-decisions]')).toBeVisible()
+      await page.screenshot({ path: `${reportScreenshotDir}/inbox-feedback-empty-${width}.png`, fullPage: true })
+      fixture.items = []
+      fixture.acts = []
+      fixture.operatorDecisions = 0
+      await page.goto('/w/demo/inbox')
+      await expect(page.locator('[data-no-decisions]')).toBeVisible()
+      await page.screenshot({ path: `${reportScreenshotDir}/inbox-all-empty-${width}.png`, fullPage: true })
     })
   }
 })

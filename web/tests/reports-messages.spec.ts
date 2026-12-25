@@ -321,6 +321,13 @@ test.describe('the Inbox', () => {
     await expect(replyRow.locator('[data-row-title]')).toHaveText(problem.summary)
     await expect(watcherRow.locator('[data-row-title]')).toHaveText(watcherMessage.summary)
     await expect(watcherRow.locator('[data-row-reply-source]')).toHaveCount(0)
+    // Reply messages and the watcher's report are one Feedback list, and no
+    // Decisions heading stands above them.
+    await expect(
+      page.getByRole('region', { name: 'Decisions and feedback' }).getByRole('heading', { level: 2 }).first(),
+    ).toHaveText('Feedback')
+    await expect(page.locator('[data-review-band]')).toHaveCount(1)
+    await expect(page.getByRole('list', { name: 'Feedback list' }).locator('[data-inbox-row]')).toHaveCount(4)
     // Both rows keep their kind and order.
     await expect(replyRow.locator('[data-row-kind]')).toHaveText('Production message')
     await expect(watcherRow.locator('[data-row-kind]')).toHaveText('Production message')
@@ -358,6 +365,15 @@ test.describe('the Inbox', () => {
         { method: 'POST', path: `/v1/feedback-reports/${problem.id}/close`, body: { reason: 'Answered by email.' } },
       ])
     await expect(replyRow).toHaveCount(0)
+    // On a phone, the detail of a reply message leads back to the Feedback
+    // list it was opened from.
+    await page.setViewportSize({ width: 375, height: 900 })
+    await page.goto(`/w/demo/inbox?band=feedback&selected=${merged.id}`)
+    await expect(detail.locator('[data-report-detail-reply-source]')).toHaveText(sourceText)
+    await page.getByRole('link', { name: 'Back to feedback' }).click()
+    await expect(page.locator(`[data-inbox-row="${merged.id}"]`)).toBeVisible()
+    await expect(page).toHaveURL(/band=feedback/)
+    await expect(detail).toBeHidden()
   })
 })
 

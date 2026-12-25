@@ -10,21 +10,23 @@ import { InlineMarkdown } from '../ui/markdown-prose'
 import { pullRequestLabel } from './decision-card'
 import { Kbd } from './inbox-keyboard'
 import { compactAge, DueChip, inboxKind, itemKind, KindIcon, toneBar, UnblocksMark, useMinuteClock } from './inbox-kind'
-import type { InboxSearch } from './inbox-search'
+import { type InboxSearch, isReviewBand, type ReviewBand, reviewBandLabels } from './inbox-search'
 import { inboxItemKey } from './inbox-selection'
 import { knownTier, proposalAge, tierLabels } from './proposal-card'
 
-// The Inbox's decision list (req-operator-next-action AC-2.8; DEC-82). One
-// compact row per item, in the server's order (DEC-82(2)): the kind's icon in
-// its tone and the kind, a proposal's version, the age, the title clamped to two
-// lines, why a reopened or returned report is back, and a meta line of urgency marks and the pull request only when there
-// is one to show (req-operator-next-action AC-2.1). A row the header counts as urgent carries one urgent
-// mark, so the count can be traced to its rows. A row carries no choice
-// control (DEC-82(1)); it is a link that names the item in `selected`, so the
-// selection survives reload and browser history. The link covers the whole row
-// through a stretched overlay; a task's pull request link sits above it, outside
-// the row's link, so it opens the pull request without selecting the row
-// (component-next-action).
+// The Inbox's review list: decisions, then feedback. One compact row per item,
+// in the server's order, with a heading where each band starts. The heading
+// only marks the boundary the server set, so the list stays one list with one
+// selection. A row shows the kind's icon in its tone and the kind, a proposal's
+// version, the age, the title clamped to two lines, why a reopened or returned
+// report is back, and a meta line of urgency marks and the pull request only
+// when there is one to show. A row the header counts as urgent carries one
+// urgent mark, so the count can be traced to its rows. A row carries no choice
+// control, so nobody acts on an item before reading it. It is a link that
+// names the item in `selected`, so the selection survives reload and browser
+// history. The link covers the whole row through a stretched overlay; a task's
+// pull request link sits above it, outside the row's link, so it opens the
+// pull request without selecting the row.
 export function InboxReviewList({
   items,
   selectedKey,
@@ -37,34 +39,56 @@ export function InboxReviewList({
   search: InboxSearch
 }) {
   return (
-    <div className="min-w-0">
-      <div className="mb-2 flex items-center gap-2">
-        <h2 className="text-sm font-semibold">Decisions</h2>
-        <span className="text-xs text-muted">{items.length}</span>
-        <span className="ml-auto hidden items-center gap-1 text-[11px] text-faint md:flex" data-move-hint>
-          <Kbd>j</Kbd>
-          <Kbd>k</Kbd>
-          move
-        </span>
-      </div>
-      <ul aria-label="Decision list" className="space-y-0.5">
-        {items.map((item) => {
-          const key = inboxItemKey(item)
-          return (
-            <li key={key}>
-              <InboxRow
-                item={item}
-                rowKey={key}
-                selected={key === selectedKey}
-                urgent={urgentKeys.has(key)}
-                search={search}
-              />
-            </li>
-          )
-        })}
-      </ul>
+    <div className="min-w-0 space-y-5">
+      {bandRuns(items).map((run, index) => (
+        <div key={`${run.band}:${index}`} data-review-band={run.band} className="min-w-0">
+          <div className="mb-2 flex items-center gap-2">
+            <h2 className="text-sm font-semibold">{reviewBandLabels[run.band]}</h2>
+            <span className="text-xs text-muted">{run.items.length}</span>
+            {index === 0 && (
+              <span className="ml-auto hidden items-center gap-1 text-[11px] text-faint md:flex" data-move-hint>
+                <Kbd>j</Kbd>
+                <Kbd>k</Kbd>
+                move
+              </span>
+            )}
+          </div>
+          <ul aria-label={reviewListLabels[run.band]} className="space-y-0.5">
+            {run.items.map((item) => {
+              const key = inboxItemKey(item)
+              return (
+                <li key={key}>
+                  <InboxRow
+                    item={item}
+                    rowKey={key}
+                    selected={key === selectedKey}
+                    urgent={urgentKeys.has(key)}
+                    search={search}
+                  />
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      ))}
     </div>
   )
+}
+
+const reviewListLabels: Record<ReviewBand, string> = { decisions: 'Decision list', feedback: 'Feedback list' }
+
+// Cuts the list where the server's band changes. The server lists each band in
+// one run, so the rows on screen keep the order of `items`, which selection
+// and the movement keys follow.
+function bandRuns(items: InboxItem[]) {
+  const runs: { band: ReviewBand; items: InboxItem[] }[] = []
+  for (const item of items) {
+    if (!isReviewBand(item.band)) continue
+    const last = runs.at(-1)
+    if (last?.band === item.band) last.items.push(item)
+    else runs.push({ band: item.band, items: [item] })
+  }
+  return runs
 }
 
 function InboxRow({

@@ -16,11 +16,11 @@ import { withQuerySignal } from '../task/use-task-detail'
 import { DecisionDetail } from './decision-card'
 import { KindPill } from './inbox-kind'
 import { reportRowTitle } from './inbox-review-list'
-import type { InboxSearch } from './inbox-search'
-import { nextActionsQueryKey } from './use-next-actions'
+import { type InboxSearch, isReviewBand, reviewBandLabels } from './inbox-search'
 import { ProposalDetail } from './proposal-card'
+import { nextActionsQueryKey } from './use-next-actions'
 
-// The detail view beside the decision list (req-operator-next-action AC-2.8).
+// The detail view beside the review list, for a decision or a report.
 // From md up it is always shown and pinned while the page scrolls, with its
 // body scrolling inside and its choices kept in view. Below md it replaces
 // the list only while `selected` names an item, with a Back link that clears
@@ -68,7 +68,7 @@ export function InboxReviewDetail({
         className="mb-2 inline-flex items-center gap-1 self-start text-xs font-medium text-primary hover:underline md:hidden"
       >
         <ArrowLeft className="size-3.5" />
-        Back to decisions
+        {isReviewBand(search.band) ? `Back to ${reviewBandLabels[search.band].toLowerCase()}` : 'Back to the Inbox'}
       </Link>
       {item?.kind === 'feedback_report' && item.report ? (
         <ReportDetail key={`${workspace}:${itemKey}`} item={item} report={item.report} workspace={workspace} />
