@@ -27,14 +27,9 @@ import (
 // cases stay refused.
 func TestBoundRenewalAcknowledgementOnOneConnectionIntegration(t *testing.T) {
 	integrationDatabaseURL(t)
-	poolConfig := conformanceStore(t).pool.Config()
-	poolConfig.MaxConns, poolConfig.MinConns = 1, 0
-	pool, err := pgxpool.NewWithConfig(t.Context(), poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oneConnection := newStore(pool)
-	t.Cleanup(oneConnection.Close)
+	oneConnection := conformanceSchema.extraStore(t, conformanceStore(t), func(config *pgxpool.Config) {
+		config.MaxConns, config.MinConns = 1, 0
+	})
 	if got := oneConnection.pool.Config().MaxConns; got != 1 {
 		t.Fatalf("pool MaxConns = %d, want 1", got)
 	}

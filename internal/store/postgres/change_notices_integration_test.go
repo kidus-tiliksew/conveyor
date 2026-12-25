@@ -86,13 +86,7 @@ func sharedNoticeStores(t *testing.T, count int) []*Store {
 	t.Helper()
 	stores := []*Store{conformanceStore(t)}
 	for len(stores) < count {
-		pool, err := pgxpool.NewWithConfig(t.Context(), stores[0].pool.Config())
-		if err != nil {
-			t.Fatal(err)
-		}
-		st := newStore(pool)
-		t.Cleanup(st.Close)
-		stores = append(stores, st)
+		stores = append(stores, conformanceSchema.extraStore(t, stores[0], nil))
 	}
 	return stores
 }
