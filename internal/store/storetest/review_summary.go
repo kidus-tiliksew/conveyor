@@ -433,8 +433,9 @@ func runReviewSummaryConcurrentReplay(t *testing.T, x Fixture) {
 //	   500      9500  about 100%
 //
 // The SingleStore pull-request shards run 50 rounds, and the nightly soak
-// workflow runs them at 500. make test and the PostgreSQL integration target
-// set 500, so memory and PostgreSQL run 500 rounds wherever they run.
+// workflow runs them at 500. make test runs memory at 500. PostgreSQL has no
+// such window, because one commit releases the lock and shows the event, so
+// its integration target runs one round.
 const (
 	reviewSummaryStressWriters       = 20
 	reviewSummaryStressRoundsEnv     = "CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS"

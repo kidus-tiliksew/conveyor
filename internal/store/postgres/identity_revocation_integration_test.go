@@ -28,7 +28,8 @@ type pgRevocationCase struct {
 
 func newPGRevocationCase(t *testing.T) pgRevocationCase {
 	t.Helper()
-	st := newIdentityIntegrationStore(t, 0)
+	// The cases add fault triggers, which a reset of rows would leave behind.
+	st := newInstalledIdentityStore(t, 0)
 	id := core.NewTaskID()
 	c := pgRevocationCase{st: st, workspace: "revocation-" + id, email: "revocation-" + id + "@example.test"}
 	c.ctx, _ = resendIntegrationOwner(t, st, c.workspace)

@@ -19,8 +19,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
-// activityRevisionFixture is one freshly migrated schema with two
-// workspaces, each holding the repository isolationTask uses.
+// activityRevisionFixture is one empty store with two workspaces, each holding
+// the repository isolationTask uses.
 type activityRevisionFixture struct {
 	t     *testing.T
 	st    *Store
@@ -32,7 +32,13 @@ type activityRevisionFixture struct {
 
 func newActivityRevisionFixture(t *testing.T) *activityRevisionFixture {
 	t.Helper()
-	st := newIdentityIntegrationStore(t, 0)
+	return newActivityRevisionFixtureOn(t, newIdentityIntegrationStore(t, 0))
+}
+
+// newActivityRevisionFixtureOn builds the fixture on st. A test that changes
+// the schema or reads its catalog passes a store with a schema of its own.
+func newActivityRevisionFixtureOn(t *testing.T, st *Store) *activityRevisionFixture {
+	t.Helper()
 	f := &activityRevisionFixture{t: t, st: st, ctx: store.WithActor(t.Context(), store.SystemActor()), ws: "revisions-" + core.NewTaskID(), other: "revisions-other-" + core.NewTaskID()}
 	for _, ws := range []string{f.ws, f.other} {
 		if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(f.ctx, ws), isolationConfig(ws)); err != nil {
@@ -126,7 +132,7 @@ type activityCoveredCase struct {
 // workspace leaves another workspace's result unchanged, and no step
 // appends an event.
 func TestActivityRevisionCoveredWritesIntegration(t *testing.T) {
-	f := newActivityRevisionFixture(t)
+	f := newActivityRevisionFixtureOn(t, newInstalledIdentityStore(t, 0))
 	st, ctx, ws := f.st, f.ctx, f.ws
 
 	// The installed triggers and their projections.
@@ -542,7 +548,7 @@ func TestActivityRevisionConcurrentWritersIntegration(t *testing.T) {
 // comparison and nulls left out: it equals a direct count over every
 // timestamp column at several instants, and time passing changes only it.
 func TestActivityRevisionDeadlinesIntegration(t *testing.T) {
-	f := newActivityRevisionFixture(t)
+	f := newActivityRevisionFixtureOn(t, newInstalledIdentityStore(t, 0))
 	st, ctx, ws := f.st, f.ctx, f.ws
 	base := time.Now().UTC().Truncate(time.Microsecond)
 	for i, deadline := range []time.Duration{time.Minute, 2 * time.Hour} {
@@ -599,7 +605,7 @@ func TestActivityRevisionDeadlinesIntegration(t *testing.T) {
 // commit flush fails the ordinary write that staged it: the write's rows and
 // its staged record roll back together, and no stale counter is left.
 func TestActivityRevisionReadErrorIntegration(t *testing.T) {
-	f := newActivityRevisionFixture(t)
+	f := newActivityRevisionFixtureOn(t, newInstalledIdentityStore(t, 0))
 	st, ctx := f.st, f.ctx
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()

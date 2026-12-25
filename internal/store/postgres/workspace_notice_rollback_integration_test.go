@@ -20,7 +20,7 @@ import (
 // publishes nothing, and the same write committed publishes one notice
 // (component-persistence invariant 23; DEC-140(3)).
 func TestWorkspaceEventNoticeFollowsCommitIntegration(t *testing.T) {
-	// A private schema and store: peers are never enabled on it, so no
+	// A store of its own: peers are never enabled on it, so no
 	// listener can republish an earlier notice into the quiet checks.
 	st := newIdentityIntegrationStore(t, 0)
 	workspace := "notice-" + core.NewTaskID()

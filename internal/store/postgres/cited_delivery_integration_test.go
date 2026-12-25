@@ -48,7 +48,7 @@ func (r *citedTracer) before(pattern string, act func()) {
 // TestCitedDeliveryReadsIntegration runs the shared driver-level cases in a
 // schema of its own, so the rollback case can take the record table away.
 func TestCitedDeliveryReadsIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	poolConfig := st.pool.Config()
 	tracer := &citedTracer{}
 	poolConfig.ConnConfig.Tracer = tracer

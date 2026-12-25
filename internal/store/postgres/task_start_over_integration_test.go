@@ -22,7 +22,7 @@ import (
 func TestTaskStartOverRollbackAtWriteBoundariesIntegration(t *testing.T) {
 	for _, phase := range []string{"cancel", "create", "artifact", "links", "final_event"} {
 		t.Run(phase, func(t *testing.T) {
-			st := newIdentityIntegrationStore(t, 0)
+			st := newInstalledIdentityStore(t, 0)
 			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "restart-rollback")
 			ctx = store.WithActor(ctx, store.Actor{ID: "restart-operator", Role: core.ActorHuman})
 			if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "restart-rollback", Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
@@ -121,7 +121,7 @@ func (b *lockedBuffer) String() string {
 }
 
 func TestPostgresTaskStartOverUniqueConstraintNameIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	var name string
 	if err := st.pool.QueryRow(t.Context(), `
 		SELECT c.conname
@@ -146,7 +146,7 @@ func TestPostgresTaskStartOverUniqueConstraintNameIntegration(t *testing.T) {
 // and the successor's creator subscription that follows still commits with
 // the successor (invariant 11; DEC-163(4)).
 func TestTaskStartOverSubscriptionFailureIsIsolatedIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "restart-subscriptions")
 	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "restart-subscriptions", Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestTaskStartOverSubscriptionFailureIsIsolatedIntegration(t *testing.T) {
 }
 
 // pgStartOverFixture bootstraps a person and a running task in its own
-// schema and workspace.
+// workspace.
 type pgStartOverFixture struct {
 	st     *Store
 	ctx    context.Context
@@ -206,7 +206,13 @@ type pgStartOverFixture struct {
 
 func newPGStartOverFixture(t *testing.T, ws string) pgStartOverFixture {
 	t.Helper()
-	st := newIdentityIntegrationStore(t, 0)
+	return newPGStartOverFixtureOn(t, newIdentityIntegrationStore(t, 0), ws)
+}
+
+// newPGStartOverFixtureOn builds the fixture on st. A test that adds a fault
+// trigger passes a store with a schema of its own.
+func newPGStartOverFixtureOn(t *testing.T, st *Store, ws string) pgStartOverFixture {
+	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), ws)
 	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: ws, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
 		t.Fatal(err)
@@ -265,7 +271,7 @@ func (f pgStartOverFixture) startOver(t *testing.T, ctx context.Context, request
 // invariants 11 and 17; DEC-163(4); plan v2 step 5). Without that timeout the
 // wait would outlast the test's bound.
 func TestTaskStartOverSubscriptionLockTimeoutStillCommitsIntegration(t *testing.T) {
-	f := newPGStartOverFixture(t, "restart-lock")
+	f := newPGStartOverFixtureOn(t, newInstalledIdentityStore(t, 0), "restart-lock")
 	const lockKey = 274274
 	ddl := fmt.Sprintf(`CREATE FUNCTION subscription_lock_wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.task_id = '%s' THEN PERFORM pg_advisory_xact_lock(%d); END IF; RETURN NEW; END $$; CREATE TRIGGER subscription_lock_wait BEFORE INSERT ON task_subscriptions FOR EACH ROW EXECUTE FUNCTION subscription_lock_wait()`, f.old.ID, lockKey)
 	if _, err := f.st.pool.Exec(f.ctx, ddl); err != nil {

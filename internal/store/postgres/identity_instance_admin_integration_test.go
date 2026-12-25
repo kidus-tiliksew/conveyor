@@ -222,7 +222,7 @@ func reopenIdentityStore(t *testing.T, st *Store) *Store {
 }
 
 func TestBootstrapMembershipPersistenceIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	ctx := instanceSystemContext(t.Context())
 	if _, err := st.BootstrapIdentity(ctx, instanceOwnerIdentity, "persist-one"); err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func TestBootstrapMembershipSerializationIntegration(t *testing.T) {
 
 func TestFreshDeploymentBootstrapIntegration(t *testing.T) {
 	storetest.RunFreshDeploymentBootstrap(t, storetest.FreshDeployment{
-		Open: func(t *testing.T) store.Backend { return newIdentityIntegrationStore(t, 0) },
+		Open: func(t *testing.T) store.Backend { return newInstalledIdentityStore(t, 0) },
 		Deactivate: func(t *testing.T, backend store.Backend, userID string) {
 			if _, err := backend.(*Store).pool.Exec(t.Context(), `UPDATE users SET status='deactivated' WHERE id=$1`, userID); err != nil {
 				t.Fatal(err)
@@ -632,7 +632,7 @@ func TestAccountStatusWaitIntegration(t *testing.T) {
 	}
 	setup := func(t *testing.T) fixture {
 		t.Helper()
-		st := newIdentityIntegrationStore(t, 0)
+		st := newInstalledIdentityStore(t, 0)
 		system, owner := accountOwnerFixture(t, st, "account-wait")
 		ctx, cancel := context.WithTimeout(instanceUserContext(t.Context(), owner.ID), 60*time.Second)
 		t.Cleanup(cancel)

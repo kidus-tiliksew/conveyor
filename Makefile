@@ -55,10 +55,12 @@ RUN_WEB_LINT = cd web && $(VALIDATION_CHILD_ENV) npm run lint
 RUN_PLAYWRIGHT = cd web && CONVEYOR_VALIDATION_TASK=$(VALIDATION_TASK) PLAYWRIGHT_WORKERS=$(PLAYWRIGHT_WORKERS) $(VALIDATION_CHILD_ENV) npm run test:e2e --
 RUN_WEB_TESTS = $(RUN_WEB_LINT) && CONVEYOR_VALIDATION_TASK=$(VALIDATION_TASK) PLAYWRIGHT_WORKERS=$(PLAYWRIGHT_WORKERS) $(VALIDATION_CHILD_ENV) npm run test:e2e -- $(PLAYWRIGHT_ARGS)
 # The memory (go test ./...) ReviewSummary stress cases run 500 rounds
-# wherever they run; the PostgreSQL and SingleStore pull-request shards leave
+# wherever they run; the SingleStore pull-request shards leave
 # CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS unset and run 50, and the nightly soak
 # workflow runs SingleStore at 500 (component-testing-strategy,
-# Configuration). go test ./... runs without -v, so the memory run echoes its
+# Configuration). The PostgreSQL store-conformance shard runs one round,
+# because the repeated rounds look for a fault that only SingleStore can have.
+# go test ./... runs without -v, so the memory run echoes its
 # count instead of logging it.
 REVIEW_SUMMARY_STRESS_ROUNDS_FULL = 500
 RUN_GO_UNIT_TESTS = echo "CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS=$(REVIEW_SUMMARY_STRESS_ROUNDS_FULL): the memory ReviewSummary stress cases run $(REVIEW_SUMMARY_STRESS_ROUNDS_FULL) rounds" && CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS=$(REVIEW_SUMMARY_STRESS_ROUNDS_FULL) CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./...
@@ -344,6 +346,7 @@ POSTGRES_INTEGRATION_SHARDS = store-conformance store runtime
 POSTGRES_CONFORMANCE_TEST = ^TestPostgresConformanceIntegration$$
 POSTGRES_INTEGRATION_PACKAGES_store-conformance = ./internal/store/postgres
 POSTGRES_INTEGRATION_RUN_store-conformance = $(POSTGRES_CONFORMANCE_TEST)
+POSTGRES_INTEGRATION_ENV_store-conformance = CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS=1
 POSTGRES_INTEGRATION_PACKAGES_store = ./internal/store/postgres
 POSTGRES_INTEGRATION_SKIP_store = $(POSTGRES_CONFORMANCE_TEST)
 POSTGRES_INTEGRATION_PACKAGES_runtime = ./cmd/conveyor ./cmd/conveyord ./internal/dispatch
@@ -383,7 +386,7 @@ _test-integration-postgres:
 _test-postgres-shard:
 	@test -n "$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD))" || (echo "unknown POSTGRES_INTEGRATION_SHARD '$(POSTGRES_INTEGRATION_SHARD)'; expected one of: $(POSTGRES_INTEGRATION_SHARDS)" >&2; exit 1)
 	$(call go_test_compile,$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD)))
-	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call postgres_integration_args,$(POSTGRES_INTEGRATION_SHARD)) -count=1 -timeout=10m $(GO_INTEGRATION_FLAGS)
+	$(POSTGRES_INTEGRATION_ENV_$(POSTGRES_INTEGRATION_SHARD)) $(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call postgres_integration_args,$(POSTGRES_INTEGRATION_SHARD)) -count=1 -timeout=10m $(GO_INTEGRATION_FLAGS)
 	$(if $(filter runtime,$(POSTGRES_INTEGRATION_SHARD)),$(call docs_declaration_tests,postgres,CONVEYOR_TEST_DATABASE_URL,10m))
 
 # Keep the accepted work-order validation command explicit while sharing the
