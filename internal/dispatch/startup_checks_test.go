@@ -287,10 +287,11 @@ func TestStartupGitHubReadAppliesMergedPullRequest(t *testing.T) {
 	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
 		t.Fatal(err)
 	}
+	openPullRequest(t, st, ctx, task.ID, 41, "approved-head")
 	views := 0
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
 		views++
-		return githubtrigger.PullRequest{Number: 41, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: "approved-head", MergeCommitSHA: "landed", MergedBy: "github-operator"}, nil
+		return githubtrigger.PullRequest{Number: 41, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: "approved-head", HeadRef: task.Branch, MergeCommitSHA: "landed", MergedBy: "github-operator"}, nil
 	}
 	forbidMergeCalls(t, d)
 	log := &lines{}
@@ -981,6 +982,10 @@ func TestStartupPROneObservation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStartupPRFixture(t, tc.tasks...)
+			if tc.name == "merged by readiness" {
+				// A start completes a task only from its recorded pull request.
+				openPullRequest(t, f.raw, f.ctx, "gate", 1, "head-gate")
+			}
 			workspaces := tc.workspaces
 			if workspaces == nil {
 				workspaces = []string{"test"}

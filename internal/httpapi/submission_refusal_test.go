@@ -45,7 +45,7 @@ func refusalDeliveryServer(t *testing.T, observedHead string, adjust ...func(*wo
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", URL: "https://github.com/acme/app.git", GitHub: "acme/app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}
 	dispatcher := dispatch.New(st, cfg, nil)
 	dispatcher.DisableMemoryQueueForTest()
-	orders := &workorder.Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+	orders := &workorder.Service{Store: st, Dispatcher: dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},
@@ -206,6 +206,89 @@ func TestSubmissionLimitTransports(t *testing.T) {
 				body, ok := core.ParseRefusalBody(raw)
 				if !ok || body.CommandText() != text+tc.step {
 					t.Errorf("%s command text %q, want %q", channel, body.CommandText(), text+tc.step)
+				}
+			}
+		})
+	}
+}
+
+// TestSubmissionAddressTransports reads the template and submits through REST,
+// and submits through MCP, while the server's public address is missing or
+// unusable. Every answer is one complete refusal with the operator's step and
+// without any part of the address, and GitHub is not asked. The same requests
+// pass the check once the address is right.
+func TestSubmissionAddressTransports(t *testing.T) {
+	const sentinel = "private-address-sentinel"
+	step := "The person who runs the server must set CONVEYOR_PUBLIC_URL on the daemon to a safe public HTTP or HTTPS dashboard address and restart it."
+	for _, tc := range []struct{ name, publicURL, reason string }{
+		{"missing", "", "CONVEYOR_PUBLIC_URL is not set"},
+		{"credentials", "https://user:" + sentinel + "@conveyor.example", "CONVEYOR_PUBLIC_URL contains credentials"},
+		{"unreadable", "https://conveyor.example/%zz" + sentinel, "CONVEYOR_PUBLIC_URL is not an HTTP or HTTPS address with a host"},
+		{"unsafe in Markdown", "https://conveyor.example/" + sentinel + ")", "CONVEYOR_PUBLIC_URL is unsafe in a Markdown link"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := core.RefusalBody{Error: "submission_public_url", Message: "Conveyor cannot link this pull request to its task because " + tc.reason + ".",
+				Unchanged: "This request changed nothing.", NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: step}}
+			text := want.Message + " This request changed nothing. Next: The operator: " + step
+			reads := 0
+			var orders *workorder.Service
+			handler, orderID := refusalDeliveryServer(t, "observed-head", func(service *workorder.Service) {
+				lookup := service.SubmissionPR
+				service.SubmissionPR = func(ctx context.Context, repo, branch string) (githubtrigger.SubmissionPullRequest, error) {
+					reads++
+					return lookup(ctx, repo, branch)
+				}
+				orders = service
+			})
+			template := func() *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodGet, "/v1/work-orders/"+orderID+"/pull-request-template?workspace_id=demo&session_id=session", nil)
+				request.Header.Set("Authorization", "Bearer agent-bearer")
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				return response
+			}
+			submit := func(channel string) *httptest.ResponseRecorder {
+				return refusalSubmit(t, handler, channel, orderID, map[string]any{"head_sha": "named-head"})
+			}
+			configured := orders.PublicURL
+			orders.PublicURL = tc.publicURL
+			for name, response := range map[string]*httptest.ResponseRecorder{"template": template(), "submission": submit("rest")} {
+				body, ok := core.ParseRefusalBody(response.Body.Bytes())
+				if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != want.Error || !ok || !reflect.DeepEqual(body, want) || body.CommandText() != text {
+					t.Errorf("%s: %d %v %s", name, response.Code, response.Header(), response.Body)
+				}
+				if strings.Contains(response.Body.String(), sentinel) {
+					t.Errorf("%s shows the address", name)
+				}
+			}
+			mcp := submit("mcp")
+			var envelope struct {
+				Result struct {
+					Content           []map[string]string `json:"content"`
+					StructuredContent json.RawMessage     `json:"structuredContent"`
+					IsError           bool                `json:"isError"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(mcp.Body.Bytes(), &envelope); err != nil || mcp.Code != http.StatusOK || !envelope.Result.IsError {
+				t.Fatalf("MCP: %d %s", mcp.Code, mcp.Body)
+			}
+			structured, ok := core.ParseRefusalBody(envelope.Result.StructuredContent)
+			if wantContent := []map[string]string{{"type": "text", "text": want.Error + ": " + text}}; !ok || !reflect.DeepEqual(envelope.Result.Content, wantContent) || !reflect.DeepEqual(structured, want) {
+				t.Errorf("MCP: %s", mcp.Body)
+			}
+			if strings.Contains(mcp.Body.String(), sentinel) || reads != 0 {
+				t.Errorf("MCP shows the address, or a refusal read GitHub %d times", reads)
+			}
+			// With the address, the template answers and a submission reaches
+			// the pull request, whose head differs in this fixture.
+			orders.PublicURL = configured
+			if response := template(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), configured+"/w/demo/tasks/refusal-delivery") {
+				t.Errorf("template: %d %s", response.Code, response.Body)
+			}
+			for i, channel := range []string{"rest", "mcp"} {
+				before := reads
+				if response := submit(channel); !strings.Contains(response.Body.String(), "pull_request_head_mismatch") || reads == before {
+					t.Errorf("%s %d: %d reads, %s", channel, i, reads-before, response.Body)
 				}
 			}
 		})

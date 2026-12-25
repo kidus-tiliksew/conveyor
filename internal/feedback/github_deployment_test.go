@@ -576,3 +576,53 @@ func (s trackedBranchStore) ListEnvironments(ctx context.Context, query store.En
 	}
 	return environments, err
 }
+
+// TestWebhookBoundaryDeployment: a report for a repository that the workspace
+// does not configure records no deploy, no signal and no suggestion, and builds
+// no forge, whether an environment lists its name or not. The configured
+// repository of the same name records the deploy or the suggestion.
+func TestWebhookBoundaryDeployment(t *testing.T) {
+	for _, tc := range []struct {
+		slug, environment    string
+		running, suggestions []string
+		forge                []string
+	}{
+		{"other/app", "production", []string{}, []string{}, nil},
+		{"other/app", "preview", []string{}, []string{}, nil},
+		{"acme/app", "production", []string{"app=app@" + deployHead}, []string{}, []string{"forge", "read acme/app|heads/main", "compare"}},
+		{"acme/app", "preview", []string{}, []string{"preview app"}, nil},
+	} {
+		t.Run(tc.slug+" "+tc.environment, func(t *testing.T) {
+			f := newDeploymentFixture(t)
+			environment := f.environment(store.EnvironmentInput{Name: "Production", GitHubEnvironments: []string{"production"}, TrackedBranches: map[string]string{"app": "main"}})
+			reports := f.reports()
+			var forge []string
+			reports.Forge = func(context.Context, string) Forge {
+				forge = append(forge, "forge")
+				return f.forge
+			}
+			if err := reports.Apply(f.ctx, tc.slug, github.DeploymentStatus{State: DeploymentSuccess, Environment: tc.environment, Commit: deployHead, ReportedAt: deployTime}); err != nil {
+				t.Fatal(err)
+			}
+			commits, suggestions := []string{}, []string{}
+			for _, deploy := range f.deploys(environment.ID) {
+				commits = append(commits, deploy.Service+"="+deploy.Repository+"@"+deploy.Commit)
+			}
+			for _, suggestion := range f.suggestions() {
+				suggestions = append(suggestions, suggestion.GitHubEnvironment+" "+suggestion.Repository)
+			}
+			if running := f.running(environment.ID); !slices.Equal(commits, tc.running) || !slices.Equal(running, tc.running) || f.recordedCount() != len(tc.running) || !slices.Equal(suggestions, tc.suggestions) {
+				t.Fatalf("deploys=%q running=%q signals=%d suggestions=%q, want deploys %q and suggestions %q", commits, running, f.recordedCount(), suggestions, tc.running, tc.suggestions)
+			}
+			for _, read := range f.forge.reads {
+				forge = append(forge, "read "+read)
+			}
+			for range f.forge.compare {
+				forge = append(forge, "compare")
+			}
+			if !slices.Equal(forge, tc.forge) {
+				t.Fatalf("forge calls=%q, want %q", forge, tc.forge)
+			}
+		})
+	}
+}

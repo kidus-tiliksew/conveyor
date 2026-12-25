@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -10,8 +11,24 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// ErrTaskLinkIdentity means that the task record names no workspace or no
+// task, so no public address can link it.
+var ErrTaskLinkIdentity = errors.New("the task record has no workspace ID or no task ID")
+
+// The reasons why the public address cannot carry a task link. Each is fixed
+// text: the address can hold a password, so no error repeats any part of it.
+var (
+	errPublicURLUnset       = errors.New(config.PublicURLEnv + " is not set")
+	errPublicURLTooLong     = errors.New(config.PublicURLEnv + " is longer than 512 bytes")
+	errPublicURLNotHTTP     = errors.New(config.PublicURLEnv + " is not an HTTP or HTTPS address with a host")
+	errPublicURLCredentials = errors.New(config.PublicURLEnv + " contains credentials")
+	errPublicURLQuery       = errors.New(config.PublicURLEnv + " has a query or a fragment")
+	errPublicURLMarkdown    = errors.New(config.PublicURLEnv + " is unsafe in a Markdown link")
 )
 
 // PRBodyContext carries the deployment and repository facts the pull-request
@@ -120,8 +137,9 @@ func boundPullRequestTitle(prefix, summary string) string {
 
 // PRBody renders the Conveyor-managed pull-request body region. The task ID
 // links to the task's workspace-scoped dashboard page when the deployment has
-// a valid public URL, and stays plain otherwise (req-delivery-and-forge
-// AC-2.5; req-workspace-addresses AC-1.1, AC-1.10). A task filed from an issue
+// a valid public URL, and stays plain otherwise. A submission checks
+// CheckedTaskDashboardURL first, so it never publishes the plain form. A task
+// filed from an issue
 // in its own repository closes that issue whether or not issue publication
 // published an association, and one issue never gets two closing lines
 // (req-delivery-and-forge AC-8.6; component-git-delivery).
@@ -155,28 +173,51 @@ func PRBody(task core.Task, bodyContext PRBodyContext, evidence ...core.Artifact
 	return body
 }
 
-// TaskDashboardURL returns the task's dashboard page under its workspace,
-// <public URL>/w/<workspace>/tasks/<task-id> (req-workspace-addresses AC-1.1,
-// AC-1.10), or "" when the public URL is unset or invalid or the task names no
-// workspace. A valid public URL is http or https with a host and no user info,
-// query, or fragment, as verification delivery requires
-// (component-verification-publication).
+// TaskDashboardURL is CheckedTaskDashboardURL for a caller that renders plain
+// text when there is no usable link. It returns "" then.
 func TaskDashboardURL(publicURL, workspace, taskID string) string {
-	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-	workspace, taskID = strings.TrimSpace(workspace), strings.TrimSpace(taskID)
-	if base == "" || len(base) > 512 || workspace == "" || taskID == "" {
+	link, err := CheckedTaskDashboardURL(publicURL, workspace, taskID)
+	if err != nil {
 		return ""
 	}
+	return link
+}
+
+// CheckedTaskDashboardURL returns the task's dashboard page under its
+// workspace, <public URL>/w/<workspace>/tasks/<task-id>, or an error that says
+// why there is no usable link. A usable public URL is http or https with a
+// host and no user info, query, or fragment, as verification delivery
+// requires. The check and the rendered link share this one function, so a
+// submission that passes the check always writes a link.
+func CheckedTaskDashboardURL(publicURL, workspace, taskID string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	workspace, taskID = strings.TrimSpace(workspace), strings.TrimSpace(taskID)
+	if base == "" {
+		return "", errPublicURLUnset
+	}
+	if len(base) > 512 {
+		return "", errPublicURLTooLong
+	}
+	if workspace == "" || taskID == "" {
+		return "", ErrTaskLinkIdentity
+	}
+	// The parse error quotes the address, so it is dropped here.
 	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return ""
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", errPublicURLNotHTTP
+	}
+	if u.User != nil {
+		return "", errPublicURLCredentials
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", errPublicURLQuery
 	}
 	link := u.JoinPath("w", workspace, "tasks", taskID).String()
 	// The link is a Markdown destination; refuse anything that could end it.
 	if strings.ContainsAny(link, " \t\r\n()<>[]`") {
-		return ""
+		return "", errPublicURLMarkdown
 	}
-	return link
+	return link, nil
 }
 
 // sameRepositorySourceIssue returns the source issue number when the task was
