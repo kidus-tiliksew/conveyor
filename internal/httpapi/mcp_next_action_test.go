@@ -510,6 +510,11 @@ func TestMCPListOperatorInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	f.server.Store = struct {
+		store.Store
+		store.ReportStore
+	}{f.store, inboxReportFixture(t, f.ctx, now)}
+
 	items := func(raw []byte) []any {
 		t.Helper()
 		var page struct {
@@ -526,6 +531,7 @@ func TestMCPListOperatorInbox(t *testing.T) {
 	}{
 		{"", map[string]any{}},
 		{"&band=decisions", map[string]any{"band": "decisions"}},
+		{"&band=feedback", map[string]any{"band": "feedback"}},
 		{"&band=automatic", map[string]any{"band": "automatic"}},
 		{"&band=blocked", map[string]any{"band": "blocked"}},
 		{"&state=awaiting_human&query=gate", map[string]any{"state": "awaiting_human", "query": "gate"}},
@@ -539,7 +545,15 @@ func TestMCPListOperatorInbox(t *testing.T) {
 		if len(want) == 0 || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%q MCP inbox differs from REST:\nmcp=%v\nrest=%v", tc.query, got, want)
 		}
+		if tc.query == "&band=feedback" && len(got) != 2 {
+			t.Fatalf("feedback band lists %d items, want the two reports: %v", len(got), got)
+		}
 		if tc.query == "&band=decisions" {
+			for _, item := range got {
+				if fields, _ := item.(map[string]any); fields["report"] != nil {
+					t.Fatalf("decisions list a report: %v", item)
+				}
+			}
 			// z-gate gates a dependent, so server order puts it ahead of
 			// a-gate; an alphabetical re-sort would not.
 			first, _ := got[0].(map[string]any)["task"].(map[string]any)

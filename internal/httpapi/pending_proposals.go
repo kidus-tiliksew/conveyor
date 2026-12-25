@@ -50,10 +50,9 @@ func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	// Each report in the Inbox is one operator decision too. Its number is
-	// read on every request and never cached, through the predicate the Inbox
-	// lists them by (component-feedback-reports invariant 19;
-	// req-operator-next-action AC-2.7; req-production-feedback AC-6.5).
+	// Each report in the Inbox feedback band waits for a person too. Its
+	// number is read on every request and never cached, through the predicate
+	// the Inbox lists them by.
 	reports, err := s.inboxFeedbackReportCount(r.Context())
 	if err != nil {
 		writeStoreFailure(w, r, err)
@@ -61,9 +60,9 @@ func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
 	}
 	// Each pending document proposal is one operator decision alongside the
 	// tasks the inbox lists among its decisions: it holds no task's work, so
-	// no task row counts it. The sum equals the inbox's decisions total
-	// (req-260810-23b69f AC-1.1, AC-4.2; req-operator-next-action AC-2.7;
-	// component-next-action, One attention definition).
+	// no task row counts it. The sum equals the total of the inbox's decisions
+	// and feedback bands. The served field keeps the name operator_decisions,
+	// which every badge reads.
 	decisions := tasks + total + reports
 	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, pendingProposalsResponse{Items: items, Attention: attentionSummary{TaskCount: tasks, PendingProposalCount: total, OperatorDecisions: decisions, Total: decisions}})

@@ -118,9 +118,13 @@ func TestFeedbackReplyMessageServedShape(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &listed); err != nil || len(listed) != 1 || mustString(t, listed[0]) != mustString(t, served) {
 		t.Fatalf("listed = %s err=%v", response.Body, err)
 	}
-	inbox := h.want(http.StatusOK, http.MethodGet, "/v1/next-actions?band=decisions", "")
+	inbox := h.want(http.StatusOK, http.MethodGet, "/v1/next-actions?band=feedback", "")
 	if !strings.Contains(inbox.Body.String(), `"reply":{"link_id":"`+link.ID+`"`) || !strings.Contains(inbox.Body.String(), `"environment":null`) {
 		t.Fatalf("Inbox does not serve the reply message: %s", inbox.Body)
+	}
+	// The same message is no decision: the decisions band serves nothing here.
+	if decisions := h.inbox("?band=decisions"); decisions.total != "0" || len(decisions.items) != 0 {
+		t.Fatalf("decisions band total=%s items=%v, want none", decisions.total, decisions.items)
 	}
 	if got := asks(); len(got) != 0 {
 		t.Fatalf("serving a reply message asked for %v", got)

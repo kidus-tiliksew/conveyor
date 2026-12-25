@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -198,7 +200,7 @@ func TestNextActionInboxBandsPagingAndActs(t *testing.T) {
 	if page.Header().Get("X-Conveyor-Limit") != "1" || page.Header().Get("X-Conveyor-Offset") != "0" || page.Header().Get("X-Conveyor-Total") != body.Header().Get("X-Conveyor-Total") {
 		t.Fatalf("page headers=%v", page.Header())
 	}
-	for _, band := range []string{"decisions", "blocked", "automatic"} {
+	for _, band := range []string{"decisions", "feedback", "blocked", "automatic"} {
 		response := call("/v1/next-actions?workspace_id=demo&band=" + band)
 		if response.Code != http.StatusOK {
 			t.Fatalf("band %s status=%d", band, response.Code)
@@ -487,7 +489,7 @@ func (r feedbackInboxRead) reportIDs(t *testing.T) []string {
 		if err := json.Unmarshal(item["report"], &report); err != nil {
 			t.Fatalf("decode report of %v: %v", item, err)
 		}
-		if band != "decisions" || !report.InInbox || report.State != store.FeedbackReportOpen || item["task"] != nil || item["proposal"] != nil {
+		if band != "feedback" || !report.InInbox || report.State != store.FeedbackReportOpen || item["task"] != nil || item["proposal"] != nil {
 			t.Fatalf("report item band=%s in_inbox=%v state=%s task=%s proposal=%s", band, report.InInbox, report.State, item["task"], item["proposal"])
 		}
 		ids = append(ids, report.ID)
@@ -495,12 +497,13 @@ func (r feedbackInboxRead) reportIDs(t *testing.T) []string {
 	return ids
 }
 
-func (r feedbackInboxRead) decisions() int {
+// count is the number of the read's items in one band.
+func (r feedbackInboxRead) count(band string) int {
 	count := 0
 	for _, item := range r.items {
-		var band string
-		_ = json.Unmarshal(item["band"], &band)
-		if band == "decisions" {
+		var got string
+		_ = json.Unmarshal(item["band"], &got)
+		if got == band {
 			count++
 		}
 	}
@@ -537,8 +540,8 @@ func (h *reportRoutesHarness) servedInInbox() map[string]bool {
 }
 
 // requireFeedbackInbox checks that the Inbox lists exactly want, in order,
-// that the attention count is the Inbox's decisions count, and that every
-// served report's in_inbox agrees with the Inbox.
+// that the attention count is the sum of the Inbox's decisions and feedback
+// bands, and that every served report's in_inbox agrees with the Inbox.
 func (h *reportRoutesHarness) requireFeedbackInbox(want []string) feedbackInboxRead {
 	h.t.Helper()
 	read := h.inbox("")
@@ -546,8 +549,12 @@ func (h *reportRoutesHarness) requireFeedbackInbox(want []string) feedbackInboxR
 		h.t.Fatalf("inbox reports = %v, want %v", got, want)
 	}
 	attention := h.attention()
-	if attention.OperatorDecisions != read.decisions() || attention.Total != attention.OperatorDecisions {
-		h.t.Fatalf("attention = %+v, inbox decisions = %d", attention, read.decisions())
+	decisions, feedback := read.count("decisions"), read.count("feedback")
+	if feedback != len(want) || attention.OperatorDecisions != decisions+feedback || attention.Total != attention.OperatorDecisions {
+		h.t.Fatalf("attention = %+v, inbox decisions = %d and feedback = %d", attention, decisions, feedback)
+	}
+	if attention.TaskCount+attention.PendingProposalCount != decisions {
+		h.t.Fatalf("attention = %+v, want its tasks and proposals to sum to %d decisions", attention, decisions)
 	}
 	listed := map[string]bool{}
 	for _, id := range want {
@@ -669,10 +676,9 @@ func TestFeedbackInboxMembershipAndCountAgree(t *testing.T) {
 	}
 }
 
-// Reports keep the Inbox order: within the decisions band, entry time
-// ascending with the sort key breaking a tie, and a band or task filter
-// treats them as a document proposal (component-next-action invariant 22;
-// req-operator-next-action AC-2.12).
+// Reports keep the Inbox order inside the feedback band: entry time ascending
+// with the sort key breaking a tie. A read of another band lists none, and a
+// task filter keeps them, because a report belongs to no task.
 func TestFeedbackInboxOrderPagingAndFilters(t *testing.T) {
 	h := newReportRoutesHarness(t)
 	h.server.UseReadMemoClock(h.clock)
@@ -693,10 +699,10 @@ func TestFeedbackInboxOrderPagingAndFilters(t *testing.T) {
 	if !slices.Equal(seen, ids) {
 		t.Fatalf("paged reports = %v, want %v", seen, ids)
 	}
-	if got := h.inbox("?band=decisions").reportIDs(t); !slices.Equal(got, ids) {
-		t.Fatalf("decisions band = %v", got)
+	if got := h.inbox("?band=feedback").reportIDs(t); !slices.Equal(got, ids) {
+		t.Fatalf("feedback band = %v", got)
 	}
-	for _, band := range []string{"blocked", "automatic"} {
+	for _, band := range []string{"decisions", "blocked", "automatic"} {
 		if got := h.inbox("?band=" + band).reportIDs(t); len(got) != 0 {
 			t.Fatalf("%s band lists reports %v", band, got)
 		}
@@ -735,18 +741,21 @@ func TestFeedbackInboxOrderPagingAndFilters(t *testing.T) {
 		t.Fatalf("paged reports across a tie = %v, want %v", seen, want)
 	}
 
-	// A tie at one entry time: a report, a task, and a proposal order by
-	// their sort keys, the same way on every sort.
+	// Items sort by band first, so the oldest report follows the newest
+	// decision. A tie at one entry time inside a band orders by the sort
+	// keys, the same way on every sort.
 	at := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	task := inboxItem{Band: "decisions", LastEventAt: at, SortID: "261128-aaaaaa"}
 	proposal := inboxItem{Kind: "document_proposal", Band: "decisions", LastEventAt: at, SortID: "component-x"}
-	first := inboxItem{Kind: feedbackReportInboxKind, Band: "decisions", LastEventAt: at, SortID: inboxFeedbackReportSortPrefix + "rpt-261128-000001"}
-	second := inboxItem{Kind: feedbackReportInboxKind, Band: "decisions", LastEventAt: at, SortID: inboxFeedbackReportSortPrefix + "rpt-261128-000002"}
-	earlier := inboxItem{Kind: feedbackReportInboxKind, Band: "decisions", LastEventAt: at.Add(-time.Nanosecond), SortID: inboxFeedbackReportSortPrefix + "rpt-261128-ffffff"}
+	first := inboxItem{Kind: feedbackReportInboxKind, Band: "feedback", LastEventAt: at, SortID: inboxFeedbackReportSortPrefix + "rpt-261128-000001"}
+	second := inboxItem{Kind: feedbackReportInboxKind, Band: "feedback", LastEventAt: at, SortID: inboxFeedbackReportSortPrefix + "rpt-261128-000002"}
+	earlier := inboxItem{Kind: feedbackReportInboxKind, Band: "feedback", LastEventAt: at.Add(-time.Nanosecond), SortID: inboxFeedbackReportSortPrefix + "rpt-261128-ffffff"}
 	deadline := at.Add(time.Hour)
 	due := inboxItem{Band: "decisions", LastEventAt: at.Add(time.Hour), Deadline: &deadline, SortID: "261128-zzzzzz"}
-	sorted := []string{due.SortID, earlier.SortID, task.SortID, proposal.SortID, first.SortID, second.SortID}
-	for _, order := range [][]inboxItem{{second, first, proposal, task, earlier, due}, {first, task, due, second, earlier, proposal}} {
+	blocked := inboxItem{Band: "blocked", LastEventAt: at.Add(-time.Hour), SortID: "261128-bbbbbb"}
+	automatic := inboxItem{Band: "automatic", LastEventAt: at.Add(-2 * time.Hour), SortID: "261128-cccccc"}
+	sorted := []string{due.SortID, task.SortID, proposal.SortID, earlier.SortID, first.SortID, second.SortID, blocked.SortID, automatic.SortID}
+	for _, order := range [][]inboxItem{{automatic, second, first, blocked, proposal, task, earlier, due}, {first, task, due, automatic, second, earlier, blocked, proposal}} {
 		sortInbox(order)
 		got := make([]string, len(order))
 		for i, item := range order {
@@ -995,7 +1004,7 @@ func (h *reportRoutesHarness) storeInboxReports(environments, perEnvironment, su
 // count equals the membership. The MCP read framework's limits of 1,000
 // items and 1 MiB for one read are the framework's own: above them
 // list_operator_inbox answers its in-band refusal and asks for a narrower
-// read, and a band other than decisions still answers.
+// read, and a band other than feedback still answers.
 func TestFeedbackInboxLimitsAboveOneThousandReportsInTheInbox(t *testing.T) {
 	h := newReportRoutesHarness(t)
 	h.server.UseReadMemoClock(h.clock)
@@ -1036,8 +1045,13 @@ func TestFeedbackInboxLimitsAboveOneThousandReportsInTheInbox(t *testing.T) {
 	if refusal := refusalAs(t, h.handler, h.manager(), "list_operator_inbox", map[string]any{"workspace_id": "alpha"}); !strings.Contains(refusal, "read exceeds 1000 items") {
 		t.Fatalf("MCP refusal = %q", refusal)
 	}
-	if page := readAs(t, h.handler, h.manager(), "list_operator_inbox", map[string]any{"workspace_id": "alpha", "band": "automatic"}); len(page.Items) != 0 {
-		t.Fatalf("MCP automatic band lists %d items", len(page.Items))
+	if refusal := refusalAs(t, h.handler, h.manager(), "list_operator_inbox", map[string]any{"workspace_id": "alpha", "band": "feedback"}); !strings.Contains(refusal, "read exceeds 1000 items") {
+		t.Fatalf("MCP refusal of the feedback band = %q", refusal)
+	}
+	for band, want := range map[string]int{"decisions": 1, "automatic": 0} {
+		if page := readAs(t, h.handler, h.manager(), "list_operator_inbox", map[string]any{"workspace_id": "alpha", "band": band}); len(page.Items) != want {
+			t.Fatalf("MCP %s band lists %d items, want %d", band, len(page.Items), want)
+		}
 	}
 }
 
@@ -1076,12 +1090,10 @@ func TestFeedbackInboxLimitsMCPPageOutput(t *testing.T) {
 	}
 }
 
-// A returned report is one Inbox decision whose last_event_at is its
-// in_inbox_since, the time of the return, so the existing comparator orders
-// it by that time among the other items. The attention count follows the
-// return, and a person's act takes the report out again
-// (component-next-action invariants 21, 22, and 24; component-feedback-reports
-// invariants 19 and 32; feature-production-feedback-fixes FX-2).
+// A returned report is one item of the feedback band whose last_event_at is
+// its in_inbox_since, the time of the return, so the existing comparator
+// orders it by that time among the other reports. The attention count follows
+// the return, and a person's act takes the report out again.
 func TestFeedbackInboxReturnedReport(t *testing.T) {
 	h := newReportRoutesHarness(t)
 	h.server.UseReadMemoClock(h.clock)
@@ -1136,4 +1148,302 @@ func TestFeedbackInboxReturnedReport(t *testing.T) {
 	if after := h.attention(); after.OperatorDecisions != before.OperatorDecisions {
 		t.Fatalf("attention after the act=%+v, before the return=%+v", after, before)
 	}
+}
+
+// inboxReportFixture answers a report store that holds two linked reports of
+// ctx's workspace. The fixtures that build on the plain memory store keep no
+// reports of their own, so they pair their store with this one. The first
+// report entered the Inbox a day before at, which is older than every task the
+// callers store, and no linking work waits for either.
+func inboxReportFixture(t *testing.T, ctx context.Context, at time.Time) store.ReportStore {
+	t.Helper()
+	backend := store.NewVolatileBackend()
+	t.Cleanup(backend.Close)
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	if _, err := backend.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	environment, err := backend.CreateEnvironment(ctx, store.EnvironmentInput{Name: "Production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := backend.IssueEnvironmentKey(ctx, environment.ID, "watcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, summary := range []string{"Checkout timed out", "Queue is deep"} {
+		if err := ingestErr(backend.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: at.Add(time.Duration(i)*time.Minute - 24*time.Hour),
+			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: fmt.Sprintf("fixture-%d", i), Summary: summary}}})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reports, err := backend.ListEnvironmentFeedbackReports(ctx, environment.ID)
+	if err != nil || len(reports) != 2 {
+		t.Fatalf("fixture reports = %v, %v", reports, err)
+	}
+	for _, report := range reports {
+		if _, claimed, err := backend.ClaimFeedbackReportLinking(ctx, report.ID, at); err != nil || !claimed {
+			t.Fatalf("claim linking of %s: %v %v", report.ID, claimed, err)
+		}
+		if finished, err := backend.FinishFeedbackReportLinking(ctx, store.FeedbackReportLinking{ReportID: report.ID, EndedAt: at, AttemptAt: at}); err != nil || !finished {
+			t.Fatalf("finish linking of %s: %v %v", report.ID, finished, err)
+		}
+	}
+	return backend
+}
+
+// inboxKeys names each item of a read by its band and its task, proposal, or
+// report ID, in the served order, and checks that only the feedback band
+// carries reports and that it carries nothing else.
+func inboxKeys(t *testing.T, items []map[string]json.RawMessage) []string {
+	t.Helper()
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		var band string
+		if err := json.Unmarshal(item["band"], &band); err != nil {
+			t.Fatalf("band of %v: %v", item, err)
+		}
+		if (band == "feedback") != (item["report"] != nil) || (item["report"] != nil && (item["task"] != nil || item["proposal"] != nil || string(item["kind"]) != `"feedback_report"`)) {
+			t.Fatalf("band %s item = %v", band, item)
+		}
+		for _, member := range []string{"task", "proposal", "report"} {
+			if item[member] == nil {
+				continue
+			}
+			var identity struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(item[member], &identity); err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, band+" "+identity.ID)
+		}
+	}
+	return keys
+}
+
+// inboxFaultStore fails the Inbox report read and counts it.
+type inboxFaultStore struct {
+	store.Backend
+	fail  bool
+	reads int
+}
+
+func (s *inboxFaultStore) ListInboxFeedbackReports(ctx context.Context, countOnly bool) (store.FeedbackReportPage, error) {
+	s.reads++
+	if s.fail {
+		return store.FeedbackReportPage{}, errors.New("report read failed")
+	}
+	return s.Backend.ListInboxFeedbackReports(ctx, countOnly)
+}
+
+// The mixed Inbox: a day-old report never precedes a new decision, each band
+// alone lists its own items, and the route and the agent tool answer the same
+// items, order, and totals for every band, filter, and page.
+func TestInboxFeedbackBandMixed(t *testing.T) {
+	h := newReportRoutesHarness(t)
+	h.server.UseReadMemoClock(h.clock)
+	st := &inboxFaultStore{Backend: h.st}
+	h.server.Store = st
+	h.server.attention.clock = h.clock
+
+	watcher := h.storeReport("oldest", nil)
+	reply, _ := h.storeReplyMessage(h.crate("Spring"), store.ReplyMessageProblem, "The export button does nothing")
+	later := h.clock().Add(24 * time.Hour)
+	create := func(id, title string, state core.TaskState, gate core.GateKind) {
+		t.Helper()
+		later = later.Add(time.Minute)
+		if err := h.st.CreateTask(h.ctx, core.Task{ID: id, Workspace: "alpha", Repo: "app", Branch: id, Title: title, State: state, GateKind: gate, CreatedAt: later}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("z-gate", "Approve the export plan", core.TaskAwaiting, core.GateKindPlanApproval)
+	create("a-gate", "Approve the import plan", core.TaskAwaiting, core.GateKindPlanApproval)
+	create("m-blocked", "Waits for the export", core.TaskRunning, "")
+	if err := h.st.CreateJob(h.ctx, core.Job{ID: "m-blocked-job", TaskID: "m-blocked", Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(h.st).CreateWorkOrder(h.ctx, core.WorkOrder{ID: "m-blocked-order", TaskID: "m-blocked", JobID: "m-blocked-job", Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+		t.Fatal(err)
+	}
+	create("m-merging", "Merge the import", core.TaskApproved, "")
+	if _, err := h.st.AddTaskDependency(h.ctx, store.DependencyAdditionRequest{TaskID: "m-blocked", DependsOnTaskID: "z-gate", Reason: "export first", RequestID: "mixed-1"}); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := h.st.ProposeDecision(h.userCtx, core.Decision{Statement: "Keep feedback apart.", Context: "Test.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The one item that blocks another task leads its band, although its ID
+	// sorts last. The reports are older than every task.
+	all := h.inbox("")
+	allKeys := inboxKeys(t, all.items)
+	inBand := func(band string) []string {
+		keys := []string{}
+		for _, key := range allKeys {
+			if band == "" || strings.HasPrefix(key, band+" ") {
+				keys = append(keys, key)
+			}
+		}
+		return keys
+	}
+	if got := inBand("decisions"); len(got) != 3 || got[0] != "decisions z-gate" || !slices.Contains(got, "decisions a-gate") || !slices.Contains(got, "decisions "+decision.ID) {
+		t.Fatalf("decisions = %v", got)
+	}
+	want := slices.Concat(inBand("decisions"), []string{"feedback " + watcher.ID, "feedback " + reply.ID, "blocked m-blocked", "automatic m-merging"})
+	if !slices.Equal(allKeys, want) {
+		t.Fatalf("mixed inbox = %v, want %v", allKeys, want)
+	}
+
+	// Each case reads twice, so the second answer comes from the kept one. A
+	// kept answer of one band never serves another.
+	for _, c := range []struct {
+		query string
+		args  map[string]any
+		want  []string
+	}{
+		{"", nil, want},
+		{"band=decisions", map[string]any{"band": "decisions"}, inBand("decisions")},
+		{"band=feedback", map[string]any{"band": "feedback"}, inBand("feedback")},
+		{"band=blocked", map[string]any{"band": "blocked"}, inBand("blocked")},
+		{"band=automatic", map[string]any{"band": "automatic"}, inBand("automatic")},
+		// A task filter narrows tasks. Reports belong to no task and stay.
+		{"q=import&band=feedback", map[string]any{"query": "import", "band": "feedback"}, inBand("feedback")},
+		{"repository=elsewhere&band=automatic", map[string]any{"repository": "elsewhere", "band": "automatic"}, []string{}},
+	} {
+		for _, phase := range []string{"cold", "warm"} {
+			read := h.inbox("?" + c.query)
+			if got := inboxKeys(t, read.items); !slices.Equal(got, c.want) || read.total != strconv.Itoa(len(c.want)) {
+				t.Fatalf("%s %q = %v total=%s, want %v", phase, c.query, got, read.total, c.want)
+			}
+			page := readAs(t, h.handler, h.manager(), "list_operator_inbox", withArgs(map[string]any{"workspace_id": "alpha"}, flatArgs(c.args)...))
+			items := make([]map[string]json.RawMessage, len(page.Items))
+			for i := range page.Items {
+				items[i] = decodeFields(t, page.Items[i])
+			}
+			if got := inboxKeys(t, items); !slices.Equal(got, c.want) || page.Total != len(c.want) {
+				t.Fatalf("%s %q agent tool = %v total=%d, want the route's items %v", phase, c.query, got, page.Total, c.want)
+			}
+			for i := range items {
+				for member := range read.items[i] {
+					if got, want := decodeJSON(t, items[i][member]), decodeJSON(t, read.items[i][member]); !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s %q agent tool item %d %s = %v, want the route's %v", phase, c.query, i, member, got, want)
+					}
+				}
+				if len(items[i]) != len(read.items[i]) {
+					t.Fatalf("%s %q agent tool item %d = %v, want the route's %v", phase, c.query, i, items[i], read.items[i])
+				}
+			}
+		}
+	}
+
+	// Pages of two cross each band boundary and list each item once, in order.
+	paged := []string{}
+	for offset := 0; offset < len(want); offset += 2 {
+		read := h.inbox(fmt.Sprintf("?limit=2&offset=%d", offset))
+		if read.total != strconv.Itoa(len(want)) {
+			t.Fatalf("page at %d total=%s, want %d", offset, read.total, len(want))
+		}
+		paged = append(paged, inboxKeys(t, read.items)...)
+	}
+	if !slices.Equal(paged, want) {
+		t.Fatalf("paged inbox = %v, want %v", paged, want)
+	}
+
+	// An unknown band is refused by both and names no item.
+	if response := h.do(h.manager(), http.MethodGet, "/v1/next-actions?band=reports", ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("unknown band status=%d body=%s", response.Code, response.Body)
+	}
+	if refusal := refusalAs(t, h.handler, h.manager(), "list_operator_inbox", map[string]any{"workspace_id": "alpha", "band": "reports"}); refusal == "" {
+		t.Fatal("the agent tool accepted an unknown band")
+	}
+
+	// The badge counts the two review bands alone, whatever page the caller
+	// asks for, and follows a new report and a new decision within five
+	// seconds.
+	count := func(query string, tasks, reports int) {
+		t.Helper()
+		var body pendingProposalsResponse
+		response := h.want(http.StatusOK, http.MethodGet, "/v1/pending-proposals"+query, "")
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if want := (attentionSummary{TaskCount: tasks, PendingProposalCount: 1, OperatorDecisions: tasks + 1 + reports, Total: tasks + 1 + reports}); body.Attention != want {
+			t.Fatalf("attention%s = %+v, want %+v", query, body.Attention, want)
+		}
+		read := h.inbox("")
+		if read.count("decisions") != tasks+1 || read.count("feedback") != reports {
+			t.Fatalf("inbox has %d decisions and %d reports, want %d and %d", read.count("decisions"), read.count("feedback"), tasks+1, reports)
+		}
+	}
+	count("", 2, 2)
+	count("?limit=1&offset=1", 2, 2)
+	h.storeReport("newest", nil)
+	create("n-gate", "Approve the new plan", core.TaskAwaiting, core.GateKindPlanApproval)
+	h.advance(attentionCountReuse)
+	count("", 3, 3)
+}
+
+// A report read that fails must never look like an empty band: the reads that
+// list reports fail, and the reads that list none do not depend on it. The
+// other bands also ask no linking work.
+func TestInboxReportReadFailure(t *testing.T) {
+	h := newReportRoutesHarness(t)
+	h.server.UseReadMemoClock(h.clock)
+	st := &inboxFaultStore{Backend: h.st}
+	h.server.Store = st
+	report := h.storeReport("pending", nil)
+	if err := h.st.CreateTask(h.ctx, core.Task{ID: "a-gate", Workspace: "alpha", Repo: "app", Branch: "a-gate", Title: "Approve", State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, CreatedAt: h.clock()}); err != nil {
+		t.Fatal(err)
+	}
+	asks := h.recordAsks()
+	for _, band := range []string{"decisions", "blocked", "automatic"} {
+		h.inbox("?band=" + band)
+		if got := asks(); st.reads != 0 || len(got) != 0 {
+			t.Fatalf("band %s read reports %d times and asked for %v", band, st.reads, got)
+		}
+	}
+	// The feedback band does both, so the zero counts above mean something.
+	if got := h.inbox("?band=feedback").reportIDs(t); !slices.Equal(got, []string{report.ID}) {
+		t.Fatalf("feedback band = %v, want %s", got, report.ID)
+	}
+	if got := asks(); st.reads == 0 || !slices.Contains(got, "link:"+report.ID) {
+		t.Fatalf("the feedback band read reports %d times and asked for %v", st.reads, got)
+	}
+
+	st.fail = true
+	h.advance(readMemoLifetime)
+	for _, c := range []struct {
+		band  string
+		fails bool
+		items int
+	}{{"", true, 0}, {"feedback", true, 0}, {"decisions", false, 1}, {"blocked", false, 0}, {"automatic", false, 0}} {
+		query, args := "", map[string]any{"workspace_id": "alpha"}
+		if c.band != "" {
+			query, args["band"] = "?band="+c.band, c.band
+		}
+		if !c.fails {
+			if read := h.inbox(query); len(read.items) != c.items {
+				t.Fatalf("band %q lists %d items during a report failure, want %d", c.band, len(read.items), c.items)
+			}
+			if page := readAs(t, h.handler, h.manager(), "list_operator_inbox", args); len(page.Items) != c.items {
+				t.Fatalf("agent tool band %q lists %d items during a report failure, want %d", c.band, len(page.Items), c.items)
+			}
+			continue
+		}
+		if response := h.do(h.manager(), http.MethodGet, "/v1/next-actions"+query, ""); response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), `"items"`) {
+			t.Fatalf("band %q status=%d body=%s, want the failure", c.band, response.Code, response.Body)
+		}
+		refusalAs(t, h.handler, h.manager(), "list_operator_inbox", args)
+	}
+}
+
+// flatArgs lists a map's keys and values in turn, as withArgs takes them.
+func flatArgs(args map[string]any) []any {
+	out := []any{}
+	for key, value := range args {
+		out = append(out, key, value)
+	}
+	return out
 }

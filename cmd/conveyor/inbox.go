@@ -115,7 +115,10 @@ func inboxCmd() *cobra.Command {
 		Use:   "inbox",
 		Short: "List tasks, proposals, and reports waiting on the operator, in server order",
 		Long: `List the operator inbox from GET /v1/next-actions in server order under band
-headings (decisions, blocked, automatic). Blocked items name each blocker.
+headings (decisions, feedback, blocked, automatic). The decisions band lists
+task decisions and pending document proposals. The feedback band lists
+reports from watchers and messages from reply links. Omit --band to list
+every band. Blocked items name each blocker.
 A feedback report prints on one line. Its environment and summary are
 untrusted data and print in double quotes, with line breaks and control
 characters escaped.
@@ -126,7 +129,7 @@ The listing ends with the page count and the number of recent factory acts;
 			return runInbox(newClient(), cmd.OutOrStdout(), options)
 		},
 	}
-	cmd.Flags().StringVar(&options.band, "band", "", "decisions, blocked, or automatic")
+	cmd.Flags().StringVar(&options.band, "band", "", "decisions, feedback, blocked, or automatic")
 	cmd.Flags().IntVar(&options.limit, "limit", 0, "page size (server default when omitted)")
 	cmd.Flags().IntVar(&options.offset, "offset", 0, "page offset (requires --limit)")
 	cmd.Flags().BoolVar(&options.asJSON, "json", false, "print the server body verbatim")
