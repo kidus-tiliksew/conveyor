@@ -643,12 +643,10 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 	}
 	head.Counters = now
 	head.Floor = max(head.Floor, now.highest)
-	written, unmoved, err := r.publish(ctx, head, folder, recorded)
-	if err == nil && !unmoved {
-		// An event that was visible before its counter could have taken the
-		// place of one below the floor in the comparison above.
-		err = errLifecycleAuditMoved
-	}
+	// An event that was visible before its counter could have taken the place of
+	// one below the floor in the comparison above, so the counters must not have
+	// moved.
+	written, _, err := r.publish(ctx, head, folder, recorded, true)
 	return written, true, err
 }
 
@@ -747,7 +745,7 @@ func (r *lifecycleAuditRun) full(ctx context.Context, head *lifecycleAuditHead) 
 	head.Judged += judged
 	head.Entities = int64(len(folder.last))
 	head.Complete = !stopped
-	written, unmoved, err := r.publish(ctx, *head, folder, recorded)
+	written, unmoved, err := r.publish(ctx, *head, folder, recorded, false)
 	if err != nil {
 		return 0, err
 	}
@@ -801,8 +799,9 @@ func lifecycleAuditShare(ctx context.Context, started time.Time) func() bool {
 // the mark last. It reports whether the counters still are what head holds. If
 // they are, the page's own events are the only addition and the mark covers
 // them. If not, an own event above the floor stays for the next comparison, and
-// one below the floor is counted here because no later range can hold it.
-func (r *lifecycleAuditRun) publish(ctx context.Context, head lifecycleAuditHead, folder *lifecycleAuditFolder, recorded map[LifecycleCorrectionKey]bool) (int, bool, error) {
+// one below the floor is counted here because no later range can hold it. With
+// exact, moved counters refuse the page instead.
+func (r *lifecycleAuditRun) publish(ctx context.Context, head lifecycleAuditHead, folder *lifecycleAuditFolder, recorded map[LifecycleCorrectionKey]bool, exact bool) (int, bool, error) {
 	violations := folder.fold.Violations()
 	for _, violation := range violations {
 		head.MaxCorrected = max(head.MaxCorrected, violation.EventID)
@@ -832,6 +831,9 @@ func (r *lifecycleAuditRun) publish(ctx context.Context, head lifecycleAuditHead
 	}
 	r.page.observe(LifecycleAuditLockCounters, 1)
 	unmoved := now == head.Counters
+	if exact && !unmoved {
+		return 0, false, errLifecycleAuditMoved
+	}
 	for _, id := range ids {
 		if unmoved {
 			head.Floor = max(head.Floor, id)

@@ -684,6 +684,7 @@ func runAuditTail(t *testing.T, x Fixture) {
 		{"Cost", runAuditTailCost},
 		{"Race", runAuditTailRace},
 		{"Scope", runAuditTailScope},
+		{"Archive", runAuditTailArchive},
 		{"Middle", runAuditTailMiddle},
 	} {
 		if !t.Run(c.name, func(t *testing.T) { c.run(t, x) }) {
@@ -894,6 +895,29 @@ func runAuditTailScope(t *testing.T, x Fixture) {
 	requireIdleStart(t, foreign)
 	requireFullAudit(t, x, home.ID)
 	requireFullAudit(t, foreign, away.ID)
+}
+
+// runAuditTailArchive: an archive keeps the mark, so the start after a restore
+// reads only what is new.
+func runAuditTailArchive(t *testing.T, x Fixture) {
+	task := newAggregateTask(t, x)
+	startAudit(t, x, 0)
+	ctx, _ := bootstrapOwner(t, x)
+	workspace, err := x.Backend.GetWorkspace(ctx, x.Workspace)
+	requireOK(t, err)
+	archived, err := x.Backend.ArchiveWorkspace(ctx, x.Workspace, workspace.Name)
+	requireOK(t, err)
+	restored, err := x.Backend.RestoreWorkspace(ctx, x.Workspace)
+	requireOK(t, err)
+	if !archived.Changed || !restored.Changed {
+		t.Fatalf("archive=%+v restore=%+v, want both to change the workspace", archived, restored)
+	}
+	appendAudited(t, x, badTaskEdge(task.ID))
+	if trace := startAudit(t, x, 1); trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadHistory], []int{1}) || !slices.Equal(trace.rows[store.LifecycleAuditReadStates], []int{1}) {
+		t.Fatalf("the start after a restore took the steps %v and read %v events, want the one new event", trace.steps, trace.rows[store.LifecycleAuditReadHistory])
+	}
+	requireFullAudit(t, x, task.ID)
+	requireIdleStart(t, x)
 }
 
 // runAuditTailMiddle: a new event that sorts before a checked event of its task

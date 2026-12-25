@@ -273,29 +273,58 @@ func runAuditTailIntegration(t *testing.T, st *Store) {
 	// A transaction takes a low event ID and commits after a higher one was
 	// checked.
 	t.Run("AuditTailHeld", func(t *testing.T) {
-		ctx, _, task := workspace(t)
-		tx, low := auditTailHold(t, st, ctx, task.ID)
-		auditTailAppend(t, st, ctx, core.Event{TaskID: task.ID, Kind: "fixture.higher"})
-		if highest := auditTailInt(t, st, `SELECT MAX(id) FROM events_columnstore WHERE workspace_id=?`, documentWorkspace(ctx)); highest <= low {
-			t.Fatalf("the later event has the ID %d, want one above %d", highest, low)
+		for _, commits := range []bool{true, false} {
+			ctx, _, task := workspace(t)
+			tx, low := auditTailHold(t, st, ctx, task.ID)
+			auditTailAppend(t, st, ctx, core.Event{TaskID: task.ID, Kind: "fixture.higher"})
+			if highest := auditTailInt(t, st, `SELECT MAX(id) FROM events_columnstore WHERE workspace_id=?`, documentWorkspace(ctx)); highest <= low {
+				t.Fatalf("the later event has the ID %d, want one above %d", highest, low)
+			}
+			hiddenFrom(t, low)
+			if steps := auditTailStart(t, st, ctx, 0); len(steps[store.LifecycleAuditReadKeys]) != 1 || steps[store.LifecycleAuditReadMaxID] != nil {
+				t.Fatalf("steps=%v, want only the higher event read", steps)
+			}
+			if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+				t.Fatalf("steps=%v, want the mark to cover the higher event", steps)
+			}
+			hiddenFrom(t, low)
+			if !commits {
+				if err := tx.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+				if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+					t.Fatalf("steps=%v after the rollback, want nothing new", steps)
+				}
+				continue
+			}
+			if err := commitTx(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+			finishNotices(tx, true)
+			if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] == nil {
+				t.Fatalf("steps=%v, want a full check for the event below the floor", steps)
+			}
+			if got := auditTailInt(t, st, `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind=? AND JSON_EXTRACT_BIGINT(payload_json,'corrected_event_id')=?`, documentWorkspace(ctx), store.TaskHistoryCorrected, low); got != 1 {
+				t.Fatalf("event %d has %d corrections, want 1", low, got)
+			}
+			auditTailStart(t, st, ctx, 0)
 		}
-		hiddenFrom(t, low)
-		if steps := auditTailStart(t, st, ctx, 0); len(steps[store.LifecycleAuditReadKeys]) != 1 || steps[store.LifecycleAuditReadMaxID] != nil {
-			t.Fatalf("steps=%v, want only the higher event read", steps)
+	})
+
+	// Commits prune old witnesses. A start after a prune still finds every new
+	// event, because it counts events and not witnesses.
+	t.Run("AuditTailPrune", func(t *testing.T) {
+		ctx, ws, task := workspace(t)
+		const events = 2*taskEventPruneCadence + 1
+		for range events {
+			auditTailAppend(t, st, ctx, core.Event{TaskID: task.ID, Kind: "fixture.prune"})
 		}
-		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
-			t.Fatalf("steps=%v, want the mark to cover the higher event", steps)
+		auditTailAppend(t, st, ctx, auditTailMove(task.ID, core.TaskRunning, core.TaskClaiming))
+		if left := auditTailInt(t, st, `SELECT COUNT(*) FROM task_event_witnesses WHERE workspace_id=?`, ws); left >= events {
+			t.Fatalf("%d witnesses are left after %d events, so nothing was pruned", left, events)
 		}
-		hiddenFrom(t, low)
-		if err := commitTx(ctx, tx); err != nil {
-			t.Fatal(err)
-		}
-		finishNotices(tx, true)
-		if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] == nil {
-			t.Fatalf("steps=%v, want a full check for the event below the floor", steps)
-		}
-		if got := auditTailInt(t, st, `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind=? AND JSON_EXTRACT_BIGINT(payload_json,'corrected_event_id')=?`, documentWorkspace(ctx), store.TaskHistoryCorrected, low); got != 1 {
-			t.Fatalf("event %d has %d corrections, want 1", low, got)
+		if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] != nil || steps[store.LifecycleAuditReadKeys][0] != events+1 {
+			t.Fatalf("steps=%v, want exactly the %d new events", steps, events+1)
 		}
 		auditTailStart(t, st, ctx, 0)
 	})

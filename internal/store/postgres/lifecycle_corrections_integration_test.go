@@ -721,8 +721,9 @@ SELECT $1,($2::text[])[1+n%8],'task.state_changed','fixture','system',
 			t.Fatal(err)
 		}
 		done := make(chan correctionOutcome, 1)
+		var steps []store.LifecycleAuditStep
 		go func() {
-			written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{})
+			written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, _ int) { steps = append(steps, step) }})
 			done <- correctionOutcome{written, err}
 		}()
 		bounded, cancel := context.WithTimeout(ctx, time.Minute)
@@ -742,6 +743,14 @@ SELECT $1,($2::text[])[1+n%8],'task.state_changed','fixture','system',
 		}
 		if got := <-done; got.err != nil || got.written != 1 {
 			t.Fatalf("the start returned %+v, want one correction", got)
+		}
+		// The writer's event moves the counters, so the start tries twice. The
+		// first try gets past its wait and reaches the counters. In a deadlock
+		// the server would end that try, and the second one would hide it.
+		try := []store.LifecycleAuditStep{store.LifecycleAuditReadHead, store.LifecycleAuditReadCounters, store.LifecycleAuditReadKeys, store.LifecycleAuditReadStates,
+			store.LifecycleAuditReadHistory, store.LifecycleAuditAppend, store.LifecycleAuditSaveStates, store.LifecycleAuditLockCounters}
+		if want := append(slices.Repeat(try, 2), store.LifecycleAuditSaveHead); !slices.Equal(steps, want) {
+			t.Fatalf("the start took the steps %v, want %v", steps, want)
 		}
 		if got := auditTailCorrected(t, st, ctx, workspace); len(got) != 1 {
 			t.Fatalf("corrected events=%v, want one", got)
