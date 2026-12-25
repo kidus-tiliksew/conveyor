@@ -1677,6 +1677,15 @@ func (f *repoInitFixture) failGuidanceRename(act func()) {
 	f.target, f.wantInstalls, f.messages = "CLAUDE.md", 1, append(f.messages, "injected guidance rename failure")
 }
 
+// guidanceStaged notes the staged file of each guidance rename before it runs.
+func (f *repoInitFixture) guidanceStaged(staged *string) {
+	rename := f.options.rename
+	f.options.rename = func(from, to string) error {
+		*staged = from
+		return rename(from, to)
+	}
+}
+
 // Every run of repo init prints one context line. A refused run prints it before
 // its refused line and states whether anything the run wrote is still there.
 func TestRepoInitContextReport(t *testing.T) {
@@ -2084,6 +2093,70 @@ func TestRepoInitContextReport(t *testing.T) {
 				disk[filepath.Dir(skill)+"/"+filepath.Base(staged)] = "-rw-r--r-- Other program\n"
 			}
 		}},
+		{name: "editedStaged", arrange: func(t *testing.T, f *repoInitFixture) {
+			// The file that never got published is complete, and another program
+			// wrote new text into it.
+			staged := ""
+			f.failGuidanceRename(func() {
+				if content, err := os.ReadFile(staged); err != nil || !strings.Contains(string(content), repoInitClose) {
+					t.Fatalf("the staged file is not complete: %v", err)
+				}
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o640))
+			})
+			f.guidanceStaged(&staged)
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Base(staged)] = "-rw-r----- Other program\n"
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "copiedStaged", arrange: func(t *testing.T, f *repoInitFixture) {
+			staged, copied := "", ""
+			f.failGuidanceRename(func() {
+				content, err := os.ReadFile(staged)
+				must(t, err)
+				if copied = string(content); !strings.Contains(copied, repoInitClose) {
+					t.Fatal("the staged file is not complete")
+				}
+				moveIn(t, staged, copied)
+			})
+			f.guidanceStaged(&staged)
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Base(staged)] = "-rw-r--r-- " + copied
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "editedStagedSkill", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			staged := ""
+			f.failSkillRename(1, func([]string) {
+				found, err := filepath.Glob(f.path(".claude/skills/conveyor-work/.conveyor-skills-*"))
+				must(t, err)
+				if len(found) == 0 {
+					t.Fatal("no staged skill")
+				}
+				staged = found[0]
+				published(t, staged)
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[".claude/skills/conveyor-work/"+filepath.Base(staged)] = "-rw-r--r-- Other program\n"
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "copiedLink", lone: true, fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The new link reads the same, but it is another program's.
+			f.options.rename = func(string, string) error {
+				must(t, os.Symlink("CLAUDE.md", f.path("other")))
+				must(t, os.Rename(f.path("other"), f.path("AGENTS.md")))
+				return errors.New("injected guidance rename failure")
+			}
+			f.target, f.wantInstalls, f.incomplete = "CLAUDE.md", 1, true
+			f.messages = []string{"injected guidance rename failure", "could not undo the change to " + f.path("AGENTS.md") + ":"}
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "link:CLAUDE.md" }
+		}},
 		{name: "privateFiles", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
 			f.oldClaudeSkills(t)
 			// A program that opened the published file keeps reading that file. It
@@ -2243,47 +2316,131 @@ func TestRepoInitContextReport(t *testing.T) {
 		})
 	}
 
-	// Another program acts between the two steps of a restore, so the cleanup
-	// finds something else at the path of the restored file.
-	for _, name := range []string{"restoreFolder", "restoreName", "restoreClean"} {
-		t.Run(name, func(t *testing.T) {
+	// Another program acts between the two steps of a restore. The restore moves
+	// or removes only its own complete file, and names every path that changed.
+	const oldSkill, newSkill, otherText = "Old skill\n", "New skill\n", "Other program\n"
+	for _, test := range []struct {
+		name string
+		act  func(t *testing.T, root, outside string, restored *stagedRestore)
+		// want is the disk after the restore. STAGED stands for the name of the
+		// restored file, and {} stands for the root in a message.
+		want     map[string]string
+		messages []string
+		// cleanup runs only the cleanup, as after a rename that failed.
+		cleanup bool
+	}{
+		{name: "restoreClean", want: map[string]string{"skill/SKILL.md": "-rw------- " + oldSkill}},
+		{name: "restoreSource", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceLink", act: func(t *testing.T, root, outside string, restored *stagedRestore) {
+			must(t, os.Symlink(filepath.Join(outside, "rules"), filepath.Join(root, "link")))
+			must(t, os.Rename(filepath.Join(root, "link"), restored.path()))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "link:{outside}/rules"},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceCopy", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), oldSkill)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + oldSkill},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceEdit", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceGone", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.Remove(restored.path()))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"another program removed {}/skill/STAGED"}},
+		{name: "restoreTarget", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + otherText},
+			messages: []string{"another program replaced or changed it"}},
+		{name: "restoreName", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, "Editor skill\n")
+			moveIn(t, restored.path(), otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- Editor skill\n", "skill/STAGED": "-rw-r--r-- " + otherText},
+			messages: []string{"could not undo the change to {}/skill/SKILL.md: another program replaced or changed it", "{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreNameEdit", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, "Editor skill\n")
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- Editor skill\n", "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"could not undo the change to {}/skill/SKILL.md: another program replaced or changed it", "{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreFolder", act: func(t *testing.T, root, outside string, restored *stagedRestore) {
+			must(t, os.WriteFile(filepath.Join(outside, restored.name), []byte("Outside file\n"), 0o644))
+			must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
+			must(t, os.Symlink(outside, filepath.Join(root, "skill")))
+		}, want: map[string]string{"skill": "link:{outside}", "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"{}/skill is no longer a folder"}},
+		{name: "restoreOtherFolder", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
+			writeRepoFixture(t, root, "skill/"+restored.name, otherText)
+		}, want: map[string]string{"skill/STAGED": "-rw-r--r-- " + otherText, "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"{}/skill: another program replaced or changed it"}},
+		{name: "cleanupClean", cleanup: true, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill}},
+		{name: "cleanupCopy", cleanup: true, act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), oldSkill)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + oldSkill},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "cleanupEdit", cleanup: true, act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			root, outside := t.TempDir(), t.TempDir()
-			writeRepoFixture(t, root, "skill/SKILL.md", "New skill\n")
-			target := filepath.Join(root, "skill", "SKILL.md")
-			write := installWrite{base: root, target: target, content: []byte("New skill\n"), prior: []byte("Old skill\n"), mode: 0o600, existed: true}.identified()
+			writeRepoFixture(t, root, "skill/SKILL.md", newSkill)
+			writeRepoFixture(t, outside, "rules", "Outside rules\n")
+			write := installWrite{base: root, target: filepath.Join(root, "skill", "SKILL.md"), content: []byte(newSkill), prior: []byte(oldSkill), mode: 0o600, existed: true}.identified()
 			restored, err := write.stageRestore()
 			must(t, err)
 			defer restored.folder.Close()
-			staged := filepath.Join(root, "skill", restored.name)
-			if content, err := os.ReadFile(staged); err != nil || string(content) != "Old skill\n" {
-				t.Fatalf("the restored file before the change = %q, %v", content, err)
+			if disk := repoInitDisk(t, root); disk["skill/"+restored.name] != "-rw------- "+oldSkill {
+				t.Fatalf("disk before the change = %q", disk)
 			}
-			want, message := map[string]string{"skill": "drwxr-xr-x directory", "skill/SKILL.md": "-rw------- Old skill\n"}, ""
-			switch name {
-			case "restoreFolder":
-				must(t, os.WriteFile(filepath.Join(outside, restored.name), []byte("Outside file\n"), 0o644))
-				must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
-				must(t, os.Symlink(outside, filepath.Join(root, "skill")))
-				want = map[string]string{"skill": "link:" + outside, "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- New skill\n"}
-				message = "skill is no longer a folder"
-			case "restoreName":
-				moveIn(t, target, "Editor skill\n")
-				moveIn(t, staged, "Other program\n")
-				want["skill/SKILL.md"], want["skill/"+restored.name] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Other program\n"
-				message = "remove " + staged + ": another program replaced or changed it"
+			if test.act != nil {
+				test.act(t, root, outside, restored)
 			}
 			before := repoInitDisk(t, outside)
-			err = restored.finish()
-			if message == "" {
+			if test.cleanup {
+				err = restored.discard()
+			} else {
+				err = restored.finish()
+			}
+			fill := strings.NewReplacer("STAGED", restored.name, "{outside}", outside, "{}", root)
+			if len(test.messages) == 0 {
 				must(t, err)
-			} else if err == nil || !strings.Contains(err.Error(), message) {
-				t.Errorf("error = %v, want %q", err, message)
+			} else if err == nil {
+				t.Error("the restore reports no error")
+			} else {
+				text := (&undoFailure{path: write.target, err: err}).Error()
+				for _, message := range test.messages {
+					if !strings.Contains(text, fill.Replace(message)) {
+						t.Errorf("error does not hold %q: %v", fill.Replace(message), text)
+					}
+				}
+			}
+			want := map[string]string{"skill": "drwxr-xr-x directory"}
+			for path, content := range test.want {
+				want[fill.Replace(path)] = fill.Replace(content)
 			}
 			requireRepoInitDisk(t, "disk after the restore", want, repoInitDisk(t, root))
 			requireRepoInitDisk(t, "files outside the checkout", before, repoInitDisk(t, outside))
 		})
 	}
+	t.Run("restoreUnfinished", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeRepoFixture(t, root, "SKILL.md", newSkill)
+		restored, err := installWrite{base: root, target: filepath.Join(root, "SKILL.md"), prior: []byte(oldSkill), mode: 0o600, existed: true}.stageRestore()
+		must(t, err)
+		defer restored.folder.Close()
+		// A write that stopped early leaves only a part of the old bytes.
+		must(t, os.Truncate(restored.path(), 3))
+		restored.complete = false
+		must(t, restored.discard())
+		requireRepoInitDisk(t, "disk after the cleanup", map[string]string{"SKILL.md": "-rw-r--r-- " + newSkill}, repoInitDisk(t, root))
+	})
 
 	command := func(t *testing.T, only bool) (string, error) {
 		t.Helper()

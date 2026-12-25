@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -685,6 +686,9 @@ type stagedRestore struct {
 	folder *os.Root
 	name   string
 	file   fs.FileInfo
+	// complete is false until the file holds all the old bytes. Before that,
+	// there are no bytes to compare.
+	complete bool
 }
 
 func (write installWrite) stageRestore() (*stagedRestore, error) {
@@ -704,15 +708,31 @@ func (write installWrite) stageRestore() (*stagedRestore, error) {
 	if err := errors.Join(statErr, writeErr, file.Chmod(mode), file.Sync(), file.Close()); err != nil {
 		return nil, errors.Join(err, restored.discard(), folder.Close())
 	}
+	restored.complete = true
 	return restored, nil
 }
 
-// finish looks at the target again, because it can change while the bytes are
-// written, and moves the restored file into place.
+// path is where the restored file is while its folder is still in place.
+func (restored *stagedRestore) path() string {
+	return filepath.Join(filepath.Dir(restored.write.target), restored.name)
+}
+
+// finish moves the restored file into place. Both paths can change while the
+// bytes are written, so it looks at the file it moves and at the target first.
 func (restored *stagedRestore) finish() error {
+	present, stagedErr := restored.inspect()
 	_, err := restored.write.inspect()
+	if stagedErr != nil {
+		return errors.Join(err, stagedErr)
+	}
+	if err == nil && !present {
+		err = fmt.Errorf("another program removed %s", restored.path())
+	}
 	if err == nil {
-		err = os.Rename(filepath.Join(filepath.Dir(restored.write.target), restored.name), restored.write.target)
+		err = restored.sameFolder()
+	}
+	if err == nil {
+		err = os.Rename(restored.path(), restored.write.target)
 	}
 	if err != nil {
 		return errors.Join(err, restored.discard())
@@ -720,20 +740,66 @@ func (restored *stagedRestore) finish() error {
 	return nil
 }
 
-// discard removes the restored file from the folder where it was made, and only
-// while the name still holds that file.
-func (restored *stagedRestore) discard() error {
+// sameFolder checks that the path of the folder still leads to the open folder.
+// The rename goes through the path, so in another folder it would move a file
+// that nobody checked.
+func (restored *stagedRestore) sameFolder() error {
+	folder := filepath.Dir(restored.write.target)
+	opened, err := restored.folder.Stat(".")
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(folder)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(opened, current) {
+		return fmt.Errorf("%s: %w", folder, errInstallPathReplaced)
+	}
+	return nil
+}
+
+// inspect looks at the restored file through the open folder. Only the file
+// that the run made, with the bytes that it wrote, is this run's to move or to
+// remove.
+func (restored *stagedRestore) inspect() (present bool, err error) {
 	info, err := restored.folder.Lstat(restored.name)
-	switch {
-	case os.IsNotExist(err):
-		err = nil
-	case err == nil && !os.SameFile(info, restored.file):
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err == nil && (!info.Mode().IsRegular() || !os.SameFile(info, restored.file)) {
 		err = errInstallPathReplaced
-	case err == nil:
-		err = restored.folder.Remove(restored.name)
+	}
+	if err == nil && restored.complete {
+		err = restored.compare()
 	}
 	if err != nil {
-		return fmt.Errorf("remove %s: %w", filepath.Join(filepath.Dir(restored.write.target), restored.name), err)
+		return true, fmt.Errorf("%s: %w", restored.path(), err)
+	}
+	return true, nil
+}
+
+func (restored *stagedRestore) compare() error {
+	file, err := restored.folder.Open(restored.name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	content, err := io.ReadAll(file)
+	if err == nil && !bytes.Equal(content, restored.write.prior) {
+		err = errInstallPathReplaced
+	}
+	return err
+}
+
+// discard removes the restored file from the folder where it was made.
+func (restored *stagedRestore) discard() error {
+	present, err := restored.inspect()
+	if err != nil || !present {
+		return err
+	}
+	if err := restored.folder.Remove(restored.name); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", restored.path(), err)
 	}
 	return nil
 }
