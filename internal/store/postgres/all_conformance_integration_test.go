@@ -1118,9 +1118,6 @@ func TestFixtureAccounting(t *testing.T) {
 	read(first, "FixtureOld", 3)
 
 	second := conformanceStore(t)
-	if second.reads == firstReads || second == first || second.pool == first.pool {
-		t.Fatal("the second fixture shares a store, pool or read ledger with the first")
-	}
 	read(second, "FixtureNew", 4)
 	ledger := newConformanceReadLedger(second)
 	// A new connection's handshake counts as unlabeled bytes with no query.
@@ -1143,6 +1140,9 @@ func TestFixtureAccounting(t *testing.T) {
 	}
 	if got := labeled(ledger.drainBytes()); len(got) != 0 {
 		t.Fatalf("a second drain = %v, want nothing", got)
+	}
+	if second.reads == firstReads || second == first || second.pool == first.pool {
+		t.Fatal("the second fixture shares a store, pool or read ledger with the first")
 	}
 }
 
