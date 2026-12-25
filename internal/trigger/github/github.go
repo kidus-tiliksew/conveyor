@@ -1932,6 +1932,29 @@ func reconcilePullRequestBody(existing, lifecycle string) string {
 	return strings.Join(append(parts, verificationRegions...), "\n\n")
 }
 
+// HasManagedTaskLink reports whether the managed region of an existing pull
+// request body already names the task exactly as lifecycle, the body that
+// Conveyor would write, does. It reads only the first line of that region, so
+// the same link in someone's own text proves nothing, and a missing end marker
+// or another outdated field is no reason to write.
+func HasManagedTaskLink(existing, lifecycle string) bool {
+	line := managedTaskLine(lifecycle)
+	return line != "" && managedTaskLine(existing) == line
+}
+
+func managedTaskLine(body string) string {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body, _ = preserveVerificationRegions(body)
+	start := strings.Index(body, pullRequestLifecycleMarker)
+	if start < 0 {
+		return ""
+	}
+	region := body[start : start+legacyPullRequestLifecycleEnd(body[start:])]
+	region = strings.TrimSpace(strings.TrimPrefix(region, pullRequestLifecycleMarker))
+	line, _, _ := strings.Cut(region, "\n")
+	return strings.TrimSpace(line)
+}
+
 func legacyPullRequestLifecycleEnd(body string) int {
 	if end := strings.Index(body, pullRequestLifecycleEndMarker); end >= 0 {
 		return end + len(pullRequestLifecycleEndMarker)

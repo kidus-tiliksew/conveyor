@@ -903,7 +903,9 @@ func newDocsReadGuard(t *testing.T, backend string, conflictFix bool) *docsReadG
 		if err := call("pr"); err != nil {
 			return githubtrigger.SubmissionPullRequest{}, err
 		}
-		pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54", Body: f.prBody}
+		// The author's text stays outside the managed region. That region links
+		// the task, so a conflict fix writes nothing to the pull request.
+		pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54", Body: f.prBody + "\n\n" + conflictSubmissionLinked}
 		pr.Head.Ref, pr.Head.SHA, pr.Base.Ref, pr.Base.SHA = branch, f.prHead, "main", f.base
 		return pr, nil
 	}
