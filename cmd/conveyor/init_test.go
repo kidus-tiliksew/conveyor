@@ -2083,11 +2083,15 @@ func (r initHuhRun) requireNothingWritten(t *testing.T, stdout, stderr string) {
 // workspace, and the published file. It returns the file.
 func (r initHuhRun) requireWritten(t *testing.T, want initAnswers, base, stdout, stderr string) string {
 	t.Helper()
+	operator := config.FirstOperatorIdentity{OrganizationName: want.Organization, DisplayName: want.OperatorName, Email: want.OperatorEmail}
+	if len(r.store.identities) != 1 || r.store.identities[0] != operator {
+		t.Fatalf("init bootstrapped %+v, want only %+v", r.store.identities, operator)
+	}
 	wantCalls := []string{"open", "bootstrap " + want.OperatorEmail, "verify " + want.OperatorEmail, "create " + want.WorkspaceID, "issue " + want.OperatorEmail, "deliver " + want.OperatorEmail + " fallback"}
 	if !reflect.DeepEqual(r.store.calls, wantCalls) {
 		t.Fatalf("calls = %q, want %q", r.store.calls, wantCalls)
 	}
-	got := initAnswers{Organization: r.store.identities[0].OrganizationName, OperatorName: r.store.identities[0].DisplayName, OperatorEmail: r.store.identities[0].Email}
+	got := initAnswers{Organization: want.Organization, OperatorName: want.OperatorName, OperatorEmail: want.OperatorEmail}
 	workspace, err := r.store.Backend.GetWorkspace(store.WithActor(t.Context(), store.SystemActor()), want.WorkspaceID)
 	if err != nil {
 		t.Fatal(err)
@@ -2496,19 +2500,31 @@ func TestInitHuhParity(t *testing.T) {
 		}
 		written["lines"] = run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
 	})
-	t.Run("form", func(t *testing.T) {
+	form := func(t *testing.T, given map[string]string) string {
+		t.Helper()
 		run := newInitHuhRun(t)
 		screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
 		for _, question := range initHuhQuestions() {
 			screen.awaitFocus(question.label)
-			screen.answer(question.label, padded[question.flag])
+			// The same text again would change nothing on the screen.
+			if given[question.flag] != question.shown {
+				screen.answer(question.label, given[question.flag])
+			}
 			screen.press(initHuhEnter)
 		}
 		stdout, stderr, err := screen.finish()
 		if err != nil {
 			t.Fatal(err)
 		}
-		written["form"] = run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+		return run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+	}
+	t.Run("form", func(t *testing.T) { written["form"] = form(t, padded) })
+	// Later checks refuse some padded answers and accept a padded organization, so
+	// this answer reaches the store as the form gave it.
+	t.Run("form with one padded answer", func(t *testing.T) {
+		given := initHuhByFlag(want)
+		given["organization"] = padded["organization"]
+		form(t, given)
 	})
 	if written["flags"] == "" || written["lines"] != written["flags"] || written["form"] != written["flags"] {
 		t.Fatalf("the published files differ: flags %q, lines %q, form %q", written["flags"], written["lines"], written["form"])
@@ -2702,6 +2718,18 @@ func TestInitHuhFlags(t *testing.T) {
 			run.requireWritten(t, tc.want, "https://conveyor.example", stdout, stderr)
 		})
 	}
+	// The library cannot open a regular file as a terminal on every system, so
+	// this run gives it a pipe that a form would draw on.
+	t.Run("every flag at a terminal that can show the form", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		screen := startInitHuhScreen(t, nil, true, true, initCommandArgs(run.path, fixed)...)
+		noQuestion(screen)
+		stdout, stderr, err := screen.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.requireWritten(t, fixed, "https://conveyor.example", stdout, stderr)
+	})
 	t.Run("no flag reads the same input", func(t *testing.T) {
 		run := newInitHuhRun(t)
 		screen, offset := start(t, false, "--config", run.path)
