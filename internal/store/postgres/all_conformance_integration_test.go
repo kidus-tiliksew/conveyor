@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,10 +51,8 @@ const (
 	// fixtureResetLimit bounds one reset, so a blocked reset fails long before
 	// the test binary's own limit.
 	fixtureResetLimit = 30 * time.Second
-	// fixtureLockLimit bounds the reset's wait for one lock. Every session of
-	// the last fixture has ended by then, so any wait is a leak.
-	fixtureLockLimit = 3 * time.Second
-	// fixtureCloseLimit bounds the wait for a finished fixture's connections.
+	// fixtureCloseLimit bounds the wait for a finished fixture's connections,
+	// and the reset's wait for one lock. Only a leak ever reaches it.
 	fixtureCloseLimit = 5 * time.Second
 )
 
@@ -63,12 +65,20 @@ type fixtureSchema struct {
 	fresh fixtureState
 	// broken is the first failure to close or reset a fixture. No later test
 	// gets a store, because nobody knows what the schema holds.
-	broken error
-	opened int
-	store  *Store
-	pool   *pgxpool.Pool
-	// holder names the current fixture and its test in a leak report. tag is
-	// the application name of its connections.
+	broken  error
+	opened  int
+	current *fixtureStore
+	pool    *pgxpool.Pool
+	// closeLimit is fixtureCloseLimit, or less in the tests that leak on
+	// purpose. resetting, when set, runs right before each reset transaction.
+	closeLimit time.Duration
+	resetting  func()
+}
+
+// fixtureStore is one store on the schema. A leak report names the test that
+// holds it. tag is the application name of its connections.
+type fixtureStore struct {
+	*Store
 	holder, tag string
 }
 
@@ -142,7 +152,7 @@ func openFixtureSchema(databaseURL string) (*fixtureSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &fixtureSchema{admin: admin, config: poolConfig, name: "conformance_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")}
+	f := &fixtureSchema{admin: admin, config: poolConfig, closeLimit: fixtureCloseLimit, name: "conformance_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")}
 	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{f.name}.Sanitize()); err != nil {
 		admin.Close()
 		return nil, err
@@ -259,7 +269,7 @@ func (f *fixtureSchema) populated(ctx context.Context, tx pgx.Tx, tables []strin
 // rolls all of it back.
 func (f *fixtureSchema) reset(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, f.admin, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout=%d; SET LOCAL search_path=%s", fixtureLockLimit.Milliseconds(), pgx.Identifier{f.name}.Sanitize())); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout=%d; SET LOCAL search_path=%s", f.closeLimit.Milliseconds(), pgx.Identifier{f.name}.Sanitize())); err != nil {
 			return err
 		}
 		// Replica mode turns off foreign keys, append-only guards and row
@@ -321,23 +331,20 @@ func quoteLiteral(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
-// next closes the current fixture, resets the schema and connects a new store
-// for holder.
-func (f *fixtureSchema) next(holder string) (*Store, error) {
+// next disconnects the current store, resets the schema and connects a new
+// store for holder.
+func (f *fixtureSchema) next(holder string) (*fixtureStore, error) {
 	if f.broken != nil {
 		return nil, f.broken
 	}
-	if err := f.closeStore(); err != nil {
-		return nil, err
-	}
-	// A test can hold an idle pool of its own while its subtests take new
-	// fixtures. Such a session blocks nothing, but one that holds a lock, a
-	// transaction or a listener does.
-	if err := f.awaitSessions(f.name+":", true); err != nil {
+	if err := f.disconnect(); err != nil {
 		return nil, f.fail(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
 	defer cancel()
+	if f.resetting != nil {
+		f.resetting()
+	}
 	if err := f.reset(ctx); err != nil {
 		return nil, f.fail(fmt.Errorf("reset schema %s for %s: %w%s", f.name, holder, err, f.lockDetail()))
 	}
@@ -357,8 +364,8 @@ func (f *fixtureSchema) next(holder string) (*Store, error) {
 	}
 	st := newStore(pool)
 	st.reads = reads
-	f.store, f.pool, f.tag, f.holder = st, pool, tag, holder
-	return st, nil
+	f.pool, f.current = pool, &fixtureStore{Store: st, holder: holder, tag: tag}
+	return f.current, nil
 }
 
 // fail keeps the first failure, which every later request for a store returns.
@@ -369,44 +376,63 @@ func (f *fixtureSchema) fail(err error) error {
 	return err
 }
 
-// closeStore closes the current store and its listener. Closing a pool waits
-// for every borrowed connection, so a leaked one would block it for good; the
-// wait here is bounded, and the leaked sessions are reported and ended.
-func (f *fixtureSchema) closeStore() error {
-	st := f.store
-	if st == nil {
-		return nil
-	}
-	f.store = nil
-	closed := make(chan struct{})
-	go func() { defer close(closed); st.Close() }()
-	limit := time.NewTimer(fixtureCloseLimit)
+// bounded runs wait, which can block for good on a leaked connection, and
+// reports whether it returned within the close limit.
+func (f *fixtureSchema) bounded(wait func()) bool {
+	done := make(chan struct{})
+	go func() { defer close(done); wait() }()
+	limit := time.NewTimer(f.closeLimit)
 	defer limit.Stop()
 	select {
-	case <-closed:
-		return nil
+	case <-done:
+		return true
 	case <-limit.C:
+		return false
 	}
-	borrowed := st.pool.Stat().AcquiredConns()
-	detail, err := f.endSessions(f.tag)
-	return f.fail(errors.Join(fmt.Errorf("fixture %s of %s still had %d borrowed connections: %s", f.tag, f.holder, borrowed, detail), err))
 }
 
-// finish ends a fixture when its test ends. Unlike a handover to a subtest it
-// accepts no session at all, not even an idle one.
-func (f *fixtureSchema) finish(st *Store, tag string) error {
-	if f.store == st {
-		if err := f.closeStore(); err != nil {
-			return err
-		}
+// disconnect ends every session of the store that is still open when the next
+// one is requested. Its test is a parent that still runs, so the closed
+// listener stays closed but the pool can connect again after the reset. An
+// idle pool that such a test opened itself can stay, because it blocks
+// nothing. A session with a transaction, a lock or a listener cannot.
+func (f *fixtureSchema) disconnect() error {
+	last := f.current
+	if last == nil {
+		return f.awaitSessions(fixtureStore{holder: "an earlier test", tag: f.name + ":"}, true)
 	}
+	f.current = nil
+	if !f.bounded(last.peers.close) {
+		return f.leak(*last, "its change listener did not stop")
+	}
+	last.pool.Reset()
+	return f.awaitSessions(fixtureStore{Store: last.Store, holder: last.holder, tag: f.name + ":"}, true)
+}
+
+// finish closes a fixture when its test ends. Closing a pool waits for every
+// borrowed connection, so the wait is bounded. No session of the fixture can
+// stay, not even an idle one.
+func (f *fixtureSchema) finish(last *fixtureStore) error {
+	if f.current == last {
+		f.current = nil
+	}
+	closed := f.bounded(last.Close)
 	if f.broken != nil {
 		return nil
 	}
-	if err := f.awaitSessions(tag, false); err != nil {
+	if !closed {
+		return f.fail(f.leak(*last, fmt.Sprintf("%d borrowed connections", last.pool.Stat().AcquiredConns())))
+	}
+	if err := f.awaitSessions(*last, false); err != nil {
 		return f.fail(err)
 	}
 	return nil
+}
+
+// leak ends the sessions that last left open and describes them.
+func (f *fixtureSchema) leak(last fixtureStore, what string) error {
+	detail, err := f.endSessions(last.tag)
+	return errors.Join(fmt.Errorf("fixture %s of %s left %s: %s", last.tag, last.holder, what, detail), err)
 }
 
 // fixtureSessions lists the sessions of one fixture, or of every fixture when
@@ -435,20 +461,26 @@ func (f *fixtureSchema) sessions(ctx context.Context, tag string, onlyBusy bool)
 	return pids, strings.Join(lines, "; "), err
 }
 
-// awaitSessions waits until the tag has no session left, or no busy one. A
+// awaitSessions waits until no session of last is open, or no busy one. A
 // server process ends a moment after its client disconnects, so the first
 // look can still see it.
-func (f *fixtureSchema) awaitSessions(tag string, onlyBusy bool) error {
+func (f *fixtureSchema) awaitSessions(last fixtureStore, onlyBusy bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
 	defer cancel()
-	for deadline := time.Now().Add(fixtureCloseLimit); ; {
-		pids, _, err := f.sessions(ctx, tag, onlyBusy)
-		if err != nil || len(pids) == 0 {
+	for deadline := time.Now().Add(f.closeLimit); ; {
+		pids, _, err := f.sessions(ctx, last.tag, onlyBusy)
+		if err != nil {
 			return err
 		}
+		var borrowed int32
+		if last.Store != nil {
+			borrowed = last.pool.Stat().AcquiredConns()
+		}
+		if len(pids) == 0 && borrowed == 0 {
+			return nil
+		}
 		if time.Now().After(deadline) {
-			detail, err := f.endSessions(tag)
-			return errors.Join(fmt.Errorf("fixture %s, last used by %s, left sessions open: %s", tag, f.holder, detail), err)
+			return f.leak(last, fmt.Sprintf("%d borrowed connections and %d open sessions", borrowed, len(pids)))
 		}
 		if _, err = f.admin.Exec(ctx, "SELECT pg_sleep(0.002)"); err != nil {
 			return err
@@ -485,7 +517,10 @@ func (f *fixtureSchema) lockDetail() string {
 
 // drop closes the last store and removes the schema.
 func (f *fixtureSchema) drop() error {
-	err := f.closeStore()
+	var err error
+	if f.current != nil {
+		err = f.finish(f.current)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
 	defer cancel()
 	_, dropErr := f.admin.Exec(ctx, fmt.Sprintf("SET lock_timeout=%d; DROP SCHEMA %s CASCADE", fixtureResetLimit.Milliseconds()/2, pgx.Identifier{f.name}.Sanitize()))
@@ -505,20 +540,19 @@ func (f *fixtureSchema) drop() error {
 func (f *fixtureSchema) open(t testing.TB) *Store {
 	t.Helper()
 	started := time.Now()
-	st, err := f.next(t.Name())
+	fixture, err := f.next(t.Name())
 	if err != nil {
 		t.Fatalf("no store on the shared test schema: %v", err)
 	}
-	tag := f.tag
 	t.Cleanup(func() {
 		started := time.Now()
-		if err := f.finish(st, tag); err != nil {
+		if err := f.finish(fixture); err != nil {
 			t.Errorf("close the test's store: %v", err)
 		}
 		t.Logf("fixture closed in %s", time.Since(started).Round(time.Millisecond))
 	})
 	t.Logf("fixture reset in %s", time.Since(started).Round(time.Millisecond))
-	return st
+	return fixture.Store
 }
 
 // conformanceStore returns a new store on the shared schema with every table
@@ -531,6 +565,585 @@ func conformanceStore(t *testing.T) *Store {
 		t.Fatal(conformanceSchema.err)
 	}
 	return conformanceSchema.open(t)
+}
+
+// TestFixtureResetModel checks the reset's decisions on records in memory. It
+// needs no database, so it also runs where the SQL tests skip.
+func TestFixtureResetModel(t *testing.T) {
+	type org map[string]string
+	seed := org{"id": "deployment", "singleton": "true", "name": "Conveyor", "created_at": "2026-01-01"}
+	encode := func(o org) string { return string(core.JSONPayload([]org{o})) }
+	fresh := fixtureState{org: encode(seed), sequences: map[string]fixtureSequence{"seeded": {last: 2, called: true}, "unused": {last: 1}, "still": {last: 1}}}
+	changed := org{"id": "deployment", "singleton": "true", "name": "Renamed", "created_at": "2026-02-02"}
+	used := fixtureState{populated: []string{"events", "new_table"}, org: encode(changed), sequences: map[string]fixtureSequence{
+		"seeded": {last: 9, called: true}, "unused": {last: 1, called: true}, "still": {last: 1}, "new_table_id_seq": {last: 41, called: true},
+	}}
+	starts := map[string]int64{"seeded": 1, "unused": 1, "still": 1, "new_table_id_seq": 40}
+
+	// Apply the plan to the records and compare them whole.
+	plan := planFixtureReset(fresh, used, starts)
+	rows := map[string]int{"events": 3, "new_table": 1, "jobs": 0}
+	for _, table := range plan.empty {
+		rows[table] = 0
+	}
+	if want := map[string]int{"events": 0, "new_table": 0, "jobs": 0}; !maps.Equal(rows, want) {
+		t.Fatalf("rows after the reset = %v, want %v", rows, want)
+	}
+	after := maps.Clone(used.sequences)
+	maps.Copy(after, plan.sequences)
+	wantSequences := map[string]fixtureSequence{"seeded": {last: 2, called: true}, "unused": {last: 1}, "still": {last: 1}, "new_table_id_seq": {last: 40}}
+	if !maps.Equal(after, wantSequences) {
+		t.Fatalf("sequences after the reset = %v, want %v", after, wantSequences)
+	}
+	if _, moved := plan.sequences["still"]; moved || !plan.org {
+		t.Fatalf("plan = %+v, want the organization restored and the unmoved sequence left alone", plan)
+	}
+	restored := maps.Clone(changed)
+	for _, column := range fixtureOrgColumns {
+		restored[column] = seed[column]
+	}
+	if !maps.Equal(restored, seed) {
+		t.Fatalf("organization after the reset = %v, want %v", restored, seed)
+	}
+	clean := planFixtureReset(fresh, fixtureState{org: fresh.org, sequences: maps.Clone(fresh.sequences)}, starts)
+	if len(clean.empty) != 0 || len(clean.sequences) != 0 || clean.org {
+		t.Fatalf("plan for a fresh schema = %+v, want no work", clean)
+	}
+}
+
+// fixtureDump reads every table, whole, and every sequence of the schema. It
+// shares no code with the reset that it judges.
+func fixtureDump(t *testing.T, f *fixtureSchema) map[string]string {
+	t.Helper()
+	rows, err := f.admin.Query(t.Context(), `SELECT table_name::text, true FROM information_schema.tables WHERE table_schema=$1 AND table_type='BASE TABLE'
+		UNION ALL SELECT sequencename::text, false FROM pg_sequences WHERE schemaname=$1`, f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := map[string]string{}
+	var name string
+	var table bool
+	if _, err = pgx.ForEachRow(rows, []any{&name, &table}, func() error {
+		relation := pgx.Identifier{f.name, name}.Sanitize()
+		if table {
+			reads[name] = `SELECT coalesce(json_agg(x ORDER BY x::text),'[]')::text FROM ` + relation + ` x`
+		} else {
+			reads[name] = `SELECT last_value||' called='||is_called FROM ` + relation
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dump := map[string]string{}
+	for name, read := range reads {
+		var content string
+		if err = f.admin.QueryRow(t.Context(), read).Scan(&content); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		dump[name] = content
+	}
+	return dump
+}
+
+// fixtureDifference names the relations that differ between two dumps.
+func fixtureDifference(got, want map[string]string) []string {
+	var out []string
+	for name := range want {
+		if _, ok := got[name]; !ok {
+			out = append(out, name+" is missing")
+		}
+	}
+	for name, content := range got {
+		if expected, ok := want[name]; !ok || content != expected {
+			out = append(out, fmt.Sprintf("%s = %.300s, want %.300s", name, content, expected))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestFixtureReset commits rows, moved sequences and a changed organization,
+// and proves that the next fixture holds exactly what a new installation
+// holds, with foreign keys and guards in force.
+func TestFixtureReset(t *testing.T) {
+	st := conformanceStore(t)
+	f := conformanceSchema.fixtureSchema
+	baseline := fixtureDump(t, f)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "fixture-reset")
+	write := func(st *Store) {
+		t.Helper()
+		if _, err := st.BootstrapWorkspaceConfig(ctx, isolationConfig("fixture-reset")); err != nil {
+			t.Fatal(err)
+		}
+		task := isolationTask("fixture-reset", "fixture-reset-task")
+		task.State = core.TaskQueued
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(st)
+	t.Cleanup(func() {
+		if _, err := f.admin.Exec(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS `+f.quoted("fixture_extra")+`, `+f.quoted("fixture_unused")+`; DROP SEQUENCE IF EXISTS `+f.quoted("fixture_standalone")); err != nil {
+			t.Error(err)
+		}
+	})
+	// The empty table's sequence and the interventions sequence hand out one
+	// value each, so only is_called tells them from unused ones.
+	if _, err := st.pool.Exec(ctx, `CREATE TABLE fixture_extra (id bigserial PRIMARY KEY, note text); CREATE TABLE fixture_unused (id bigserial PRIMARY KEY); CREATE SEQUENCE fixture_standalone START 7;
+		INSERT INTO fixture_extra (note) VALUES ('sentinel');
+		SELECT nextval('fixture_unused_id_seq'), nextval('interventions_id_seq'), nextval('fixture_standalone'), nextval('fixture_standalone');
+		UPDATE orgs SET name='Renamed', created_at='2001-02-03T04:05:06Z'`); err != nil {
+		t.Fatal(err)
+	}
+	dirty := fixtureDump(t, f)
+	for name, want := range map[string]string{"fixture_unused_id_seq": "1 called=true", "interventions_id_seq": "1 called=true", "fixture_standalone": "8 called=true", "fixture_extra_id_seq": "1 called=true", "fixture_unused": "[]"} {
+		if dirty[name] != want {
+			t.Fatalf("%s before the reset = %s, want %s", name, dirty[name], want)
+		}
+	}
+	for _, name := range []string{"events", "tasks", "workspaces", "repos", "events_id_seq", "orgs"} {
+		if dirty[name] == baseline[name] {
+			t.Fatalf("%s did not change before the reset", name)
+		}
+	}
+	if !strings.Contains(dirty["fixture_extra"], "sentinel") || !strings.Contains(dirty["orgs"], "Renamed") || !strings.Contains(dirty["orgs"], "2001-02-03") {
+		t.Fatalf("the committed changes are missing: %s %s", dirty["fixture_extra"], dirty["orgs"])
+	}
+
+	st = conformanceStore(t)
+	clean := fixtureDump(t, f)
+	want := maps.Clone(baseline)
+	maps.Copy(want, map[string]string{"fixture_extra": "[]", "fixture_extra_id_seq": "1 called=false", "fixture_unused": "[]", "fixture_unused_id_seq": "1 called=false", "fixture_standalone": "7 called=false"})
+	if diff := fixtureDifference(clean, want); len(diff) > 0 {
+		t.Fatalf("after the reset: %s", strings.Join(diff, "; "))
+	}
+
+	// A second installation is the control. Each schema keeps its own
+	// installation times, which the baseline comparison above covers.
+	control, err := openFixtureSchema(integrationDatabaseURL(t))
+	if control != nil {
+		t.Cleanup(func() {
+			if err := control.drop(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	times := regexp.MustCompile(`"(created_at|applied_at)":"[^"]+"`)
+	installed := fixtureDump(t, control)
+	for _, dump := range []map[string]string{installed, clean} {
+		for _, name := range []string{"orgs", "conveyor_schema_migrations"} {
+			if !times.MatchString(dump[name]) {
+				t.Fatalf("%s holds no installation time: %.200s", name, dump[name])
+			}
+			dump[name] = times.ReplaceAllString(dump[name], `"$1":""`)
+		}
+	}
+	for _, name := range []string{"fixture_extra", "fixture_extra_id_seq", "fixture_unused", "fixture_unused_id_seq", "fixture_standalone"} {
+		delete(clean, name)
+	}
+	if diff := fixtureDifference(clean, installed); len(diff) > 0 {
+		t.Fatalf("against a new installation: %s", strings.Join(diff, "; "))
+	}
+
+	// The reset ran with triggers and foreign keys off. The store it hands out
+	// refuses a bad row and accepts a good one.
+	var role string
+	if err = st.pool.QueryRow(ctx, `SHOW session_replication_role`).Scan(&role); err != nil || role != "origin" {
+		t.Fatalf("session_replication_role = %q, err %v, want origin", role, err)
+	}
+	refused := func(code, statement string) {
+		t.Helper()
+		_, err := st.pool.Exec(ctx, statement)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != code {
+			t.Fatalf("%s: err %v, want SQLSTATE %s", statement, err, code)
+		}
+	}
+	const repo = `INSERT INTO repos (workspace_id, name, url, default_base) VALUES `
+	refused("23503", repo+`('nowhere','repo','https://example.test/repo','main')`)
+	refused("P0001", `DELETE FROM orgs`)
+	write(st)
+	refused("P0001", `DELETE FROM events`)
+	if tag, err := st.pool.Exec(ctx, repo+`('fixture-reset','second','https://example.test/second','main')`); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("a good row after the reset: rows=%d err=%v", tag.RowsAffected(), err)
+	}
+}
+
+// fixtureProbe stands in for a test that ends badly. It runs its cleanups in
+// the order and at the moment that the testing package runs them.
+type fixtureProbe struct {
+	testing.TB
+	cleanups []func()
+	failures []string
+}
+
+func (p *fixtureProbe) Helper()             {}
+func (p *fixtureProbe) Logf(string, ...any) {}
+func (p *fixtureProbe) Cleanup(fn func())   { p.cleanups = append(p.cleanups, fn) }
+func (p *fixtureProbe) Errorf(format string, args ...any) {
+	p.failures = append(p.failures, fmt.Sprintf(format, args...))
+}
+func (p *fixtureProbe) Fatalf(format string, args ...any) {
+	p.Errorf(format, args...)
+	runtime.Goexit()
+}
+
+// run executes body as a test's goroutine and returns its panic, if any.
+func (p *fixtureProbe) run(body func()) (panicked any) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			panicked = recover()
+			for len(p.cleanups) > 0 {
+				last := p.cleanups[len(p.cleanups)-1]
+				p.cleanups = p.cleanups[:len(p.cleanups)-1]
+				last()
+			}
+		}()
+		body()
+	}()
+	<-done
+	return panicked
+}
+
+// TestFixtureSessions proves that a fixture's connections, transaction, locks,
+// listener and settings end with it, and that a leak is refused with its
+// session and lock instead of a wait. It leaks on a schema of its own.
+func TestFixtureSessions(t *testing.T) {
+	f, err := openFixtureSchema(integrationDatabaseURL(t))
+	if f != nil {
+		t.Cleanup(func() {
+			if err := f.drop(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "fixture-sessions")
+	query := func(statement string, args ...any) (count int) {
+		t.Helper()
+		if err := f.admin.QueryRow(ctx, statement, args...).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	live := func(pid uint32) bool {
+		t.Helper()
+		return query(`SELECT count(*) FROM pg_stat_activity WHERE pid=$1`, int64(pid)) == 1
+	}
+	const lockKey, held = 7402112, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted AND pid=$1 AND objid=$2`
+	lock := func(conn *pgxpool.Conn, statement string) uint32 {
+		t.Helper()
+		if _, err := conn.Exec(ctx, statement, lockKey); err != nil {
+			t.Fatal(err)
+		}
+		pid := conn.Conn().PgConn().PID()
+		if query(held, int64(pid), lockKey) != 1 {
+			t.Fatal("the lock is not held")
+		}
+		return pid
+	}
+	free := func(st *Store) {
+		t.Helper()
+		var got bool
+		if err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockKey).Scan(&got)
+		}); err != nil || !got {
+			t.Fatalf("take the lock again = %t, err %v", got, err)
+		}
+	}
+
+	t.Run("a clean handover", func(t *testing.T) {
+		probe := &fixtureProbe{TB: t}
+		first := f.open(probe)
+		first.ConfigureGitHubAppKeyEncryptionKey([]byte("fixture key"))
+		if !first.EnablePeers(ctx) || !first.peers.listening() {
+			t.Fatal("the first store does not listen")
+		}
+		conn, err := first.pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid := lock(conn, `SELECT pg_advisory_lock($1)`)
+		conn.Release()
+		listener := uint32(query(`SELECT coalesce(max(pid),0) FROM pg_stat_activity WHERE application_name=$1`, listenerApplicationName(f.current.tag)))
+		if !live(pid) || !live(listener) || string(first.gitHubAppEncryptionKey) != "fixture key" {
+			t.Fatalf("before the handover: session %d or listener %d is gone, or the key is missing", pid, listener)
+		}
+		old := first.Changes().Subscribe("fixture-sessions", changes.Workspace)
+		defer old.Close()
+
+		resets := 0
+		f.resetting = func() {
+			resets++
+			if live(pid) || live(listener) {
+				t.Errorf("the reset started while session %d or listener %d of the last fixture was live", pid, listener)
+			}
+		}
+		defer func() { f.resetting = nil }()
+		second := f.open(probe)
+		if resets != 1 {
+			t.Fatalf("the handover ran %d resets, want 1", resets)
+		}
+		free(second)
+		if len(second.gitHubAppEncryptionKey) != 0 {
+			t.Fatal("the new store kept the last encryption key")
+		}
+		notices := second.Changes().Subscribe("fixture-sessions", changes.Workspace)
+		defer notices.Close()
+		if _, err = second.BootstrapWorkspaceConfig(ctx, isolationConfig("fixture-sessions")); err != nil {
+			t.Fatal(err)
+		}
+		if err = second.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
+			return insertWorkspaceEvent(ctx, q, core.Event{Kind: "decision.proposed", Payload: core.JSONPayload(map[string]any{"workspace_id": "fixture-sessions"})})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-notices.C():
+		case <-time.After(10 * time.Second):
+			t.Fatal("the new store published no notice")
+		}
+		select {
+		case n := <-old.C():
+			t.Fatalf("the closed store's subscriber got %+v", n)
+		default:
+		}
+		probe.run(func() {})
+		if len(probe.failures) != 0 {
+			t.Fatalf("a clean fixture failed: %q", probe.failures)
+		}
+	})
+
+	t.Run("an idle pool of a running test", func(t *testing.T) {
+		probe := &fixtureProbe{TB: t}
+		parent := f.open(probe)
+		pool, err := pgxpool.NewWithConfig(ctx, parent.pool.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe.Cleanup(pool.Close)
+		if err = errors.Join(pool.Ping(ctx), parent.pool.Ping(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		f.open(probe)
+		if err = errors.Join(pool.Ping(ctx), parent.pool.Ping(ctx)); err != nil {
+			t.Fatalf("the parent's pools after the handover: %v", err)
+		}
+		if probe.run(func() {}); len(probe.failures) != 0 {
+			t.Fatalf("an idle pool that its test closes failed: %q", probe.failures)
+		}
+	})
+
+	// Each case ends a test in one way. A test that cleans up ends its session,
+	// and one that does not is refused.
+	begin := func(conn *pgxpool.Conn) uint32 {
+		return lock(conn, `WITH open AS (SELECT set_config('fixture.open','1',true)) SELECT pg_advisory_lock($1) FROM open`)
+	}
+	for _, tc := range []struct {
+		name string
+		// leak takes the resource on st and returns its session.
+		leak func(t *testing.T, probe *fixtureProbe, st *Store) uint32
+		end  func(probe *fixtureProbe)
+		// report is what the refusal names beside the session, or empty when
+		// the test cleaned up.
+		report []string
+	}{
+		{"a failed test that rolls back", func(t *testing.T, probe *fixtureProbe, st *Store) uint32 {
+			tx, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
+			if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+				t.Fatal(err)
+			}
+			return tx.Conn().PgConn().PID()
+		}, func(probe *fixtureProbe) { probe.Fatalf("the test failed") }, nil},
+		{"a failed test with an open transaction", func(t *testing.T, _ *fixtureProbe, st *Store) uint32 {
+			tx, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+				t.Fatal(err)
+			}
+			return tx.Conn().PgConn().PID()
+		}, func(probe *fixtureProbe) { probe.Fatalf("the test failed") }, []string{"1 borrowed", "idle in transaction", "ExclusiveLock"}},
+		{"a panic with a borrowed connection", func(t *testing.T, _ *fixtureProbe, st *Store) uint32 {
+			conn, err := st.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return begin(conn)
+		}, func(*fixtureProbe) { panic("the test panicked") }, []string{"1 borrowed", "advisory", "ExclusiveLock"}},
+		{"a second pool with a session lock", func(t *testing.T, _ *fixtureProbe, st *Store) uint32 {
+			pool, err := pgxpool.NewWithConfig(ctx, st.pool.Config())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pool.Close)
+			conn, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			return begin(conn)
+		}, func(*fixtureProbe) {}, []string{"1 open sessions", "idle", "advisory"}},
+		{"a second store that listens", func(t *testing.T, _ *fixtureProbe, st *Store) uint32 {
+			pool, err := pgxpool.NewWithConfig(ctx, st.pool.Config())
+			if err != nil {
+				t.Fatal(err)
+			}
+			second := newStore(pool)
+			t.Cleanup(second.Close)
+			if !second.EnablePeers(ctx) || !second.peers.listening() {
+				t.Fatal("the second store does not listen")
+			}
+			return second.peers.conn.PgConn().PID()
+		}, func(*fixtureProbe) {}, []string{"1 open sessions", ":changes-listener"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.broken, f.closeLimit = nil, 250*time.Millisecond
+			defer func() { f.broken, f.closeLimit = nil, fixtureCloseLimit }()
+			probe := &fixtureProbe{TB: t}
+			var pid uint32
+			var tag string
+			reached := false
+			panicked := probe.run(func() {
+				st := f.open(probe)
+				tag = f.current.tag
+				pid = tc.leak(t, probe, st)
+				reached = live(pid)
+				tc.end(probe)
+			})
+			if !reached || strings.Contains(tc.name, "panic") != (panicked != nil) {
+				t.Fatalf("session live before the end = %t, panic = %v", reached, panicked)
+			}
+			report := strings.Join(probe.failures, "\n")
+			// The session is gone either way: closed by its test, or ended by
+			// the refusal.
+			if live(pid) {
+				t.Fatalf("session %d outlived its fixture", pid)
+			}
+			if tc.report == nil {
+				if report != "the test failed" {
+					t.Fatalf("a test that cleaned up reported %q", report)
+				}
+				free(f.open(t))
+				return
+			}
+			for _, part := range append([]string{tag, fmt.Sprintf("pid %d", pid)}, tc.report...) {
+				if !strings.Contains(report, part) {
+					t.Fatalf("report %q does not name %q", report, part)
+				}
+			}
+			// Nobody gets a store after a leak, and the reason stays the first.
+			next := &fixtureProbe{TB: t}
+			var handed *Store
+			next.run(func() { handed = f.open(next) })
+			if handed != nil || len(next.failures) != 1 || !strings.Contains(next.failures[0], tag) {
+				t.Fatalf("after a leak: store %v, failures %q", handed, next.failures)
+			}
+		})
+	}
+
+	// A lock that no fixture owns stops the reset at its lock limit, and the
+	// transaction leaves the rows as they were.
+	t.Run("a blocked reset hands out nothing", func(t *testing.T) {
+		probe := &fixtureProbe{TB: t}
+		probe.run(func() {
+			if _, err := f.open(probe).BootstrapWorkspaceConfig(ctx, isolationConfig("fixture-sessions")); err != nil {
+				probe.Errorf("%v", err)
+			}
+		})
+		if len(probe.failures) != 0 {
+			t.Fatal(probe.failures)
+		}
+		before := fixtureDump(t, f)
+		tx, err := f.admin.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
+		if _, err = tx.Exec(ctx, `LOCK TABLE `+f.quoted("workspaces")+` IN SHARE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		f.closeLimit = 250 * time.Millisecond
+		defer func() { f.broken, f.closeLimit = nil, fixtureCloseLimit }()
+		blocked := &fixtureProbe{TB: t}
+		var handed *Store
+		blocked.run(func() { handed = f.open(blocked) })
+		if report := strings.Join(blocked.failures, "\n"); handed != nil || !strings.Contains(report, "55P03") || !strings.Contains(report, fmt.Sprintf("pid %d", tx.Conn().PgConn().PID())) || !strings.Contains(report, "workspaces ShareLock") {
+			t.Fatalf("store %v, report %q, want the lock timeout and its holder", handed, report)
+		}
+		if diff := fixtureDifference(fixtureDump(t, f), before); len(diff) > 0 {
+			t.Fatalf("the failed reset changed %s", strings.Join(diff, "; "))
+		}
+		if err = tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.broken, f.closeLimit = nil, fixtureCloseLimit
+		if f.open(t); len(fixtureDifference(fixtureDump(t, f), before)) == 0 {
+			t.Fatal("the reset after the release removed nothing")
+		}
+	})
+}
+
+// TestFixtureAccounting proves that a fixture counts its own reads only, and
+// that each metric drains by itself.
+func TestFixtureAccounting(t *testing.T) {
+	read := func(st *Store, label string, times int) {
+		t.Helper()
+		for range times {
+			var size int
+			if err := st.pool.QueryRow(dbmetrics.WithReadLabel(t.Context(), label), `SELECT length(x) FROM (SELECT repeat('a',1000) AS x) AS s`).Scan(&size); err != nil || size != 1000 {
+				t.Fatalf("size=%d err=%v", size, err)
+			}
+		}
+	}
+	first := conformanceStore(t)
+	firstReads := first.reads
+	read(first, "FixtureOld", 2)
+	if got := readAccountingTotals(first.ReadStats(1000))["FixtureOld"]; got.Queries != 2 || got.Rows != 2 || got.Bytes == 0 {
+		t.Fatalf("the first fixture counted %+v, want 2 queries and 2 rows", got)
+	}
+	// These reads stay undrained when the fixture ends.
+	read(first, "FixtureOld", 3)
+
+	second := conformanceStore(t)
+	if second.reads == firstReads || second == first || second.pool == first.pool {
+		t.Fatal("the second fixture shares a store, pool or read ledger with the first")
+	}
+	read(second, "FixtureNew", 4)
+	ledger := newConformanceReadLedger(second)
+	// A new connection's handshake counts as unlabeled bytes with no query.
+	labeled := func(drained map[string]uint64) map[string]uint64 {
+		delete(drained, dbmetrics.UnlabeledRead)
+		return drained
+	}
+	if got, want := labeled(ledger.drainQueries()), map[string]uint64{"FixtureNew": 4}; !maps.Equal(got, want) {
+		t.Fatalf("queries = %v, want %v", got, want)
+	}
+	read(second, "FixtureNew", 1)
+	if got, want := labeled(ledger.drainRows()), map[string]uint64{"FixtureNew": 5}; !maps.Equal(got, want) {
+		t.Fatalf("rows = %v, want %v", got, want)
+	}
+	if got, want := labeled(ledger.drainQueries()), map[string]uint64{"FixtureNew": 1}; !maps.Equal(got, want) {
+		t.Fatalf("queries after the rows drain = %v, want %v", got, want)
+	}
+	if got := labeled(ledger.drainBytes()); len(got) != 1 || got["FixtureNew"] == 0 {
+		t.Fatalf("bytes = %v, want the new label alone", got)
+	}
+	if got := labeled(ledger.drainBytes()); len(got) != 0 {
+		t.Fatalf("a second drain = %v, want nothing", got)
+	}
 }
 
 func TestPostgresConformanceIntegration(t *testing.T) {
