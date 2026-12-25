@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -45,13 +46,69 @@ func referenceUpload(w http.ResponseWriter, r *http.Request) (string, string, st
 	return strings.TrimSpace(r.FormValue("name")), header.Filename, contentType, []byte(markdown), nil
 }
 
+const includeDeletedParameter = "include_deleted"
+
+// listedReferenceDocument is one row of the document list. A live document
+// carries a zero deletion time, so the row states the answer outright and no
+// reader has to interpret that time.
+type listedReferenceDocument struct {
+	core.ReferenceDocument
+	Deleted bool `json:"deleted"`
+}
+
+// readIncludeDeleted reads the optional choice to list deleted documents too.
+// A caller who misspells the choice must learn that, because the shorter
+// default list would look like a complete answer.
+func readIncludeDeleted(rawQuery string) (bool, error) {
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil && namesIncludeDeleted(rawQuery) {
+		return false, errors.New(includeDeletedParameter + " cannot be read because the query is not encoded correctly")
+	}
+	list, ok := values[includeDeletedParameter]
+	if !ok {
+		return false, nil
+	}
+	if len(list) != 1 {
+		return false, errors.New(includeDeletedParameter + " must be supplied once")
+	}
+	switch list[0] {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, errors.New(includeDeletedParameter + " must be true or false")
+}
+
+// namesIncludeDeleted reports whether a query with an encoding error names the
+// parameter. The parser drops a pair that it cannot decode, so its result
+// cannot tell a broken choice from an absent one.
+func namesIncludeDeleted(rawQuery string) bool {
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if name, err := url.QueryUnescape(key); err == nil && name == includeDeletedParameter {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) listReferenceDocuments(w http.ResponseWriter, r *http.Request) {
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	documents, total, err := s.Store.ListReferenceDocumentPage(r.Context(), false, page.query())
-	writeCorpusPage(w, r, page, documents, total, err)
+	includeDeleted, err := readIncludeDeleted(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	documents, total, err := s.Store.ListReferenceDocumentPage(r.Context(), includeDeleted, page.query())
+	rows := make([]listedReferenceDocument, len(documents))
+	for i, document := range documents {
+		rows[i] = listedReferenceDocument{ReferenceDocument: document, Deleted: !document.DeletedAt.IsZero()}
+	}
+	writeCorpusPage(w, r, page, rows, total, err)
 }
 func (s *Server) listReferenceDocumentVersions(w http.ResponseWriter, r *http.Request) {
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
