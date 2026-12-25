@@ -2,6 +2,7 @@ package github_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -384,13 +385,323 @@ kits:
 	})
 }
 
+// TestVerificationDiscoveryNamedLinks declares an unsafe link as the entrypoint
+// of an exercise. The walk over the kit folder refuses the same links by
+// itself, so each case requires the reason of the exercise, which only the
+// check of the declared path can give.
+func TestVerificationDiscoveryNamedLinks(t *testing.T) {
+	_, private := github.SecretScopeTestKey(t)
+	clean := newIsolationForge(t, private, kitisolation.Clean(kitisolation.Script)).discover(t)
+	checkIsolationSiblings(t, clean, clean)
+	const field = "manifest.kits[1].exercises[0].argv"
+	folder := "kits/" + kitisolation.Broken
+	check := kitisolation.File{Path: folder + "/check.sh", Mode: "100755", Body: kitisolation.Script}
+	link := func(target string, extra ...kitisolation.File) []kitisolation.File {
+		return append([]kitisolation.File{{Path: folder + "/link", Mode: "120000", Body: target}, check}, extra...)
+	}
+	vendor := func(mode string) kitisolation.File {
+		file := kitisolation.File{Path: folder + "/vendor", Mode: mode}
+		if mode != "160000" {
+			file.Body = kitisolation.Script
+		}
+		return file
+	}
+	chain := func(links int) []kitisolation.File {
+		var files []kitisolation.File
+		for i := range links {
+			target := fmt.Sprintf("n%02d", i+1)
+			if i == links-1 {
+				target = "check.sh"
+			}
+			files = append(files, kitisolation.File{Path: fmt.Sprintf("%s/n%02d", folder, i), Mode: "120000", Body: target})
+		}
+		return append(files, check)
+	}
+	type commit struct {
+		name  string
+		files []kitisolation.File
+	}
+	// The first file of each commit is the link that the manifest names.
+	for _, tc := range []struct {
+		name, entry string
+		safe        commit
+		refused     []commit
+		cause       string
+	}{
+		{"absolute", "./link", commit{"link inside the kit", link("./check.sh")}, []commit{{"absolute target", link("/check.sh")}}, "symlink has an absolute target"},
+		{"escape", "./link", commit{"link inside the kit", link("./check.sh")}, []commit{{"target beside the kit", link("../outside.sh")}}, "path escapes the kit folder"},
+		{"size", "./link", commit{"4096 bytes", link(kitisolation.Target4096)}, []commit{{"4097 bytes", link(kitisolation.Target4097)}}, "symlink target exceeds 4096 bytes"},
+		{"chain", "./n00", commit{"39 links", chain(39)}, []commit{{"40 links", chain(40)}, {"41 links", chain(41)}}, "symlink cycle, or a chain of 40 or more links"},
+		{"gitlink", "./link", commit{"regular file", link("vendor", vendor("100755"))}, []commit{{"gitlink", link("vendor", vendor("160000"))}}, "path leads into a gitlink"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			discover := func(t *testing.T, c commit) (github.VerificationDiscovery, verification.KitReceipt) {
+				t.Helper()
+				shape := kitisolation.Shape{Kit: strings.Replace(kitisolation.Kit(kitisolation.Broken, folder), "./check.sh", tc.entry, 1), Files: c.files}
+				forge := newIsolationForge(t, private, shape.Commit(kitisolation.Script))
+				got := forge.discover(t)
+				if got.Manifest == nil {
+					t.Fatalf("no parsed manifest in state %q", got.State)
+				}
+				named := c.files[0]
+				if n := forge.reads(named); n != 1 {
+					t.Fatalf("the named link was read %d times, want 1", n)
+				}
+				if got.MetadataHashes[named.Path] != fmt.Sprintf("%x", sha256.Sum256([]byte(named.Body))) {
+					t.Fatalf("the hash of the named link is not the hash of its committed target")
+				}
+				receipt := isolationReceipt(got)
+				if len(receipt.Diagnostics) != 0 || len(receipt.Kits) != 3 || receipt.Kits[1].KitID != kitisolation.Broken {
+					t.Fatalf("receipt does not hold the three kits: %+v", receipt)
+				}
+				checkIsolationSiblings(t, got, clean)
+				return got, receipt.Kits[1]
+			}
+			t.Run("safe/"+tc.safe.name, func(t *testing.T) {
+				got, kit := discover(t, tc.safe)
+				if got.State != "present" || kit.Eligibility != "eligible" || len(kit.Digest) != 64 {
+					t.Fatalf("safe link refused: %s %+v", got.State, kit)
+				}
+			})
+			for _, c := range tc.refused {
+				t.Run("refused/"+c.name, func(t *testing.T) {
+					got, kit := discover(t, c)
+					if got.State != "malformed" || kit.Eligibility != "invalid" || kit.Digest != "" {
+						t.Fatalf("unsafe link accepted: %s %+v", got.State, kit)
+					}
+					if !slices.Contains(kit.Reasons, verification.SelectionReason{Code: "invalid_entry", Path: field, Message: tc.cause}) {
+						t.Fatalf("missing exercise cause %s %q: %+v", field, tc.cause, kit.Reasons)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestVerificationDiscoveryPrivateResult sends the installation token once and
+// a marker in a field that discovery does not use in every answer. The result
+// is stored and shown to people, so it may hold neither. No failure message
+// prints the result, the token or a request header.
+func TestVerificationDiscoveryPrivateResult(t *testing.T) {
+	_, private := github.SecretScopeTestKey(t)
+	const token, marker = "fixture-secret", "unrelated-forge-reply"
+	secrets := []struct{ name, value string }{{"installation token", token}, {"unrelated reply", marker}}
+	// The manifest bytes are base64 in the JSON, so a leak inside them shows
+	// only after decoding.
+	leaks := func(t *testing.T, d github.VerificationDiscovery) []string {
+		t.Helper()
+		raw, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal("the result does not marshal")
+		}
+		var sent struct {
+			ManifestBytes string `json:"manifest_bytes"`
+		}
+		if json.Unmarshal(raw, &sent) != nil {
+			t.Fatal("the marshalled result does not parse")
+		}
+		manifest, err := base64.StdEncoding.DecodeString(sent.ManifestBytes)
+		if err != nil {
+			t.Fatal("the marshalled manifest bytes are not base64")
+		}
+		var found []string
+		for _, secret := range secrets {
+			if strings.Contains(string(raw), secret.value) {
+				found = append(found, "JSON holds the "+secret.name)
+			}
+			if strings.Contains(string(manifest), secret.value) {
+				found = append(found, "decoded manifest_bytes hold the "+secret.name)
+			}
+		}
+		return found
+	}
+
+	folder := "kits/" + kitisolation.Broken
+	kit := strings.Replace(kitisolation.Kit(kitisolation.Broken, folder), "./check.sh", "./link", 1)
+	commit := func(target string) (kitisolation.File, []kitisolation.File) {
+		link := kitisolation.File{Path: folder + "/link", Mode: "120000", Body: target}
+		return link, kitisolation.Shape{Kit: kit, Files: []kitisolation.File{link, {Path: folder + "/check.sh", Mode: "100755", Body: kitisolation.Script}}}.Commit(kitisolation.Script)
+	}
+	safe, safeFiles := commit("./check.sh")
+	absolute, absoluteFiles := commit("/check.sh")
+	const repo = "/repos/org/repo/git/"
+	mint, commitPath, treePath := "/app/installations/12/access_tokens", repo+"commits/"+strings.Repeat("a", 40), repo+"trees/"+strings.Repeat("b", 40)
+	blob := func(file kitisolation.File) string { return repo + "blobs/" + file.OID() }
+	start := []string{"POST " + mint + " 200", "GET /installation/repositories 200"}
+	// The parser reads the named link first. The folder walk then reads the two
+	// links of the first valid kit.
+	complete := func(files []kitisolation.File, link kitisolation.File) []string {
+		trace := append(slices.Clone(start), "GET "+commitPath+" 200", "GET "+treePath+" 200")
+		byPath := map[string]kitisolation.File{}
+		for _, file := range files {
+			byPath[file.Path] = file
+		}
+		for _, p := range []string{".conveyor/kits/manifest.yaml", link.Path, "kits/" + kitisolation.GoodA + "/latest", "kits/" + kitisolation.GoodA + "/sub/up"} {
+			trace = append(trace, "GET "+blob(byPath[p])+" 200")
+		}
+		return trace
+	}
+
+	for _, tc := range []struct {
+		name, state string
+		files       []kitisolation.File
+		link        kitisolation.File
+		// missing is the path that the forge answers with 404.
+		missing string
+		trace   []string
+	}{
+		{"present", "present", safeFiles, safe, "", complete(safeFiles, safe)},
+		{"absolute named link", "malformed", absoluteFiles, absolute, "", complete(absoluteFiles, absolute)},
+		{"link 404", "unavailable", safeFiles, safe, blob(safe), append(complete(safeFiles, safe)[:5], "GET "+blob(safe)+" 404")},
+		{"commit 404", "unknown_revision", safeFiles, safe, commitPath, append(slices.Clone(start), "GET "+commitPath+" 404")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type exchange struct{ path, call, authorization, body string }
+			var seen []exchange
+			missing := tc.missing
+			forge := newIsolationForge(t, private, tc.files)
+			forge.wrap = func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					answer := httptest.NewRecorder()
+					if r.URL.Path == missing {
+						answer.WriteHeader(http.StatusNotFound)
+						fmt.Fprint(answer, `{"message":"Not Found"}`)
+					} else {
+						next.ServeHTTP(answer, r)
+					}
+					fields := map[string]any{}
+					if json.Unmarshal(answer.Body.Bytes(), &fields) != nil {
+						t.Errorf("the answer of %s is no JSON object", r.URL.Path)
+					}
+					fields["unused_by_discovery"] = marker
+					body, err := json.Marshal(fields)
+					if err != nil {
+						t.Errorf("the answer of %s does not marshal", r.URL.Path)
+					}
+					w.WriteHeader(answer.Code)
+					n, err := w.Write(body)
+					if err != nil {
+						t.Errorf("the answer of %s was not sent", r.URL.Path)
+					}
+					forge.mu.Lock()
+					defer forge.mu.Unlock()
+					seen = append(seen, exchange{r.URL.Path, fmt.Sprintf("%s %s %d", r.Method, r.URL.Path, answer.Code), r.Header.Get("Authorization"), string(body[:n])})
+				})
+			}
+			// verify runs one discovery on this forge and returns the number of
+			// tree reads that the run made.
+			verify := func(t *testing.T, state string, want []string) (github.VerificationDiscovery, int) {
+				t.Helper()
+				forge.mu.Lock()
+				seen = nil
+				forge.mu.Unlock()
+				got := forge.discover(t)
+				// The search comes before every other check, so a leak fails
+				// with its own message.
+				if found := leaks(t, got); len(found) != 0 {
+					t.Fatalf("%s: %s", tc.name, strings.Join(found, "; "))
+				}
+				// A search that finds nothing proves nothing until it finds a
+				// planted copy in the same result.
+				for _, secret := range secrets {
+					inText, inManifest := got, got
+					inText.Revision += secret.value
+					inManifest.ManifestBytes = append(slices.Clone(got.ManifestBytes), secret.value...)
+					if !slices.Equal(leaks(t, inText), []string{"JSON holds the " + secret.name}) {
+						t.Fatalf("%s: the search of the JSON misses a planted %s", tc.name, secret.name)
+					}
+					if !slices.Equal(leaks(t, inManifest), []string{"decoded manifest_bytes hold the " + secret.name}) {
+						t.Fatalf("%s: the search of the manifest bytes misses a planted %s", tc.name, secret.name)
+					}
+				}
+				forge.mu.Lock()
+				defer forge.mu.Unlock()
+				var trace []string
+				trees := 0
+				for _, e := range seen {
+					trace = append(trace, e.call)
+					if e.path == treePath {
+						trees++
+					}
+					if !strings.Contains(e.body, marker) {
+						t.Fatalf("%s: the forge sent no marker in %s", tc.name, e.call)
+					}
+					if strings.Contains(e.body, token) != (e.path == mint) {
+						t.Fatalf("%s: only the token answer may carry the token, and %s breaks that", tc.name, e.call)
+					}
+					if (e.authorization == "Bearer "+token) != (e.path != mint) {
+						t.Fatalf("%s: every read, and not the token request, must use the token, and %s breaks that", tc.name, e.call)
+					}
+				}
+				if !slices.Equal(trace, want) {
+					t.Fatalf("%s: requests\n%s\nwant\n%s", tc.name, strings.Join(trace, "\n"), strings.Join(want, "\n"))
+				}
+				if got.State != state {
+					t.Fatalf("%s: state %q want %q", tc.name, got.State, state)
+				}
+				if got.Revision != strings.Repeat("a", 40) {
+					t.Fatalf("%s: the result names another revision", tc.name)
+				}
+				return got, trees
+			}
+			got, trees := verify(t, tc.state, tc.trace)
+
+			if tc.name == "commit 404" {
+				if trees != 0 || got.ManifestBytes != nil || got.ManifestHash != "" || got.Manifest != nil || got.Trees != nil {
+					t.Fatalf("%s: discovery went on after the missing commit, with %d tree reads", tc.name, trees)
+				}
+				// The same recorder sees the tree read once the commit exists.
+				missing = ""
+				if _, trees := verify(t, "present", complete(tc.files, tc.link)); trees != 1 {
+					t.Fatalf("%s: %d tree reads after the commit exists, want 1", tc.name, trees)
+				}
+				return
+			}
+			manifest := tc.files[slices.IndexFunc(tc.files, func(f kitisolation.File) bool { return f.Path == ".conveyor/kits/manifest.yaml" })].Body
+			if string(got.ManifestBytes) != manifest || got.ManifestHash != fmt.Sprintf("%x", sha256.Sum256([]byte(manifest))) {
+				t.Fatalf("%s: the manifest bytes or their hash differ from the commit", tc.name)
+			}
+			if tc.name == "link 404" {
+				if got.Manifest != nil || got.Trees != nil {
+					t.Fatalf("%s: a failed read left a parsed manifest or trees", tc.name)
+				}
+				return
+			}
+			if got.Manifest == nil || len(got.Manifest.Kits) != 3 || len(got.Trees) != 3 {
+				t.Fatalf("%s: the result does not hold the three kits", tc.name)
+			}
+			for _, k := range got.Manifest.Kits {
+				var want []verification.TreeEntry
+				for _, f := range tc.files {
+					if rest, ok := strings.CutPrefix(f.Path, k.Path+"/"); ok {
+						want = append(want, verification.TreeEntry{Path: rest, Mode: f.Mode, BlobOID: f.OID()})
+					}
+				}
+				entries := slices.Clone(got.Trees[k.ID])
+				slices.SortFunc(entries, func(a, b verification.TreeEntry) int { return strings.Compare(a.Path, b.Path) })
+				if len(want) == 0 || !slices.Equal(entries, want) {
+					t.Fatalf("%s: the paths, modes or blob IDs of kit %s differ from the commit", tc.name, k.ID)
+				}
+			}
+			reasons := isolationReceipt(got).Kits[1].Reasons
+			refused := slices.Contains(reasons, verification.SelectionReason{Code: "invalid_entry", Path: "manifest.kits[1].exercises[0].argv", Message: "symlink has an absolute target"})
+			if refused != (tc.name == "absolute named link") {
+				t.Fatalf("%s: exercise refused = %t", tc.name, refused)
+			}
+		})
+	}
+}
+
 // isolationForge serves one commit of a repository and counts its blob reads.
 type isolationForge struct {
 	private string
 	files   []kitisolation.File
 	fail    map[string]func(http.ResponseWriter)
-	mu      sync.Mutex
-	blobs   map[string]int
+	// wrap, when set, stands between the forge and the network, so a test can
+	// change and record the answers that are really sent.
+	wrap  func(http.Handler) http.Handler
+	mu    sync.Mutex
+	blobs map[string]int
 }
 
 func newIsolationForge(t *testing.T, private string, files []kitisolation.File) *isolationForge {
@@ -407,7 +718,7 @@ func (f *isolationForge) reads(file kitisolation.File) int {
 func (f *isolationForge) discover(t *testing.T) github.VerificationDiscovery {
 	t.Helper()
 	sha, treeSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/app/installations/12":
 			fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
@@ -437,7 +748,11 @@ func (f *isolationForge) discover(t *testing.T) github.VerificationDiscovery {
 			t.Errorf("unexpected path %s", r.URL.Path)
 			w.WriteHeader(404)
 		}
-	}))
+	})
+	if f.wrap != nil {
+		handler = f.wrap(handler)
+	}
+	server := httptest.NewServer(handler)
 	defer server.Close()
 	app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: f.private}}
 	app.credential.AppID = 41
