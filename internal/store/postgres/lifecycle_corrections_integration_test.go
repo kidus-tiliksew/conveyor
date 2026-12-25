@@ -556,6 +556,15 @@ func auditTailCorrected(t *testing.T, st *Store, ctx context.Context, workspace 
 	return ids
 }
 
+// auditTailMark is the stored progress of a workspace.
+func auditTailMark(t *testing.T, st *Store, workspace string) (progress string) {
+	t.Helper()
+	if err := st.pool.QueryRow(t.Context(), `SELECT progress FROM lifecycle_audit_heads WHERE workspace_id=$1`, workspace).Scan(&progress); err != nil {
+		t.Fatal(err)
+	}
+	return progress
+}
+
 // auditTailFacts is the stored mark, states and ledger of a workspace.
 func auditTailFacts(t *testing.T, st *Store, ctx context.Context, workspace string) []string {
 	t.Helper()
@@ -738,6 +747,55 @@ SELECT $1,($2::text[])[1+n%8],'task.state_changed','fixture','system',
 			t.Fatalf("corrected events=%v, want one", got)
 		}
 		auditTailStart(t, st, ctx, 0)
+	})
+
+	// Another server commits an event during each try. A full check still keeps
+	// its part, a comparison that moved counters spoil saves nothing, and the
+	// start ends after a bounded number of tries.
+	t.Run("AuditTailBusy", func(t *testing.T) {
+		ctx, ws, tasks := auditTailWorkspace(t, st, 1)
+		auditTailAppend(t, st, ctx, auditTailMove(tasks[0], core.TaskRunning, core.TaskClaiming))
+		saved, tries, commits := []string{}, 0, 0
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, _ int) {
+			switch step {
+			case store.LifecycleAuditReadHead:
+				tries++
+				if commits > 0 {
+					saved = append(saved, auditTailMark(t, st, ws))
+				}
+			case store.LifecycleAuditReadHistory:
+				commits++
+				auditTailAppend(t, st, ctx, core.Event{TaskID: tasks[0], Kind: "fixture.busy"})
+			}
+		}})
+		if written != 1 || !errors.Is(err, store.ErrRetryable) || commits != tries || tries < 3 || tries > 10 {
+			t.Fatalf("written=%d err=%v commits=%d tries=%d, want the first part and then a bounded end", written, err, commits, tries)
+		}
+		for _, mark := range saved {
+			if mark != saved[0] || mark != auditTailMark(t, st, ws) {
+				t.Fatalf("marks=%q, want the first part's mark to stay", saved)
+			}
+		}
+		auditTailStart(t, st, ctx, 0)
+		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+			t.Fatalf("steps=%v, want everything covered once the writes end", steps)
+		}
+	})
+
+	// A counter that is lower than the mark, or gone, never proves that nothing
+	// is new.
+	t.Run("AuditTailCounter", func(t *testing.T) {
+		for _, change := range []string{`UPDATE workspace_activity_revisions SET event_count=event_count-2 WHERE workspace_id=$1`, `DELETE FROM workspace_activity_revisions WHERE workspace_id=$1`} {
+			ctx, ws, tasks := auditTailWorkspace(t, st, 1)
+			auditTailStart(t, st, ctx, 0)
+			auditTailAppend(t, st, ctx, auditTailMove(tasks[0], core.TaskRunning, core.TaskClaiming))
+			if _, err := st.pool.Exec(ctx, change, ws); err != nil {
+				t.Fatal(err)
+			}
+			if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] == nil || steps[store.LifecycleAuditReadKeys] != nil {
+				t.Fatalf("steps=%v after %q, want a full check", steps, change)
+			}
+		}
 	})
 
 	// It comes last, because its trigger and sequence stay in the schema.

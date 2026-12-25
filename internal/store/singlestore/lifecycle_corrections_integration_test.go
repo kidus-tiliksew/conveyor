@@ -427,6 +427,56 @@ func runAuditTailIntegration(t *testing.T, st *Store) {
 		}
 	})
 
+	// Another server commits an event during each try. A full check still keeps
+	// its part, a comparison that moved counters spoil saves nothing, and the
+	// start ends after a bounded number of tries.
+	t.Run("AuditTailBusy", func(t *testing.T) {
+		ctx, ws, task := seedClaimTask(t, st, "audit-tail-busy")
+		ctx = store.WithActor(ctx, store.SystemActor("startup-check"))
+		auditTailAppend(t, st, ctx, auditTailMove(task.ID, core.TaskRunning, core.TaskClaiming))
+		saved, tries, commits := []string{}, 0, 0
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, _ int) {
+			switch step {
+			case store.LifecycleAuditReadHead:
+				tries++
+				if commits > 0 {
+					saved = append(saved, auditTailMark(t, st, ws))
+				}
+			case store.LifecycleAuditReadHistory:
+				commits++
+				auditTailAppend(t, st, ctx, core.Event{TaskID: task.ID, Kind: "fixture.busy"})
+			}
+		}})
+		if written != 1 || !errors.Is(err, store.ErrRetryable) || commits != tries || tries < 3 || tries > 10 {
+			t.Fatalf("written=%d err=%v commits=%d tries=%d, want the first part and then a bounded end", written, err, commits, tries)
+		}
+		for _, mark := range saved {
+			if mark != saved[0] || mark != auditTailMark(t, st, ws) {
+				t.Fatalf("marks=%q, want the first part's mark to stay", saved)
+			}
+		}
+		auditTailStart(t, st, ctx, 0)
+		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+			t.Fatalf("steps=%v, want everything covered once the writes end", steps)
+		}
+	})
+
+	// A counter that is lower than the mark, or gone, never proves that nothing
+	// is new.
+	t.Run("AuditTailCounter", func(t *testing.T) {
+		for _, change := range []string{`UPDATE workspace_activity_revisions SET event_count=event_count-2 WHERE workspace_id=?`, `DELETE FROM workspace_activity_revisions WHERE workspace_id=?`} {
+			ctx, ws, task := workspace(t)
+			auditTailStart(t, st, ctx, 0)
+			auditTailAppend(t, st, ctx, auditTailMove(task.ID, core.TaskRunning, core.TaskClaiming))
+			if _, err := st.db.ExecContext(ctx, change, ws); err != nil {
+				t.Fatal(err)
+			}
+			if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] == nil || steps[store.LifecycleAuditReadKeys] != nil {
+				t.Fatalf("steps=%v after %q, want a full check", steps, change)
+			}
+		}
+	})
+
 	// An insert that passes every counter is an import. No start can see it
 	// until the operator clears the mark, as the operations guide says.
 	t.Run("AuditTailImport", func(t *testing.T) {
@@ -450,15 +500,6 @@ func runAuditTailIntegration(t *testing.T, st *Store) {
 		}
 		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
 			t.Fatalf("steps=%v, want the full check to cover the counter", steps)
-		}
-		// So does a counter that is gone.
-		if _, err := st.db.ExecContext(ctx, `DELETE FROM workspace_activity_revisions WHERE workspace_id=?`, ws); err != nil {
-			t.Fatal(err)
-		}
-		for range 2 {
-			if steps := auditTailStart(t, st, ctx, 0); steps[store.LifecycleAuditReadMaxID] == nil {
-				t.Fatalf("steps=%v, want a full check at each start without a counter", steps)
-			}
 		}
 	})
 }
