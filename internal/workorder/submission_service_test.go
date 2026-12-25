@@ -2,8 +2,11 @@ package workorder
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -629,13 +632,11 @@ func TestSubmitForReviewIssueAssociationFollowsPublicationSetting(t *testing.T) 
 	}
 }
 
-// Both the body the executing machine opens the pull request with and the
-// body reconciled at submission link the workspace task page under the
-// injected public URL and close the same-repository source issue while issue
-// publication is off (req-delivery-and-forge AC-2.5, AC-8.6;
-// req-workspace-addresses AC-1.10; component-submission-merge).
-func TestSubmissionBodiesLinkTaskPageAndCloseSourceIssue(t *testing.T) {
-	ctx := store.WithActor(context.Background(), store.SystemActor())
+// newSourceLinkedSubmission is a claimed submission of a task that was filed
+// from an issue in its own repository. Its service has no public address.
+func newSourceLinkedSubmission(t *testing.T) (context.Context, *Service, string) {
+	t.Helper()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
 	st := store.NewMemory()
 	task := core.Task{ID: "source-linked", Workspace: "test", Repo: "app", Title: "Source change", Source: "github:acme/app#7", Branch: "conveyor/source-linked", BaseBranch: "main", State: core.TaskRunning, CreatedAt: time.Now()}
 	if err := st.CreateTask(ctx, task); err != nil {
@@ -654,20 +655,32 @@ func TestSubmissionBodiesLinkTaskPageAndCloseSourceIssue(t *testing.T) {
 	cfg := &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main", GitHub: "acme/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}
 	dispatcher := dispatch.New(st, cfg, nil)
 	dispatcher.DisableMemoryQueueForTest()
-	var reconciled string
-	service := &Service{Store: st, Dispatcher: dispatcher, PublicURL: "https://conveyor.example/", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }, ReconcileSubmissionPR: func(_ context.Context, _ string, _ githubtrigger.SubmissionPullRequest, value string) error {
-		reconciled = value
-		return nil
-	}, ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
+	service := &Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }, ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
 		return githubtrigger.ReviewTarget{Number: 9, HeadSHA: "abc"}, nil
 	}}
+	return ctx, service, job.ID
+}
+
+// Both the body the executing machine opens the pull request with and the
+// body reconciled at submission link the workspace task page under the
+// injected public URL and close the same-repository source issue while issue
+// publication is off (req-delivery-and-forge AC-2.5, AC-8.6;
+// req-workspace-addresses AC-1.10; component-submission-merge).
+func TestSubmissionBodiesLinkTaskPageAndCloseSourceIssue(t *testing.T) {
+	var reconciled string
+	ctx, service, order := newSourceLinkedSubmission(t)
+	service.PublicURL = "https://conveyor.example/"
+	service.ReconcileSubmissionPR = func(_ context.Context, _ string, _ githubtrigger.SubmissionPullRequest, value string) error {
+		reconciled = value
+		return nil
+	}
 	link := "Conveyor task [`source-linked`](https://conveyor.example/w/test/tasks/source-linked)"
-	template, err := service.PullRequestTemplate(ctx, job.ID, "implementer")
+	template, err := service.PullRequestTemplate(ctx, order, "implementer")
 	if err != nil {
 		t.Fatal(err)
 	}
 	prepareSubmissionTest(service)
-	if _, err = service.SubmitForReview(ctx, job.ID, "implementer", submissionTestHead(service)); err != nil {
+	if _, err = service.SubmitForReview(ctx, order, "implementer", submissionTestHead(service)); err != nil {
 		t.Fatalf("submission refused: %v", err)
 	}
 	for name, body := range map[string]string{"template": template.Body, "reconciled": reconciled} {
@@ -1966,4 +1979,596 @@ func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
 			t.Fatalf("expected verification bounce to be skipped, got %+v", rejected)
 		}
 	})
+}
+
+// publicAddressRefusal is the whole refusal of a submission whose public
+// address cannot carry the task link.
+func publicAddressRefusal(reason string) core.RefusalBody {
+	return core.RefusalBody{Error: "submission_public_url",
+		Message:   "Conveyor cannot link this pull request to its task because " + reason + ".",
+		Unchanged: "This request changed nothing.",
+		NextStep: &core.RefusalStep{Actor: core.RefusalOperator,
+			Text: "The person who runs the server must set CONVEYOR_PUBLIC_URL on the daemon to a safe public HTTP or HTTPS dashboard address and restart it."}}
+}
+
+// submissionRecords is every stored record that a refused submission leaves as
+// it was, compared by content and not by count.
+type submissionRecords struct {
+	docsReadGuardState
+	Findings []core.FindingLedgerEntry
+}
+
+func readSubmissionRecords(t *testing.T, ctx context.Context, st store.Store, task, head string) submissionRecords {
+	t.Helper()
+	state := (&docsReadGuardFixture{ctx: ctx, st: st, task: task, head: head}).state(t)
+	findings, err := st.ListTaskFindings(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return submissionRecords{docsReadGuardState: state, Findings: findings}
+}
+
+// queueReads counts the task reads of the dispatcher. Every enqueue starts
+// with one, so none means that the submission queued no work.
+type queueReads struct {
+	store.Store
+	count int
+}
+
+func (q *queueReads) GetTask(ctx context.Context, id string) (core.Task, error) {
+	q.count++
+	return q.Store.GetTask(ctx, id)
+}
+
+// evidenceReads counts the reads that collect verification evidence.
+type evidenceReads struct {
+	store.Store
+	count int
+}
+
+func (e *evidenceReads) ListArtifactsForLineage(ctx context.Context, nodes []core.LineageNode) ([]core.Artifact, error) {
+	e.count++
+	return e.Store.ListArtifactsForLineage(ctx, nodes)
+}
+
+// pullRequestPatch is one body or title write as GitHub received it, with the
+// state of the submission's order and job at that moment.
+type pullRequestPatch struct {
+	path   string
+	fields map[string]string
+	order  core.WorkOrderState
+	job    core.JobState
+}
+
+// pullRequestPatches records each request that the production reconcile sends
+// to GitHub. It decides nothing about a write: it accepts every PATCH, unless
+// answer refuses one. Any other request fails the test.
+type pullRequestPatches struct {
+	requests []pullRequestPatch
+	answer   func() *http.Response
+}
+
+type pullRequestTransport func(*http.Request) (*http.Response, error)
+
+func (f pullRequestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func forgeAnswer(status int, header map[string]string, body string) *http.Response {
+	response := &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
+	for key, value := range header {
+		response.Header.Set(key, value)
+	}
+	return response
+}
+
+// recordPullRequestPatches makes service reconcile through the production
+// GitHub client and a workspace App. The transport is shared by the process,
+// so a test that uses this never runs in parallel.
+func recordPullRequestPatches(t *testing.T, ctx context.Context, service *Service, order string) *pullRequestPatches {
+	t.Helper()
+	recorder := &pullRequestPatches{}
+	original := http.DefaultTransport
+	http.DefaultTransport = pullRequestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPatch || r.URL.Host != "api.github.com" || r.Header.Get("Authorization") != "Bearer "+limitToken {
+			t.Errorf("unexpected GitHub request %s %s", r.Method, r.URL)
+			return forgeAnswer(http.StatusNotFound, nil, `{}`), nil
+		}
+		patch := pullRequestPatch{path: r.URL.Path}
+		if err := json.NewDecoder(r.Body).Decode(&patch.fields); err != nil {
+			t.Errorf("read the PATCH: %v", err)
+		}
+		current, err := service.Store.GetWorkOrder(ctx, order)
+		if err != nil {
+			t.Error(err)
+		}
+		jobs, err := service.Store.ListJobs(ctx, current.TaskID)
+		if err != nil {
+			t.Error(err)
+		}
+		for _, job := range jobs {
+			if job.ID == current.JobID {
+				patch.job = job.State
+			}
+		}
+		patch.order = current.State
+		recorder.requests = append(recorder.requests, patch)
+		if recorder.answer != nil {
+			return recorder.answer(), nil
+		}
+		return forgeAnswer(http.StatusOK, nil, `{}`), nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	service.ReconcileSubmissionPR = nil
+	service.WorkspaceGitHubApps = documentationAppStore{credential: core.WorkspaceGitHubAppCredential{
+		WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{WorkspaceID: workspace, AppID: 41, InstallationID: 12, Connected: true}, PrivateKey: docsReadGuardKey(),
+	}}
+	service.GitHubApps = &githubtrigger.AppClient{Runner: func(string, string) githubtrigger.AppRunner {
+		return func(_ context.Context, args ...string) ([]byte, error) {
+			if strings.HasSuffix(args[1], "/access_tokens") {
+				return json.Marshal(map[string]any{"token": limitToken, "expires_at": time.Now().Add(30 * time.Minute)})
+			}
+			return []byte(`[{"repositories":[{"full_name":"acme/app"}]}]`), nil
+		}
+	}}
+	return recorder
+}
+
+// A GitHub submission needs a public address that can carry the task link. The
+// template and the direct submission refuse without one before any write, and
+// the same steps pass once the address is right. A repository without GitHub
+// needs no address.
+func TestSubmissionPublicAddress(t *testing.T) {
+	const valid = "https://conveyor.example/base"
+	refusals := []struct{ name, publicURL, reason string }{
+		{"missing", "", "CONVEYOR_PUBLIC_URL is not set"},
+		{"unsafe in Markdown", "https://conveyor.example/private-sentinel)b", "CONVEYOR_PUBLIC_URL is unsafe in a Markdown link"},
+	}
+	for _, tc := range refusals {
+		t.Run("template/"+tc.name, func(t *testing.T) {
+			f := newDocsReadGuard(t, "memory", false)
+			evidence := &evidenceReads{Store: f.st}
+			f.service.Store, f.service.PublicURL = evidence, tc.publicURL
+			before := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head)
+			template, err := f.service.PullRequestTemplate(f.ctx, f.order, f.session)
+			if err == nil || template != (PullRequestTemplate{}) {
+				t.Fatalf("template=%+v err=%v", template, err)
+			}
+			checkLimitRefusal(t, err, publicAddressRefusal(tc.reason))
+			if evidence.count != 0 {
+				t.Fatalf("the refusal came after %d evidence reads", evidence.count)
+			}
+			f.service.PublicURL = valid
+			template, err = f.service.PullRequestTemplate(f.ctx, f.order, f.session)
+			if link := "Conveyor task [`evidence-task`](" + valid + "/w/demo/tasks/evidence-task)\n"; err != nil || !strings.Contains(template.Body, link) || evidence.count != 1 {
+				t.Fatalf("template=%+v err=%v evidence reads=%d", template, err, evidence.count)
+			}
+			if after := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head); !reflect.DeepEqual(after, before) || len(f.calls) != 0 || f.bodyWrites != 0 {
+				t.Fatalf("the template changed records or called GitHub (%q, %d writes):\nbefore %+v\n after %+v", f.calls, f.bodyWrites, before, after)
+			}
+		})
+	}
+	for _, tc := range refusals {
+		t.Run("direct/"+tc.name, func(t *testing.T) {
+			f := newDocsReadGuard(t, "memory", false)
+			f.answers("absent", "")
+			queue := &queueReads{Store: f.st}
+			f.service.Dispatcher.Store, f.service.PublicURL = queue, tc.publicURL
+			before := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head)
+			// The empty call list also proves that GitHub was not asked.
+			f.refused(t, publicAddressRefusal(tc.reason))
+			if after := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head); !reflect.DeepEqual(after, before) || queue.count != 0 {
+				t.Fatalf("the refusal changed records or queued work (%d):\nbefore %+v\n after %+v", queue.count, before, after)
+			}
+			// The corrected address records the rating, the design, the pull
+			// request and the completion that the refusal must not leave.
+			f.service.PublicURL = valid
+			f.passed(t, false, "pr", "paths", "policy:base")
+			if queue.count == 0 {
+				t.Fatal("the submission queued no work, so the check above proves nothing")
+			}
+		})
+	}
+	t.Run("valid address with a path prefix", func(t *testing.T) {
+		const linked = "<!-- conveyor:task-link -->\nConveyor task [`source-linked`](" + valid + "/w/test/tasks/source-linked)\n\nSource: github:acme/app#7\n\nCloses #7\n"
+		ctx, service, order := newSourceLinkedSubmission(t)
+		service.PublicURL = valid + "/"
+		template, err := service.PullRequestTemplate(ctx, order, "implementer")
+		if err != nil || template.Body != linked {
+			t.Fatalf("template body=%q err=%v, want %q", template.Body, err, linked)
+		}
+		prepareSubmissionTest(service)
+		lookup := service.SubmissionPR
+		service.SubmissionPR = func(ctx context.Context, repo, branch string) (githubtrigger.SubmissionPullRequest, error) {
+			pr, lookupErr := lookup(ctx, repo, branch)
+			// A working link under another address stays until the write.
+			pr.Body = "Why.\n\n" + strings.Replace(linked, valid, "https://old.example", 1) + "<!-- conveyor:lifecycle-end -->\n\nHow I tested it."
+			return pr, lookupErr
+		}
+		patches := recordPullRequestPatches(t, ctx, service, order)
+		result, err := service.SubmitForReview(ctx, order, "implementer", submissionTestHead(service))
+		if err != nil || result["await_review"] != true {
+			t.Fatalf("result=%v err=%v", result, err)
+		}
+		want := []pullRequestPatch{{path: "/repos/acme/app/pulls/9", fields: map[string]string{"body": "Why.\n\n" + linked + "<!-- conveyor:lifecycle-end -->\n\nHow I tested it."}, order: core.WorkOrderClaimed, job: core.JobRunning}}
+		if !reflect.DeepEqual(patches.requests, want) {
+			t.Fatalf("writes=%+v\nwant %+v", patches.requests, want)
+		}
+	})
+	for _, tc := range refusals {
+		t.Run("dispatched refresh/"+tc.name, func(t *testing.T) {
+			f := newDocsReadGuard(t, "memory", true)
+			f.answers("absent", "")
+			corrected := f.service.PublicURL
+			f.service.PublicURL = tc.publicURL
+			before := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head)
+			f.refused(t, publicAddressRefusal(tc.reason))
+			if after := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the refusal changed records:\nbefore %+v\n after %+v", before, after)
+			}
+			f.service.PublicURL = corrected
+			f.passed(t, false, "pr", "policy:base")
+		})
+	}
+	t.Run("no GitHub repository", func(t *testing.T) {
+		f := newEvidenceSubmissionFixture(t)
+		cfg, err := f.service.ConfigProvider(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Repos[0].GitHub = ""
+		// The template exists only for GitHub, so its earlier answer stays.
+		if _, err = f.service.PullRequestTemplate(f.ctx, f.job.ID, "implementer"); err == nil || err.Error() != "GitHub repository is required for submission" {
+			t.Fatalf("template err=%v", err)
+		}
+		if f.service.PublicURL != "" {
+			t.Fatalf("the fixture has the address %q", f.service.PublicURL)
+		}
+		result, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", strings.Repeat("a", 40))
+		if err != nil || result["await_review"] != true || *f.openCalls != 0 {
+			t.Fatalf("result=%v err=%v pull request writes=%d", result, err, *f.openCalls)
+		}
+		refresh := newDocsReadGuard(t, "memory", true)
+		refresh.answers("absent", "")
+		refresh.cfg.Repos[0].GitHub, refresh.service.PublicURL = "", ""
+		refresh.passed(t, false)
+	})
+	t.Run("task without an identity", func(t *testing.T) {
+		cfg := &config.Config{Repos: []config.Repo{{Name: "app", GitHub: "acme/app"}}}
+		service := &Service{PublicURL: valid}
+		checkLimitRefusal(t, service.admitTaskLink(cfg, core.Task{ID: "task", Repo: "app"}), core.RefusalBody{Error: "submission_link_identity",
+			Message:   "Conveyor cannot link this pull request to its task because the task record has no workspace ID or no task ID.",
+			Unchanged: "This request changed nothing.",
+			NextStep:  &core.RefusalStep{Actor: core.RefusalOperator, Text: "Check the task and workspace record."}})
+		if err := service.admitTaskLink(cfg, core.Task{ID: "task", Workspace: "test", Repo: "app"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A conflict fix whose refresh is already dispatched skips the ordinary body
+// update. It repairs a managed task line that is plain, missing or wrong once,
+// before the order completes, and writes nothing when that line is right.
+func TestRefreshTaskLink(t *testing.T) {
+	const (
+		link     = "Conveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)"
+		wrong    = "Conveyor task [`conflict-submit`](https://old.example/w/test/tasks/conflict-submit)"
+		plain    = "Conveyor task `conflict-submit`"
+		marker   = "<!-- conveyor:task-link -->\n"
+		end      = "<!-- conveyor:lifecycle-end -->"
+		footer   = "Evidence media remains in Conveyor's task-scoped artifact store. This PR mirror intentionally publishes durable metadata only—no control-plane credentials or private artifact URLs."
+		evidence = "<!-- conveyor:verification-evidence -->\n### Verification evidence\n\n"
+	)
+	start, stop := githubtrigger.VerificationRegionMarkers("test", "conflict-submit")
+	verification := start + "\n### Durable verification\n" + stop
+	type refresh struct {
+		*conflictSubmission
+		patches *pullRequestPatches
+		// region is the managed region that a repair writes.
+		region string
+	}
+	open := func(t *testing.T, body string) refresh {
+		t.Helper()
+		f := newConflictSubmission(t, config.PolicyContract{})
+		f.dispatchExistingRefresh(t, "fix-head", config.RefreshReviewDelta)
+		f.prBody = body
+		artifact, err := f.st.CreateArtifact(f.ctx, core.Artifact{Name: "proof.png", ContentType: "image/png", Role: core.ArtifactRoleVerificationEvidence, TaskID: f.task.ID}, testimage.PNG("refresh proof"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		region := marker + link + "\n\nSource: \n\n" + evidence +
+			fmt.Sprintf("- `proof.png` — `image/png`, %d bytes, SHA-256 `%s`\n\n", artifact.SizeBytes, artifact.ID) + footer + "\n" + end
+		return refresh{f, recordPullRequestPatches(t, f.ctx, f.service, f.order.ID), region}
+	}
+	complete := func(t *testing.T, f refresh, reads int) {
+		t.Helper()
+		result, err := f.submit("fixer", "fix-head")
+		if err != nil || result["refresh_already_dispatched"] != true || f.reads != reads {
+			t.Fatalf("result=%v err=%v pull request reads=%d", result, err, f.reads)
+		}
+		order, err := f.st.GetWorkOrder(f.ctx, f.order.ID)
+		if err != nil || order.State != core.WorkOrderSubmitted || f.jobState(t, f.order.JobID) != core.JobDone {
+			t.Fatalf("order=%+v err=%v", order, err)
+		}
+	}
+	// repaired is the one body-only write, made while the claim was live.
+	repaired := func(body string) []pullRequestPatch {
+		return []pullRequestPatch{{path: "/repos/acme/app/pulls/1098", fields: map[string]string{"body": body}, order: core.WorkOrderClaimed, job: core.JobRunning}}
+	}
+	region := func(line string) string { return marker + line + "\n\nSource: \n" + end }
+
+	for _, tc := range []struct {
+		name, body string
+		// before and after are the text that a repair keeps around the region.
+		before, after string
+		linked        bool
+	}{
+		{name: "plain", body: "Why.\n\n" + region(plain) + "\n\nHow I tested it.", before: "Why.\n\n", after: "\n\nHow I tested it."},
+		{name: "plain without the end marker", body: "Why.\n\n" + marker + plain + "\n\nSource: mcp\n\nHow I tested it.", before: "Why.\n\n", after: "\n\nHow I tested it."},
+		{name: "plain with older evidence and a verification section", body: "Why.\n\n" + marker + plain + "\n\nSource: \n\n" + evidence + "- `old.png`\n\n" + footer + "\n\nHow I tested it.\n\n" + verification,
+			before: "Why.\n\n", after: "\n\nHow I tested it.\n\n" + verification},
+		{name: "wrong address", body: "Why.\n\n" + region(wrong) + "\n\nHow I tested it.", before: "Why.\n\n", after: "\n\nHow I tested it."},
+		{name: "no managed region", body: "Why.", before: "Why.\n\n"},
+		{name: "right link only outside the region", body: link + "\n\n" + region(plain) + "\n\n" + link, before: link + "\n\n", after: "\n\n" + link},
+		{name: "linked", body: "Why.\n\n" + region(link) + "\n\nHow I tested it.", linked: true},
+		{name: "linked without the end marker", body: "Why.\n\n" + marker + link + "\n\nSource: \n\nHow I tested it.", linked: true},
+		{name: "linked with older evidence", body: marker + link + "\n\nSource: cli\n\n" + evidence + "- `old.png`\n\n" + footer + "\n" + end, linked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := open(t, tc.body)
+			complete(t, f, 1)
+			if !tc.linked {
+				if want := repaired(tc.before + f.region + tc.after); !reflect.DeepEqual(f.patches.requests, want) {
+					t.Fatalf("writes=%+v\nwant %+v", f.patches.requests, want)
+				}
+				return
+			}
+			if len(f.patches.requests) != 0 {
+				t.Fatalf("a linked body was written: %+v", f.patches.requests)
+			}
+			// The same recorder sees the write of a plain body, and an injected
+			// reconcile is not called for a linked one either.
+			control := open(t, region(plain))
+			complete(t, control, 1)
+			if want := repaired(control.region); !reflect.DeepEqual(control.patches.requests, want) {
+				t.Fatalf("control writes=%+v\nwant %+v", control.patches.requests, want)
+			}
+			for body, calls := range map[string]int{tc.body: 0, region(plain): 1} {
+				counted := newConflictSubmission(t, config.PolicyContract{})
+				counted.dispatchExistingRefresh(t, "fix-head", config.RefreshReviewDelta)
+				counted.prBody = body
+				if _, err := counted.submit("fixer", "fix-head"); err != nil || counted.reconciled != calls {
+					t.Fatalf("reconcile calls=%d err=%v, want %d", counted.reconciled, err, calls)
+				}
+			}
+		})
+	}
+
+	// A read that fails is no proof of a missing link, and a write that fails
+	// keeps the claim. Each case then passes with the same claim and head.
+	reset := time.Date(2026, 12, 25, 7, 7, 36, 0, time.UTC)
+	step := func(code, message string, actor core.RefusalActor, text string) core.RefusalBody {
+		return core.RefusalBody{Error: code, Message: message, Unchanged: core.RefusalUnchangedChange, NextStep: &core.RefusalStep{Actor: actor, Text: text}}
+	}
+	unread := step("refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it.")
+	unwritten := step("pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body.")
+	limited := limitBody(t, core.RefusalUnchangedChange, "Submit the same conflict-fix head again.", reset.Format(time.RFC3339))
+	message := fmt.Sprintf(`{"message":"%s for %s"}`, limitResponse, limitToken)
+	for _, tc := range []struct {
+		name string
+		want core.RefusalBody
+		// read is the answer of the failed lookup, and write of the PATCH.
+		read  func() (githubtrigger.SubmissionPullRequest, error)
+		write func() *http.Response
+	}{
+		{name: "failed read", want: unread, read: func() (githubtrigger.SubmissionPullRequest, error) {
+			return githubtrigger.SubmissionPullRequest{}, githubtrigger.StatusError(http.StatusNotFound, errors.New(limitResponse))
+		}},
+		{name: "no open pull request", want: unread, read: func() (githubtrigger.SubmissionPullRequest, error) {
+			return githubtrigger.SubmissionPullRequest{}, nil
+		}},
+		{name: "rate-limited read", want: limited, read: func() (githubtrigger.SubmissionPullRequest, error) {
+			return githubtrigger.SubmissionPullRequest{}, githubtrigger.RateLimitedError(reset, errors.New(limitResponse))
+		}},
+		{name: "refused write", want: unwritten, write: func() *http.Response { return forgeAnswer(http.StatusForbidden, nil, message) }},
+		{name: "failed write", want: unwritten, write: func() *http.Response { return forgeAnswer(http.StatusUnprocessableEntity, nil, message) }},
+		{name: "rate-limited write", want: limited, write: func() *http.Response {
+			return forgeAnswer(http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(reset.Unix())}, message)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := open(t, "Why.\n\n"+region(plain))
+			lookup, reads := f.service.SubmissionPR, 1
+			if tc.read != nil {
+				f.service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) { return tc.read() }
+			} else {
+				reads = 2
+			}
+			f.patches.answer = tc.write
+			before := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, "fix-head")
+			result, err := f.submit("fixer", "fix-head")
+			if err == nil || result != nil {
+				t.Fatalf("result=%v err=%v", result, err)
+			}
+			checkLimitRefusal(t, err, tc.want)
+			if after := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, "fix-head"); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the refusal changed records:\nbefore %+v\n after %+v", before, after)
+			}
+			want := repaired("Why.\n\n" + f.region)
+			if tc.write == nil {
+				if len(f.patches.requests) != 0 {
+					t.Fatalf("a failed read led to the writes %+v", f.patches.requests)
+				}
+			} else if !reflect.DeepEqual(f.patches.requests, want) {
+				t.Fatalf("writes=%+v\nwant %+v", f.patches.requests, want)
+			}
+			f.service.SubmissionPR, f.patches.answer, f.patches.requests = lookup, nil, nil
+			complete(t, f, reads)
+			if !reflect.DeepEqual(f.patches.requests, want) {
+				t.Fatalf("retry writes=%+v\nwant %+v", f.patches.requests, want)
+			}
+		})
+	}
+	t.Run("cancelled write", func(t *testing.T) {
+		f := open(t, region(plain))
+		ctx, cancel := context.WithCancel(f.ctx)
+		f.patches.answer = func() *http.Response {
+			cancel()
+			return forgeAnswer(http.StatusForbidden, nil, message)
+		}
+		if _, err := f.service.SubmitForReview(ctx, f.order.ID, "fixer", "fix-head"); !errors.Is(err, context.Canceled) || len(f.patches.requests) != 1 {
+			t.Fatalf("err=%v writes=%+v", err, f.patches.requests)
+		}
+		f.patches.answer = nil
+		complete(t, f, 2)
+	})
+}
+
+// The address check comes after every check of the caller, the order and the
+// head, so each of these keeps its earlier answer without an address. A replay
+// of a finished submission keeps its receipt, and both ways to end a
+// submission in a dispute need the address before they park the task.
+func TestSubmissionAddressPrecedence(t *testing.T) {
+	// answers submits with the configured address and without one, each on a
+	// fresh fixture, and returns both answers.
+	answers := func(t *testing.T, prepare func(*testing.T, *conflictSubmission), session, head string) (results [2]map[string]any, errs [2]error) {
+		t.Helper()
+		for i, publicURL := range []string{"https://conveyor.example", ""} {
+			f := newConflictSubmission(t, config.PolicyContract{})
+			prepare(t, f)
+			f.service.PublicURL = publicURL
+			before, reads, writes := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, "fix-head"), f.reads, f.reconciled
+			results[i], errs[i] = f.submit(session, head)
+			after := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, "fix-head")
+			if (publicURL == "" || errs[i] != nil || results[i]["replayed"] == true) && (!reflect.DeepEqual(after, before) || f.reads != reads || f.reconciled != writes) {
+				t.Fatalf("address set=%t: the answer %v err=%v came with a write or a GitHub call:\nbefore %+v\n after %+v", publicURL != "", results[i], errs[i], before, after)
+			}
+		}
+		return results, errs
+	}
+	nothing := func(*testing.T, *conflictSubmission) {}
+	submitted := func(t *testing.T, f *conflictSubmission) {
+		if _, err := f.submit("fixer", "fix-head"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refreshed := func(t *testing.T, f *conflictSubmission) {
+		f.dispatchExistingRefresh(t, "fix-head", config.RefreshReviewDelta)
+		submitted(t, f)
+	}
+	partial := func(t *testing.T, f *conflictSubmission) {
+		order, err := f.st.GetWorkOrder(f.ctx, f.order.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		order.State, order.HeadSHA = core.WorkOrderSubmitted, "fix-head"
+		if err = storetest.For(f.st).UpdateWorkOrder(f.ctx, order, core.WorkOrderCmdSubmitForReview); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, prepare := range map[string]func(*testing.T, *conflictSubmission){"submission": submitted, "dispatched refresh": refreshed} {
+		t.Run("replay/"+name, func(t *testing.T) {
+			results, errs := answers(t, prepare, "fixer", "fix-head")
+			if errs[0] != nil || errs[1] != nil || results[1]["replayed"] != true || !reflect.DeepEqual(results[0], results[1]) {
+				t.Fatalf("replays %v and %v, errors %v", results[0], results[1], errs)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		prepare func(*testing.T, *conflictSubmission)
+		session string
+		head    string
+		want    string
+	}{
+		{"another session", nothing, "intruder", "fix-head", "another session"},
+		{"blank head", nothing, "fixer", " ", "head_sha is required"},
+		{"expired claim", func(t *testing.T, f *conflictSubmission) {
+			order, err := f.st.GetWorkOrder(f.ctx, f.order.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			order.LeaseExpiresAt = time.Now().Add(-time.Second)
+			if err = storetest.For(f.st).UpdateWorkOrder(f.ctx, order); err != nil {
+				t.Fatal(err)
+			}
+		}, "fixer", "fix-head", "is not claimed"},
+		{"cancelled order", func(t *testing.T, f *conflictSubmission) {
+			order, err := f.st.GetWorkOrder(f.ctx, f.order.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			order.State = core.WorkOrderCancelled
+			if err = storetest.For(f.st).UpdateWorkOrder(f.ctx, order, core.WorkOrderCmdCancel); err != nil {
+				t.Fatal(err)
+			}
+		}, "fixer", "fix-head", "cancelled"},
+		{"finished job", func(t *testing.T, f *conflictSubmission) {
+			if err := f.st.UpdateJob(f.ctx, core.Job{ID: f.order.JobID, TaskID: f.task.ID, Stage: core.StageImplement, State: core.JobFailed, EndedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}, "fixer", "fix-head", "submission requires a running job"},
+		{"replay by another session", submitted, "intruder", "fix-head", "another session"},
+		{"replay of another head", submitted, "fixer", "later-head", "already submitted at head"},
+		{"replay without a head", submitted, "fixer", "", "already submitted at head"},
+		{"replay of a partial submission", partial, "fixer", "fix-head", "is not complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := answers(t, tc.prepare, tc.session, tc.head)
+			if errs[0] == nil || errs[1] == nil || errs[0].Error() != errs[1].Error() || !strings.Contains(errs[1].Error(), tc.want) {
+				t.Fatalf("configured err=%v\nunset err=%v\nwant %q", errs[0], errs[1], tc.want)
+			}
+		})
+	}
+	t.Run("live claim", func(t *testing.T) {
+		results, errs := answers(t, nothing, "fixer", "fix-head")
+		if errs[0] != nil || results[0]["await_review"] != true || errs[1] == nil {
+			t.Fatalf("configured result=%v err=%v, unset err=%v", results[0], errs[0], errs[1])
+		}
+		checkLimitRefusal(t, errs[1], publicAddressRefusal("CONVEYOR_PUBLIC_URL is not set"))
+	})
+	disputed := []core.FindingDisposition{
+		{FindingID: "F-1-1-1", Status: core.FindingDispositionDisputed, Rationale: "pointer is non-nil by construction"},
+		{FindingID: "F-1-1-2", Status: core.FindingDispositionWontFix, Rationale: "advisory only"},
+	}
+	fixed := []core.FindingDisposition{
+		{FindingID: "F-1-1-1", Status: core.FindingDispositionFixed, CommitSHA: "abc123", Evidence: "guarded"},
+		{FindingID: "F-1-1-2", Status: core.FindingDispositionWontFix, Rationale: "advisory only"},
+	}
+	for name, opts := range map[string]SubmissionOptions{
+		"automatic dispute": {FindingDispositions: disputed},
+		"explicit dispute":  {FindingDispositions: disputed, DisputeEscalation: true, DisputeRationale: "pointer is non-nil by construction"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisputableSubmission(t)
+			configured := f.service.PublicURL
+			f.service.PublicURL = ""
+			before := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, f.head)
+			// A head that review already rejected keeps its own answer.
+			if _, err := f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "impl-2", f.head, SubmissionOptions{FindingDispositions: fixed}); refusalCode(err) != "submitted_head_rejected" {
+				t.Fatalf("rejected head err=%v", err)
+			}
+			result, err := f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "impl-2", f.head, opts)
+			if err == nil || result != nil {
+				t.Fatalf("result=%v err=%v", result, err)
+			}
+			checkLimitRefusal(t, err, publicAddressRefusal("CONVEYOR_PUBLIC_URL is not set"))
+			if after := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, f.head); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the refusal changed records:\nbefore %+v\n after %+v", before, after)
+			}
+			f.service.PublicURL = configured
+			result, err = f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "impl-2", f.head, opts)
+			if err != nil || result["dispute_escalated"] != true {
+				t.Fatalf("result=%v err=%v", result, err)
+			}
+			after := readSubmissionRecords(t, f.ctx, f.st, f.task.ID, f.head)
+			if after.Task.State != core.TaskAwaiting || after.Task.GateKind != core.GateKindFindingDispute || after.Findings[0].Status != core.FindingLedgerDisputed || len(after.Events) <= len(before.Events) {
+				t.Fatalf("task=%+v findings=%+v", after.Task, after.Findings)
+			}
+			f.service.PublicURL = ""
+			replay, err := f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "impl-2", f.head, opts)
+			if err != nil || replay["replayed"] != true || replay["dispute_escalated"] != true || !reflect.DeepEqual(readSubmissionRecords(t, f.ctx, f.st, f.task.ID, f.head), after) {
+				t.Fatalf("replay=%v err=%v", replay, err)
+			}
+		})
+	}
 }
