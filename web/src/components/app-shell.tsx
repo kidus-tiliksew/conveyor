@@ -589,15 +589,16 @@ function AuthenticatedAppShell() {
 // page, workspace creation) shows the rail without the workspace sidebar.
 function ShellFrame({ wide }: { wide: boolean }) {
   const { workspace, mainRef } = useWorkspaceSelection()
+  const signOutRequest = useSignOutRequest()
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background lg:flex-row lg:bg-rail">
       {wide ? (
         <>
           <IconRail />
-          {workspace && <NavSidebar />}
+          {workspace && <NavSidebar signOutRequest={signOutRequest} />}
         </>
       ) : (
-        <MobileNav />
+        <MobileNav signOutRequest={signOutRequest} />
       )}
       <main
         ref={mainRef}
@@ -607,6 +608,34 @@ function ShellFrame({ wide }: { wide: boolean }) {
       </main>
     </div>
   )
+}
+
+type SignOutRequest = {
+  status: 'idle' | 'pending' | 'failed'
+  /** Takes the one place for a request. False means that a request already runs. */
+  begin: () => boolean
+  fail: () => void
+}
+
+// The sidebar goes away when the drawer closes or the window crosses the
+// breakpoint. The frame keeps the state of the sign-out, so a new sidebar
+// neither hides a failure nor sends a second request beside the first. The ref
+// refuses a second click that arrives before React shows the disabled button.
+// An accepted sign-out leaves the frame, so nothing resets it.
+function useSignOutRequest(): SignOutRequest {
+  const [status, setStatus] = useState<SignOutRequest['status']>('idle')
+  const running = useRef(false)
+  const begin = () => {
+    if (running.current) return false
+    running.current = true
+    setStatus('pending')
+    return true
+  }
+  const fail = () => {
+    running.current = false
+    setStatus('failed')
+  }
+  return { status, begin, fail }
 }
 
 function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceRecord[]; children: ReactNode }) {
@@ -863,7 +892,7 @@ const ShellNavContext = createContext<{ closeDrawer: () => void }>({ closeDrawer
 // The narrow-viewport shell: a slim bar carrying the workspace name, the
 // operator-decision count linking to the Inbox, and the menu that opens the
 // rail and sidebar as a drawer.
-function MobileNav() {
+function MobileNav({ signOutRequest }: { signOutRequest: SignOutRequest }) {
   const [open, setOpen] = useState(false)
   const { workspace: selected } = useWorkspaceSelection()
   const { data: workspaces } = useQuery({
@@ -898,7 +927,7 @@ function MobileNav() {
           <Sheet onClose={close} label="Navigation" side="left" width="w-auto max-w-[90vw]">
             <div className="flex min-h-0 flex-1">
               <IconRail />
-              {selected && <NavSidebar className="min-w-0 shrink border-r-0" />}
+              {selected && <NavSidebar className="min-w-0 shrink border-r-0" signOutRequest={signOutRequest} />}
             </div>
           </Sheet>
         </ShellNavContext.Provider>
@@ -968,7 +997,7 @@ function initials(name: string) {
   return name.slice(0, 2).toUpperCase()
 }
 
-function NavSidebar({ className }: { className?: string }) {
+function NavSidebar({ className, signOutRequest }: { className?: string; signOutRequest: SignOutRequest }) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { workspace: selected } = useWorkspaceSelection()
@@ -990,12 +1019,30 @@ function NavSidebar({ className }: { className?: string }) {
   const currentName = workspaces?.find((item) => item.id === selected)?.name ?? workspace?.workspace ?? 'Conveyor'
   const signOut = useMutation({
     mutationFn: signOutDashboardSession,
-    onSettled: () => {
+    // Without a network the request fails at once and says so. By default it
+    // would wait and end the session later, when nobody expects it.
+    networkMode: 'always',
+    // Only an accepted sign-out clears the browser. After a failed one the
+    // session can still be alive, and the sign-in page would hide that.
+    onSuccess: () => {
       localStorage.removeItem('conveyor-workspace')
       queryClient.clear()
       void navigate({ to: '/sign-in' })
     },
+    onError: signOutRequest.fail,
   })
+  const { status: signOutStatus } = signOutRequest
+  const footer = useRef<HTMLDivElement>(null)
+  const awaitingSignOut = useRef(false)
+  // The browser takes the focus from a button that becomes disabled. After a
+  // failure it goes back for the retry, unless the person moved to another
+  // control. The page and the drawer hold the button, so they are no control.
+  useEffect(() => {
+    const failed = awaitingSignOut.current && signOutStatus === 'failed'
+    awaitingSignOut.current = signOutStatus === 'pending'
+    const button = footer.current?.querySelector<HTMLButtonElement>('[data-sign-out]')
+    if (failed && button && (document.activeElement?.contains(button) ?? true)) button.focus()
+  }, [signOutStatus])
 
   return (
     <nav className={cn('flex w-52 shrink-0 flex-col bg-rail', className)} aria-label="Primary">
@@ -1028,15 +1075,24 @@ function NavSidebar({ className }: { className?: string }) {
         <NavItem to="/w/$workspaceId/monitor" icon={Activity} label="Monitor" />
         <NavItem to="/w/$workspaceId/settings" icon={Settings} label="Settings" />
       </div>
-      <div className="flex items-center gap-1 p-2">
+      <div ref={footer} className="flex items-center gap-1 p-2">
         <ThemeSwitcher />
+        {/* Before the button, so the retry stays under the pointer. */}
+        {signOutStatus === 'failed' && (
+          <p role="alert" className="min-w-0 flex-1 text-xs leading-4 text-failure">
+            Could not sign out. Try again.
+          </p>
+        )}
         <Button
           variant="ghost"
           size="icon"
           title="Sign out"
-          aria-label={signOut.isPending ? 'Signing out…' : 'Sign out'}
-          disabled={signOut.isPending}
-          onClick={() => signOut.mutate()}
+          data-sign-out
+          aria-label={signOutStatus === 'pending' ? 'Signing out…' : 'Sign out'}
+          disabled={signOutStatus === 'pending'}
+          onClick={() => {
+            if (signOutRequest.begin()) signOut.mutate()
+          }}
         >
           <LogOut />
         </Button>
