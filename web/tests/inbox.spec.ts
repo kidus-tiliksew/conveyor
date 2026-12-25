@@ -938,6 +938,8 @@ type DismissalState =
   | { state: 'failed'; message: string }
   | { state: 'refused'; warning: boolean; message: string }
 
+let lateAnswers = 0
+
 class DismissalStage {
   readonly dialog: Locator
   readonly footer: Locator
@@ -1020,7 +1022,7 @@ class DismissalStage {
   // parsed the answer and drawn a frame. The answer names itself, so the
   // marker proves that this read arrived, not another one.
   async answerLate(held: { request: Request; release: () => void }, current: number | null, ...pending: number[]) {
-    const marker = 'The late answer arrived.'
+    const marker = `Late answer ${++lateAnswers} arrived.`
     this.serve(current, ...pending)
     const path = dismissalTargets[this.id].read
     const late = { ...(this.harness.fixture.documents?.[path] as Record<string, unknown>), late_marker: marker }
@@ -1227,6 +1229,7 @@ async function runDismissalRow(context: BrowserContext, row: DismissalRow) {
         const marker = (body as { late_marker?: unknown } | null)?.late_marker
         if (typeof marker === 'string')
           requestAnimationFrame(() => {
+            document.querySelector('output[data-late-answer]')?.remove()
             const output = document.createElement('output')
             output.dataset.lateAnswer = ''
             output.textContent = marker
@@ -1553,8 +1556,10 @@ const dismissalRows: DismissalRow[] = [
       },
     }),
   ),
+  // The confirm cases. Those that start from one state share one page, and the
+  // confirm that the server accepts ends it.
   {
-    name: 'a confirm that dismisses an earlier version: the versions come from its own read',
+    name: 'a confirm that dismisses an earlier version: its own read, leaving, late answers, and the note',
     id: 'design-dashboard',
     served: { current: 1, pending: [2, 3, 4] },
     run: async (at) => {
@@ -1578,6 +1583,21 @@ const dismissalRows: DismissalRow[] = [
       }
       expect(at.harness.documentRequests).toHaveLength(reads + 2)
       expect(at.sent()).toEqual([])
+      // A read that answers after Cancel neither opens the dialog nor confirms,
+      // whichever of the two it would have done.
+      const seen = await at.dialogs()
+      expect(seen).toHaveLength(3)
+      for (const pending of [[3, 4], [4]]) {
+        const held = await at.checkHeld()
+        await at.expectChecking()
+        await at.footer.getByRole('button', { name: 'Cancel' }).click()
+        await expect(at.confirm).toBeFocused()
+        await at.answerLate(held, 2, ...pending)
+        await expect(at.confirm).toBeEnabled()
+        expect(at.sent()).toEqual([])
+        expect(await at.dialogs()).toEqual(seen)
+      }
+      at.serve(2, 3, 4)
       await at.check()
       await at.expectWarning([3])
       // The Inbox keys are text inside the note.
@@ -1599,143 +1619,51 @@ const dismissalRows: DismissalRow[] = [
     },
   },
   {
-    name: 'a confirm by key with nothing confirmed yet: every earlier version, and a blank note is no note',
+    name: 'a confirm by key whose read runs, fails, or misses the version, and whose confirm is refused',
     id: 'req-attention',
     served: { current: null, pending: [1, 2, 3] },
     run: async (at) => {
+      const { read } = dismissalTargets['req-attention']
+      const cancel = at.footer.getByRole('button', { name: 'Cancel' })
       const held = await at.checkHeld('c')
       await at.expectChecking()
-      const reads = at.harness.documentRequests.length
+      const running = at.harness.documentRequests.length
       for (const key of ['c', 'd', 'r']) await at.page.keyboard.press(key)
       await at.expectChecking()
       held.release()
       await at.expectWarning([1, 2])
-      expect(at.harness.documentRequests, 'a repeated key reads nothing').toHaveLength(reads)
-      await at.confirmNote.fill(' \t\n\u00a0 ')
-      await at.send.click()
-      await at.expectLeft()
-      at.expectConfirms({ ifMatch: 0 })
-      expect(await at.dialogs()).toEqual(['Confirm version 3 of Operator attention'])
-    },
-  },
-  {
-    name: 'a confirm that dismisses nothing: one read, one request, no dialog',
-    id: 'design-dashboard',
-    served: { current: 3, pending: [4, 5] },
-    run: async (at) => {
-      let release = () => {}
-      at.harness.holdPosts = new Promise<void>((resolve) => {
-        release = resolve
-      })
-      await at.check('c')
-      await expect.poll(() => at.sent()).toHaveLength(1)
-      await expect(at.footer.getByRole('button', { name: 'Confirming…' })).toBeDisabled()
-      for (const name of ['Revise', 'Dismiss']) await expect(at.footer.getByRole('button', { name })).toBeDisabled()
-      for (const key of ['c', 'd', 'r']) await at.page.keyboard.press(key)
-      release()
-      await at.expectLeft()
-      at.expectConfirms({ ifMatch: 3 })
-      expect(await at.dialogs()).toEqual([])
-    },
-  },
-  // A read that answers after Cancel neither opens the dialog nor confirms.
-  ...[[2, 3, 4], [4]].map(
-    (pending): DismissalRow => ({
-      name: `a late answer to a canceled confirm that ${pending.length > 1 ? 'would ask' : 'would send'}`,
-      id: 'design-dashboard',
-      served: { current: 1, pending: [2, 3, 4] },
-      run: async (at) => {
-        const held = await at.checkHeld()
-        await at.expectChecking()
-        await at.footer.getByRole('button', { name: 'Cancel' }).click()
-        await expect(at.confirm).toBeFocused()
-        await at.answerLate(held, 1, ...pending)
-        await expect(at.confirm).toBeEnabled()
-        expect(at.sent()).toEqual([])
-        expect(await at.dialogs()).toEqual([])
-        at.serve(1, 3, 4)
-        await at.check()
-        await at.expectWarning([3])
-        await at.send.click()
-        await at.expectLeft()
-        at.expectConfirms({ ifMatch: 1 })
-      },
-    }),
-  ),
-  // The same after the person moved on. The proposal on screen then still
-  // confirms, and only it.
-  ...(['another selection', 'another workspace', 'the item left'] as const).map(
-    (after): DismissalRow => ({
-      name: `a late answer to a confirm after ${after}`,
-      id: 'design-dashboard',
-      served: { current: 1, pending: [4] },
-      run: async (at) => {
-        const { fixture } = at.harness
-        const held = await at.checkHeld()
-        await at.expectChecking()
-        if (after === 'another selection') await at.show('req-attention')
-        else if (after === 'another workspace') {
-          await at.page.getByRole('navigation', { name: 'Workspaces' }).getByRole('button', { name: 'Other' }).click()
-          await expect(at.page).toHaveURL(/\/w\/other\//)
-        } else {
-          fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'design-dashboard')
-          await at.stream.ready()
-          await at.stream.activity()
-          await expect(decisionRows(at.page)).toHaveCount(4)
-        }
-        await at.answerLate(held, 1, 4)
-        expect(at.sent()).toEqual([])
-        expect(await at.dialogs()).toEqual([])
-        if (after === 'another workspace') await at.page.goto('/w/demo/inbox')
-        const shown = new DismissalStage(at.page, at.harness, at.stream, 'req-attention')
-        await shown.show('req-attention')
-        await shown.check()
-        await shown.expectLeft()
-        shown.expectConfirms({ ifMatch: 2 })
-      },
-    }),
-  ),
-  {
-    name: 'a confirm whose read fails or misses the version: the reason, and a new read on the next press',
-    id: 'req-attention',
-    served: { current: 1, pending: [2, 3] },
-    run: async (at) => {
+      expect(at.harness.documentRequests, 'a repeated key reads nothing').toHaveLength(running)
+      await at.leave('Cancel')
+      await at.expectClosed()
+
+      // A failed read and an answer without the version end in the footer, on
+      // the screen of a phone too. The next press reads again.
+      await at.page.setViewportSize({ width: 375, height: 812 })
       const refused: Request[] = []
       await at.page.route(
-        `**${dismissalTargets['req-attention'].read}?workspace_id=demo`,
+        `**${read}?workspace_id=demo`,
         (route) => {
           refused.push(route.request())
           return route.fulfill({ status: 503, json: { message: 'The document store is busy' } })
         },
         { times: 1 },
       )
-      await at.page.setViewportSize({ width: 375, height: 812 })
       await at.confirm.click()
       await at.expectChecking('The document store is busy. Cancel and choose Confirm again.')
       await expect(at.footer.getByRole('alert')).toBeInViewport()
       expect(refused).toHaveLength(1)
-      await at.footer.getByRole('button', { name: 'Cancel' }).click()
+      await cancel.click()
       await expect(at.confirm).toBeFocused()
-      at.serve(1, 2)
+      at.serve(null, 1, 2)
       await at.check()
       await at.expectChecking('Version 3 is no longer waiting for a decision. Cancel and choose Confirm again.')
-      await at.footer.getByRole('button', { name: 'Cancel' }).click()
+      await cancel.click()
       expect(at.sent()).toEqual([])
-      at.serve(1, 2, 3)
-      await at.check()
-      await at.expectWarning([2])
-      await at.send.click()
-      await at.expectLeft()
-      at.expectConfirms({ ifMatch: 1 })
-    },
-  },
-  {
-    name: 'a confirm that is refused: the reason, one reload, and the new versions on the next press',
-    id: 'req-attention',
-    served: { current: null, pending: [1, 2, 3] },
-    run: async (at) => {
+      at.serve(null, 1, 2, 3)
+
+      // A refusal: the reason, one reload, and no second request.
       const changed = 'This requirement changed while you were reviewing it. Refresh and choose the version again.'
-      const path = `POST ${dismissalTargets['req-attention'].read}/versions/3/confirm`
+      const path = `POST ${read}/versions/3/confirm`
       const accept = at.harness.onPost
       at.harness.onPost = () => ({ status: 409, error: 'requirement_current_version_mismatch', message: 'stale' })
       let release = () => {}
@@ -1763,14 +1691,14 @@ const dismissalRows: DismissalRow[] = [
       await at.dialog.getByRole('button', { name: 'Close' }).click()
       await at.expectClosed()
       await expect(at.confirm).toBeFocused()
+
       // The second refusal cannot read the document again.
       await at.check()
       await at.expectWarning([2], [path])
-      at.harness.fixture.documents = { ...at.harness.fixture.documents, [dismissalTargets['req-attention'].read]: 503 }
+      at.harness.fixture.documents = { ...at.harness.fixture.documents, [read]: 503 }
       await at.send.click()
       await at.expectConfirmRefused(changed)
       await at.dialog.getByRole('button', { name: 'Close' }).click()
-      await at.page.setViewportSize({ width: 375, height: 812 })
       const refresh = at.footer.getByRole('button', { name: 'Refresh' })
       await expect(refresh).toBeInViewport()
       for (const name of ['Confirm', 'Revise', 'Dismiss'])
@@ -1783,74 +1711,126 @@ const dismissalRows: DismissalRow[] = [
       at.harness.onPost = accept
       await at.check()
       await at.expectWarning([2], [path, path])
+      await at.confirmNote.fill(' \t\n\u00a0 ')
       await at.send.click()
       await at.expectLeft()
+      // A blank note is no note.
       at.expectConfirms({ ifMatch: 0, note: 'Out of date.' }, { ifMatch: 1 }, { ifMatch: 1 })
     },
   },
   {
-    name: 'a refused confirm of a version that another person settled: the item leaves only after Close',
-    id: 'req-attention',
-    served: { current: 1, pending: [2, 3] },
+    name: 'a confirm that dismisses nothing, refused and accepted; then a version that another person settled',
+    id: 'design-dashboard',
+    served: { current: 3, pending: [4, 5] },
     run: async (at) => {
+      // Without a dialog, the reason of a refusal is in the footer of a phone.
+      const size = at.page.viewportSize()
+      await at.page.setViewportSize({ width: 375, height: 812 })
       const { fixture, inboxRequests, documentRequests } = at.harness
       const accept = at.harness.onPost
-      await at.check()
-      await at.expectWarning([2])
-      at.harness.onPost = () => {
-        fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'req-attention')
-        at.serve(4)
-        return { status: 409, error: 'requirement_version_superseded', message: 'stale' }
-      }
-      const lists = inboxRequests.length
-      const reads = documentRequests.length
-      await at.send.click()
-      const superseded =
-        'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.'
-      await at.expectConfirmRefused(superseded)
-      // The document read after the refusal has reached the card, and the card
-      // and its dialog are still there.
-      await expect(decisionDetail(at.page)).toContainText('Version 3 is no longer pending on this document.')
-      expect(documentRequests).toHaveLength(reads + 1)
-      await at.expectConfirmRefused(superseded)
-      expect(inboxRequests, 'the list waits for the person').toHaveLength(lists)
-      await at.dialog.getByRole('button', { name: 'Close' }).click()
-      await expect(decisionRows(at.page)).toHaveCount(4)
-      await at.expectClosed()
-      expect(inboxRequests, 'closing reads the list once').toHaveLength(lists + 1)
-      at.expectConfirms({ ifMatch: 1 })
-      // The page's rule for an item that left without an act from here: the
-      // first item shows and the address stays.
-      await expect(decisionDetail(at.page).locator('[data-detail-title]')).toHaveText('Dashboard architecture')
-      expect(new URL(at.page.url()).searchParams.get('selected')).toBe(dismissalTargets['req-attention'].key)
-      at.harness.onPost = accept
-      await at.confirm.click()
-      await expect(decisionRows(at.page)).toHaveCount(3)
-      expect(at.sent()).toHaveLength(2)
-    },
-  },
-  {
-    name: 'a confirm without a dialog that is refused: the reason in the footer of a phone',
-    id: 'design-dashboard',
-    served: { current: 3, pending: [4] },
-    run: async (at) => {
-      await at.page.setViewportSize({ width: 375, height: 812 })
-      const accept = at.harness.onPost
       at.harness.onPost = () => ({ status: 409, error: 'system_design_version_conflict', message: 'stale' })
-      const reads = at.harness.documentRequests.length
+      const before = documentRequests.length
       await at.confirm.click()
       const message = at.footer.getByRole('alert')
       await expect(message).toContainText('This design changed while you were reviewing it.')
       await expect(message).toBeInViewport()
       await expect(message).toBeFocused()
       await expect(at.confirm).toBeEnabled()
-      expect(at.harness.documentRequests).toHaveLength(reads + 2)
+      expect(documentRequests).toHaveLength(before + 2)
       expect(at.sent()).toHaveLength(1)
+      if (size) await at.page.setViewportSize(size)
+
+      // One read, one request, no dialog, and no other act meanwhile.
       at.harness.onPost = accept
-      await at.confirm.click()
+      let release = () => {}
+      at.harness.holdPosts = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      await at.check('c')
+      await expect.poll(() => at.sent()).toHaveLength(2)
+      await expect(at.footer.getByRole('button', { name: 'Confirming…' })).toBeDisabled()
+      for (const name of ['Revise', 'Dismiss']) await expect(at.footer.getByRole('button', { name })).toBeDisabled()
+      for (const key of ['c', 'd', 'r']) await at.page.keyboard.press(key)
+      release()
+      at.harness.holdPosts = undefined
       await at.expectLeft()
       at.expectConfirms({ ifMatch: 3 }, { ifMatch: 3 })
       expect(await at.dialogs()).toEqual([])
+
+      // Another person settles a version while its dialog is open. The item
+      // leaves the list only after the person closes the refusal.
+      at.harness.posts.length = 0
+      const settled = new DismissalStage(at.page, at.harness, at.stream, 'req-attention')
+      settled.serve(1, 2, 3)
+      await settled.show('req-attention')
+      await settled.check()
+      await settled.expectWarning([2])
+      at.harness.onPost = () => {
+        fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'req-attention')
+        settled.serve(4)
+        return { status: 409, error: 'requirement_version_superseded', message: 'stale' }
+      }
+      const lists = inboxRequests.length
+      const reads = documentRequests.length
+      await settled.send.click()
+      const superseded =
+        'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.'
+      await settled.expectConfirmRefused(superseded)
+      // The document read after the refusal has reached the card, and the card
+      // and its dialog are still there.
+      await expect(decisionDetail(at.page)).toContainText('Version 3 is no longer pending on this document.')
+      expect(documentRequests).toHaveLength(reads + 1)
+      await settled.expectConfirmRefused(superseded)
+      expect(inboxRequests, 'the list waits for the person').toHaveLength(lists)
+      await settled.dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(decisionRows(at.page)).toHaveCount(3)
+      await settled.expectClosed()
+      expect(inboxRequests, 'closing reads the list once').toHaveLength(lists + 1)
+      settled.expectConfirms({ ifMatch: 1 })
+      // The page's rule for an item that left without an act from here: the
+      // first item shows and the address stays.
+      await expect(decisionRows(at.page).first()).toHaveAttribute('aria-current', /.+/)
+      await expect(decisionDetail(at.page).getByRole('region', { name: 'Proposed decision' })).toBeVisible()
+      expect(new URL(at.page.url()).searchParams.get('selected')).toBe(dismissalTargets['req-attention'].key)
+    },
+  },
+  {
+    name: 'late answers to a confirm after another selection, after the item left, and after another workspace',
+    id: 'design-dashboard',
+    served: { current: 1, pending: [4] },
+    run: async (at) => {
+      const { fixture } = at.harness
+      // The proposal selected meanwhile still confirms, and only it.
+      let held = await at.checkHeld()
+      await at.expectChecking()
+      const shown = new DismissalStage(at.page, at.harness, at.stream, 'req-attention')
+      await shown.show('req-attention')
+      await at.answerLate(held, 1, 4)
+      expect(at.sent()).toEqual([])
+      await shown.check()
+      await shown.expectLeft()
+      shown.expectConfirms({ ifMatch: 2 })
+
+      await at.show('design-dashboard')
+      held = await at.checkHeld()
+      await at.expectChecking()
+      fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'design-dashboard')
+      await at.stream.ready()
+      await at.stream.activity()
+      await expect(decisionRows(at.page)).toHaveCount(3)
+      await at.answerLate(held, 1, 4)
+      expect(at.sent()).toHaveLength(1)
+
+      const other = new DismissalStage(at.page, at.harness, at.stream, 'req-other')
+      await other.show('req-other')
+      held = await other.checkHeld()
+      await other.expectChecking()
+      await at.page.getByRole('navigation', { name: 'Workspaces' }).getByRole('button', { name: 'Other' }).click()
+      await expect(at.page).toHaveURL(/\/w\/other\//)
+      await other.answerLate(held, null, 1)
+      expect(at.sent()).toHaveLength(1)
+      expect(await at.dialogs()).toEqual([])
+      for (const release of [...shown.held, ...other.held]) release()
     },
   },
 ]

@@ -1105,7 +1105,7 @@ for (const width of [375, 1280]) {
 
 test('requirement confirmation explains superseded versions separately from If-Match races', async ({ context }) => {
   // Each row opens its own page over fresh mocked state.
-  test.setTimeout(150_000)
+  test.setTimeout(120_000)
   for (const row of confirmRows) await test.step(row.name, () => runConfirmRow(context, row))
 })
 
@@ -1364,7 +1364,7 @@ const confirmRows: ConfirmRow[] = [
     },
   },
   {
-    name: 'an If-Match race: the reason, one reload, and the new versions in the next dialog',
+    name: 'an If-Match race: the reason, one reload, and the new versions in the next dialog, also when the reload fails',
     served: { current: 1, pending: [2, 3] },
     run: async (at) => {
       at.log.length = 0
@@ -1389,15 +1389,44 @@ const confirmRows: ConfirmRow[] = [
       await at.dialog.getByRole('button', { name: 'Close' }).click()
       await expect(at.dialog).toHaveCount(0)
       await expect(at.confirm(3)).toBeFocused()
-      at.refusal = undefined
       at.holdConfirm = undefined
       await at.open(4, [3])
       expect(at.posts, 'nothing sent the refused confirm again').toHaveLength(1)
+
+      // The next refusal cannot read the document again. The reason stays, and
+      // nothing acts until a read succeeds. A phone shows all of it.
+      await at.page.setViewportSize({ width: 375, height: 812 })
+      at.failReads = true
+      at.served = { current: 3, pending: [4, 5] }
+      at.log.length = 0
+      await at.send.click()
+      await at.expectRefused(4, confirmConflicts.changed.shown)
+      const refresh = at.page.getByRole('button', { name: 'Refresh', exact: true, includeHidden: true })
+      await expect(refresh).toHaveCount(1)
+      await at.expectRefused(4, confirmConflicts.changed.shown)
+      await at.dialog.getByRole('button', { name: 'Close' }).click()
+      const failure = at.page.getByRole('alert').filter({ hasText: 'The document store is busy.' })
+      await expect(failure).toBeInViewport()
+      await expect(at.heading).toBeFocused()
+      await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
+      at.failReads = false
+      at.refusal = undefined
+      await refresh.click()
+      await expect(failure).toHaveCount(0)
+      expect(at.log).toEqual(['confirm 4', 'failed read', 'failed read', 'read'])
+
+      // A pasted note of 2,001 characters keeps 2,000, and an emoji counts once.
+      await at.open(5, [4])
+      const kept = `${'a'.repeat(1999)}\u{1F600}`
+      await at.note.focus()
+      await at.page.evaluate((text) => document.execCommand('insertText', false, text), `${kept}x`)
+      await expect(at.dialog.getByText('2000 / 2000 characters')).toBeVisible()
+      await expect(at.note).toHaveValue(kept)
       await at.send.click()
       await expect(at.dialog).toHaveCount(0)
       await expect(at.attention).toContainText('Nothing needs your attention')
-      expect(at.posts).toEqual([at.sent(3, 1, 'Out of date.'), at.sent(4, 2)])
-      expect(await at.dialogs()).toEqual(['Confirm version 3 of Retry behavior', 'Confirm version 4 of Retry behavior'])
+      expect(at.posts).toEqual([at.sent(3, 1, 'Out of date.'), at.sent(4, 2), at.sent(5, 3, kept)])
+      expect(await at.dialogs()).toEqual([3, 4, 5].map((version) => `Confirm version ${version} of Retry behavior`))
     },
   },
   {
@@ -1439,72 +1468,25 @@ const confirmRows: ConfirmRow[] = [
     },
   },
   {
-    name: 'no earlier version waits: one confirm, with no dialog and no note',
-    served: { current: 1, pending: [2] },
-    run: async (at) => {
-      at.log.length = 0
-      await at.confirm(2).click()
-      await expect(at.attention).toContainText('Nothing needs your attention')
-      expect(at.posts).toEqual([at.sent(2, 1)])
-      expect(await at.dialogs()).toEqual([])
-      expect(at.served).toEqual({ current: 2, pending: [], retired: [] })
-    },
-  },
-  {
     name: 'every earlier version that waits is listed, and a dismissed one is not; a blank note is no note',
     served: { current: 1, pending: [3, 4, 5], retired: [2] },
     run: async (at) => {
       await at.open(5, [3, 4])
+      await at.dialog.getByRole('button', { name: 'Cancel' }).click()
+      await at.open(4, [3])
       await at.note.fill(' \t\n\u00a0 ')
       await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.confirm(5)).toBeEnabled()
+      expect(at.posts).toEqual([at.sent(4, 1)])
+      // Nothing earlier waits now: one confirm, with no dialog and no note.
+      const seen = await at.dialogs()
+      expect(seen).toHaveLength(2)
+      await at.confirm(5).click()
       await expect(at.attention).toContainText('Nothing needs your attention')
-      expect(at.posts).toEqual([at.sent(5, 1)])
-    },
-  },
-  {
-    name: 'a pasted note of 2,001 characters keeps 2,000, and an emoji counts once',
-    served: { current: 1, pending: [2, 3] },
-    run: async (at) => {
-      await at.open(3, [2])
-      const kept = `${'a'.repeat(1999)}\u{1F600}`
-      await at.note.focus()
-      await at.page.evaluate((text) => document.execCommand('insertText', false, text), `${kept}x`)
-      await expect(at.dialog.getByText('2000 / 2000 characters')).toBeVisible()
-      await expect(at.note).toHaveValue(kept)
-      await at.send.click()
-      await expect(at.dialog).toHaveCount(0)
-      expect(at.posts).toEqual([at.sent(3, 1, kept)])
-    },
-  },
-  {
-    name: 'a refusal whose reload fails: the reason stays, and nothing acts until a read succeeds',
-    served: { current: 1, pending: [2, 3] },
-    run: async (at) => {
-      await at.page.setViewportSize({ width: 375, height: 812 })
-      at.refusal = confirmConflicts.changed
-      await at.open(3, [2])
-      at.failReads = true
-      at.served = { current: 2, pending: [3, 4] }
-      at.log.length = 0
-      await at.send.click()
-      await at.expectRefused(3, confirmConflicts.changed.shown)
-      const refresh = at.page.getByRole('button', { name: 'Refresh', exact: true, includeHidden: true })
-      await expect(refresh).toHaveCount(1)
-      await at.expectRefused(3, confirmConflicts.changed.shown)
-      await at.dialog.getByRole('button', { name: 'Close' }).click()
-      const failure = at.page.getByRole('alert').filter({ hasText: 'The document store is busy.' })
-      await expect(failure).toBeInViewport()
-      await expect(at.heading).toBeFocused()
-      await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
-      at.failReads = false
-      at.refusal = undefined
-      await refresh.click()
-      await expect(failure).toHaveCount(0)
-      expect(at.log).toEqual(['confirm 3', 'failed read', 'failed read', 'read'])
-      await at.open(4, [3])
-      await at.send.click()
-      await expect(at.dialog).toHaveCount(0)
-      expect(at.posts).toEqual([at.sent(3, 1), at.sent(4, 2)])
+      expect(at.posts).toEqual([at.sent(4, 1), at.sent(5, 4)])
+      expect(await at.dialogs()).toEqual(seen)
+      expect(at.served).toEqual({ current: 5, pending: [], retired: [2, 3] })
     },
   },
   {

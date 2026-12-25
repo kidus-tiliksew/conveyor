@@ -5809,6 +5809,8 @@ async function expectSingleConfirms(page: Page) {
     await expect(dialog.getByRole('textbox')).toHaveCount(0)
     await expect(dialog.getByRole('button')).toHaveText(['Close'])
   }
+  const reread = () =>
+    withQueryClient(page, (client, key) => client.invalidateQueries({ queryKey: key }), ['task', 'demo'])
   const httpAPI = 'component-http-api'
 
   // Two earlier versions wait. Cancel sends nothing, and one confirm carries
@@ -5824,7 +5826,7 @@ async function expectSingleConfirms(page: Page) {
     // A reload that changes the versions ends an opening that was not sent.
     await ask(served, 46, [44, 45])
     served.documents[httpAPI] = { current: 43, pending: [44, 45] }
-    await withQueryClient(page, (client, key) => client.invalidateQueries({ queryKey: key }), ['task', 'demo'])
+    await reread()
     await expect(dialog).toHaveCount(0)
     await expect(single(46)).toHaveCount(0)
     expect(served.posts).toEqual([])
@@ -5862,32 +5864,35 @@ async function expectSingleConfirms(page: Page) {
     expect(served.posts.slice(1)).toEqual([sent('component-web-dashboard', 26, 25)])
     expect(await dialogs(), 'nothing below version 26 waits').toEqual(seen)
     expect(served.recoveries).toEqual([])
-  }
 
-  // A refusal reads the task once and sends nothing again. A failed reload
-  // keeps every confirm off until a read succeeds. On a phone the reason and
-  // the failure are on screen.
-  {
+    // A refusal reads the task once and sends nothing again. A failed reload
+    // keeps every confirm off until a read succeeds. On a phone the reason and
+    // the failure are on screen.
     const size = page.viewportSize()
     await page.setViewportSize({ width: 375, height: 812 })
-    const served = await open(43, 44, 45)
-    served.refuse = 45
-    await ask(served, 45, [44])
-    await note.fill('Out of date.')
-    served.documents[httpAPI] = { current: 44, pending: [45, 46, 47] }
-    await send.click()
-    await expectRefused(45)
-    await expect(card.getByRole('button', { name: 'Confirm v47', includeHidden: true })).toBeAttached()
-    expect(served.log).toEqual(['confirm 45', 'read'])
-    await dialog.getByRole('button', { name: 'Close' }).click()
-    await expect(single(45)).toBeFocused()
-    await ask(served, 47, [45, 46])
-    expect(served.posts, 'nothing sent the refused confirm again').toEqual([sent(httpAPI, 45, 43, 'Out of date.')])
+    served.documents[httpAPI] = { current: 45, pending: [46, 47] }
+    await reread()
+    await expect(single(47)).toBeEnabled()
+    served.holdConfirm = undefined
+    served.posts.length = 0
+    served.log.length = 0
     served.refuse = 47
+    await ask(served, 47, [46])
+    await note.fill('Out of date.')
+    served.documents[httpAPI] = { current: 46, pending: [47, 48, 49] }
+    await send.click()
+    await expectRefused(47)
+    await expect(card.getByRole('button', { name: 'Confirm v49', includeHidden: true })).toBeAttached()
+    expect(served.log).toEqual(['confirm 47', 'read'])
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(single(47)).toBeFocused()
+    await ask(served, 49, [47, 48])
+    expect(served.posts, 'nothing sent the refused confirm again').toEqual([sent(httpAPI, 47, 45, 'Out of date.')])
+    served.refuse = 49
     served.failReads = true
     await note.fill(' \t\n\u00a0 ')
     await send.click()
-    await expectRefused(47)
+    await expectRefused(49)
     await dialog.getByRole('button', { name: 'Close' }).click()
     const stale = card.getByRole('alert').filter({ hasText: 'Could not refresh this task after the confirmation.' })
     await expect(stale).toBeInViewport()
@@ -5896,21 +5901,20 @@ async function expectSingleConfirms(page: Page) {
     served.failReads = false
     await stale.getByRole('button', { name: 'Refresh' }).click()
     await expect(stale).toHaveCount(0)
-    await expect(single(45)).toBeEnabled()
-    expect(served.posts.slice(1)).toEqual([sent(httpAPI, 47, 44)])
+    await expect(single(47)).toBeEnabled()
+    expect(served.posts.slice(1)).toEqual([sent(httpAPI, 49, 46)])
     // A confirm without a dialog shows its reason on the card, also with the
     // drawer closed.
-    served.refuse = 45
-    let release = () => {}
+    served.refuse = 47
     served.holdConfirm = new Promise<void>((resolve) => {
       release = resolve
     })
-    await single(45).click()
+    await single(47).click()
     await card.getByRole('button', { name: 'Review', exact: true }).click()
     release()
     await expect(card.getByRole('alert')).toHaveText(refusal)
     await expect(card.getByRole('alert')).toBeInViewport()
-    expect(served.posts.slice(2)).toEqual([sent(httpAPI, 45, 44)])
+    expect(served.posts.slice(2)).toEqual([sent(httpAPI, 47, 46)])
     if (size) await page.setViewportSize(size)
   }
 
@@ -6657,26 +6661,16 @@ async function expectDecisionStopCards(page: Page) {
   // Without confirm_documents the decision acts are hidden and the state still
   // reads; the direction and recovery keep their own rule.
   {
-    await page.route('**/v1/me**', (route) =>
-      route.fulfill({
-        json: callerIdentity(
-          {
-            id: 'usr_ada',
-            email: 'ada@example.test',
-            display_name: 'Ada Owner',
-            role: 'operator',
-            capabilities: ['view_workspace', 'operate_gates', 'recover_work'],
-          },
-          route.request(),
-        ),
-      }),
-    )
+    const rights = await routeCheckpointRights(page, withoutConfirmRight)
     const { card, direction, acts } = await open({ proposals: ['DEC-2', 'DEC-3'] })
     await expect(card.getByText('Replacement DEC-2', { exact: true })).toBeVisible()
     await expect(card.getByRole('button', { name: /^(Confirm|Dismiss) DEC-/ })).toHaveCount(0)
     await direction.fill('Go on without a replacement.')
     await card.getByRole('button', { name: 'Recover work order' }).click()
     await expect.poll(() => acts).toEqual(['/v1/work-orders/attempt-recovery-implement-1/recover'])
+    // The person has the right again in every later case. Playwright cannot
+    // remove this mock by its handler, because the page helper wraps it.
+    rights.remove()
   }
 }
 
