@@ -55,14 +55,17 @@ func (m *monitorTasks) load(ctx context.Context) (monitor.TaskResolver, error) {
 func (m *monitorTasks) recordedMerge(state func(context.Context, string, string, time.Time) (monitor.MergeState, string, error)) func(context.Context, string, time.Time) (monitor.RecordedMerge, error) {
 	return func(ctx context.Context, commitSHA string, committedAt time.Time) (monitor.RecordedMerge, error) {
 		found, taskID, err := state(ctx, m.githubSlug, commitSHA, committedAt)
-		if err != nil || found != monitor.MergeRecorded {
+		if err != nil {
 			return monitor.RecordedMerge{}, err
+		}
+		if found != monitor.MergeRecorded {
+			return monitor.RecordedMerge{State: found}, nil
 		}
 		for _, merged := range m.tasks {
 			if merged.ID != taskID || merged.Repo != m.repositoryName || merged.State != core.TaskMerged {
 				continue
 			}
-			record := monitor.RecordedMerge{Proved: true}
+			record := monitor.RecordedMerge{State: found}
 			for _, task := range m.tasks {
 				if merged.Branch != "" && task.BaseBranch == merged.Branch && !core.TaskTerminal(task.State) {
 					record.LookUpSides = true

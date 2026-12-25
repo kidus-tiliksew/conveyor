@@ -348,6 +348,7 @@ type retryFixture struct {
 	st          store.Backend
 	ctx         context.Context
 	receiver    *httpapi.Server
+	polls       *monitorPoller
 	applier     *githubtrigger.WebhookApplier
 	failView    atomic.Bool
 	failRunner  atomic.Bool
@@ -475,6 +476,7 @@ func newRetryFixture(t *testing.T) *retryFixture {
 		},
 		Timer: instantCheckWait,
 	}
+	f.polls = polls
 	f.deployForge = &deployBranchForge{head: recordedDeployCommit}
 	deployments := feedback.DeploymentReports{
 		Store: backend,

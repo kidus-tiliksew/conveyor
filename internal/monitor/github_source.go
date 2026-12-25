@@ -54,10 +54,10 @@ type GitHubSource struct {
 
 // RecordedMerge is what Conveyor's own records say about one commit.
 type RecordedMerge struct {
-	// Proved is true only for the exact merge commit of a merged task of this
-	// repository. A matching head, a branch name, or a merge that is still in
-	// flight proves nothing.
-	Proved bool
+	// State is MergeRecorded only for the exact merge commit of a merged task
+	// of this repository. A matching head, a branch name, or a merge that is
+	// still in flight proves nothing, so it changes no lookup.
+	State MergeState
 	// LookUpSides keeps the pull request lookup of the commits that the merge
 	// brought in, because one of them can carry the merge of another task
 	// whose own report was lost.
@@ -656,7 +656,7 @@ func (s GitHubSource) recordedMerges(ctx context.Context, commits []githubCommit
 			return nil, nil, fmt.Errorf("read the recorded merge of commit %s: %w", commit.SHA, recordErr)
 		}
 		sides := kept
-		if record.Proved {
+		if record.State == MergeRecorded {
 			proved[commit.SHA] = struct{}{}
 			if !record.LookUpSides {
 				sides = covered

@@ -233,10 +233,16 @@ func TestChecksDeliveryRunsReadinessAndPollWhateverTheOtherDoes(t *testing.T) {
 // applier the receiver hands each accepted delivery to, with a scripted forge
 // whose merge commit's check runs the test sets.
 type postMergeFixture struct {
-	t        *testing.T
-	ctx      context.Context
-	st       store.Backend
-	applier  *githubtrigger.WebhookApplier
+	t       *testing.T
+	ctx     context.Context
+	st      store.Backend
+	cfg     *config.Config
+	polls   *monitorPoller
+	applier *githubtrigger.WebhookApplier
+	// answered runs after the forge has made its answer to a request and before
+	// the reader gets it, so a test can hold an answer and change what the next
+	// one says.
+	answered atomic.Pointer[func(request string)]
 	checks   atomic.Value
 	failNext atomic.Int32
 	reads    atomic.Int32
@@ -269,15 +275,14 @@ func newPostMergeFixture(t *testing.T) *postMergeFixture {
 			t.Fatal(err)
 		}
 	}
-	f := &postMergeFixture{t: t, ctx: ctx, st: st}
+	f := &postMergeFixture{t: t, ctx: ctx, st: st, cfg: cfg}
 	f.checks.Store(`{"check_runs":[{"id":7,"name":"ci","conclusion":""}]}`)
 	pull := fmt.Sprintf(`{"number":41,"html_url":"https://github.com/acme/app/pull/41","merged_at":%q,"merged_by":{"login":"operator"},"merge_commit_sha":"landed","head":{"ref":"conveyor/task-merged","sha":"merged-head"}}`, time.Now().UTC().Format(time.RFC3339))
 	landedCommit := fmt.Sprintf(`{"sha":"landed","html_url":"https://github.com/acme/app/commit/landed","parents":[{"sha":"before"},{"sha":"merged-head"}],"commit":{"message":"Merge pull request #41","committer":{"date":%q}}}`, time.Now().UTC().Format(time.RFC3339))
 	branchCommit := fmt.Sprintf(`{"sha":"merged-head","html_url":"https://github.com/acme/app/commit/merged-head","parents":[{"sha":"before"}],"commit":{"message":"work","committer":{"date":%q}}}`, time.Now().UTC().Format(time.RFC3339))
 	commits := "[" + landedCommit + "," + branchCommit + "]"
-	run := func(_ context.Context, args ...string) ([]byte, error) {
+	answer := func(args ...string) ([]byte, error) {
 		request := strings.Join(args, " ")
-		f.reads.Add(1)
 		if f.failNext.Load() > 0 {
 			f.failNext.Add(-1)
 			return nil, githubtrigger.StatusError(http.StatusBadGateway, errors.New("bad gateway"))
@@ -305,6 +310,14 @@ func newPostMergeFixture(t *testing.T) *postMergeFixture {
 		}
 		return nil, fmt.Errorf("unscripted request: %s", request)
 	}
+	run := func(_ context.Context, args ...string) ([]byte, error) {
+		f.reads.Add(1)
+		body, err := answer(args...)
+		if answered := f.answered.Load(); answered != nil {
+			(*answered)(strings.Join(args, " "))
+		}
+		return body, err
+	}
 	service := &monitor.Service{Store: st, WorkspaceID: "demo", Enabled: true, Repositories: map[string]struct{}{"app": {}},
 		Intake: func(ctx context.Context, request monitor.TaskRequest) (monitor.IntakeResult, error) {
 			f.intakes.Add(1)
@@ -321,6 +334,7 @@ func newPostMergeFixture(t *testing.T) *postMergeFixture {
 		Sleep: func(context.Context, time.Duration) error { return nil },
 		Timer: instantCheckWait,
 	}
+	f.polls = polls
 	f.applier = newGitHubWebhookApplier(st, d, polls.PushedRef, polls.ChecksCompleted, nil, func(string) {}, func(format string, args ...any) {
 		f.lines.Add(1)
 		t.Logf(format, args...)

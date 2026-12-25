@@ -221,3 +221,66 @@ func TestAssignmentResolverRefreshesBranchBetweenPolls(t *testing.T) {
 		}
 	}
 }
+
+// A merge record proves a commit only for a task that this repository holds as
+// merged. The commits of the merge stay looked up exactly while an unfinished
+// task is based on the merged task's branch.
+func TestRecordedMergeOfAFinishedTask(t *testing.T) {
+	merged := core.Task{ID: "merged", Workspace: "demo", Repo: "app", BaseBranch: "main", Branch: "crate/x", State: core.TaskMerged}
+	based := func(state core.TaskState, repo, base string) core.Task {
+		return core.Task{ID: "member", Workspace: "demo", Repo: repo, BaseBranch: base, Branch: "conveyor/task-member", State: state}
+	}
+	running, elsewhere, unnamed := merged, merged, merged
+	running.State, elsewhere.Repo, unnamed.Branch = core.TaskApproved, "other", ""
+	for _, test := range []struct {
+		name  string
+		tasks []core.Task
+		state monitor.MergeState
+		want  monitor.RecordedMerge
+	}{
+		{"recorded", []core.Task{merged}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded}},
+		{"in flight", []core.Task{merged}, monitor.MergeInFlight, monitor.RecordedMerge{State: monitor.MergeInFlight}},
+		{"no record", []core.Task{merged}, monitor.MergeNone, monitor.RecordedMerge{}},
+		{"task not merged", []core.Task{running}, monitor.MergeRecorded, monitor.RecordedMerge{}},
+		{"task of another repository", []core.Task{elsewhere}, monitor.MergeRecorded, monitor.RecordedMerge{}},
+		{"no such task", nil, monitor.MergeRecorded, monitor.RecordedMerge{}},
+		{"unfinished member", []core.Task{merged, based(core.TaskApproved, "app", "crate/x")}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded, LookUpSides: true}},
+		{"finished member", []core.Task{merged, based(core.TaskMerged, "app", "crate/x")}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded}},
+		{"unfinished task on another base", []core.Task{merged, based(core.TaskApproved, "app", "main")}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded}},
+		{"unfinished task of another repository", []core.Task{merged, based(core.TaskApproved, "other", "crate/x")}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded}},
+		{"no branch names", []core.Task{unnamed, based(core.TaskApproved, "app", "")}, monitor.MergeRecorded, monitor.RecordedMerge{State: monitor.MergeRecorded}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+			st := store.NewMemory()
+			for _, task := range test.tasks {
+				if err := st.CreateTask(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tasks := &monitorTasks{st: st, repositoryName: "app", githubSlug: "org/app"}
+			if _, err := tasks.load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			at, asked := time.Now(), 0
+			got, err := tasks.recordedMerge(func(_ context.Context, slug, sha string, committedAt time.Time) (monitor.MergeState, string, error) {
+				asked++
+				if slug != "org/app" || sha != "landed" || !committedAt.Equal(at) {
+					t.Errorf("asked for %s %s at %s", slug, sha, committedAt)
+				}
+				return test.state, "merged", nil
+			})(ctx, "landed", at)
+			if err != nil || asked != 1 || got != test.want {
+				t.Fatalf("record=%+v asked=%d err=%v, want %+v", got, asked, err, test.want)
+			}
+		})
+	}
+
+	sentinel := errors.New("store unavailable")
+	failing := (&monitorTasks{repositoryName: "app", githubSlug: "org/app", tasks: []core.Task{merged}}).recordedMerge(func(context.Context, string, string, time.Time) (monitor.MergeState, string, error) {
+		return monitor.MergeRecorded, "merged", sentinel
+	})
+	if got, err := failing(t.Context(), "landed", time.Now()); !errors.Is(err, sentinel) || got != (monitor.RecordedMerge{}) {
+		t.Fatalf("a failed read answered %+v, %v", got, err)
+	}
+}
