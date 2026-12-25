@@ -5542,8 +5542,8 @@ async function routeDecisionStop(page: Page, stop: DecisionStop) {
 test('an authority-conflict checkpoint states the decision request and groups seven citations into four documents', async ({
   page,
 }) => {
-  // The decision states below open the page once each.
-  test.setTimeout(120_000)
+  // The decision states and the confirms below open the page once each.
+  test.setTimeout(240_000)
   await installQueryClientProbe(page)
   await expectDocumentStopCards(page)
   await expectCheckpointConfirmVisibility(page)
@@ -5676,7 +5676,274 @@ test('an authority-conflict checkpoint states the decision request and groups se
   }
 
   await expectDecisionStopCards(page)
+  await expectSingleConfirms(page)
 })
+
+// The checkpoint above with several pending versions of HTTP API, whose two
+// citations name version 42 while version 43 is confirmed. Each case serves
+// fresh state, and a confirm that the mock accepts changes it as the server
+// does. A held or failing reply is set by the case.
+async function routeSingleConfirms(page: Page, current: number, ...pending: number[]) {
+  const others = Object.fromEntries(
+    sevenCitationDocuments.map(({ id, cited, proposal }) => [id, { current: cited, pending: [proposal] }]),
+  )
+  const served = {
+    documents: { ...others, 'component-http-api': { current, pending } } as Record<
+      string,
+      { current: number; pending: number[] }
+    >,
+    refuse: 0,
+    failReads: false,
+    holdConfirm: undefined as Promise<void> | undefined,
+    // Each read of the task and each confirm, in the order of the answers.
+    log: [] as string[],
+    posts: [] as { address: string; ifMatch?: string; proof: boolean; body: unknown }[],
+    recoveries: [] as unknown[],
+  }
+  await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+    served.log.push(served.failReads ? 'failed read' : 'read')
+    if (served.failReads) return route.fulfill({ status: 503, body: 'unavailable' })
+    const item = activity('operator-checkpoint', false)
+    const order = item.work_orders?.[0]
+    if (!order) throw new Error('Expected the checkpoint fixture to include a work order.')
+    const checkpoint = sevenCitationCheckpoint(new Set())
+    order.checkpoint = {
+      ...checkpoint,
+      citations: checkpoint.citations.map((citation) => {
+        const document = served.documents[citation.document_id]
+        const [proposal] = citation.pending_proposals
+        return {
+          ...citation,
+          cited_version: citation.document_id === 'component-http-api' ? 42 : citation.cited_version,
+          current_confirmed_version: document.current,
+          newer_confirmed: document.current > citation.current_confirmed_version,
+          pending_proposals: document.pending.map((version) => ({ ...proposal, version })),
+        }
+      }),
+    }
+    await route.fulfill({ json: item })
+  })
+  await page.route('**/v1/system-designs/*/versions/*/confirm**', async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const [, , , id, , version] = url.pathname.split('/')
+    const target = Number(version)
+    served.posts.push({
+      address: url.pathname + url.search,
+      ifMatch: request.headers()['if-match'],
+      proof: Boolean(request.headers()['x-conveyor-csrf']),
+      body: request.postDataJSON(),
+    })
+    await served.holdConfirm
+    served.log.push(`confirm ${target}`)
+    if (served.refuse === target)
+      return route.fulfill({ status: 409, json: { error: 'system_design_version_conflict', message: 'stale' } })
+    const document = served.documents[id]
+    served.documents[id] = { current: target, pending: document.pending.filter((lower) => lower > target) }
+    await route.fulfill({ json: {} })
+  })
+  await page.route('**/v1/work-orders/attempt-recovery-implement-1/recover*', async (route) => {
+    served.recoveries.push(route.request().postDataJSON())
+    await route.fulfill({ json: { id: 'attempt-recovery-implement-1', state: 'queued', claimable: true } })
+  })
+  return served
+}
+
+// A single Confirm on the card asks before it dismisses earlier versions of
+// the same document. Confirm and resume never asks.
+async function expectSingleConfirms(page: Page) {
+  const refusal =
+    'This design changed while you were reviewing it. The latest versions are loading; review them and try again.'
+  const card = page.getByRole('region', { name: 'Checkpoint decision and recovery' })
+  const dialog = page.getByRole('dialog')
+  const single = (version: number) => card.getByRole('button', { name: `Confirm v${version}`, exact: true })
+  const send = dialog.getByRole('button', { name: /^Confirm/ })
+  const note = dialog.getByRole('textbox', { name: 'Why are you dismissing earlier versions?' })
+  const dialogs = () => page.evaluate(() => (window as unknown as { seenDialogs: string[] }).seenDialogs)
+  const sent = (id: string, version: number, ifMatch: number, text?: string) => ({
+    address: `/v1/system-designs/${id}/versions/${version}/confirm?workspace_id=demo`,
+    ifMatch: `"${ifMatch}"`,
+    proof: true,
+    body: text === undefined ? null : { note: text },
+  })
+  await page.addInitScript(() => {
+    const seen: string[] = []
+    Object.assign(window, { seenDialogs: seen })
+    new MutationObserver((records) => {
+      for (const node of records.flatMap((record) => [...record.addedNodes])) {
+        if (!(node instanceof Element)) continue
+        const dialog = node.matches('[role="dialog"]') ? node : node.querySelector('[role="dialog"]')
+        if (dialog) seen.push(dialog.getAttribute('aria-label') ?? '')
+      }
+    }).observe(document, { childList: true, subtree: true })
+  })
+  const open = async (current: number, ...pending: number[]) => {
+    const served = await routeSingleConfirms(page, current, ...pending)
+    await page.goto('/w/demo/tasks/operator-checkpoint/full')
+    await card.getByRole('button', { name: 'Review', exact: true }).click()
+    await expect(single(pending[0])).toBeEnabled()
+    served.log.length = 0
+    return served
+  }
+  type Served = Awaited<ReturnType<typeof open>>
+  // Opens the dialog and checks all it says before anything is sent.
+  const ask = async (served: Served, version: number, lower: number[]) => {
+    const before = { posts: [...served.posts], log: [...served.log] }
+    await single(version).click()
+    await expect(dialog, 'a dialog asks before anything is sent').toHaveAccessibleName(
+      `Confirm version ${version} of HTTP API`,
+    )
+    await expect(dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
+    await expect(dialog.getByText('HTTP API', { exact: true })).toBeVisible()
+    await expect(dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
+    await expect(
+      dialog.getByText('These versions will stay in history. You can never confirm them.', { exact: true }),
+    ).toBeVisible()
+    await expect(note).toHaveValue('')
+    await expect(send).toBeEnabled()
+    expect({ posts: served.posts, log: served.log }, 'the dialog opens before anything is sent').toEqual(before)
+  }
+  const expectRefused = async (version: number) => {
+    await expect(dialog.getByRole('alert')).toHaveText(refusal)
+    await expect(dialog.getByRole('alert')).toBeFocused()
+    await expect(dialog.getByRole('heading')).toHaveText(`Version ${version} was not confirmed`)
+    await expect(dialog.getByRole('listitem')).toHaveCount(0)
+    await expect(dialog.getByRole('textbox')).toHaveCount(0)
+    await expect(dialog.getByRole('button')).toHaveText(['Close'])
+  }
+  const reread = () =>
+    withQueryClient(page, (client, key) => client.invalidateQueries({ queryKey: key }), ['task', 'demo'])
+  const httpAPI = 'component-http-api'
+
+  // Two earlier versions wait. Cancel sends nothing, and one confirm carries
+  // the note and the confirmed version, not the cited one.
+  {
+    const served = await open(43, 44, 45, 46)
+    await ask(served, 46, [44, 45])
+    await note.fill('Never sent.')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect({ posts: served.posts, log: served.log }, 'Cancel sends and reads nothing').toEqual({ posts: [], log: [] })
+    await expect(single(46)).toBeFocused()
+    // A reload that changes the versions ends an opening that was not sent.
+    await ask(served, 46, [44, 45])
+    served.documents[httpAPI] = { current: 43, pending: [44, 45] }
+    await reread()
+    await expect(dialog).toHaveCount(0)
+    await expect(single(46)).toHaveCount(0)
+    expect(served.posts).toEqual([])
+    await ask(served, 45, [44])
+    await note.fill('  Version 45 covers the same change.  ')
+    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+    if (shots) {
+      const size = page.viewportSize()
+      for (const [width, height] of [
+        [375, 812],
+        [1280, 900],
+      ]) {
+        await page.setViewportSize({ width, height })
+        await page.screenshot({ path: join(shots, `confirm-checkpoint-${width}.png`), animations: 'disabled' })
+      }
+      if (size) await page.setViewportSize(size)
+    }
+    let release = () => {}
+    served.holdConfirm = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await send.dblclick()
+    await expect(send).toHaveText('Confirming…')
+    await expect(send).toBeDisabled()
+    release()
+    await expect(dialog).toHaveCount(0)
+    await expect(card.getByText('Now confirmed at v45', { exact: true })).toBeVisible()
+    expect(served.posts).toEqual([sent(httpAPI, 45, 43, 'Version 45 covers the same change.')])
+    expect(served.log.slice(-2)).toEqual(['confirm 45', 'read'])
+    // A version with nothing below it is sent at once, though other cited
+    // documents have pending versions with lower numbers.
+    const seen = await dialogs()
+    await single(26).click()
+    await expect(card.getByText('Now confirmed at v26', { exact: true })).toBeVisible()
+    expect(served.posts.slice(1)).toEqual([sent('component-web-dashboard', 26, 25)])
+    expect(await dialogs(), 'nothing below version 26 waits').toEqual(seen)
+    expect(served.recoveries).toEqual([])
+
+    // A refusal reads the task once and sends nothing again. A failed reload
+    // keeps every confirm off until a read succeeds. On a phone the reason and
+    // the failure are on screen.
+    const size = page.viewportSize()
+    await page.setViewportSize({ width: 375, height: 812 })
+    served.documents[httpAPI] = { current: 45, pending: [46, 47] }
+    await reread()
+    await expect(single(47)).toBeEnabled()
+    served.holdConfirm = undefined
+    served.posts.length = 0
+    served.log.length = 0
+    served.refuse = 47
+    await ask(served, 47, [46])
+    await note.fill('Out of date.')
+    served.documents[httpAPI] = { current: 46, pending: [47, 48, 49] }
+    await send.click()
+    await expectRefused(47)
+    await expect(card.getByRole('button', { name: 'Confirm v49', includeHidden: true })).toBeAttached()
+    expect(served.log).toEqual(['confirm 47', 'read'])
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(single(47)).toBeFocused()
+    await ask(served, 49, [47, 48])
+    expect(served.posts, 'nothing sent the refused confirm again').toEqual([sent(httpAPI, 47, 45, 'Out of date.')])
+    served.refuse = 49
+    served.failReads = true
+    await note.fill(' \t\n\u00a0 ')
+    await send.click()
+    await expectRefused(49)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    const stale = card.getByRole('alert').filter({ hasText: 'Could not refresh this task after the confirmation.' })
+    await expect(stale).toBeInViewport()
+    for (const button of await card.getByRole('button', { name: /^Confirm(ing…| v\d+$| \d+ )/ }).all())
+      await expect(button).toBeDisabled()
+    served.failReads = false
+    await stale.getByRole('button', { name: 'Refresh' }).click()
+    await expect(stale).toHaveCount(0)
+    await expect(single(47)).toBeEnabled()
+    expect(served.posts.slice(1)).toEqual([sent(httpAPI, 49, 46)])
+    // A confirm without a dialog shows its reason on the card, also with the
+    // drawer closed.
+    served.refuse = 47
+    served.holdConfirm = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await single(47).click()
+    await card.getByRole('button', { name: 'Review', exact: true }).click()
+    release()
+    await expect(card.getByRole('alert')).toHaveText(refusal)
+    await expect(card.getByRole('alert')).toBeInViewport()
+    await expect(card.getByText('HTTP API · Version 47 was not confirmed', { exact: true })).toBeVisible()
+    expect(served.posts.slice(2)).toEqual([sent(httpAPI, 47, 46)])
+    if (size) await page.setViewportSize(size)
+  }
+
+  // Confirm and resume sends each version in order from the version before it,
+  // with no dialog and no note. It stops at the first refusal, and the person
+  // recovers the order.
+  {
+    const served = await open(43, 44, 45)
+    served.refuse = 8
+    const all = card.getByRole('button', { name: 'Confirm 5 revisions & resume' })
+    await all.click()
+    await expect(card.getByRole('alert')).toHaveText(refusal)
+    const upToRefusal = [sent(httpAPI, 44, 43), sent(httpAPI, 45, 44), sent('component-web-task-surfaces', 8, 7)]
+    expect(served.posts).toEqual(upToRefusal)
+    await expect(card.getByText('Now confirmed at v45', { exact: true })).toBeVisible()
+    expect(served.log).toEqual(['confirm 44', 'confirm 45', 'confirm 8', 'read'])
+    expect(await dialogs()).toEqual([])
+    expect(served.recoveries).toEqual([])
+    await page.getByLabel('Operator direction').fill('Continue without the task surfaces.')
+    await card.getByRole('button', { name: 'Recover work order' }).click()
+    await expect.poll(() => served.recoveries).toHaveLength(1)
+    await single(8).click()
+    await expect.poll(() => served.posts).toHaveLength(4)
+    expect(await dialogs()).toEqual([])
+  }
+}
 
 // The card separates a cited document with a pending revision from one without:
 // it asks for a decision on the first and for a new revision of the second
@@ -6397,26 +6664,16 @@ async function expectDecisionStopCards(page: Page) {
   // Without confirm_documents the decision acts are hidden and the state still
   // reads; the direction and recovery keep their own rule.
   {
-    await page.route('**/v1/me**', (route) =>
-      route.fulfill({
-        json: callerIdentity(
-          {
-            id: 'usr_ada',
-            email: 'ada@example.test',
-            display_name: 'Ada Owner',
-            role: 'operator',
-            capabilities: ['view_workspace', 'operate_gates', 'recover_work'],
-          },
-          route.request(),
-        ),
-      }),
-    )
+    const rights = await routeCheckpointRights(page, withoutConfirmRight)
     const { card, direction, acts } = await open({ proposals: ['DEC-2', 'DEC-3'] })
     await expect(card.getByText('Replacement DEC-2', { exact: true })).toBeVisible()
     await expect(card.getByRole('button', { name: /^(Confirm|Dismiss) DEC-/ })).toHaveCount(0)
     await direction.fill('Go on without a replacement.')
     await card.getByRole('button', { name: 'Recover work order' }).click()
     await expect.poll(() => acts).toEqual(['/v1/work-orders/attempt-recovery-implement-1/recover'])
+    // The person has the right again in every later case. Playwright cannot
+    // remove this mock by its handler, because the page helper wraps it.
+    rights.remove()
   }
 }
 
