@@ -523,7 +523,35 @@ The report names each file written, updated, unchanged, or refused. An absent
 `CLAUDE.md` that the command leaves absent has no report line. Dangling, cyclic,
 indirect, escaping, unrelated, or nonregular guidance paths and malformed or
 multiple marker spans refuse before any writes. A failed write restores changed
-files and removes files and links that the run created.
+files with their old permissions. It also removes the files, links and folders
+that the run created.
+
+Every run also prints one `repo` line about its connection context. A successful
+run prints it before the file lines. The second column holds the status, and the
+third column holds the detail:
+
+| Status | Detail | Meaning after a successful run |
+|---|---|---|
+| `context verified` | `<server> workspace <workspace-id>` | The server confirmed this server and workspace, and the guidance records them. |
+| `context unresolved` | `no verified server and workspace` | The guidance records no server and workspace. |
+| `context retained without reverification` | `prior verified guidance` | The run could not verify the context and kept the earlier verified details. |
+
+A refused run prints its context line before its `refused` line. The status then
+does not describe the guidance on disk. A run that stops before it has checked
+the earlier context reports the context that it was given. This context is
+verified or unresolved. A run that stops later reports the context that it would
+have recorded or kept.
+
+The end of the status shows whether the run left anything behind:
+
+- `, nothing written`: nothing that the run wrote is left.
+- `, rollback incomplete`: the run could not undo all its changes. The error names
+  each path that is still changed. The run leaves a path alone when another
+  program replaced it or changed its content after the run wrote it.
+
+A run outside a repository checkout prints only `context unresolved, nothing
+written` with the detail `no repository checkout`, and then the error. The
+context line never holds a credential, a credential path or a lookup error.
 
 To refresh guidance while preserving maintained project skill sources, select:
 
@@ -560,16 +588,18 @@ Rerun the command with explicit verified context to refresh existing repositorie
 including older owned sections. No manual block maintenance is needed. An initial
 unverified installation uses unresolved placeholders. If verification fails during
 a refresh, a structurally valid prior verified section is retained byte for byte,
-and the command reports that it was not reverified. Conflicting or malformed prior
-contexts refuse before writes, including when fresh context is available.
+and the context line reports `context retained without reverification`.
+Conflicting or malformed prior contexts refuse before writes, including when
+fresh context is available.
 
 In full mode, embedded skills install under `.claude/skills`, `.codex/skills`,
 `.cursor/skills`, `.opencode/skills`, and `.agents/skills` (Antigravity) for every supported tool, regardless of installed binaries.
 Unowned skills, newer managed versions, and unsafe paths are refused. Tool
 root symlinks are refused so all writes stay in the checkout. Full mode
 preflights guidance and skills together and rolls back changed files on a
-write failure. Each output line has three tab-separated columns: tool, status
-(`written`, `updated`, `unchanged`, or `refused`), and absolute path.
+write failure. Each output line has three tab-separated columns. A file line holds
+the tool, the status (`written`, `updated`, `unchanged`, or `refused`), and the
+absolute path. The context line holds `repo`, the context status, and its detail.
 
 The section and project-scoped skills are versioned with the CLI. Re-run the
 command after an upgrade to refresh them and deliver the refreshed files
