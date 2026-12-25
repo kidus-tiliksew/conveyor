@@ -5044,13 +5044,50 @@ func TestTaskDetailProjectionPreservesOperationalJSON(t *testing.T) {
 func TestTaskDetailAuditSnapshots(t *testing.T) {
 	// Seed the reported event/order shape. All timing and size observations here
 	// are memory-store tests, not live deployment performance measurements.
+	t.Run("real clock without a fixture time", func(t *testing.T) {
+		// Every other caller of the memory store must still get the real time.
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+		st := store.NewMemory()
+		before := time.Now()
+		if err := st.CreateTask(ctx, core.Task{ID: "clock-task", Workspace: "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateJob(ctx, core.Job{ID: "clock-job", TaskID: "clock-task", Stage: core.StageReview, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		createMemoryWorkOrderInState(t, st, ctx, core.WorkOrder{ID: "clock-order", JobID: "clock-job", TaskID: "clock-task", Stage: core.StageReview, State: core.WorkOrderQueued})
+		after := time.Now()
+		order, err := st.GetWorkOrder(ctx, "clock-order")
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, err := st.ListEvents(ctx, "clock-task")
+		if err != nil || len(events) != 4 {
+			t.Fatalf("real clock events: %v, count=%d, want 4", err, len(events))
+		}
+		written := map[string]time.Time{"order created": order.CreatedAt, "order updated": order.UpdatedAt, "order queued": order.QueueEnteredAt, "order deadline": order.QueueDeadline.Add(-24 * time.Hour)}
+		for _, event := range events {
+			written[event.Kind] = event.At
+		}
+		if len(written) != 8 {
+			t.Fatalf("real clock fixture recorded %d times, want 8", len(written))
+		}
+		for name, at := range written {
+			if at.Before(before) || at.After(after) {
+				t.Fatalf("%s time %s is outside the real clock range %s to %s", name, at, before, after)
+			}
+		}
+	})
 	var smallProjectionSize int
 	for _, snapshotSize := range []int{500_000, 1_000_000} {
 		t.Run(strconv.Itoa(snapshotSize), func(t *testing.T) {
 			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 			st := store.NewMemory()
-			// Fixed timestamp precision keeps serialized event sizes comparable.
+			// JSON drops the trailing zeros of a time. Both sizes must therefore
+			// write the same times, or the clock alone changes the response size.
 			task := core.Task{ID: "audit-task", Workspace: "demo", State: core.TaskRunning, Title: "Audit task", Body: "Keep task context", CreatedAt: time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC)}
+			auditTime := task.CreatedAt.Add(123456789 * time.Nanosecond)
+			ctx = store.WithMemoryAuditTimeForTest(ctx, auditTime)
 			if err := st.CreateTask(ctx, task); err != nil {
 				t.Fatal(err)
 			}
@@ -5059,7 +5096,7 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: "Keep the plan"}); err != nil {
+			if _, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: "Keep the plan", CreatedAt: auditTime}); err != nil {
 				t.Fatal(err)
 			}
 			snapshot := &core.GovernanceSnapshot{ResolutionNotes: []string{strings.Repeat("s", snapshotSize)}}
@@ -5087,20 +5124,152 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 			}
 			foreignEventID := strconv.FormatInt(foreignEvents[0].ID, 10)
 			// CreateWorkOrder may append its own events; bring the fixture to 482.
-			existing, _ := st.ListEvents(ctx, task.ID)
+			existing, err := st.ListEvents(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i := len(existing); i < 482; i++ {
 				payload := json.RawMessage(`{"message":"operational progress","evidence":"/v1/artifacts/proof"}`)
 				if i >= 479 {
-					payload, _ = json.Marshal(map[string]any{"id": "audit-order-6", "governance_snapshot": snapshot, "nested": []any{map[string]any{"served_requirement_snapshot": []any{map[string]any{"content": "requirement authority"}}}}, "evidence": "/v1/artifacts/proof"})
+					payload, err = json.Marshal(map[string]any{"id": "audit-order-6", "governance_snapshot": snapshot, "nested": []any{map[string]any{"served_requirement_snapshot": []any{map[string]any{"content": "requirement authority"}}}}, "evidence": "/v1/artifacts/proof"})
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "work_order.updated", Payload: payload, At: task.CreatedAt.Add(time.Duration(i) * time.Second)}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			beforeEvents, _ := st.ListEvents(ctx, task.ID)
-			beforeOrder, _ := st.GetWorkOrder(ctx, "audit-order-6")
-			beforeBytes, _ := json.Marshal(beforeEvents)
-			orderBytes, _ := json.Marshal(beforeOrder)
+			beforeEvents, err := st.ListEvents(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeOrder, err := st.GetWorkOrder(ctx, "audit-order-6")
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := json.Marshal(beforeEvents)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orderBytes, err := json.Marshal(beforeOrder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(beforeEvents) != 482 {
+				t.Fatalf("event fixture count=%d, want 482", len(beforeEvents))
+			}
+			// The store writes these times itself, so check that each one came
+			// from the fixture. One missed time brings the clock back.
+			spec, found, err := st.GetLatestSpecVersion(ctx, task.ID)
+			if err != nil || !found || !spec.CreatedAt.Equal(auditTime) {
+				t.Fatalf("wrong plan time %s, want %s: found=%t err=%v", spec.CreatedAt, auditTime, found, err)
+			}
+			checkOrderTimes := func(source string, order core.WorkOrder) {
+				t.Helper()
+				for _, field := range []struct {
+					name     string
+					at, want time.Time
+				}{
+					{"created", order.CreatedAt, auditTime},
+					{"updated", order.UpdatedAt, auditTime},
+					{"queued", order.QueueEnteredAt, auditTime},
+					{"deadline", order.QueueDeadline, auditTime.Add(24 * time.Hour)},
+				} {
+					if !field.at.Equal(field.want) {
+						t.Fatalf("wrong order time in %s: %s=%s, want %s", source, field.name, field.at, field.want)
+					}
+				}
+			}
+			setupEvents := map[string]int{}
+			seededEvents := 0
+			var orderCreated core.Event
+			for _, event := range beforeEvents {
+				if event.Kind == "work_order.updated" {
+					want := task.CreatedAt.Add(time.Duration(len(existing)+seededEvents) * time.Second)
+					if !event.At.Equal(want) {
+						t.Fatalf("wrong event time for %s event %d: %s, want %s", event.Kind, event.ID, event.At, want)
+					}
+					seededEvents++
+					continue
+				}
+				// The two events of the task itself take the task's own fixed time.
+				want := auditTime
+				if event.Kind == "task.created" || event.Kind == core.EventTaskPlanStateChanged {
+					want = task.CreatedAt
+				}
+				if !event.At.Equal(want) {
+					t.Fatalf("wrong event time for %s event %d: %s, want %s", event.Kind, event.ID, event.At, want)
+				}
+				setupEvents[event.Kind]++
+				if event.Kind != "work_order.created" {
+					continue
+				}
+				var recorded core.WorkOrder
+				if err := json.Unmarshal(event.Payload, &recorded); err != nil {
+					t.Fatal(err)
+				}
+				checkOrderTimes("event for "+event.JobID, recorded)
+				if event.JobID == beforeOrder.JobID {
+					orderCreated = event
+				}
+			}
+			if len(existing) != 17 || setupEvents["task.created"] != 1 || setupEvents[core.EventTaskPlanStateChanged] != 1 || setupEvents["spec.version_created"] != 1 || setupEvents["job.created"] != 7 || setupEvents["work_order.created"] != 7 {
+				t.Fatalf("fixture events before the seeded ones: count=%d kinds=%v", len(existing), setupEvents)
+			}
+			if orderCreated.ID == 0 {
+				t.Fatal("the pinned order has no creation event")
+			}
+			for i := 0; i < 7; i++ {
+				order, err := st.GetWorkOrder(ctx, fmt.Sprintf("audit-order-%d", i))
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkOrderTimes(order.ID, order)
+			}
+			// The leak checks below mean something only when the stored records
+			// really hold the snapshots and the private hash.
+			selected := beforeEvents[len(beforeEvents)-1]
+			var selectedPayload struct {
+				GovernanceSnapshot *core.GovernanceSnapshot `json:"governance_snapshot"`
+				Nested             []struct {
+					ServedRequirementSnapshot []struct {
+						Content string `json:"content"`
+					} `json:"served_requirement_snapshot"`
+				} `json:"nested"`
+			}
+			if err := json.Unmarshal(selected.Payload, &selectedPayload); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(selected.Payload, []byte(`"governance_snapshot":`)) || !bytes.Contains(selected.Payload, []byte(`"served_requirement_snapshot":`)) || !bytes.Contains(orderBytes, []byte(`"governance_snapshot":`)) {
+				t.Fatal("stored fixture is missing a snapshot key")
+			}
+			for name, stored := range map[string]*core.GovernanceSnapshot{"last event": selectedPayload.GovernanceSnapshot, "pinned order": beforeOrder.GovernanceSnapshot} {
+				if stored == nil || len(stored.ResolutionNotes) != 1 || len(stored.ResolutionNotes[0]) != snapshotSize {
+					t.Fatalf("%s does not hold the %d-byte snapshot", name, snapshotSize)
+				}
+			}
+			if len(selectedPayload.Nested) != 1 || len(selectedPayload.Nested[0].ServedRequirementSnapshot) != 1 || selectedPayload.Nested[0].ServedRequirementSnapshot[0].Content != "requirement authority" {
+				t.Fatalf("last event nested snapshot = %+v", selectedPayload.Nested)
+			}
+			if beforeOrder.ClientTokenHash != "private-hash" {
+				t.Fatalf("stored private hash = %q", beforeOrder.ClientTokenHash)
+			}
+			// The memory store hands out records that share its own memory. Keep
+			// separate copies, so that a changed record cannot change its copy too.
+			detachedEvents := append([]core.Event(nil), beforeEvents...)
+			for i := range detachedEvents {
+				detachedEvents[i].Payload = bytes.Clone(detachedEvents[i].Payload)
+			}
+			var decodedOrder core.WorkOrder
+			if err := json.Unmarshal(orderBytes, &decodedOrder); err != nil {
+				t.Fatal(err)
+			}
+			detachedOrder := beforeOrder
+			detachedOrder.GovernanceSnapshot = decodedOrder.GovernanceSnapshot
+			if !reflect.DeepEqual(detachedEvents, beforeEvents) || !reflect.DeepEqual(detachedOrder, beforeOrder) {
+				t.Fatal("detached copies differ from the stored records")
+			}
 			srv := NewServer(st)
 			srv.Workspaces = &fakeWorkspaceControl{items: []core.Workspace{{ID: "demo"}, {ID: "foreign"}}}
 			srv.Memberships = &membershipFixture{workspaces: []core.Workspace{{ID: "demo"}, {ID: "foreign"}}, roles: map[string]map[string]core.WorkspaceRole{"local-operator": {"demo": core.WorkspaceRoleOperator}}}
@@ -5126,9 +5295,17 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 				full[key] = value
 			}
 			full["events"] = beforeBytes
-			orders, _ := st.ListTaskWorkOrders(ctx, task.ID)
-			full["work_orders"], _ = json.Marshal(orders)
-			fullBytes, _ := json.Marshal(full)
+			orders, err := st.ListTaskWorkOrders(ctx, task.ID)
+			if err != nil || len(orders) != 7 {
+				t.Fatalf("order fixture: %v, count=%d, want 7", err, len(orders))
+			}
+			if full["work_orders"], err = json.Marshal(orders); err != nil {
+				t.Fatal(err)
+			}
+			fullBytes, err := json.Marshal(full)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var fullView reviewItem
 			if err := json.Unmarshal(fullBytes, &fullView); err != nil {
 				t.Fatal(err)
@@ -5153,6 +5330,11 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 			} else if delta := detail.Body.Len() - smallProjectionSize; delta < -64 || delta > 64 {
 				t.Fatalf("doubling snapshot bodies changed initial response size by %d", delta)
 			}
+			// With equal fixture times, any difference at all is a real change.
+			if delta := detail.Body.Len() - smallProjectionSize; delta != 0 {
+				t.Fatalf("initial response size differs by %d bytes with equal fixture times", delta)
+			}
+			t.Logf("initial response: snapshot=%d bytes=%d small=%d delta=%d", snapshotSize, detail.Body.Len(), smallProjectionSize, detail.Body.Len()-smallProjectionSize)
 
 			reduction := 1 - float64(detail.Body.Len())/float64(len(fullBytes))
 			t.Logf("seeded snapshot=%d events=%d orders=%d full=%d projected=%d reduction=%.2f%% HTTP=%s", snapshotSize, len(beforeEvents), len(orders), len(fullBytes), detail.Body.Len(), 100*reduction, elapsed)
@@ -5165,28 +5347,54 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 			if bytes.Contains(detail.Body.Bytes(), []byte(`"governance_snapshot":`)) || bytes.Contains(detail.Body.Bytes(), []byte(`"served_requirement_snapshot":`)) {
 				t.Fatal("snapshot bodies leaked")
 			}
-			selected := beforeEvents[len(beforeEvents)-1]
-			for _, selector := range []string{"event/" + strconv.FormatInt(selected.ID, 10), "work-order/audit-order-6"} {
-				rec := read("/v1/tasks/audit-task/audit/" + selector + "?workspace_id=demo")
-				if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" {
-					t.Fatalf("audit %s: %d", selector, rec.Code)
+			selectedBytes, err := json.Marshal(selected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orderCreatedBytes, err := json.Marshal(orderCreated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, audited := range []struct {
+				selector, kind, key string
+				want                []byte
+			}{
+				{"event/" + strconv.FormatInt(selected.ID, 10), "event", "event", selectedBytes},
+				{"event/" + strconv.FormatInt(orderCreated.ID, 10), "event", "event", orderCreatedBytes},
+				{"work-order/audit-order-6", "work-order", "work_order", orderBytes},
+			} {
+				rec := read("/v1/tasks/audit-task/audit/" + audited.selector + "?workspace_id=demo")
+				if rec.Code != 200 {
+					t.Fatalf("audit %s: %d", audited.selector, rec.Code)
+				}
+				if cache := rec.Header().Get("Cache-Control"); cache != "no-store" {
+					t.Fatalf("audit header mismatch for %s: Cache-Control=%q", audited.selector, cache)
 				}
 				var audit map[string]json.RawMessage
-				_ = json.Unmarshal(rec.Body.Bytes(), &audit)
-				want := orderBytes
-				key := "work_order"
-				if strings.HasPrefix(selector, "event/") {
-					want, _ = json.Marshal(selected)
-					key = "event"
+				if err := json.Unmarshal(rec.Body.Bytes(), &audit); err != nil {
+					t.Fatal(err)
 				}
-				if !bytes.Equal(audit[key], want) {
-					t.Fatalf("incomplete %s audit", selector)
+				if !bytes.Equal(audit[audited.key], audited.want) {
+					t.Fatalf("incomplete %s audit", audited.selector)
 				}
 				if bytes.Contains(rec.Body.Bytes(), []byte("private-hash")) {
 					t.Fatal("private credential leaked")
 				}
+				if len(audit) != 2 || string(audit["kind"]) != strconv.Quote(audited.kind) {
+					t.Fatalf("audit %s has %d fields and kind %s", audited.selector, len(audit), audit["kind"])
+				}
+			}
+			// A refusal proves nothing about scope unless the record exists there.
+			if rec := read("/v1/tasks/other-task/audit/work-order/other-order?workspace_id=demo"); rec.Code != 200 {
+				t.Fatalf("other order under its own task: %d %s", rec.Code, rec.Body.String())
+			}
+			if order, err := st.GetWorkOrder(store.WithWorkspace(ctx, "foreign"), "foreign-order"); err != nil || order.TaskID != "foreign-task" {
+				t.Fatalf("foreign order under its own workspace: task=%q err=%v", order.TaskID, err)
 			}
 			missing := read("/v1/tasks/audit-task/audit/work-order/missing?workspace_id=demo")
+			if missing.Code != 404 {
+				t.Fatalf("missing order: %d %s", missing.Code, missing.Body.String())
+			}
 			for _, path := range []string{
 				"/v1/tasks/audit-task/audit/work-order/other-order?workspace_id=demo",
 				"/v1/tasks/audit-task/audit/work-order/foreign-order?workspace_id=demo",
@@ -5215,21 +5423,46 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 				t.Fatalf("unauthenticated read: %d", unauthenticated.Code)
 			}
 			for _, kind := range []core.CredentialKind{retiredAgentKind, core.CredentialKind("worker")} {
-				srv.Credentials = staticCredentialVerifier{"private-token": {ID: "execution", Kind: kind, OwnerUserID: "local-operator"}}
-				rec := httptest.NewRecorder()
-				req := httptest.NewRequest("GET", "/v1/tasks/audit-task/audit/work-order/audit-order-6?workspace_id=demo", nil)
-				req.Header.Set("Authorization", "Bearer private-token")
-				srv.Handler().ServeHTTP(rec, req)
+				readAs := func(kind core.CredentialKind) *httptest.ResponseRecorder {
+					srv.Credentials = staticCredentialVerifier{"private-token": {ID: "execution", Kind: kind, OwnerUserID: "local-operator"}}
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest("GET", "/v1/tasks/audit-task/audit/work-order/audit-order-6?workspace_id=demo", nil)
+					req.Header.Set("Authorization", "Bearer private-token")
+					srv.Handler().ServeHTTP(rec, req)
+					return rec
+				}
+				// The same token must work for a person first. Then only the kind
+				// of credential can explain the refusal.
+				if rec := readAs(core.CredentialUser); rec.Code != 200 {
+					t.Fatalf("person refused before credential %s: %d %s", kind, rec.Code, rec.Body.String())
+				}
+				rec := readAs(kind)
 				if rec.Code != 401 {
 					t.Fatalf("credential %s admitted: %d", kind, rec.Code)
 				}
 			}
-			afterEvents, _ := st.ListEvents(ctx, task.ID)
-			afterBytes, _ := json.Marshal(afterEvents)
-			afterOrder, _ := st.GetWorkOrder(ctx, "audit-order-6")
-			afterOrderBytes, _ := json.Marshal(afterOrder)
+			afterEvents, err := st.ListEvents(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterBytes, err := json.Marshal(afterEvents)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterOrder, err := st.GetWorkOrder(ctx, "audit-order-6")
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterOrderBytes, err := json.Marshal(afterOrder)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !bytes.Equal(beforeBytes, afterBytes) || !bytes.Equal(orderBytes, afterOrderBytes) {
 				t.Fatal("dashboard reads changed stored/execution-facing audit evidence")
+			}
+			// JSON leaves out private fields, so compare the whole records too.
+			if !reflect.DeepEqual(detachedEvents, afterEvents) || !reflect.DeepEqual(detachedOrder, afterOrder) {
+				t.Fatal("dashboard reads changed a stored record or its private fields")
 			}
 		})
 	}

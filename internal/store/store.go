@@ -1384,6 +1384,25 @@ func (m *memory) GetTranscript(_ context.Context, jobID string) (core.Transcript
 	return transcript, nil
 }
 
+type memoryAuditTimeKey struct{}
+
+// WithMemoryAuditTimeForTest gives the memory store one fixed time for the
+// automatic event and work-order times that it writes under ctx. JSON drops the
+// trailing zeros of a time, so two fixtures that read the real clock can differ
+// in size. Reads always use the real clock.
+func WithMemoryAuditTimeForTest(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, memoryAuditTimeKey{}, at)
+}
+
+// memoryAuditTime returns the fixture time that a test bound to ctx, or the
+// real time for every other caller.
+func memoryAuditTime(ctx context.Context) time.Time {
+	if at, ok := ctx.Value(memoryAuditTimeKey{}).(time.Time); ok {
+		return at.UTC()
+	}
+	return time.Now().UTC()
+}
+
 // appendEventLocked records one event under the held mutex. Every mutating
 // entry point checks RequireActor before it changes any state, so a missing
 // actor here is a programming error, never a silent default
@@ -1400,7 +1419,7 @@ func (m *memory) appendEventLocked(ctx context.Context, event core.Event) {
 		event.ActorRole = actor.Role
 	}
 	if event.At.IsZero() {
-		event.At = time.Now().UTC()
+		event.At = memoryAuditTime(ctx)
 	}
 	if event.Payload == nil {
 		event.Payload = core.JSONPayload(struct{}{})
