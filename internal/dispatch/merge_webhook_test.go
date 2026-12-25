@@ -2,8 +2,10 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -443,4 +445,126 @@ func TestApplyChecksDeliveryReturnsRetryableFailures(t *testing.T) {
 	if count, _ := st.CountEvents(ctx, task.ID, "merge.failed"); count != 1 {
 		t.Fatalf("405 refusal merge.failed=%d", count)
 	}
+}
+
+// webhookBoundaryMergeForge records every call of the pull request reader and
+// of the two merge requests.
+type webhookBoundaryMergeForge struct{ calls []string }
+
+func (g *webhookBoundaryMergeForge) install(d *Dispatcher) {
+	d.ViewPullRequest = func(_ context.Context, repo, branch string) (githubtrigger.PullRequest, error) {
+		g.calls = append(g.calls, "view "+repo+" "+branch)
+		return githubtrigger.PullRequest{}, nil
+	}
+	d.RequestMerge = func(_ context.Context, repo string, number int) error {
+		g.calls = append(g.calls, fmt.Sprintf("merge %s#%d", repo, number))
+		return nil
+	}
+	d.RequestMergeWithCredential = func(_ context.Context, repo string, number int, _ string) error {
+		g.calls = append(g.calls, fmt.Sprintf("merge with credential %s#%d", repo, number))
+		return nil
+	}
+}
+
+// webhookBoundaryRecord is every task of the workspace with its events, and the
+// events of the workspace itself, as text that no later write can change.
+func webhookBoundaryRecord(t *testing.T, st store.Store, ctx context.Context) (record string, tasks []core.Task) {
+	t.Helper()
+	tasks, err := st.ListTasksFiltered(ctx, store.TaskFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streams := map[string][]core.Event{}
+	ids := []string{""}
+	for _, task := range tasks {
+		ids = append(ids, task.ID)
+	}
+	for _, id := range ids {
+		if streams[id], err = st.ListEvents(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text, err := json.Marshal(map[string]any{"tasks": tasks, "events": streams})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text), tasks
+}
+
+// TestWebhookBoundaryScope: a delivery for a repository that the workspace does
+// not configure changes no task, writes no event and calls no forge. The slugs
+// differ only in their owner, and the configured one applies.
+func TestWebhookBoundaryScope(t *testing.T) {
+	t.Run("pull", func(t *testing.T) {
+		for _, tc := range []struct {
+			slug  string
+			state core.TaskState
+			kinds []string
+		}{
+			{"other/app", core.TaskApproved, nil},
+			{"acme/app", core.TaskMerged, []string{"merge.reconciled"}},
+		} {
+			t.Run(tc.slug, func(t *testing.T) {
+				ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+				if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+					t.Fatal(err)
+				}
+				openPullRequest(t, st, ctx, task.ID, 41, "approved-head")
+				forge := &webhookBoundaryMergeForge{}
+				forge.install(d)
+				_, _ = d.ViewPullRequest(ctx, tc.slug, task.Branch)
+				_ = d.RequestMerge(ctx, tc.slug, 41)
+				_ = d.RequestMergeWithCredential(ctx, tc.slug, 41, "")
+				if len(forge.calls) != 3 {
+					t.Fatalf("the installed forge recorded %q, want its three calls", forge.calls)
+				}
+				forge.calls = nil
+				before, _ := webhookBoundaryRecord(t, st, ctx)
+				if err := d.ApplyPullRequestDelivery(ctx, tc.slug, mergedPull(task, 41, "approved-head", "landed", "octocat")); err != nil {
+					t.Fatal(err)
+				}
+				after, tasks := webhookBoundaryRecord(t, st, ctx)
+				kinds := mergeEventKinds(t, st, ctx, task.ID)
+				if len(tasks) != 1 || tasks[0].State != tc.state || !slices.Equal(kinds, tc.kinds) || (after == before) != (tc.kinds == nil) {
+					t.Fatalf("tasks=%+v merge events=%v record unchanged=%t, want one %s task and %v", tasks, kinds, after == before, tc.state, tc.kinds)
+				}
+				if len(forge.calls) != 0 {
+					t.Fatalf("forge calls=%q, want none", forge.calls)
+				}
+			})
+		}
+	})
+	t.Run("issue", func(t *testing.T) {
+		for _, tc := range []struct {
+			slug                     string
+			sources, requests, moved []string
+		}{
+			{"other/rocket", []string{"seeded"}, nil, nil},
+			{"acme/rocket", []string{"github:acme/rocket#1", "seeded"}, []string{appAccessMint, appAccessList}, []string{"acme/rocket#1"}},
+		} {
+			t.Run(tc.slug, func(t *testing.T) {
+				f := newIntakeAccess(t, config.Repo{Name: "alias-rocket", GitHub: "acme/rocket", Base: "main"})
+				if err := f.st.CreateTask(f.ctx, core.Task{ID: "seeded-task", Workspace: "acme-space", Source: "seeded", Repo: "alias-rocket", BaseBranch: "main", Branch: "conveyor/seeded-task", State: core.TaskQueued, CreatedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+				before, _ := webhookBoundaryRecord(t, f.st, f.ctx)
+				if err := f.d.IntakeReadyIssue(f.ctx, tc.slug, githubtrigger.Issue{Number: 1, Title: "Issue of rocket", Body: "Text", URL: "https://github.com/" + tc.slug + "/issues/1"}); err != nil {
+					t.Fatal(err)
+				}
+				after, tasks := webhookBoundaryRecord(t, f.st, f.ctx)
+				if sources := f.sources(t); !slices.Equal(sources, tc.sources) || (after == before) != (len(tc.sources) == 1) {
+					t.Fatalf("task sources=%q record unchanged=%t, want %q", sources, after == before, tc.sources)
+				}
+				for _, task := range tasks {
+					events, err := f.st.ListEvents(f.ctx, task.ID)
+					if err != nil || len(events) == 0 {
+						t.Fatalf("events of %s=%v err=%v, want its creation at least", task.Source, events, err)
+					}
+				}
+				if requests := f.take(); !slices.Equal(requests, tc.requests) || !slices.Equal(f.moved, tc.moved) {
+					t.Fatalf("requests=%q label moves=%q, want %q and %q", requests, f.moved, tc.requests, tc.moved)
+				}
+			})
+		}
+	})
 }

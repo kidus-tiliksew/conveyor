@@ -806,3 +806,122 @@ func TestGitHubWebhookDeploymentStatusRetriesAndRedelivery(t *testing.T) {
 		}
 	})
 }
+
+// webhookBoundaryCalls is a dispatcher and the daemon's two callbacks. Each
+// call must run as the github-webhook system actor in the workspace of its
+// delivery, and calls holds the names by workspace.
+type webhookBoundaryCalls struct {
+	mu        sync.Mutex
+	calls     map[string][]string
+	wrong     []string
+	delivered []string
+	runs      map[string]bool
+}
+
+func (c *webhookBoundaryCalls) note(ctx context.Context, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	c.calls[workspace] = append(c.calls[workspace], name)
+	if actor := store.ActorFromContext(ctx); actor != store.SystemActor("github-webhook") {
+		c.wrong = append(c.wrong, fmt.Sprintf("%s by %+v", name, actor))
+	}
+	_, carried := store.WorkspaceRunFrom(ctx, workspace)
+	c.runs[workspace] = carried
+	return nil
+}
+
+func (c *webhookBoundaryCalls) ApplyPullRequestDelivery(ctx context.Context, _ string, _ githubtrigger.PullRequest) error {
+	return c.note(ctx, "pull request")
+}
+
+func (c *webhookBoundaryCalls) ApplyChecksDelivery(ctx context.Context, _, _ string, _ []string) error {
+	return c.note(ctx, "checks")
+}
+
+func (c *webhookBoundaryCalls) ApplyBasePushDelivery(ctx context.Context, _, _ string) error {
+	return c.note(ctx, "base push")
+}
+
+func (c *webhookBoundaryCalls) IntakeReadyIssue(ctx context.Context, _ string, _ githubtrigger.Issue) error {
+	return c.note(ctx, "ready issue")
+}
+
+// webhookBoundaryRuns counts the reads of a workspace's run.
+type webhookBoundaryRuns struct {
+	store.Backend
+	reads atomic.Int64
+}
+
+func (r *webhookBoundaryRuns) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	r.reads.Add(1)
+	return r.Backend.WorkspaceRunStates(ctx, ids...)
+}
+
+// TestWebhookBoundaryBinding: the applier that the daemon builds binds each
+// delivery to the github-webhook system actor and to the delivery's workspace,
+// for every handler and callback. Submit gets no context, and the applier's own
+// has neither. A delivery that carries its workspace's run keeps it, and the
+// run is read before the handler.
+func TestWebhookBoundaryBinding(t *testing.T) {
+	deliveries := []struct {
+		event, body string
+		calls       []string
+	}{
+		{"pull_request", recordedExternalMerge, []string{"pull request"}},
+		{"check_suite", recordedGreenSuite, []string{"checks", "checked"}},
+		{"check_run", `{"action":"completed","check_run":{"head_sha":"head-b","check_suite":{"head_branch":"conveyor/task-b"}},"repository":{"full_name":"acme/app"}}`, []string{"checks", "checked"}},
+		{"status", recordedPendingStatus, []string{"checks", "checked"}},
+		{"push", recordedBasePush, []string{"pushed", "base push"}},
+		{"issues", recordedReadyLabel, []string{"ready issue"}},
+		{"deployment_status", recordedDeploymentStatus, []string{"deployed"}},
+	}
+	for _, carried := range []bool{false, true} {
+		t.Run(fmt.Sprintf("run=%t", carried), func(t *testing.T) {
+			backend := store.NewVolatileBackend()
+			t.Cleanup(backend.Close)
+			runs := &webhookBoundaryRuns{Backend: backend}
+			got := &webhookBoundaryCalls{calls: map[string][]string{}, runs: map[string]bool{}}
+			applier := newGitHubWebhookApplier(runs, got,
+				func(ctx context.Context, _, _ string) error { return got.note(ctx, "pushed") },
+				func(ctx context.Context, _ string, _ []string) error { return got.note(ctx, "checked") },
+				func(ctx context.Context, _ string, _ githubtrigger.DeploymentStatus) error {
+					return got.note(ctx, "deployed")
+				},
+				func(workspace string) { got.delivered = append(got.delivered, workspace) },
+				func(format string, args ...any) { t.Errorf(format, args...) })
+			applier.Start(t.Context())
+			var workspaces []string
+			wantCalls, wantRuns := map[string][]string{}, map[string]bool{}
+			for i, delivery := range deliveries {
+				workspace := fmt.Sprintf("bound-%d", i)
+				submission := githubtrigger.WebhookDelivery{Workspace: workspace, ID: delivery.event, Event: delivery.event, Body: []byte(delivery.body)}
+				if carried {
+					ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
+					if _, err := backend.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace}); err != nil {
+						t.Fatal(err)
+					}
+					run, open, err := store.AcceptWorkspaceRun(ctx, backend, workspace)
+					if err != nil || !open {
+						t.Fatalf("run of %s open=%t err=%v", workspace, open, err)
+					}
+					run.State = runs
+					submission.Carry = func(ctx context.Context) context.Context { return store.WithWorkspaceRun(ctx, run) }
+				}
+				applier.Submit(submission)
+				workspaces = append(workspaces, workspace)
+				wantCalls[workspace], wantRuns[workspace] = delivery.calls, carried
+			}
+			applier.Wait()
+			if !reflect.DeepEqual(got.calls, wantCalls) || len(got.wrong) != 0 {
+				t.Fatalf("calls by workspace=%v, under another actor=%q, want %v and none", got.calls, got.wrong, wantCalls)
+			}
+			if !reflect.DeepEqual(got.runs, wantRuns) || (runs.reads.Load() > 0) != carried {
+				t.Fatalf("carried runs=%v with %d reads, want %v", got.runs, runs.reads.Load(), wantRuns)
+			}
+			if !reflect.DeepEqual(got.delivered, workspaces) {
+				t.Fatalf("reported deliveries of %q, want %q", got.delivered, workspaces)
+			}
+		})
+	}
+}
