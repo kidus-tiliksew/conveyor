@@ -664,8 +664,7 @@ func newSourceLinkedSubmission(t *testing.T) (context.Context, *Service, string)
 // Both the body the executing machine opens the pull request with and the
 // body reconciled at submission link the workspace task page under the
 // injected public URL and close the same-repository source issue while issue
-// publication is off (req-delivery-and-forge AC-2.5, AC-8.6;
-// req-workspace-addresses AC-1.10; component-submission-merge).
+// publication is off.
 func TestSubmissionBodiesLinkTaskPageAndCloseSourceIssue(t *testing.T) {
 	var reconciled string
 	ctx, service, order := newSourceLinkedSubmission(t)
