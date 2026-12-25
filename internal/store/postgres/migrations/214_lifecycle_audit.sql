@@ -1,11 +1,12 @@
 -- The start-up check of lifecycle history keeps its progress here, so a restart
 -- reads only the events that the last check did not cover. Only that check
 -- writes these tables. Neither table is authority: a missing, damaged or
--- outdated row makes the next start check the whole history again.
+-- outdated row makes the next start check the whole history again. The
+-- statements can run again on a database that already has the tables.
 --
 -- progress is the JSON text that checksum was computed over. It is text and not
 -- jsonb, because jsonb does not keep the bytes.
-CREATE TABLE lifecycle_audit_heads (
+CREATE TABLE IF NOT EXISTS lifecycle_audit_heads (
     workspace_id text PRIMARY KEY,
     progress text NOT NULL,
     checksum text NOT NULL
@@ -16,7 +17,7 @@ CREATE TABLE lifecycle_audit_heads (
 -- order has no length limit and an index entry has one. last_at is in
 -- microseconds since 1970. A row of an earlier generation is ignored and later
 -- overwritten.
-CREATE TABLE lifecycle_audit_states (
+CREATE TABLE IF NOT EXISTS lifecycle_audit_states (
     workspace_id text NOT NULL,
     space text NOT NULL,
     entity_digest text NOT NULL,
