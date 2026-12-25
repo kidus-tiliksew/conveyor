@@ -2206,7 +2206,8 @@ func startInitHuhScreen(t *testing.T, input *os.File, inputIsTerminal, outputIsT
 		for range s.result {
 		}
 		screen.Close()
-		input.Close()
+		// The library's key reader can outlive the form for a moment and still use
+		// input, so input stays open until nothing refers to it.
 		streamIsTerminal = previous
 	})
 	s.refuse = func(all string) string {
@@ -2294,7 +2295,9 @@ func (s *initHuhScreen) finish() (string, string, error) {
 	s.t.Helper()
 	for s.read(s.ending) {
 	}
-	return s.all.String(), s.stderr.String(), <-s.result
+	// The command writes its streams until it sends the result.
+	err := <-s.result
+	return s.all.String(), s.stderr.String(), err
 }
 
 // walk accepts every question from the focused one up to until.
