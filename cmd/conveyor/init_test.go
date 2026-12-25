@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -464,11 +465,12 @@ func assertDatabaseNodeIsBackendOnly(t *testing.T, data []byte, backend string) 
 
 // initFixtureStore shares one volatile store across init runs, and counts the
 // sign-in links issued. calls records each open and each act init takes, with its
-// argument or result, and issued the links. Each hook replaces one store method
-// with a failure.
+// argument or result, issued the links, and identities the first operators. Each
+// hook replaces one store method with a failure.
 type initFixtureStore struct {
 	store.Backend
 	calls            []string
+	identities       []config.FirstOperatorIdentity
 	issued           []core.IssuedSignInLink
 	linksIssued      int
 	failBootstrap    error
@@ -484,6 +486,7 @@ func (s *initFixtureStore) record(call string) { s.calls = append(s.calls, call)
 
 func (s *initFixtureStore) BootstrapIdentity(ctx context.Context, identity config.FirstOperatorIdentity, token string) (bool, error) {
 	s.record("bootstrap " + identity.Email)
+	s.identities = append(s.identities, identity)
 	if s.failBootstrap != nil {
 		return false, s.failBootstrap
 	}
@@ -1964,5 +1967,821 @@ func TestInitGuideControlPlaneExample(t *testing.T) {
 			t.Fatalf("the file with the block from %s does not load: %v", guide, err)
 		}
 		requireInitHostSettings(t, edited, initHostStage{"your-triage-model", "low", "10m"}, initHostStage{"your-planning-model", "medium", "30m"})
+	}
+}
+
+// initHuhQuestion is one question of the form with the default it must show.
+type initHuhQuestion struct{ flag, label, shown string }
+
+// initHuhPage is one page of the form.
+type initHuhPage struct {
+	title     string
+	questions []initHuhQuestion
+}
+
+const (
+	initHuhURL       = "https://github.com/example/app"
+	initHuhEnter     = "\r"
+	initHuhBack      = "\x1b[Z"
+	initHuhEscape    = "\x1b"
+	initHuhInterrupt = "\x03"
+	initHuhClear     = "\x15"
+	// initHuhPatience only ends a run that is stuck. No check waits for it.
+	initHuhPatience = 20 * time.Second
+	// initHuhLinePrompts is what the line prompts print when no answer is echoed.
+	initHuhLinePrompts = "Organization name [Env Org]: First operator display name [Env Operator]: First operator email [env@example.test]: " +
+		"Workspace id [default]: Workspace name [Default]: Repository name [fixture-repo]: Repository URL: Default branch [main]: "
+)
+
+// initHuhPages states the form apart from the table that builds it.
+func initHuhPages() []initHuhPage {
+	return []initHuhPage{
+		{"Organization and first operator", []initHuhQuestion{
+			{"organization", "Organization name", "Env Org"},
+			{"operator-name", "First operator display name", "Env Operator"},
+			{"operator-email", "First operator email", "env@example.test"},
+		}},
+		{"Workspace", []initHuhQuestion{
+			{"workspace-id", "Workspace id", "default"},
+			{"workspace-name", "Workspace name", "Default"},
+		}},
+		{"Repository", []initHuhQuestion{
+			{"repository-name", "Repository name", "fixture-repo"},
+			{"repository-url", "Repository URL", ""},
+			{"default-branch", "Default branch", "main"},
+		}},
+	}
+}
+
+func initHuhQuestions() []initHuhQuestion {
+	var questions []initHuhQuestion
+	for _, page := range initHuhPages() {
+		questions = append(questions, page.questions...)
+	}
+	return questions
+}
+
+// initHuhDefaults are the answers of a person who keeps every default and gives
+// the repository URL.
+func initHuhDefaults() initAnswers {
+	return initAnswers{
+		Organization: "Env Org", OperatorName: "Env Operator", OperatorEmail: "env@example.test",
+		WorkspaceID: "default", WorkspaceName: "Default", RepositoryName: "fixture-repo",
+		RepositoryURL: initHuhURL, BaseBranch: "main",
+	}
+}
+
+func initHuhByFlag(answers initAnswers) map[string]string {
+	return map[string]string{
+		"organization": answers.Organization, "operator-name": answers.OperatorName, "operator-email": answers.OperatorEmail,
+		"workspace-id": answers.WorkspaceID, "workspace-name": answers.WorkspaceName, "repository-name": answers.RepositoryName,
+		"repository-url": answers.RepositoryURL, "default-branch": answers.BaseBranch,
+	}
+}
+
+// useInitHuhEnvironment fixes everything a default is read from.
+func useInitHuhEnvironment(t *testing.T) {
+	t.Helper()
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv(config.OrganizationNameEnv, "Env Org")
+	t.Setenv(config.FirstOperatorDisplayNameEnv, "Env Operator")
+	t.Setenv(config.FirstOperatorEmailEnv, "env@example.test")
+	directory := filepath.Join(t.TempDir(), "fixture-repo")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(directory)
+}
+
+// initHuhRun is one fresh place for init to write to, with its own store.
+type initHuhRun struct {
+	store        *initFixtureStore
+	parent, path string
+}
+
+func newInitHuhRun(t *testing.T) initHuhRun {
+	t.Helper()
+	parent := t.TempDir()
+	return initHuhRun{store: useInitFixtureStore(t, nil), parent: parent, path: filepath.Join(parent, "nested", "conveyor.yaml")}
+}
+
+// requireNothingWritten checks the directory, the store, and the output of a run
+// that must stop before init writes.
+func (r initHuhRun) requireNothingWritten(t *testing.T, stdout, stderr string) {
+	t.Helper()
+	assertOnlyDirectoryEntries(t, r.parent)
+	workspaces, err := r.store.ListWorkspaces(store.WithActor(t.Context(), store.SystemActor()))
+	if err != nil || len(workspaces) != 0 || len(r.store.calls) != 0 || len(r.store.issued) != 0 {
+		t.Fatalf("the stopped run reached the store: calls=%q workspaces=%d links=%d err=%v", r.store.calls, len(workspaces), len(r.store.issued), err)
+	}
+	if text := stdout + stderr; strings.Contains(text, "/sign-in#") || strings.Contains(text, "cv_signin_") {
+		t.Fatal("the stopped run printed a sign-in link")
+	}
+}
+
+// requireWritten checks each answer where init puts it: the first operator, the
+// workspace, and the published file. It returns the file.
+func (r initHuhRun) requireWritten(t *testing.T, want initAnswers, base, stdout, stderr string) string {
+	t.Helper()
+	operator := config.FirstOperatorIdentity{OrganizationName: want.Organization, DisplayName: want.OperatorName, Email: want.OperatorEmail}
+	if len(r.store.identities) != 1 || r.store.identities[0] != operator {
+		t.Fatalf("init bootstrapped %+v, want only %+v", r.store.identities, operator)
+	}
+	wantCalls := []string{"open", "bootstrap " + want.OperatorEmail, "verify " + want.OperatorEmail, "create " + want.WorkspaceID, "issue " + want.OperatorEmail, "deliver " + want.OperatorEmail + " fallback"}
+	if !reflect.DeepEqual(r.store.calls, wantCalls) {
+		t.Fatalf("calls = %q, want %q", r.store.calls, wantCalls)
+	}
+	got := initAnswers{Organization: want.Organization, OperatorName: want.OperatorName, OperatorEmail: want.OperatorEmail}
+	workspace, err := r.store.Backend.GetWorkspace(store.WithActor(t.Context(), store.SystemActor()), want.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.WorkspaceID, got.WorkspaceName = workspace.ID, workspace.Name
+	loaded, err := config.LoadDeployment(r.path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Workspace != want.WorkspaceID || len(loaded.Repos) != 1 {
+		t.Fatalf("published file has workspace %q and %d repositories, want %q and 1", loaded.Workspace, len(loaded.Repos), want.WorkspaceID)
+	}
+	got.RepositoryName, got.RepositoryURL, got.BaseBranch = loaded.Repos[0].Name, loaded.Repos[0].URL, loaded.Repos[0].Base
+	if got != want {
+		t.Fatalf("init wrote %+v, want %+v", got, want)
+	}
+	requireOnlyFullLink(t, stdout, stderr, want.OperatorEmail, base, r.store.issued[0].Value)
+	assertOnlyDirectoryEntries(t, filepath.Dir(r.path), "conveyor.yaml")
+	published, err := os.ReadFile(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(published)
+}
+
+var (
+	initHuhCodes      = regexp.MustCompile(`\x1b\[[0-9;?]*[@-~]`)
+	initHuhLinePrompt = regexp.MustCompile(`(?:Organization name|First operator display name|First operator email|Workspace id|Workspace name|Repository name|Repository URL|Default branch)(?: \[[^\]]*\])?: `)
+	initHuhFocus      = regexp.MustCompile(`┃ (Organization name|First operator display name|First operator email|Workspace id|Workspace name|Repository name|Repository URL|Default branch)`)
+)
+
+// initHuhScreen stands in for a terminal. It runs the command on real pipes,
+// presses keys, and reads what the command draws. Each wait ends on a drawing
+// that the last key caused, because a key press clears what was drawn before.
+type initHuhScreen struct {
+	t        *testing.T
+	keys     *os.File
+	drawn    chan string
+	result   chan error
+	stderr   *strings.Builder
+	all      strings.Builder
+	fresh    string
+	ending   string
+	deadline <-chan time.Time
+	// refuse names what must never appear, and gets everything drawn so far.
+	refuse func(all string) string
+}
+
+// startInitHuhScreen runs init with input, or with a new pipe when input is nil.
+// Only the streams named as terminals count as terminals.
+func startInitHuhScreen(t *testing.T, input *os.File, inputIsTerminal, outputIsTerminal bool, args ...string) *initHuhScreen {
+	t.Helper()
+	pipe := func() (*os.File, *os.File) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reader, writer
+	}
+	var keys *os.File
+	if input == nil {
+		input, keys = pipe()
+	}
+	screen, output := pipe()
+	previous := streamIsTerminal
+	streamIsTerminal = func(file *os.File) bool {
+		switch file {
+		case input:
+			return inputIsTerminal
+		case output:
+			return outputIsTerminal
+		}
+		return previous(file)
+	}
+	s := &initHuhScreen{t: t, keys: keys, drawn: make(chan string), result: make(chan error, 1), stderr: &strings.Builder{}, ending: "the end of the command", deadline: time.After(initHuhPatience)}
+	ctx, cancel := context.WithCancel(t.Context())
+	command := initCmd()
+	// The installed command prints no usage text after a refusal.
+	command.SilenceUsage = true
+	command.SetIn(input)
+	command.SetOut(output)
+	command.SetErr(s.stderr)
+	command.SetArgs(args)
+	go func() {
+		err := command.ExecuteContext(ctx)
+		output.Close()
+		s.result <- err
+		close(s.result)
+	}()
+	go func() {
+		defer close(s.drawn)
+		buffer := make([]byte, 64<<10)
+		for {
+			count, err := screen.Read(buffer)
+			if count > 0 {
+				s.drawn <- string(buffer[:count])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if keys != nil {
+			keys.Close()
+		}
+		// The command can block on a full pipe, so take the rest of its output,
+		// and join it before the terminal check is restored.
+		for range s.drawn {
+		}
+		for range s.result {
+		}
+		screen.Close()
+		// The library's key reader can outlive the form for a moment and still use
+		// input, so input stays open until nothing refers to it.
+		streamIsTerminal = previous
+	})
+	s.refuse = func(all string) string {
+		if prompt := initHuhLinePrompt.FindString(all); prompt != "" {
+			return fmt.Sprintf("init printed the line prompt %q in place of the form", prompt)
+		}
+		return ""
+	}
+	return s
+}
+
+// expectLines makes the screen refuse anything that departs from the line
+// prompts, so a form in their place fails at its first drawing.
+func (s *initHuhScreen) expectLines(transcript string) {
+	s.refuse = func(all string) string {
+		if !strings.HasPrefix(all, transcript) && !strings.HasPrefix(transcript, all) {
+			return fmt.Sprintf("init printed %q in place of the line prompts %q", all, transcript)
+		}
+		return ""
+	}
+}
+
+// read takes the next drawing and reports whether there was one.
+func (s *initHuhScreen) read(waitingFor string) bool {
+	s.t.Helper()
+	select {
+	case text, open := <-s.drawn:
+		if !open {
+			return false
+		}
+		s.all.WriteString(text)
+		s.fresh += text
+		if problem := s.refuse(initHuhCodes.ReplaceAllString(s.all.String(), "")); problem != "" {
+			s.t.Fatal(problem)
+		}
+		return true
+	case <-s.deadline:
+		s.t.Fatalf("init did not reach %s before the deadline; last drawing: %q", waitingFor, initHuhCodes.ReplaceAllString(s.fresh, ""))
+		return false
+	}
+}
+
+func (s *initHuhScreen) press(keys string) {
+	s.t.Helper()
+	s.fresh, s.deadline = "", time.After(initHuhPatience)
+	if _, err := s.keys.WriteString(keys); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// await returns the drawing since the last key once it holds want. Focus on any
+// question other than allowed fails at once and names that question.
+func (s *initHuhScreen) await(want, allowed string) string {
+	s.t.Helper()
+	for {
+		text := initHuhCodes.ReplaceAllString(s.fresh, "")
+		for _, focused := range initHuhFocus.FindAllStringSubmatch(text, -1) {
+			if focused[1] != allowed {
+				s.t.Fatalf("%s got focus while the test waited for %q", focused[1], want)
+			}
+		}
+		if strings.Contains(text, want) {
+			return text
+		}
+		if !s.read(fmt.Sprintf("%q", want)) {
+			s.t.Fatalf("init ended before it drew %q: %v", want, <-s.result)
+		}
+	}
+}
+
+func (s *initHuhScreen) awaitFocus(label string) string {
+	s.t.Helper()
+	return s.await("┃ "+label, label)
+}
+
+// answer replaces the focused question's value and waits until it is drawn.
+func (s *initHuhScreen) answer(label, value string) {
+	s.t.Helper()
+	s.press(initHuhClear + value)
+	s.await("┃ > "+value, label)
+}
+
+// finish waits for the end of the command.
+func (s *initHuhScreen) finish() (string, string, error) {
+	s.t.Helper()
+	for s.read(s.ending) {
+	}
+	// The command writes its streams until it sends the result.
+	err := <-s.result
+	return s.all.String(), s.stderr.String(), err
+}
+
+// walk accepts every question from the focused one up to until.
+func (s *initHuhScreen) walk(from, until string) {
+	s.t.Helper()
+	started := false
+	for _, question := range initHuhQuestions() {
+		if started {
+			s.press(initHuhEnter)
+			s.awaitFocus(question.label)
+		}
+		started = started || question.label == from
+		if question.label == until {
+			return
+		}
+	}
+	s.t.Fatalf("no walk from %q to %q", from, until)
+}
+
+// walkBack goes back through every question from the focused one to until.
+func (s *initHuhScreen) walkBack(from, until string) {
+	s.t.Helper()
+	questions := initHuhQuestions()
+	started := false
+	for i := len(questions) - 1; i >= 0; i-- {
+		label := questions[i].label
+		if started {
+			s.press(initHuhBack)
+			s.awaitFocus(label)
+		}
+		started = started || label == from
+		if label == until {
+			return
+		}
+	}
+	s.t.Fatalf("no walk back from %q to %q", from, until)
+}
+
+// A person at a terminal gets one form, also when the only flag is the public
+// address. Its pages follow the groups, and every question shows its default.
+func TestInitHuhGroups(t *testing.T) {
+	const address = "https://flag.example"
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	run := newInitHuhRun(t)
+	screen := startInitHuhScreen(t, nil, true, true, "--config", run.path, "--public-url", address)
+	pages := initHuhPages()
+	for i, page := range pages {
+		drawing := screen.awaitFocus(page.questions[0].label)
+		position := strings.Index(drawing, page.title)
+		if position < 0 {
+			t.Fatalf("page %d lacks the title %q: %q", i+1, page.title, drawing)
+		}
+		// The page before can be drawn once more without its focus.
+		shown := drawing[position:]
+		for _, question := range page.questions {
+			at := strings.Index(drawing[position:], " "+question.label)
+			if at < 0 {
+				t.Fatalf("the page %q lacks %q in order: %q", page.title, question.label, drawing)
+			}
+			position += at
+			if line := strings.Split(drawing[position:], "\n")[1]; !strings.Contains(line, "> "+question.shown) {
+				t.Fatalf("%s shows %q, want the default %q", question.label, line, question.shown)
+			}
+		}
+		for j, other := range pages {
+			if j == i {
+				continue
+			}
+			for _, question := range other.questions {
+				if strings.Contains(shown, question.label) {
+					t.Fatalf("the page %q also holds %q", page.title, question.label)
+				}
+			}
+		}
+		if page.title == "Repository" {
+			screen.walk("Repository name", "Repository URL")
+			screen.answer("Repository URL", initHuhURL)
+			screen.walk("Repository URL", "Default branch")
+		} else {
+			screen.walk(page.questions[0].label, page.questions[len(page.questions)-1].label)
+		}
+		screen.press(initHuhEnter)
+	}
+	stdout, stderr, err := screen.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.requireWritten(t, initHuhDefaults(), address, stdout, stderr)
+}
+
+// A person can go back to any earlier question, also from a Repository URL that
+// is still empty, and the changed answer is the one init uses.
+func TestInitHuhBack(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	run := newInitHuhRun(t)
+	screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+	screen.awaitFocus("Organization name")
+	screen.walk("Organization name", "Workspace id")
+	screen.press(initHuhBack)
+	if drawing := screen.awaitFocus("First operator email"); !strings.Contains(drawing, "Organization and first operator") {
+		t.Fatalf("going back from the workspace did not draw the first page again: %q", drawing)
+	}
+	screen.walkBack("First operator email", "Organization name")
+	screen.answer("Organization name", "Revised Org")
+	screen.walk("Organization name", "Repository URL")
+	screen.walkBack("Repository URL", "Workspace name")
+	screen.answer("Workspace name", "Revised Workspace")
+	screen.walkBack("Workspace name", "Organization name")
+	screen.walk("Organization name", "Repository URL")
+	screen.answer("Repository URL", initHuhURL)
+	screen.walk("Repository URL", "Default branch")
+	screen.press(initHuhEnter)
+	stdout, stderr, err := screen.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := initHuhDefaults()
+	want.Organization, want.WorkspaceName = "Revised Org", "Revised Workspace"
+	run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+}
+
+// Every question refuses an empty answer and an answer of spaces where it is
+// given, and names itself.
+func TestInitHuhRequired(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	run := newInitHuhRun(t)
+	screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+	want := initFixtureAnswers()
+	corrected := initHuhByFlag(want)
+	for _, question := range initHuhQuestions() {
+		screen.awaitFocus(question.label)
+		for _, blank := range []string{"", "   "} {
+			screen.press(initHuhClear + blank + initHuhEnter)
+			screen.await("Enter a value for "+question.label+".", question.label)
+			// The next key takes the error away, which draws the key help again.
+			screen.press(initHuhClear)
+			screen.await("enter ", question.label)
+		}
+		screen.answer(question.label, corrected[question.flag])
+		screen.press(initHuhEnter)
+	}
+	stdout, stderr, err := screen.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+}
+
+// The Repository URL has no default, so Enter alone is refused on that question.
+func TestInitHuhURL(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	run := newInitHuhRun(t)
+	screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+	screen.awaitFocus("Organization name")
+	screen.walk("Organization name", "Repository URL")
+	screen.press(initHuhEnter)
+	screen.await("Enter a value for Repository URL.", "Repository URL")
+	screen.answer("Repository URL", initHuhURL)
+	screen.walk("Repository URL", "Default branch")
+	screen.press(initHuhEnter)
+	stdout, stderr, err := screen.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.requireWritten(t, initHuhDefaults(), "https://conveyor.example", stdout, stderr)
+}
+
+// The form, the line prompts, and the flags give init the same answers.
+func TestInitHuhParity(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	want := initFixtureAnswers()
+	padded := initHuhByFlag(want)
+	for flag, value := range padded {
+		padded[flag] = "  " + value + "  "
+	}
+	written := map[string]string{}
+	t.Run("flags", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		args := []string{"--config", run.path}
+		for _, question := range initHuhQuestions() {
+			args = append(args, "--"+question.flag, padded[question.flag])
+		}
+		stdout, stderr, err := runInitCommand(t, failingReader{t}, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written["flags"] = run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+	})
+	t.Run("lines", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		var lines strings.Builder
+		for _, question := range initHuhQuestions() {
+			lines.WriteString(padded[question.flag] + "\n")
+		}
+		stdout, stderr, err := runInitCommand(t, strings.NewReader(lines.String()), "--config", run.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written["lines"] = run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+	})
+	form := func(t *testing.T, given map[string]string) string {
+		t.Helper()
+		run := newInitHuhRun(t)
+		screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+		for _, question := range initHuhQuestions() {
+			screen.awaitFocus(question.label)
+			// The same text again would change nothing on the screen.
+			if given[question.flag] != question.shown {
+				screen.answer(question.label, given[question.flag])
+			}
+			screen.press(initHuhEnter)
+		}
+		stdout, stderr, err := screen.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run.requireWritten(t, want, "https://conveyor.example", stdout, stderr)
+	}
+	t.Run("form", func(t *testing.T) { written["form"] = form(t, padded) })
+	// Later checks refuse some padded answers and accept a padded organization, so
+	// this answer reaches the store as the form gave it.
+	t.Run("form with one padded answer", func(t *testing.T) {
+		given := initHuhByFlag(want)
+		given["organization"] = padded["organization"]
+		form(t, given)
+	})
+	if written["flags"] == "" || written["lines"] != written["flags"] || written["form"] != written["flags"] {
+		t.Fatalf("the published files differ: flags %q, lines %q, form %q", written["flags"], written["lines"], written["form"])
+	}
+}
+
+// The form needs both of the command's own streams to be terminals that can
+// redraw. Everything else gets the line prompts, where a blank line takes the
+// default.
+func TestInitHuhStreams(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	lines := strings.Repeat("\n", 6) + initHuhURL + "\n\n"
+	for _, tc := range []struct {
+		name          string
+		input, output bool
+		term          string
+	}{
+		{"both are pipes", false, false, "xterm-256color"},
+		{"only the input is a terminal", true, false, "xterm-256color"},
+		{"only the output is a terminal", false, true, "xterm-256color"},
+		{"both are dumb terminals", true, true, "dumb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TERM", tc.term)
+			run := newInitHuhRun(t)
+			screen := startInitHuhScreen(t, nil, tc.input, tc.output, "--config", run.path)
+			screen.expectLines(initHuhLinePrompts)
+			screen.press(lines)
+			stdout, stderr, err := screen.finish()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(stdout, initHuhLinePrompts+"Initialized Conveyor organization") {
+				t.Fatalf("line prompts = %q, want %q and then the result", stdout, initHuhLinePrompts)
+			}
+			run.requireWritten(t, initHuhDefaults(), "https://conveyor.example", stdout, stderr)
+		})
+	}
+	t.Run("streams that are not files", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		stdout, stderr, err := runInitCommand(t, strings.NewReader(lines), "--config", run.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(stdout, initHuhLinePrompts+"Initialized Conveyor organization") {
+			t.Fatalf("line prompts = %q, want %q and then the result", stdout, initHuhLinePrompts)
+		}
+		run.requireWritten(t, initHuhDefaults(), "https://conveyor.example", stdout, stderr)
+	})
+	t.Run("both are terminals", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+		screen.awaitFocus("Organization name")
+		screen.press(initHuhEscape)
+		stdout, stderr, err := screen.finish()
+		if err == nil {
+			t.Fatal("the canceled form succeeded")
+		}
+		run.requireNothingWritten(t, stdout, stderr)
+	})
+}
+
+// Line input that ends early gives the rest their defaults, and one refusal names
+// what is missing. A read failure is not an end.
+func TestInitHuhLines(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	broken := errors.New("input device failed")
+	upToURL := strings.Repeat("\n", 6) + initHuhURL
+	trunk := initHuhDefaults()
+	trunk.BaseBranch = "trunk"
+	for _, tc := range []struct {
+		name    string
+		input   io.Reader
+		prompts string
+		want    initAnswers
+		message string
+	}{
+		{"ends after two answers", strings.NewReader("\n\n"), "Organization name [Env Org]: First operator display name [Env Operator]: First operator email [env@example.test]: ", initAnswers{}, "missing required init answers: --repository-url (repository URL)"},
+		{"fails after one answer", io.MultiReader(strings.NewReader("\n"), iotest.ErrReader(broken)), "Organization name [Env Org]: First operator display name [Env Operator]: ", initAnswers{}, "read first operator display name: input device failed"},
+		{"ends in the repository URL", strings.NewReader(upToURL), strings.TrimSuffix(initHuhLinePrompts, "Default branch [main]: "), initHuhDefaults(), ""},
+		{"last line has no line break", strings.NewReader(upToURL + "\ntrunk"), initHuhLinePrompts, trunk, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newInitHuhRun(t)
+			stdout, stderr, err := runInitCommand(t, tc.input, "--config", run.path)
+			if tc.message != "" {
+				if err == nil || err.Error() != tc.message {
+					t.Fatalf("error = %v, want %q", err, tc.message)
+				}
+				if !strings.HasPrefix(stdout, tc.prompts+"Usage:") {
+					t.Fatalf("line prompts = %q, want %q and then the usage text", stdout, tc.prompts)
+				}
+				run.requireNothingWritten(t, stdout, stderr)
+				stdout, stderr, err = runInitCommand(t, strings.NewReader(upToURL+"\n\n"), "--config", run.path)
+				tc.want, tc.prompts = initHuhDefaults(), initHuhLinePrompts
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(stdout, tc.prompts+"Initialized Conveyor organization") {
+				t.Fatalf("line prompts = %q, want %q and then the result", stdout, tc.prompts)
+			}
+			run.requireWritten(t, tc.want, "https://conveyor.example", stdout, stderr)
+		})
+	}
+}
+
+// Any answer flag wins over the form and the line prompts, and init then reads no
+// input, also at two terminals.
+func TestInitHuhFlags(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	inputPath := filepath.Join(t.TempDir(), "answers")
+	if err := os.WriteFile(inputPath, []byte(strings.Repeat("\n", 6)+initHuhURL+"\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// start opens the same valid lines for each run. The second value reads how
+	// far init got, and comes from a handle that shares the position.
+	start := func(t *testing.T, outputIsTerminal bool, args ...string) (*initHuhScreen, func() int64) {
+		t.Helper()
+		input, err := os.Open(inputPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return startInitHuhScreen(t, input, true, outputIsTerminal, args...), func() int64 {
+			t.Helper()
+			offset, err := input.Seek(0, io.SeekCurrent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return offset
+		}
+	}
+	// noQuestion refuses a form and a line prompt.
+	noQuestion := func(screen *initHuhScreen) {
+		linePrompt := screen.refuse
+		screen.refuse = func(all string) string {
+			if focused := initHuhFocus.FindString(all); focused != "" {
+				return fmt.Sprintf("init drew the form at %q although an answer flag was given", focused)
+			}
+			return linePrompt(all)
+		}
+	}
+	fixed := initFixtureAnswers()
+	every := initHuhByFlag(fixed)
+	type flagCase struct {
+		name, message string
+		args          []string
+		want          initAnswers
+	}
+	const missingURL = "missing required init answers: --repository-url (repository URL)"
+	urlOnly := initHuhDefaults()
+	cases := []flagCase{
+		{"every flag", "", initCommandArgs("", fixed)[2:], fixed},
+		{"blank values", "missing required init answers: --operator-email (first operator email), --repository-url (repository URL), --default-branch (default branch)", []string{"--default-branch", "", "--operator-email", " "}, initAnswers{}},
+	}
+	for _, question := range initHuhQuestions() {
+		tc := flagCase{"only " + question.flag, missingURL, []string{"--" + question.flag, every[question.flag]}, initAnswers{}}
+		if question.flag == "repository-url" {
+			tc.message, tc.want = "", urlOnly
+		}
+		cases = append(cases, tc)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newInitHuhRun(t)
+			screen, offset := start(t, true, append([]string{"--config", run.path}, tc.args...)...)
+			noQuestion(screen)
+			stdout, stderr, err := screen.finish()
+			if at := offset(); at != 0 {
+				t.Fatalf("init read %d bytes of standard input although an answer flag was given", at)
+			}
+			if tc.message != "" {
+				if err == nil || err.Error() != tc.message {
+					t.Fatalf("error = %v, want %q", err, tc.message)
+				}
+				if stdout != "" {
+					t.Fatalf("the refusal printed %q on standard output", stdout)
+				}
+				run.requireNothingWritten(t, stdout, stderr)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(stdout, "Initialized Conveyor organization") {
+				t.Fatalf("init printed %q before the result", stdout)
+			}
+			run.requireWritten(t, tc.want, "https://conveyor.example", stdout, stderr)
+		})
+	}
+	// The library cannot open a regular file as a terminal on every system, so
+	// this run gives it a pipe that a form would draw on.
+	t.Run("every flag at a terminal that can show the form", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		screen := startInitHuhScreen(t, nil, true, true, initCommandArgs(run.path, fixed)...)
+		noQuestion(screen)
+		stdout, stderr, err := screen.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.requireWritten(t, fixed, "https://conveyor.example", stdout, stderr)
+	})
+	t.Run("no flag reads the same input", func(t *testing.T) {
+		run := newInitHuhRun(t)
+		screen, offset := start(t, false, "--config", run.path)
+		screen.expectLines(initHuhLinePrompts)
+		stdout, stderr, err := screen.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offset() == 0 {
+			t.Fatal("the line prompts read nothing, so the position proves nothing about the flags")
+		}
+		run.requireWritten(t, initHuhDefaults(), "https://conveyor.example", stdout, stderr)
+	})
+}
+
+// Ctrl+C and Escape stop init before it writes, also when every answer is given.
+func TestInitHuhCancel(t *testing.T) {
+	useInitHuhEnvironment(t)
+	captureInitLog(t)
+	for _, tc := range []struct{ name, key string }{{"Ctrl+C", initHuhInterrupt}, {"Escape", initHuhEscape}} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newInitHuhRun(t)
+			fill := func() *initHuhScreen {
+				screen := startInitHuhScreen(t, nil, true, true, "--config", run.path)
+				screen.awaitFocus("Organization name")
+				screen.walk("Organization name", "Repository URL")
+				screen.answer("Repository URL", initHuhURL)
+				screen.walk("Repository URL", "Default branch")
+				return screen
+			}
+			screen := fill()
+			screen.press(tc.key)
+			screen.ending = "the cancellation by " + tc.name
+			stdout, stderr, err := screen.finish()
+			run.requireNothingWritten(t, stdout, stderr)
+			if err == nil || err.Error() != "init canceled" {
+				t.Fatalf("%s returned %v, want the error %q", tc.name, err, "init canceled")
+			}
+			if stderr != "Error: init canceled\n" {
+				t.Fatalf("standard error = %q, want the cancellation", stderr)
+			}
+			// The same places show a run that the person submits.
+			screen = fill()
+			screen.press(initHuhEnter)
+			stdout, stderr, err = screen.finish()
+			if err != nil {
+				t.Fatal(err)
+			}
+			run.requireWritten(t, initHuhDefaults(), "https://conveyor.example", stdout, stderr)
+		})
 	}
 }

@@ -102,7 +102,12 @@ func (c *StartupChecks) RunDrift(ctx context.Context, workspaces []string) {
 func (c *StartupChecks) RunGitHub(ctx context.Context, workspaces []string) {
 	for _, workspace := range workspaces {
 		run := newStartupPRRun(workspace, c.logf)
-		c.run(ctx, workspace, startupPass{StartupMergeReadinessPass, run.pass(c.Dispatcher.ReconcileMergeReadiness)})
+		// The pass names itself, so a merged pull request completes a task
+		// only when it is the one Conveyor recorded for the task.
+		readiness := func(ctx context.Context) (int, error) {
+			return c.Dispatcher.reconcileMergeReadiness(ctx, readByStartup)
+		}
+		c.run(ctx, workspace, startupPass{StartupMergeReadinessPass, run.pass(readiness)})
 		c.run(ctx, workspace, startupPass{StartupPullRequestsPass, run.pass(c.readPullRequestsAtStart)})
 	}
 }

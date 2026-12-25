@@ -44,7 +44,7 @@ func TestSubmissionChannelsValidateHeadAndClaimBeforeSideEffects(t *testing.T) {
 				dispatcher := dispatch.New(st, cfg, nil)
 				dispatcher.DisableMemoryQueueForTest()
 				reads, writes := 0, 0
-				orders := &workorder.Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+				orders := &workorder.Service{Store: st, Dispatcher: dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 					DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 						return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 					},
