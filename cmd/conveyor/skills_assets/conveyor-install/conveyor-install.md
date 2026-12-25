@@ -669,6 +669,21 @@ run it like any task in section 9; its plan and merge gates stay with the
 person. The person also installs the workspace GitHub App on each new
 repository, as in section 6.5.
 
+Each `conveyor repo init` run prints one line about its connection context. Find
+that line in the output that the install task's agent reports. Its second column
+is one of these statuses:
+
+- `context verified`: the server confirmed the server and workspace that the line
+  names, and the guidance records them.
+- `context unresolved`: the guidance records no server and workspace.
+- `context retained without reverification`: the run could not verify the context
+  and kept the earlier verified details.
+
+A refused run adds an ending to the status. With `, nothing written`, nothing
+that the run wrote is left. With `, rollback incomplete`, the error names each
+path that is still changed. The install task's agent must correct those paths in
+the task worktree before it runs the command again.
+
 ### 8.4 Invite people
 
 Invite each member by email with a role: `viewer`, `executor`,
@@ -773,6 +788,10 @@ each result to the person (AC-3.7):
   Claude Code, `claude mcp list` reports each connection's state.
   For an OAuth registration, the person signs in from the client first.
   `conveyor mcp install --list` reports the registration on disk only.
+- **Repository guidance.** For each finished install task, read the context line
+  that its agent reported, as section 8.3 describes. Only `context verified`
+  shows that the server confirmed the recorded server and workspace in that run.
+  Do not run `conveyor repo init` on the base branch to check this.
 
 A healthy server and a sign-in do not prove that agents can deliver. Suggest
 a first small task, such as the repository's install task, worked in an agent

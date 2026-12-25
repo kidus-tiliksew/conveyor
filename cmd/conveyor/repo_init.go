@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/cmd/conveyor/localgit"
@@ -36,12 +35,10 @@ func repoInitCmd() *cobra.Command {
 		Use: "init", Short: "Install repository guidance and project-scoped agent skills",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			root, err := repositoryRoot(cmd.Context())
+			root, err := repoInitRoot(cmd.Context())
 			if err != nil {
-				return fmt.Errorf("req-agent-guidance-install REQ-2/AC-2.6: conveyor repo init requires a repository checkout")
-			}
-			root, err = filepath.EvalSymlinks(root)
-			if err != nil {
+				report := repoInitReport{out: cmd.OutOrStdout(), status: repoInitUnresolved, detail: "no repository checkout"}
+				report.failed(err)
 				return err
 			}
 			c := newClient()
@@ -51,6 +48,14 @@ func repoInitCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&guidanceOnly, "guidance-only", false, "Refresh root guidance without inspecting or installing project skills")
 	return cmd
+}
+
+func repoInitRoot(ctx context.Context) (string, error) {
+	root, err := repositoryRoot(ctx)
+	if err != nil {
+		return "", fmt.Errorf("req-agent-guidance-install REQ-2/AC-2.6: conveyor repo init requires a repository checkout")
+	}
+	return filepath.EvalSymlinks(root)
 }
 
 // req-agent-guidance-install AC-2.7: all fields come from one authenticated
@@ -352,22 +357,143 @@ func prepareRepositoryWithInstaller(root, version, name, base string, out io.Wri
 	return prepareRepositoryWithOptions(root, version, name, base, out, repoInitOptions{}, install, connection...)
 }
 
+// repoInitOptions holds the mode of one run and its file steps. A test replaces
+// a step to make it fail in that run only.
 type repoInitOptions struct {
 	guidanceOnly bool
+	createTemp   func(dir, pattern string) (*os.File, error)
+	check        func(repoGuidanceFile) error
+	symlink      func(string, string) error
 	rename       func(string, string) error
 }
 
-func prepareRepositoryWithOptions(root, version, name, base string, out io.Writer, options repoInitOptions, install repoSkillInstaller, connection ...repoInitContext) error {
+func (options repoInitOptions) withDefaults() repoInitOptions {
+	if options.createTemp == nil {
+		options.createTemp = os.CreateTemp
+	}
+	if options.check == nil {
+		options.check = checkRepoInitPrior
+	}
+	if options.symlink == nil {
+		options.symlink = os.Symlink
+	}
 	if options.rename == nil {
 		options.rename = os.Rename
 	}
+	return options
+}
+
+const (
+	repoInitVerified   = "context verified"
+	repoInitUnresolved = "context unresolved"
+	repoInitRetained   = "context retained without reverification"
+)
+
+// repoInitReport prints the outcome of one run. A person or agent reads from it
+// which connection context the guidance holds, so every run prints exactly one
+// context line. The line holds only fixed text and the server and workspace that
+// the guidance records, never an error or a value that failed verification.
+type repoInitReport struct {
+	out            io.Writer
+	status, detail string
+	// tool and target name what the run refused. They stay empty when the run
+	// found no checkout, because there is no file to name.
+	tool, target string
+	sent         bool
+}
+
+func newRepoInitReport(out io.Writer, connection ...repoInitContext) *repoInitReport {
+	if len(connection) > 0 && connection[0].Server != "" {
+		return &repoInitReport{out: out, status: repoInitVerified, detail: connection[0].Server + " workspace " + connection[0].Workspace}
+	}
+	return &repoInitReport{out: out, status: repoInitUnresolved, detail: "no verified server and workspace"}
+}
+
+func (report *repoInitReport) context(suffix string) {
+	if report.sent {
+		return
+	}
+	report.sent = true
+	fmt.Fprintf(report.out, "repo\t%s%s\t%s\n", report.status, suffix, report.detail)
+}
+
+// failed runs after the undo, because only its result shows whether anything
+// the run wrote is still there.
+func (report *repoInitReport) failed(err error) {
+	suffix := ", nothing written"
+	var left *undoFailure
+	if errors.As(err, &left) {
+		suffix = ", rollback incomplete"
+	}
+	report.context(suffix)
+	if report.target != "" {
+		fmt.Fprintf(report.out, "%s\trefused\t%s\n", report.tool, report.target)
+	}
+}
+
+func (report *repoInitReport) succeeded(guidance []repoGuidanceFile, results []skillInstallFile, reports []skillInstallReport) {
+	report.context("")
+	for _, item := range guidance {
+		if item.skip {
+			continue
+		}
+		fmt.Fprintf(report.out, "repo\t%s\t%s\n", item.status, item.target)
+	}
+	for _, item := range results {
+		status := "updated"
+		if item.status == "created" {
+			status = "written"
+		} else if item.status == "unchanged" {
+			status = "unchanged"
+		}
+		fmt.Fprintf(report.out, "%s\t%s\t%s\n", item.tool, status, item.target)
+	}
+	for _, item := range reports {
+		fmt.Fprintf(report.out, "%s\t%s\t%s\n", item.tool, item.status, item.target)
+	}
+}
+
+// installRepoSkills runs the shared installer and also returns what it wrote,
+// so that a later guidance failure can undo the skills. A failed installer has
+// already undone its own writes.
+func installRepoSkills(install repoSkillInstaller, root string, destinations []skillDestination, version string) (results []skillInstallFile, reports []skillInstallReport, writes []installWrite, err error) {
+	results, reports, err = install(root, destinations, version, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, item := range results {
+		for _, directory := range item.directories {
+			writes = append(writes, installWrite{base: root, target: directory, kind: os.ModeDir})
+		}
+		if item.status != "unchanged" {
+			writes = append(writes, item.published(root))
+		}
+	}
+	return results, reports, writes, nil
+}
+
+func prepareRepositoryWithOptions(root, version, name, base string, out io.Writer, options repoInitOptions, install repoSkillInstaller, connection ...repoInitContext) (err error) {
+	options = options.withDefaults()
+	report := newRepoInitReport(out, connection...)
+	// Every write is recorded as it happens, and a failed run undoes them all
+	// before it reports. Each return below goes through this one place.
+	var writes []installWrite
+	defer func() {
+		if err == nil {
+			return
+		}
+		if undoErr := undoInstallWrites(writes); undoErr != nil {
+			err = errors.Join(err, undoErr)
+		}
+		report.failed(err)
+	}()
 	refuse := func(tool, target string, err error) error {
-		fmt.Fprintf(out, "%s\trefused\t%s\n", tool, target)
+		report.tool, report.target = tool, target
 		return err
 	}
 	section, err := renderRepoInit(version, name, base, connection...)
 	if err != nil {
-		return err
+		return refuse("repo", root, err)
 	}
 	guidance, err := planRepoGuidance(root, section)
 	if err != nil {
@@ -383,14 +509,13 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 		return refuse("repo", root, err)
 	}
 	if retained {
-		fmt.Fprintln(out, "repo\tcontext retained without reverification\tprior verified guidance")
+		report.status, report.detail = repoInitRetained, "prior verified guidance"
 	}
 	// req-agent-guidance-install AC-2.3: explicit guidance-only mode never inspects skill destinations.
 	var destinations []skillDestination
 	if !options.guidanceOnly {
 		destinations = skillDestinations(root, supportedSkillTools, true)
 	}
-	var skillPlan []skillInstallFile
 	for _, destination := range destinations {
 		// Unlike user-global skills install, repo init never follows tool roots
 		// through dotfile-manager symlinks, which could write outside the checkout.
@@ -406,123 +531,75 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 				return refuse(item.tool, item.target, fmt.Errorf("refusing %s: file is not owned by Conveyor", item.target))
 			}
 		}
-		skillPlan = append(skillPlan, items...)
 	}
-	// Remember missing directories so failed preparation removes only empty
-	// directories created by this operation, deepest first.
-	var directories []string
-	seen := map[string]bool{}
-	for _, item := range skillPlan {
-		for dir := filepath.Dir(item.target); dir != root; dir = filepath.Dir(dir) {
-			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-				break
-			}
-			if !seen[dir] {
-				seen[dir] = true
-				directories = append(directories, dir)
-			}
-		}
-	}
-	sort.Slice(directories, func(i, j int) bool { return len(directories[i]) > len(directories[j]) })
-	success := false
-	defer func() {
-		for _, item := range guidance {
-			if item.staged != "" {
-				_ = os.Remove(item.staged)
-			}
-		}
-		if !success {
-			for _, dir := range directories {
-				_ = os.Remove(dir)
-			}
-		}
-	}()
 	for index := range guidance {
 		item := &guidance[index]
 		if item.link != "" || item.skip || item.status == "unchanged" {
 			continue
 		}
-		file, err := os.CreateTemp(root, ".conveyor-repo-init-*")
+		file, err := options.createTemp(root, ".conveyor-repo-init-*")
 		if err != nil {
-			return err
+			return refuse("repo", item.target, err)
 		}
 		item.staged = file.Name()
+		// After publication the staged name is gone and there is nothing to undo.
+		writes = append(writes, installWrite{base: root, target: item.staged})
 		_, writeErr := file.Write(item.content)
 		err = errors.Join(writeErr, file.Chmod(item.mode.Perm()), file.Sync(), file.Close())
 		if err != nil {
-			return err
+			return refuse("repo", item.target, err)
 		}
 	}
 	var results []skillInstallFile
 	var reports []skillInstallReport
 	if !options.guidanceOnly {
-		results, reports, err = install(root, destinations, version, false)
-	}
-	if err != nil {
-		return refuse("repo", root, err)
-	}
-	var written []repoGuidanceFile
-	rollback := func() error {
-		var restoreErr error
-		for i := len(written) - 1; i >= 0; i-- {
-			item := written[i]
-			restoreErr = errors.Join(restoreErr, restoreRepoInitFile(item.target, item.prior, item.mode, item.exists))
-		}
-		for _, item := range results {
-			if item.status != "unchanged" {
-				restoreErr = errors.Join(restoreErr, restoreRepoInitFile(item.target, item.prior, item.mode, item.exists))
-			}
-		}
-		return restoreErr
-	}
-	// Recheck preserved links as well as all regular preimages before publishing.
-	for _, item := range guidance {
-		if err := checkRepoInitPrior(item); err != nil {
-			return refuse("repo", item.target, errors.Join(err, rollback()))
-		}
-	}
-	for _, item := range guidance {
-		if item.skip || item.status == "unchanged" {
-			continue
-		}
-		// An existing supported link shares its regular target write. A planned
-		// link must reach os.Symlink below when AGENTS.md is absent beside a
-		// regular CLAUDE.md. Publication runs in plan order, so a later failed
-		// CLAUDE.md write rolls back the new link (AC-2.11).
-		if item.link != "" && item.exists {
-			continue
-		}
-		if err = checkRepoInitPrior(item); err == nil {
-			if item.link != "" {
-				err = os.Symlink(item.link, item.target)
-			} else {
-				err = options.rename(item.staged, item.target)
-			}
-		}
+		var skillWrites []installWrite
+		results, reports, skillWrites, err = installRepoSkills(install, root, destinations, version)
 		if err != nil {
-			return refuse("repo", item.target, errors.Join(err, rollback()))
+			return refuse("repo", root, err)
 		}
-		written = append(written, item)
+		writes = append(writes, skillWrites...)
 	}
-	success = true
-	for _, item := range guidance {
-		if item.skip {
-			continue
+	publish := func() error {
+		// Recheck preserved links as well as all regular preimages before publishing.
+		for _, item := range guidance {
+			if err := options.check(item); err != nil {
+				return refuse("repo", item.target, err)
+			}
 		}
-		fmt.Fprintf(out, "repo\t%s\t%s\n", item.status, item.target)
-	}
-	for _, item := range results {
-		status := "updated"
-		if item.status == "created" {
-			status = "written"
-		} else if item.status == "unchanged" {
-			status = "unchanged"
+		for _, item := range guidance {
+			if item.skip || item.status == "unchanged" {
+				continue
+			}
+			// An existing supported link shares its regular target write. A planned
+			// link must reach the symlink step below when AGENTS.md is absent beside
+			// a regular CLAUDE.md. Publication runs in plan order, so a later failed
+			// CLAUDE.md write removes the new link.
+			if item.link != "" && item.exists {
+				continue
+			}
+			if err := options.check(item); err != nil {
+				return refuse("repo", item.target, err)
+			}
+			write := installWrite{base: root, target: item.target, prior: item.prior, mode: item.mode, existed: item.exists}
+			var publishErr error
+			if item.link != "" {
+				write.kind, write.link = os.ModeSymlink, item.link
+				publishErr = options.symlink(item.link, item.target)
+			} else {
+				publishErr = options.rename(item.staged, item.target)
+			}
+			if publishErr != nil {
+				return refuse("repo", item.target, publishErr)
+			}
+			writes = append(writes, write)
 		}
-		fmt.Fprintf(out, "%s\t%s\t%s\n", item.tool, status, item.target)
+		return nil
 	}
-	for _, report := range reports {
-		fmt.Fprintf(out, "%s\t%s\t%s\n", report.tool, report.status, report.target)
+	if err := publish(); err != nil {
+		return err
 	}
+	report.succeeded(guidance, results, reports)
 	return nil
 }
 
@@ -543,25 +620,6 @@ func checkRepoInitPrior(item repoGuidanceFile) error {
 	prior, err := os.ReadFile(item.target)
 	if err != nil || !bytes.Equal(prior, item.prior) {
 		return fmt.Errorf("refusing %s: guidance changed during preparation", item.target)
-	}
-	return nil
-}
-
-func restoreRepoInitFile(target string, prior []byte, mode os.FileMode, existed bool) error {
-	var err error
-	if existed {
-		err = os.WriteFile(target, prior, mode.Perm())
-		if err == nil {
-			err = os.Chmod(target, mode.Perm())
-		}
-	} else {
-		err = os.Remove(target)
-		if os.IsNotExist(err) {
-			err = nil
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("restore %s: %w", target, err)
 	}
 	return nil
 }

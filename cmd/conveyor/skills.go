@@ -171,6 +171,9 @@ type skillInstallFile struct {
 	exists     bool
 	status     string
 	safetyRoot string
+	// directories holds the folders this run made for the file, outermost
+	// first. A later failure removes these and no folder that already existed.
+	directories []string
 }
 
 type skillTool struct {
@@ -367,6 +370,24 @@ func installEmbeddedSkillsForDestinations(base string, destinations []skillDesti
 }
 
 func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+	return installEmbeddedSkillsWithRename(base, destinations, version, force, os.Rename)
+}
+
+// installEmbeddedSkillsWithRename takes the rename step as an argument, so a
+// caller can make one publication fail without a switch shared by all runs.
+func installEmbeddedSkillsWithRename(base string, destinations []skillDestination, version string, force bool, rename func(string, string) error) (results []skillInstallFile, reports []skillInstallReport, err error) {
+	// Every write is recorded as it happens. A failed run undoes the record from
+	// the newest entry back, so each folder is empty when its turn comes.
+	var writes []installWrite
+	defer func() {
+		if err == nil {
+			return
+		}
+		results, reports = nil, nil
+		if undoErr := undoInstallWrites(writes); undoErr != nil {
+			err = errors.Join(err, undoErr)
+		}
+	}()
 	active, reports, err := activeSkillDestinations(base, destinations)
 	if err != nil {
 		return nil, nil, err
@@ -390,12 +411,6 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 		path  string
 	}
 	staged := make([]stagedFile, 0, len(plan))
-	cleanup := func() {
-		for _, item := range staged {
-			_ = os.Remove(item.path)
-		}
-	}
-	defer cleanup()
 
 	for index := range plan {
 		if plan[index].status == "unchanged" {
@@ -405,8 +420,14 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 			return nil, nil, err
 		}
 		directory := filepath.Dir(plan[index].target)
-		if err = os.MkdirAll(directory, 0o755); err != nil {
-			return nil, nil, fmt.Errorf("create skills directory %s: %w", directory, err)
+		undoBase := plan[index].undoBase(base)
+		created, mkdirErr := makeInstallDirectories(directory)
+		plan[index].directories = created
+		for _, path := range created {
+			writes = append(writes, installWrite{base: undoBase, target: path, kind: fs.ModeDir})
+		}
+		if mkdirErr != nil {
+			return nil, nil, fmt.Errorf("create skills directory %s: %w", directory, mkdirErr)
 		}
 		if err = ensureSafeInstallPath(plan[index].safetyRoot, plan[index].target); err != nil {
 			return nil, nil, err
@@ -416,23 +437,22 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 			return nil, nil, fmt.Errorf("stage %s: %w", plan[index].target, createErr)
 		}
 		temporaryPath := temporary.Name()
+		// Recorded before the first write, so a failed write leaves no file.
+		// After publication the staged name is gone and there is nothing to undo.
+		writes = append(writes, installWrite{base: undoBase, target: temporaryPath})
 		if chmodErr := temporary.Chmod(0o644); chmodErr != nil {
 			_ = temporary.Close()
-			_ = os.Remove(temporaryPath)
 			return nil, nil, fmt.Errorf("set permissions on staged %s: %w", plan[index].target, chmodErr)
 		}
 		if _, writeErr := temporary.Write(plan[index].content); writeErr != nil {
 			_ = temporary.Close()
-			_ = os.Remove(temporaryPath)
 			return nil, nil, fmt.Errorf("stage %s: %w", plan[index].target, writeErr)
 		}
 		if syncErr := temporary.Sync(); syncErr != nil {
 			_ = temporary.Close()
-			_ = os.Remove(temporaryPath)
 			return nil, nil, fmt.Errorf("sync staged %s: %w", plan[index].target, syncErr)
 		}
 		if closeErr := temporary.Close(); closeErr != nil {
-			_ = os.Remove(temporaryPath)
 			return nil, nil, fmt.Errorf("close staged %s: %w", plan[index].target, closeErr)
 		}
 		staged = append(staged, stagedFile{index: index, path: temporaryPath})
@@ -452,31 +472,181 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 		}
 	}
 
-	written := make([]int, 0, len(staged))
-	rollback := func() error {
-		var rollbackErr error
-		for index := len(written) - 1; index >= 0; index-- {
-			item := plan[written[index]]
-			if item.exists {
-				if restoreErr := os.WriteFile(item.target, item.prior, item.mode.Perm()); restoreErr != nil {
-					rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore %s: %w", item.target, restoreErr))
-				}
-			} else if removeErr := os.Remove(item.target); removeErr != nil && !os.IsNotExist(removeErr) {
-				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("remove partial %s: %w", item.target, removeErr))
-			}
-		}
-		return rollbackErr
-	}
 	for _, item := range staged {
 		if err = ensureSafeInstallPath(plan[item.index].safetyRoot, plan[item.index].target); err == nil {
-			err = os.Rename(item.path, plan[item.index].target)
+			err = rename(item.path, plan[item.index].target)
 		}
 		if err != nil {
-			return nil, nil, errors.Join(fmt.Errorf("install %s: %w", plan[item.index].target, err), rollback())
+			return nil, nil, fmt.Errorf("install %s: %w", plan[item.index].target, err)
 		}
-		written = append(written, item.index)
+		writes = append(writes, plan[item.index].published(base))
 	}
 	return plan, reports, nil
+}
+
+// undoBase is the outermost folder that an undo checks for links. A tool root
+// can reach outside the chosen base through a link that a person set up. The
+// installer resolved that link, so the check starts at the resolved folder.
+func (item skillInstallFile) undoBase(base string) string {
+	if pathWithin(base, item.target) {
+		return base
+	}
+	return item.safetyRoot
+}
+
+func (item skillInstallFile) published(base string) installWrite {
+	return installWrite{base: item.undoBase(base), target: item.target, prior: item.prior, mode: item.mode, existed: item.exists}
+}
+
+// makeInstallDirectories makes each missing folder by itself and returns only
+// the ones it made. Another program can make one of them first, and an undo
+// must leave that folder alone.
+func makeInstallDirectories(directory string) (created []string, err error) {
+	var missing []string
+	for path := directory; ; path = filepath.Dir(path) {
+		_, err := os.Lstat(path)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		missing = append(missing, path)
+	}
+	for index := len(missing) - 1; index >= 0; index-- {
+		err := os.Mkdir(missing[index], 0o755)
+		if err == nil {
+			created = append(created, missing[index])
+		} else if !os.IsExist(err) {
+			return created, err
+		}
+	}
+	return created, nil
+}
+
+// installWrite is one path that a run made or replaced, with what the path held
+// before. The skill installer and repo init undo a failed run through it.
+type installWrite struct {
+	// base is the outermost folder whose contents belong to the run. No folder
+	// between it and the target can be a link when the undo runs.
+	base   string
+	target string
+	// kind is the type of file the run left: zero for a regular file,
+	// fs.ModeDir or fs.ModeSymlink.
+	kind    fs.FileMode
+	link    string
+	prior   []byte
+	mode    fs.FileMode
+	existed bool
+}
+
+// undoFailure names one path that a failed run could not put back. Its type
+// tells a caller that something the run wrote is still there.
+type undoFailure struct {
+	path string
+	err  error
+}
+
+func (failure *undoFailure) Error() string {
+	return fmt.Sprintf("could not undo the change to %s: %v", failure.path, failure.err)
+}
+
+func (failure *undoFailure) Unwrap() error { return failure.err }
+
+// undoInstallWrites undoes every write, newest first. One failure does not stop
+// the others, and the returned error names each path that stays.
+func undoInstallWrites(writes []installWrite) error {
+	var failed error
+	for index := len(writes) - 1; index >= 0; index-- {
+		if err := writes[index].undo(); err != nil {
+			failed = errors.Join(failed, &undoFailure{path: writes[index].target, err: err})
+		}
+	}
+	return failed
+}
+
+func (write installWrite) undo() error {
+	present, err := write.inspect()
+	if err != nil {
+		return err
+	}
+	if write.existed {
+		return write.restore()
+	}
+	if !present {
+		return nil
+	}
+	if err := os.Remove(write.target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// inspect looks at the target and its folders without following links. Another
+// program can replace a path after this run wrote it. The new file or link is
+// not this run's to change, so anything unexpected is an error.
+func (write installWrite) inspect() (present bool, err error) {
+	base := filepath.Clean(write.base)
+	for folder := filepath.Dir(write.target); ; folder = filepath.Dir(folder) {
+		info, err := os.Lstat(folder)
+		if err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		if err == nil && !info.IsDir() {
+			return false, fmt.Errorf("%s is no longer a folder", folder)
+		}
+		if folder == base || folder == filepath.Dir(folder) {
+			break
+		}
+	}
+	info, err := os.Lstat(write.target)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode().Type() != write.kind {
+		return true, errors.New("another program replaced it")
+	}
+	if write.kind == fs.ModeSymlink {
+		link, err := os.Readlink(write.target)
+		if err != nil {
+			return true, err
+		}
+		if link != write.link {
+			return true, errors.New("another program replaced it")
+		}
+	}
+	return true, nil
+}
+
+// restore puts the old bytes back through a new file that only its owner can
+// read, and moves it into place once it has the old mode. The published file
+// can be more open than the old one, so the old bytes never go into it.
+func (write installWrite) restore() (err error) {
+	file, err := os.CreateTemp(filepath.Dir(write.target), ".conveyor-restore-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if removeErr := os.Remove(file.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+	_, writeErr := file.Write(write.prior)
+	mode := write.mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	if err := errors.Join(writeErr, file.Chmod(mode), file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	// The path can change while the bytes are written, so look again.
+	if _, err := write.inspect(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), write.target)
 }
 
 // unownedSkillError refuses a skill file that Conveyor did not write. The file
