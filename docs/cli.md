@@ -397,15 +397,16 @@ closed crate refuses the whole tasks layer and names the item.
 ## inbox
 
 ```sh
-conveyor inbox [--band decisions|blocked|automatic] [--limit N] [--offset N] [--json]
+conveyor inbox [--band decisions|feedback|blocked|automatic] [--limit N] [--offset N] [--json]
 ```
 
 Reads `GET /v1/next-actions`, passing `band`, `limit`, and `offset` through.
 Items print in server order under band headings; the CLI never sorts, bands,
-or filters. Blocked items name each blocker's task ID and title. The listing
-ends with `showing <n> of <total>` (from `X-Conveyor-Total`) and the count of
-recent factory acts; `--band automatic` also lists each act. `--json` writes
-the server body verbatim.
+or filters. Feedback reports print under `feedback`, after the decisions, so
+`--band decisions` leaves them out. Blocked items name each blocker's task ID
+and title. The listing ends with `showing <n> of <total>` (from
+`X-Conveyor-Total`) and the count of recent factory acts; `--band automatic`
+also lists each act. `--json` writes the server body verbatim.
 
 A feedback report prints on one line: its kind, its ID, a reason, where it came
 from, and its summary, labelled as untrusted:
