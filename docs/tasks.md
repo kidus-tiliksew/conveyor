@@ -792,8 +792,10 @@ lines. The page also ends before the line that would make its JSON body
 sum is less than `total`. Each 200 response sends an `ETag`, the hash of the
 body, and a matching `If-None-Match` answers `304` with no body. The MCP
 `get_board` tool and `conveyor board --json` serve the same page.
-`GET /v1/next-actions` returns the inbox: `decisions`, `blocked`, and `automatic`
-bands, paging headers, `document_proposal` items, and an `acts` log. Each
+`GET /v1/next-actions` returns the inbox: `decisions`, `feedback`, `blocked`, and
+`automatic` bands in that order, paging headers, `document_proposal` items in
+the `decisions` band, `feedback_report` items in the `feedback` band, and an
+`acts` log. A read with `band=decisions` returns no feedback reports. Each
 `document_proposal` item carries `proposal.age_seconds`, the whole seconds since
 `proposed_at` at read time (zero for a future time, omitted without one), and
 the server's `label`, `question`, and `if_ignored` text. `if_ignored` reads
@@ -806,7 +808,8 @@ parked the task, and `summaries.dispatch_failure` the latest dispatch failure.
 Pending proposals expose `attention.task_count` and
 `attention.operator_decisions` from that same projection.
 `task_count` counts the tasks in the `decisions` band, and `operator_decisions`
-adds the pending document proposals, so it equals the `decisions` total. A task
+adds the pending document proposals and the feedback reports in the Inbox, so it
+equals the `decisions` and `feedback` totals together. A task
 with `actor=operator` and `judgment=false`, such as a stalled one, is listed
 under `automatic` and left out of both. It still has `needs_attention` and
 appears in `GET /v1/attention/tasks` for its assignee.
