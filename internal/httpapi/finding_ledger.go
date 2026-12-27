@@ -187,7 +187,7 @@ func (s *Server) adjudicateTaskFindings(w http.ResponseWriter, r *http.Request) 
 	if task.State == core.TaskQueued && s.OnCreate != nil {
 		s.OnCreate(r.Context(), task.ID)
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, map[string]any{
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, map[string]any{
 		"task":     task,
 		"findings": entries,
 	})

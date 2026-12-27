@@ -546,7 +546,7 @@ func (s *Server) clearTaskCrate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeCrateTask(w http.ResponseWriter, r *http.Request, task core.Task) {
-	s.writeTaskJSON(w, r, http.StatusOK, task)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, task)
 }
 
 func cratePullRequestFrom(payload json.RawMessage) *cratePullRequest {

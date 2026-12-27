@@ -127,7 +127,7 @@ func (s *Server) writeTasks(w http.ResponseWriter, r *http.Request, page store.T
 	w.Header().Set("X-Conveyor-Total", strconv.Itoa(page.Total))
 	w.Header().Set("X-Conveyor-Limit", strconv.Itoa(limit))
 	w.Header().Set("X-Conveyor-Offset", strconv.Itoa(offset))
-	s.writeTaskJSON(w, r, http.StatusOK, rows)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, rows)
 }
 
 func (s *Server) nextActionOptions(r *http.Request) (store.NextActionOptions, error) {

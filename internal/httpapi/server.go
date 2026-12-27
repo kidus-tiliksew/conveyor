@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -815,7 +816,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 	if s.OnCreate != nil {
 		s.OnCreate(r.Context(), id)
 	}
-	s.writeTaskJSON(w, r, http.StatusAccepted, t)
+	s.writeRedactedTaskJSON(w, r, http.StatusAccepted, t)
 }
 
 // refuseRedispatchAtPlanRevisionGate answers the redispatch route before any
@@ -917,7 +918,7 @@ func (s *Server) setTaskAssignee(w http.ResponseWriter, r *http.Request) {
 		writeClassifiedStoreError(w, r, err, assigneeRefusals(request.AssigneeCompanionID != "")...)
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, task)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, task)
 }
 
 func (s *Server) requireMutationCapability(capability core.Capability) func(http.Handler) http.Handler {
@@ -1295,7 +1296,7 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, result)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, result)
 }
 
 func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
@@ -1326,7 +1327,7 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 			refuseSentinel(store.ErrNotFound, http.StatusBadRequest, "task not found"))
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, result)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, result)
 }
 
 func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
@@ -1403,7 +1404,7 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// The cancel committed before this read, so the answer is 200 and not 202
 	// (req-task-lifecycle-and-queue REQ-8; component-task-lifecycle invariant 31).
-	s.writeTaskJSON(w, r, http.StatusOK, updated)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, updated)
 }
 
 func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
@@ -1611,7 +1612,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusAccepted, map[string]any{
+	s.writeRedactedTaskJSON(w, r, http.StatusAccepted, map[string]any{
 		"task":               updated,
 		"checkout_command":   checkoutCommand,
 		"checkout_available": checkoutAvailable,
@@ -1700,7 +1701,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(id))
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, updated)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, updated)
 }
 
 // mergeTaskAtGate is the one-act operator merge at the merge_approval gate
@@ -1751,7 +1752,7 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 		return
 	}
 	s.mergeReadiness.forget(r.Context(), task.ID)
-	s.writeTaskJSON(w, r, http.StatusOK, updated)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, updated)
 }
 
 func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
@@ -1894,6 +1895,10 @@ type taskCreateResponse struct {
 	SizeWarnings []string `json:"size_warnings,omitempty"`
 }
 
+// The reply keeps the description as the request sent it. It shows no other
+// person's text, because a retry that names a stored task with another
+// description is refused.
+//
 // newTaskCreateResponse measures the submitted body, not the stored one, so a
 // repeated request gets the same advice as the first.
 func newTaskCreateResponse(task core.Task, submittedBody string) taskCreateResponse {
@@ -2948,7 +2953,7 @@ func (s *Server) listTaskOperations(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, items)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, items)
 }
 
 // taskOperationsItems assembles task-operations rows. A row carries no pull
@@ -3281,6 +3286,21 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	// Recorded events can hold a secret, and the labels and summaries below cut
+	// their text. A cut can split a secret so that the redactor misses it, so
+	// every value this read shows comes from a redacted copy. State rules keep
+	// the recorded events.
+	redactor, err := s.requestRedactor(r.Context())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	r = r.WithContext(withRequestRedactor(r.Context(), redactor))
+	shownEvents, err := redactEventsForRead(events, redactor)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	contextRequirements, contextDesigns := store.ActiveTaskContextReferences(events)
 	contextProposals, err := s.Store.ListTaskContextProposals(r.Context(), id, core.TaskContextProposalProposed)
 	if err != nil {
@@ -3295,6 +3315,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	interventions = redactInterventionsForRead(interventions, redactor)
 	spec, hasSpec, err := s.Store.GetLatestSpecVersion(r.Context(), id)
 	if err != nil {
 		writeStoreFailure(w, r, err)
@@ -3362,7 +3383,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		workOrders[index].Assignee = task.Assignee.Clone()
 	}
 	workOrders = projectAssigneeClaimability(r.Context(), workOrders)
-	decorateWorkOrderAgentActivity(workOrders, events)
+	decorateWorkOrderAgentActivity(workOrders, shownEvents)
 	checkoutCommand, checkoutAvailable, checkoutGuidance := checkoutStateFromHistory(id, events)
 	// One metadata read serves both the task context and the checkpoint
 	// citations, keyed by tier so a shared ID keeps both rows.
@@ -3427,12 +3448,12 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item := reviewItem{
-		Task: task, Jobs: jobs, Events: events, Interventions: interventions,
+		Task: task, Jobs: jobs, Events: shownEvents, Interventions: interventions,
 		CheckoutCommand: checkoutCommand, CheckoutAvailable: checkoutAvailable, CheckoutGuidance: checkoutGuidance,
 		NeedsAttention:            action.Actor == nextaction.ActorOperator,
 		NextAction:                &compact,
 		AtMergeGate:               store.AtMergeGate(task, events),
-		ForgeFailure:              store.LatestForgeFailure(events),
+		ForgeFailure:              store.LatestForgeFailure(shownEvents),
 		Spec:                      specPointer,
 		WorkOrders:                workOrderViews,
 		ReviewDiagnostics:         store.ReviewVerdictDiagnostics(workOrders, events, time.Now().UTC()),
@@ -3453,17 +3474,17 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 			writeStoreFailure(w, r, err)
 			return
 		}
-		s.writeTaskJSON(w, r, http.StatusOK, taskDetailProjection{item})
+		s.writeRedactedTaskJSON(w, r, http.StatusOK, taskDetailProjection{item})
 		return
 	}
 	// Every derivation above ran on the complete ledger; the bounded view
 	// changes only how events are presented and adds the summaries.
-	pageEvents, eventPage, err := s.boundedTaskEventSection(r, id, events)
+	pageEvents, eventPage, err := s.boundedTaskEventSection(r, id, shownEvents)
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	summaries := deriveTaskDetailSummaries(events, jobs, workOrders)
+	summaries := deriveTaskDetailSummaries(shownEvents, jobs, workOrders)
 	// A closing report's text passes the report route's renderer, so both
 	// reads serve the same redacted, cut text (component-web-task-surfaces
 	// invariant 74).
@@ -3474,7 +3495,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 	// Plan cycles fold the complete ledger and the interventions this read
 	// already holds, with no store call of their own
 	// (component-web-task-surfaces invariants 26 and 67).
-	summaries.PlanCycles = derivePlanCycles(events, interventions)
+	summaries.PlanCycles = derivePlanCycles(shownEvents, interventions)
 	if err := s.enrichReviewSeatSummaries(r.Context(), task, workOrders, events, &summaries); err != nil {
 		writeStoreFailure(w, r, err)
 		return
@@ -3485,7 +3506,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	item.Events = nil
 	w.Header().Set("X-Conveyor-Detail-View", "bounded")
-	s.writeTaskJSON(w, r, http.StatusOK, boundedTaskDetailProjection{reviewItem: item, events: pageEvents, eventPage: eventPage, summaries: summaries})
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, boundedTaskDetailProjection{reviewItem: item, events: pageEvents, eventPage: eventPage, summaries: summaries})
 }
 
 func decorateWorkOrderAgentActivity(orders []core.WorkOrder, events []core.Event) {
@@ -3569,6 +3590,89 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+type requestRedactorKey struct{}
+
+// withRequestRedactor carries the redactor of one request, so each step of a
+// read that renders stored text uses the same one.
+func withRequestRedactor(ctx context.Context, redactor *redact.Redactor) context.Context {
+	return context.WithValue(ctx, requestRedactorKey{}, redactor)
+}
+
+// requestRedactor returns the redactor the request already built, or builds it.
+func (s *Server) requestRedactor(ctx context.Context) (*redact.Redactor, error) {
+	if redactor, ok := ctx.Value(requestRedactorKey{}).(*redact.Redactor); ok {
+		return redactor, nil
+	}
+	return s.mcpReadRedactor(ctx)
+}
+
+// redactEventsForRead returns redacted copies of events. The recorded events
+// stay as they are.
+func redactEventsForRead(events []core.Event, redactor *redact.Redactor) ([]core.Event, error) {
+	shown := make([]core.Event, len(events))
+	for i, event := range events {
+		clean, err := redactEventForRead(event, redactor)
+		if err != nil {
+			return nil, fmt.Errorf("event %d: %w", event.ID, err)
+		}
+		shown[i] = clean
+	}
+	return shown, nil
+}
+
+// redactInterventionsForRead returns redacted copies of interventions. An
+// intervention joins its event by these fields, so both sides must read the
+// same after redaction.
+func redactInterventionsForRead(interventions []core.Intervention, redactor *redact.Redactor) []core.Intervention {
+	shown := slices.Clone(interventions)
+	for i := range shown {
+		shown[i].ActorID, _ = redactor.Redact(shown[i].ActorID)
+		shown[i].ReasonCode, _ = redactor.Redact(shown[i].ReasonCode)
+		shown[i].Comment, _ = redactor.Redact(shown[i].Comment)
+	}
+	return shown
+}
+
+// redactedJSON encodes v with its secrets removed. A value with nothing to
+// remove keeps its exact encoding.
+func redactedJSON(v any, redactor *redact.Redactor) (json.RawMessage, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	clean, stats, err := redactor.RedactJSON(data)
+	if err != nil {
+		return nil, fmt.Errorf("redact response: %w", err)
+	}
+	if stats.Total() == 0 {
+		return data, nil
+	}
+	return clean, nil
+}
+
+// writeRedactedTaskJSON writes a value that holds a stored task. A task keeps
+// its description as its author sent it, so the answer hides secrets here and
+// the stored row does not change. A stage's delivery does not use this writer.
+func (s *Server) writeRedactedTaskJSON(w http.ResponseWriter, r *http.Request, code int, v any) {
+	redactor, err := s.requestRedactor(r.Context())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	target := reflect.New(reflect.TypeOf(v))
+	target.Elem().Set(reflect.ValueOf(v))
+	if err := s.nameTaskCrates(r.Context(), target.Interface()); err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	rendered, err := redactedJSON(target.Interface(), redactor)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	writeJSON(w, code, rendered)
 }
 
 // writeJSON writes v as the JSON answer. Under the /v1 response adapter the
