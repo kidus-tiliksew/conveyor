@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -363,8 +362,8 @@ func parseLineageImpactQuery(r *http.Request, root core.LineageNode) (lineageImp
 // (component-lineage; req-260802-72fc68 AC-5.2).
 func (s *Server) getLineageImpact(w http.ResponseWriter, r *http.Request) {
 	root := core.LineageNode{
-		Type: core.LineageNodeType(strings.TrimSpace(chi.URLParam(r, "type"))),
-		ID:   strings.TrimSpace(chi.URLParam(r, "id")),
+		Type: core.LineageNodeType(strings.TrimSpace(exactURLParam(r, "type"))),
+		ID:   strings.TrimSpace(exactURLParam(r, "id")),
 	}
 	request, err := parseLineageImpactQuery(r, root)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path"
 	"sort"
 	"strconv"
@@ -164,20 +165,48 @@ type CreateSessionInput struct {
 	Promotion             *core.RequirementDerivation
 }
 
+// refuseUnlessInterrupted marks a failure outside the store as a refusal, so its
+// answer keeps naming the remedy. store.Refuse keeps the wrapped error, so a
+// database failure or an interrupted read inside err would look like a refusal
+// too. Such an error stays unmarked and counts as a server failure. ctx is read
+// as well, because a GitHub error can drop the cancellation that caused it.
+func refuseUnlessInterrupted(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	for _, failure := range []error{store.ErrBackendOperation, store.ErrRetryable, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, failure) {
+			return err
+		}
+	}
+	return store.Refuse(err)
+}
+
+// refuseUnlessStoreFailed is refuseUnlessInterrupted for a settings or
+// credential read. Such a read reaches the database, so a network failure that
+// GitHub did not cause is a database failure as well.
+func refuseUnlessStoreFailed(ctx context.Context, err error) error {
+	var network net.Error
+	if github.ErrorCategory(err) == "" && errors.As(err, &network) {
+		return err
+	}
+	return refuseUnlessInterrupted(ctx, err)
+}
+
 func (s *Service) CreateSession(ctx context.Context, input CreateSessionInput) (core.PlanningSession, error) {
 	if s == nil || s.Store == nil || s.ConfigProvider == nil {
-		return core.PlanningSession{}, fmt.Errorf("planning session configuration is unavailable")
+		return core.PlanningSession{}, store.Refusef("planning session configuration is unavailable")
 	}
 	goal, err := core.NormalizePlanningSessionGoal(input.Goal)
 	if err != nil {
-		return core.PlanningSession{}, err
+		return core.PlanningSession{}, store.Refuse(err)
 	}
 	if goal == core.PlanningGoalBlueprint {
-		return core.PlanningSession{}, fmt.Errorf("blueprint planning is historical; use a bundle goal")
+		return core.PlanningSession{}, store.Refusef("blueprint planning is historical; use a bundle goal")
 	}
 	if input.Promotion != nil {
 		if goal != core.PlanningGoalRequirement {
-			return core.PlanningSession{}, fmt.Errorf("promotion requires a requirement goal")
+			return core.PlanningSession{}, store.Refusef("promotion requires a requirement goal")
 		}
 		if err = s.validatePromotionSource(ctx, input.Promotion); err != nil {
 			return core.PlanningSession{}, err
@@ -185,13 +214,13 @@ func (s *Service) CreateSession(ctx context.Context, input CreateSessionInput) (
 	}
 	cfg, err := s.ConfigProvider(ctx)
 	if err != nil {
-		return core.PlanningSession{}, err
+		return core.PlanningSession{}, refuseUnlessStoreFailed(ctx, err)
 	}
 	// Planning settings are the deployment's own control-plane configuration,
 	// composed into every runtime value (component-planning; DEC-56(3)). An
 	// override may replace the model but never supplies absent settings.
 	if cfg == nil || cfg.ExecutionSettings == nil {
-		return core.PlanningSession{}, fmt.Errorf("planning control-plane settings are unavailable: %s", config.PlanningControlPlaneRemedy)
+		return core.PlanningSession{}, store.Refusef("planning control-plane settings are unavailable: %s", config.PlanningControlPlaneRemedy)
 	}
 	settings := cfg.ExecutionSettings.ControlPlane.Planning
 	model := strings.TrimSpace(input.ModelOverride)
@@ -199,7 +228,7 @@ func (s *Service) CreateSession(ctx context.Context, input CreateSessionInput) (
 		model = strings.TrimSpace(config.ResolveControlPlaneModel("planning", settings.Model))
 	}
 	if model == "" {
-		return core.PlanningSession{}, fmt.Errorf("planning model is not configured: %s", config.PlanningControlPlaneRemedy)
+		return core.PlanningSession{}, store.Refusef("planning model is not configured: %s", config.PlanningControlPlaneRemedy)
 	}
 	planningOverride, overrideActive := config.ControlPlaneModelOverride("planning")
 	allowed := false
@@ -208,23 +237,25 @@ func (s *Service) CreateSession(ctx context.Context, input CreateSessionInput) (
 	}
 	allowed = allowed || overrideActive && model == planningOverride
 	if !allowed {
-		return core.PlanningSession{}, fmt.Errorf(
+		return core.PlanningSession{}, store.Refusef(
 			"planning model %q is not allowlisted; configured models: %s",
 			model, strings.Join(cfg.PlanningModels, ", "),
 		)
 	}
 	if len(cfg.Repos) == 0 {
-		return core.PlanningSession{}, fmt.Errorf("planning requires at least one configured repository")
+		return core.PlanningSession{}, store.Refusef("planning requires at least one configured repository")
 	}
 	manager := s.snapshotManager(cfg)
 	primary := cfg.Repos[0]
-	ctx, err = s.workspaceCredential(ctx, primary.URL)
+	// A failed credential read returns no context, so the request keeps its own.
+	requestCtx := ctx
+	ctx, err = s.workspaceCredential(requestCtx, primary.URL)
 	if err != nil {
-		return core.PlanningSession{}, err
+		return core.PlanningSession{}, refuseUnlessStoreFailed(requestCtx, err)
 	}
 	snapshot, err := manager.PinSnapshot(ctx, primary.URL, primary.Base)
 	if err != nil {
-		return core.PlanningSession{}, fmt.Errorf("pin primary planning repository %s: %w", primary.Name, err)
+		return core.PlanningSession{}, refuseUnlessInterrupted(ctx, fmt.Errorf("pin primary planning repository %s: %w", primary.Name, err))
 	}
 	// A session carries its goal-derived provisional title, made unique by its
 	// own ID, until it produces something, and finalizing swaps in the
@@ -2579,7 +2610,7 @@ func (s *Service) validateRequirementDerivation(ctx context.Context, derivation 
 		}
 	}
 	if !foundTarget {
-		return fmt.Errorf("promotion target %s is not present in the proposed requirement version; the proposal must include it as a nested acceptance criterion or requirement statement", derivation.TargetID)
+		return store.Refusef("promotion target %s is not present in the proposed requirement version; the proposal must include it as a nested acceptance criterion or requirement statement", derivation.TargetID)
 	}
 	return nil
 }
@@ -2602,15 +2633,15 @@ func (s *Service) validatePromotionSource(ctx context.Context, derivation *core.
 		return &planningInfrastructureError{err: fmt.Errorf("planning store is unavailable")}
 	}
 	if derivation == nil {
-		return fmt.Errorf("derived_from is required")
+		return store.Refusef("derived_from is required")
 	}
 	if derivation.DocumentID == "" || derivation.Version < 1 || strings.TrimSpace(derivation.SectionAnchor) == "" || strings.TrimSpace(derivation.TargetID) == "" {
-		return fmt.Errorf("derived_from requires document_id, version, section_anchor, and target_id")
+		return store.Refusef("derived_from requires document_id, version, section_anchor, and target_id")
 	}
 	derivation.TargetID = strings.TrimSpace(derivation.TargetID)
 	if _, ok := core.RequirementStatementNumber(derivation.TargetID); !ok {
 		if _, _, criterionOK := core.AcceptanceCriterionNumber(derivation.TargetID); !criterionOK {
-			return fmt.Errorf("promotion target %q is invalid; want REQ-n or parent-qualified AC-n.m", derivation.TargetID)
+			return store.Refusef("promotion target %q is invalid; want REQ-n or parent-qualified AC-n.m", derivation.TargetID)
 		}
 	}
 	version, err := s.Store.GetReferenceDocumentVersion(ctx, derivation.DocumentID, derivation.Version)
@@ -2626,7 +2657,7 @@ func (s *Service) validatePromotionSource(ctx context.Context, derivation *core.
 		}
 	}
 	if !foundAnchor {
-		return fmt.Errorf("reference document %s version %d has no section anchor #%s", derivation.DocumentID, derivation.Version, wanted)
+		return store.Refusef("reference document %s version %d has no section anchor #%s", derivation.DocumentID, derivation.Version, wanted)
 	}
 	derivation.SectionAnchor = "#" + wanted
 	return nil

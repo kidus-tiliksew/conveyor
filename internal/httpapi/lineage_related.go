@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -244,8 +243,8 @@ func (s *Server) getLineageRelated(w http.ResponseWriter, r *http.Request) {
 
 func parseLineageRelated(r *http.Request) (core.LineageNode, int, error) {
 	root := core.LineageNode{
-		Type: core.LineageNodeType(strings.TrimSpace(chi.URLParam(r, "type"))),
-		ID:   strings.TrimSpace(chi.URLParam(r, "id")),
+		Type: core.LineageNodeType(strings.TrimSpace(exactURLParam(r, "type"))),
+		ID:   strings.TrimSpace(exactURLParam(r, "id")),
 	}
 	if len(relatedRelationsFor(root.Type)) == 0 {
 		return root, 0, lineageRequestError{"related lineage reads a task, requirement, system_design, or decision root"}

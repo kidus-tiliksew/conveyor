@@ -63,6 +63,9 @@ type planFakeFactory struct {
 	crates       map[string]string
 	crateReads   int
 	crateFailure int
+	// readFailure answers a GET of this path as a server that cannot read its
+	// database does.
+	readFailure string
 
 	// paged makes the document lists answer one page with the paging headers,
 	// as a server with a default page does, and pageReads records each list
@@ -152,6 +155,10 @@ func newPlanFakeFactory(t *testing.T) *planFakeFactory {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodGet && r.URL.Path == f.readFailure {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(f.server.Close)
@@ -1369,6 +1376,48 @@ func TestPlanPushStopsOnRefusal(t *testing.T) {
 	expectPlanLine(t, out, "draft:dec/a: unchanged since push;", "DEC-1 is pending")
 	expectPlanLine(t, out, "posted draft:dec/b:", "DEC-2")
 	expectPlanLine(t, out, "posted draft:dec/c:", "DEC-3")
+}
+
+// A server error on the read of one document is not a missing document: the push
+// stops with the error and posts nothing. The same push goes through once the
+// read works.
+func TestPlanPushStopsOnAFailedDocumentRead(t *testing.T) {
+	for _, document := range []struct {
+		name, rel, content, base, read, posts string
+		layer                                 string
+	}{
+		{"requirement", "requirements/req-rev", "---\nmode: revise\nbase_version: 1\n---\n" + planRequirementText("Revised capability", "AC-1.1", "AC-1.2"), planRequirementText("Revised capability", "AC-1.1"),
+			"/v1/requirements/req-rev", "/v1/requirements/req-rev/versions", PlanLayerRequirements},
+		{"design", "system-designs/component-rev", "---\nmode: revise\nbase_version: 1\n---\n" + planDesignText + "\nMore.\n", planDesignText,
+			"/v1/system-designs/component-rev", "/v1/system-designs/component-rev/versions", PlanLayerSystemDesigns},
+	} {
+		t.Run(document.name, func(t *testing.T) {
+			f := newPlanFakeFactory(t)
+			f.seedRequirement(t, "req-rev", "Revised capability", 1, 1, planRequirementText("Revised capability", "AC-1.1"))
+			f.seedDesign("component-rev", "Revised component", 1, planDesignText)
+			root := newPlanDraftDir(t)
+			writePlanFile(t, root, document.rel+".md", document.content)
+			writePlanFile(t, root, document.rel+".base.md", document.base)
+			approveAllPlanItems(t, root)
+			f.mu.Lock()
+			f.readFailure = document.read
+			f.mu.Unlock()
+			out, err := pushPlan(t, root, document.layer)
+			if err == nil || !strings.Contains(err.Error(), "answered 500") || !slices.Contains(f.requests, "GET "+document.read) {
+				t.Fatalf("err=%v requests=%q, want the 500 of the document read\n%s", err, f.requests, out)
+			}
+			if len(f.posts) != 0 {
+				t.Fatalf("posts=%+v, want none", f.posts)
+			}
+			f.mu.Lock()
+			f.readFailure = ""
+			f.mu.Unlock()
+			mustPushPlan(t, root, document.layer)
+			if posts := f.postsTo(document.posts); len(posts) != 1 {
+				t.Fatalf("control: posts=%d, want one", len(posts))
+			}
+		})
+	}
 }
 
 // planDryRunPayloads maps each `would post` item to the JSON payload printed

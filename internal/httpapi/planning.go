@@ -81,12 +81,12 @@ func (s *Server) createPlanningSession(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if request.Promotion != nil {
 			if goal != core.PlanningGoalRequirement {
-				err = fmt.Errorf("promotion requires a requirement goal")
+				err = store.Refusef("promotion requires a requirement goal")
 			} else {
 				err = (&planning.Service{Store: s.Store}).ValidatePromotionSource(r.Context(), request.Promotion)
 			}
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				writePlanningInputError(w, r, err)
 				return
 			}
 		}
@@ -99,10 +99,18 @@ func (s *Server) createPlanningSession(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writePlanningInputError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, session)
+}
+
+// writePlanningInputError answers a planning input that the service refused. A
+// named document that does not exist is a wrong value in the request, so it
+// answers 400 and not 404. Any other error is a store failure.
+func writePlanningInputError(w http.ResponseWriter, r *http.Request, err error) {
+	writeClassifiedStoreError(w, r, err,
+		refuseNamed(store.ErrNotFound, http.StatusBadRequest), refuseNamed(store.ErrRefusal, http.StatusBadRequest))
 }
 
 func (s *Server) getPlanningSession(w http.ResponseWriter, r *http.Request) {

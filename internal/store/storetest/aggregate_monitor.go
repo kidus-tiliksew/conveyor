@@ -84,7 +84,24 @@ func runMonitor(t *testing.T, x Fixture) {
 	}
 	if _, err := st.ResolveDrift(ctx, drift.ID, "unrecognized", ""); err == nil {
 		t.Fatal("unknown drift outcome accepted")
+	} else {
+		requireTyped(t, "unknown outcome", err, store.ErrRefusal)
 	}
+	for _, outcome := range []string{"conflict_resolved", "design_document_updated", "requirements_amended"} {
+		_, err := st.ResolveDrift(ctx, "drift-absent", outcome, "")
+		requireTyped(t, "missing drift as "+outcome, err, store.ErrNotFound)
+	}
+	_, err = st.ResolveDrift(ctx, drift.ID, "design_document_updated", "")
+	requireTyped(t, "drift without a design", err, store.ErrRefusal)
+	design := core.SystemDesign{ID: "component-unreplaced", Title: "Unreplaced", Category: "Component design"}
+	_, _, err = st.CreateSystemDesign(ctx, design, core.SystemDesignVersion{Content: "# Unreplaced\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - docs/unreplaced/**\n```", Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = st.RecordDrift(ctx, monitor.Drift{ID: "drift-unreplaced", WorkspaceID: x.Workspace, Repository: "conveyor", Kind: monitor.DirectPush, SystemDesignID: design.ID, TaskID: task.ID, DetectedAt: now})
+	requireOK(t, err)
+	_, err = st.ResolveDrift(ctx, "drift-unreplaced", "design_document_updated", "")
+	requireTyped(t, "drift without a replacement version", err, store.ErrRefusal)
+	_, err = st.ResolveDrift(ctx, "drift-unreplaced", "conflict_resolved", "")
+	requireOK(t, err)
 	resolved, err := st.ResolveDrift(ctx, drift.ID, "conflict_resolved", "")
 	requireOK(t, err)
 	if resolved.ResolvedAt.IsZero() || resolved.Outcome != "conflict_resolved" {

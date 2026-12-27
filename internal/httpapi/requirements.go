@@ -386,11 +386,11 @@ func validateOperatorRequirementMutation(input requirementMutation) error {
 
 func (s *Server) operatorRequirementVersion(r *http.Request, id string, input requirementMutation) (core.RequirementVersion, error) {
 	if err := validateOperatorRequirementMutation(input); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, store.Refuse(err)
 	}
 	document, err := pipeline.ParseRequirementDocument(input.Content)
 	if err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, store.Refuse(err)
 	}
 	version := core.RequirementVersion{
 		RequirementID: id, Content: document.Markdown, Statements: document.Statements,
@@ -426,7 +426,7 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 	}
 	version, err := s.operatorRequirementVersion(r, id, input)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writePlanningInputError(w, r, err)
 		return
 	}
 	requirement, version, err := s.Store.CreateRequirement(r.Context(), core.Requirement{ID: id, Title: title}, version)
@@ -459,7 +459,7 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 	}
 	version, err := s.operatorRequirementVersion(r, id, input)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writePlanningInputError(w, r, err)
 		return
 	}
 	version, err = s.Store.ProposeRequirementVersion(r.Context(), version)

@@ -108,6 +108,13 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err != nil {
 		// inTx translates the slug constraint to its sentinel; name the slug.
 		if err == store.ErrRequirementSlugConflict {
+			// Two creations of one ID at the same moment also share the slug, and
+			// the slug's index can answer first. The ID names the conflict then.
+			if _, readErr := s.GetRequirement(ctx, requirement.ID); readErr == nil {
+				return core.Requirement{}, core.RequirementVersion{}, &store.RequirementExistsError{RequirementID: requirement.ID}
+			} else if !errors.Is(readErr, store.ErrNotFound) {
+				return core.Requirement{}, core.RequirementVersion{}, readErr
+			}
 			return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("%w: %s", store.ErrRequirementSlugConflict, requirement.Slug)
 		}
 		return core.Requirement{}, core.RequirementVersion{}, err

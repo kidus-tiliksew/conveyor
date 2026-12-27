@@ -157,6 +157,23 @@ func runProjectionReads(t *testing.T, x Fixture) {
 	if err := st.ValidateTaskDependencies(ctx, []string{"absent"}); err == nil {
 		t.Fatal("missing dependency accepted")
 	}
+	closed := core.Task{ID: core.NewTaskID(), Workspace: x.Workspace, Title: "Closed dependency", Repo: "conveyor", BaseBranch: "main", State: core.TaskMerged, CreatedAt: time.Now().UTC()}
+	closed.Branch = "conveyor/task-" + closed.ID
+	requireOK(t, st.CreateTask(ctx, closed))
+	elsewhere := store.WithWorkspace(ctx, x.Workspace+"-dependencies")
+	_, err = st.BootstrapWorkspaceConfig(elsewhere, &config.Config{Workspace: x.Workspace + "-dependencies", Repos: x.Config.Repos})
+	requireOK(t, err)
+	for name, refused := range map[string]struct {
+		ctx context.Context
+		ids []string
+	}{
+		"missing": {ctx, []string{"absent"}}, "empty": {ctx, []string{""}}, "duplicate": {ctx, []string{order.TaskID, order.TaskID}},
+		"closed": {ctx, []string{closed.ID}}, "of another workspace": {elsewhere, []string{order.TaskID}},
+	} {
+		if err := st.ValidateTaskDependencies(refused.ctx, refused.ids); !errors.Is(err, store.ErrRefusal) || errors.Is(err, store.ErrBackendOperation) {
+			t.Fatalf("a dependency that is %s: err=%v, want a refusal", name, err)
+		}
+	}
 }
 
 func runWorkspaceControl(t *testing.T, x Fixture) {
