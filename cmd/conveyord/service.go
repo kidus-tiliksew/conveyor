@@ -193,11 +193,41 @@ func resolveDaemonServiceWithEnvironment(platform daemonServicePlatform, configP
 // isOwnedDaemonService matches the whole recorded config path, because one
 // setup's path can begin with the path of another. The path ends at the env
 // field, or, in a definition from before that field existed, at the end of the
-// comment or of its line.
+// comment or of its line. A path can itself hold the env field text or a line
+// break. The record then has two readings, and the path that the service starts
+// with decides. When that path decides nothing, the service is not owned.
 func isOwnedDaemonService(definition, configPath string) bool {
 	marker := daemonServiceOwner + " config=" + xmlCommentEscape(configPath)
-	return slices.ContainsFunc([]string{" env=", " -->", "\n"}, func(end string) bool {
+	if !slices.ContainsFunc([]string{" env=", " -->", "\n"}, func(end string) bool {
 		return strings.Contains(definition, marker+end)
+	}) {
+		return false
+	}
+	return daemonServiceMarkerHasOneReading(definition) || daemonServiceRunsConfig(definition, configPath)
+}
+
+// daemonServiceMarkerHasOneReading reports whether the owner comment can name
+// only one config path. Text that looks like the env field can be part of the
+// path. So can a line break, unless the comment is closed or the unit starts on
+// the next line.
+func daemonServiceMarkerHasOneReading(definition string) bool {
+	_, record, _ := strings.Cut(definition, daemonServiceOwner+" config=")
+	line, next, _ := strings.Cut(record, "\n")
+	return !strings.Contains(line, " env=") && (strings.HasSuffix(line, " -->") || strings.HasPrefix(next, "[Unit]"))
+}
+
+// daemonServiceRunsConfig reports whether the service starts with configPath as
+// its -config argument. The quoting and the XML escaping keep a path from
+// imitating the argument. The first builds quoted a systemd argument as a Go
+// string, so both forms count.
+func daemonServiceRunsConfig(definition, configPath string) bool {
+	if strings.Contains(definition, "<string>-config</string><string>"+html.EscapeString(configPath)+"</string>") {
+		return true
+	}
+	_, command, _ := strings.Cut(definition, "\nExecStart=")
+	command, _, _ = strings.Cut(command, "\nRestart=")
+	return slices.ContainsFunc([]string{serviceunit.QuoteArg(configPath), strconv.Quote(configPath)}, func(argument string) bool {
+		return strings.Contains(command+" ", " -config "+argument+" ")
 	})
 }
 

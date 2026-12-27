@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
 	"flag"
+	"html"
 	"io"
 	"os"
 	"os/exec"
@@ -1075,6 +1077,124 @@ func TestDaemonServiceRecognizesADefinitionWithoutTheEnvField(t *testing.T) {
 					t.Fatal("owner ran no command")
 				}
 			})
+		}
+	}
+}
+
+// olderDefinition is the definition that builds before the env field wrote.
+func olderDefinition(goos, configPath string) string {
+	if goos == "darwin" {
+		return `<?xml version="1.0" encoding="UTF-8"?>
+<!-- conveyord-service-v1 config=` + xmlCommentEscape(configPath) + ` -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>com.conveyor.daemon</string><key>ProgramArguments</key><array><string>/opt/conveyor/conveyord</string><string>-config</string><string>` + html.EscapeString(configPath) + `</string></array></dict></plist>
+`
+	}
+	return "# conveyord-service-v1 config=" + xmlCommentEscape(configPath) + "\n[Unit]\nDescription=Conveyor control-plane daemon\n\n[Service]\nExecStart=" +
+		strconv.Quote("/opt/conveyor/conveyord") + " -config " + strconv.Quote(configPath) + "\nRestart=on-failure\n"
+}
+
+// A config path or an env file path can hold the text that ends the recorded
+// path. The path that the service starts with then decides: the other setup is
+// refused and changes nothing, and the owner's command succeeds.
+func TestDaemonServiceOwnerIsTheConfigItStartsWith(t *testing.T) {
+	const short, long = "/srv/app", "/srv/app env=staging.yaml"
+	for _, tc := range []struct {
+		name, owner, other string
+		// envName is the env file of the owner, and older selects a definition
+		// from before the env field.
+		envName string
+		older   bool
+	}{
+		{name: "long path", owner: long, other: short, envName: ".env"},
+		{name: "short path", owner: short, other: long, envName: ".env"},
+		{name: "older long path", owner: long, other: short, older: true},
+		{name: "older short path", owner: short, other: long, older: true},
+		{name: "env file holds the field text", owner: short, other: short + " env=ROOT/a", envName: "a env=b"},
+		{name: "path like a whole env field", owner: short + " env=/srv/.env", other: short, envName: ".env"},
+		{name: "older path like a whole env field", owner: short + " env=/srv/.env", other: short, older: true},
+		{name: "quoted characters", owner: short + ` env=100%$"\&.yaml`, other: short, envName: ".env"},
+		{name: "older quoted characters", owner: short + ` env=100%$"\&.yaml`, other: short, older: true},
+	} {
+		for _, goos := range []string{"linux", "darwin"} {
+			for _, act := range daemonServiceActs {
+				t.Run(goos+" "+act.name+" "+tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					platform, _, recorder := recordedService(t, goos, root, tc.owner)
+					envFile := filepath.Join(root, cmp.Or(tc.envName, ".env"))
+					writeOwnerFile(t, envFile, "CONVEYOR_DATABASE_URL=test\n")
+					owner, err := resolveDaemonServiceWithEnvironment(platform, tc.owner, envFile)
+					if err != nil {
+						t.Fatal(err)
+					}
+					installed := owner.Definition
+					if tc.older {
+						installed = olderDefinition(goos, tc.owner)
+					}
+					writeOwnerFile(t, owner.Unit, installed)
+
+					other, err := resolveDaemonServiceWithEnvironment(platform, strings.ReplaceAll(tc.other, "ROOT", root), envFile)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = act.run(t.Context(), platform, other); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
+						t.Fatalf("other setup error=%v, want %q", err, act.refusal)
+					}
+					if got := readDefinition(t, owner.Unit); got != installed || len(recorder.calls) != 0 {
+						t.Fatalf("other setup ran %q and left:\n%s", recorder.commands(), got)
+					}
+
+					if err = act.run(t.Context(), platform, owner); err != nil {
+						t.Fatalf("owner error=%v", err)
+					}
+					if len(recorder.calls) == 0 {
+						t.Fatal("owner ran no command")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A record with two readings and no start command that settles them belongs to
+// nobody, so no verb acts on it. The same record with its start command still
+// belongs to its owner.
+func TestDaemonServiceWithAnUnsettledOwnerIsRefused(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, act := range daemonServiceActs {
+			for _, configPath := range []string{"/srv/app", "/srv/app env=staging.yaml"} {
+				t.Run(goos+" "+act.name+" "+filepath.Base(configPath), func(t *testing.T) {
+					platform, paths, recorder := recordedService(t, goos, t.TempDir(), configPath)
+					whole := olderDefinition(goos, "/srv/app env=staging.yaml")
+					unsettled := strings.ReplaceAll(whole, "-config", "-other")
+					writeOwnerFile(t, paths.Unit, unsettled)
+					if err := act.run(t.Context(), platform, paths); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
+						t.Fatalf("error=%v, want %q", err, act.refusal)
+					}
+					if got := readDefinition(t, paths.Unit); got != unsettled || len(recorder.calls) != 0 {
+						t.Fatalf("ran %q and left:\n%s", recorder.commands(), got)
+					}
+					if !isOwnedDaemonService(whole, "/srv/app env=staging.yaml") {
+						t.Fatal("the whole definition lost its owner")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A line break in a config path must not end the recorded path early.
+func TestDaemonServiceConfigPathWithALineBreakKeepsItsOwner(t *testing.T) {
+	const short, long = "/srv/app", "/srv/app\nstaging.yaml"
+	for _, goos := range []string{"linux", "darwin"} {
+		_, paths, _ := recordedService(t, goos, t.TempDir(), long)
+		for name, definition := range map[string]string{"current": paths.Definition, "older": olderDefinition(goos, long)} {
+			if isOwnedDaemonService(definition, short) {
+				t.Errorf("%s %s definition of %q belongs to %q", goos, name, long, short)
+			}
+			if !isOwnedDaemonService(definition, long) {
+				t.Errorf("%s %s definition lost its owner", goos, name)
+			}
 		}
 	}
 }
