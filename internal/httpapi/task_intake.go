@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"sort"
@@ -244,6 +245,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		return taskCreateResult{}, taskIntakeBranchCreateError(&store.TaskIntakeBranchError{Branch: taskBranch, Reason: "it is the base branch of the task"})
 	}
 	if err := s.Store.ValidateTaskDependencies(ctx, req.DependsOn); err != nil {
+		if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrRefusal) {
+			return taskCreateResult{}, intakeStoreFailure("task dependencies cannot be checked", err)
+		}
 		return taskCreateResult{}, &taskCreateError{
 			Status: http.StatusBadRequest, Code: "invalid_dependencies",
 			Message: fmt.Sprintf("invalid depends_on: %v", err),
@@ -358,7 +362,13 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if req.CrateID != "" {
 		s.startCrateBriefingAfterJoin(ctx, req.CrateID)
 	}
-	task.Context, _ = store.TaskContextForTask(ctx, s.Store, task.ID)
+	// The task exists, so a failed read of its context fails no creation. The
+	// answer then keeps the context that the request set.
+	if recorded, err := store.TaskContextForTask(ctx, s.Store, task.ID); err != nil {
+		log.Printf("httpapi: read context of created task: request_id=%q task=%q error=%q", loggedHTTPContextRequestID(ctx), task.ID, redactedErrorLogText(err))
+	} else {
+		task.Context = recorded
+	}
 	return taskCreateResult{Task: task, Created: true}, nil
 }
 

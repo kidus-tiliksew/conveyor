@@ -36,6 +36,25 @@ type PlanningFinalizeRequest struct {
 	Title string
 }
 
+// RequirementExistsError refuses a new requirement whose ID the workspace
+// already holds. A caller tells this conflict from invalid input by its type.
+type RequirementExistsError struct{ RequirementID string }
+
+func (e *RequirementExistsError) Error() string {
+	return fmt.Sprintf("requirement %s already exists", e.RequirementID)
+}
+
+type missingRecordError struct{ text string }
+
+func (e *missingRecordError) Error() string        { return e.text }
+func (e *missingRecordError) Is(target error) bool { return target == ErrNotFound }
+
+// Missingf is an ErrNotFound whose text is exactly the formatted sentence, for a
+// record whose answer already had its own sentence before it had a type.
+func Missingf(format string, args ...any) error {
+	return &missingRecordError{text: fmt.Sprintf(format, args...)}
+}
+
 // NormalizeRequirementVersionDocument enforces that the denormalized statement
 // JSON is exactly the machine fence stored in Content. Older callers that pass
 // prose plus statements are normalized into the canonical fenced document at
@@ -88,17 +107,17 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	defer m.mu.Unlock()
 	workspace := workspaceOrDefault(ctx, requirement.Workspace)
 	if requirement.ID == "" {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement id is required")
+		return core.Requirement{}, core.RequirementVersion{}, Refusef("requirement id is required")
 	}
 	if requirement.Title == "" {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement title is required")
+		return core.Requirement{}, core.RequirementVersion{}, Refusef("requirement title is required")
 	}
 	if requirement.Slug == "" {
 		requirement.Slug = core.RequirementSlug(requirement.Title)
 	}
 	key := memoryScopedKey{workspace: workspace, id: requirement.ID}
 	if _, exists := m.requirements[key]; exists {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement %s already exists", requirement.ID)
+		return core.Requirement{}, core.RequirementVersion{}, &RequirementExistsError{RequirementID: requirement.ID}
 	}
 	for existingKey, existing := range m.requirements {
 		if existingKey.workspace == workspace && existing.Slug == requirement.Slug {
@@ -106,13 +125,13 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 		}
 	}
 	if err := core.ValidateRequirementOrigin(first); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
 	}
 	if err := core.ValidateRequirementStatements(first.Statements); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
 	}
 	if err := NormalizeRequirementVersionDocument(&first); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
 	}
 	now := time.Now().UTC()
 	requirement.Workspace = workspace
@@ -338,16 +357,16 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 	key := memoryScopedKey{workspace: workspace, id: version.RequirementID}
 	requirement, ok := m.requirements[key]
 	if !ok {
-		return core.RequirementVersion{}, fmt.Errorf("requirement %s not found", version.RequirementID)
+		return core.RequirementVersion{}, Missingf("requirement %s not found", version.RequirementID)
 	}
 	if requirement.Archived {
 		return core.RequirementVersion{}, &RequirementArchivedError{RequirementID: version.RequirementID}
 	}
 	if err := core.ValidateRequirementOrigin(version); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, Refuse(err)
 	}
 	if err := NormalizeRequirementVersionDocument(&version); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, Refuse(err)
 	}
 	existing := m.requirementVersions[key]
 	if version.Origin == core.RequirementOriginImplementation {
@@ -368,7 +387,7 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 		}
 	}
 	if err := core.ValidateRequirementRevision(requirement.StatementHighWaterMark, issued, version.Statements); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, Refuse(err)
 	}
 	now := time.Now().UTC()
 	version.Workspace = workspace
@@ -409,14 +428,14 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 	key := memoryScopedKey{workspace: workspace, id: requirementID}
 	requirement, ok := m.requirements[key]
 	if !ok {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement %s not found", requirementID)
+		return core.Requirement{}, core.RequirementVersion{}, Missingf("requirement %s not found", requirementID)
 	}
 	if requirement.Archived {
 		return core.Requirement{}, core.RequirementVersion{}, &RequirementArchivedError{RequirementID: requirementID}
 	}
 	versions := m.requirementVersions[key]
 	if len(expectedCurrentVersion) > 1 {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("at most one expected current requirement version may be supplied")
+		return core.Requirement{}, core.RequirementVersion{}, Refusef("at most one expected current requirement version may be supplied")
 	}
 	if len(expectedCurrentVersion) == 1 && expectedCurrentVersion[0] != requirement.CurrentVersion {
 		expected := expectedCurrentVersion[0]
@@ -425,7 +444,7 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 		}
 	}
 	if version < 1 || version > len(versions) {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement %s has no version %d", requirementID, version)
+		return core.Requirement{}, core.RequirementVersion{}, Missingf("requirement %s has no version %d", requirementID, version)
 	}
 	index := version - 1
 	confirmed := versions[index]
@@ -441,7 +460,7 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 	// Confirmation is where a real statement block becomes mandatory, so a
 	// migration seed cannot become current intent unedited.
 	if err := core.ConfirmableRequirementVersion(confirmed); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
 	}
 	// Confirmation moves forward only. Re-confirming a superseded version would
 	// silently revert intent the operator already advanced past.
@@ -612,10 +631,10 @@ func (m *memory) AcknowledgeRequirementStaleness(ctx context.Context, acknowledg
 	}
 	actor := ActorFromContext(ctx)
 	if actor.Role != core.ActorHuman {
-		return core.RequirementStalenessAcknowledgment{}, fmt.Errorf("requirement staleness acknowledgments require a human operator")
+		return core.RequirementStalenessAcknowledgment{}, Refusef("requirement staleness acknowledgments require a human operator")
 	}
 	if acknowledgment.SignalID == "" || acknowledgment.DeliveryTaskID == "" || acknowledgment.DeliveryEventID <= 0 || acknowledgment.AcknowledgedThrough.IsZero() {
-		return core.RequirementStalenessAcknowledgment{}, fmt.Errorf("complete requirement staleness acknowledgment is required")
+		return core.RequirementStalenessAcknowledgment{}, Refusef("complete requirement staleness acknowledgment is required")
 	}
 	acknowledgment.AcknowledgedBy = actor.ID
 	acknowledgment.AcknowledgedAt = time.Now().UTC()
@@ -750,25 +769,25 @@ func (m *memory) CreatePlanningSession(ctx context.Context, session core.Plannin
 	defer m.mu.Unlock()
 	workspace := workspaceOrDefault(ctx, session.Workspace)
 	if session.ID == "" {
-		return core.PlanningSession{}, fmt.Errorf("planning session id is required")
+		return core.PlanningSession{}, Refusef("planning session id is required")
 	}
 	key := memoryScopedKey{workspace: workspace, id: session.ID}
 	if _, exists := m.planningSessions[key]; exists {
-		return core.PlanningSession{}, fmt.Errorf("planning session %s already exists", session.ID)
+		return core.PlanningSession{}, Refusef("planning session %s already exists", session.ID)
 	}
 	if session.RequirementContextID != "" {
 		if _, ok := m.requirements[memoryScopedKey{workspace: workspace, id: session.RequirementContextID}]; !ok {
-			return core.PlanningSession{}, fmt.Errorf("requirement %s not found", session.RequirementContextID)
+			return core.PlanningSession{}, Refusef("requirement %s not found", session.RequirementContextID)
 		}
 	}
 	if session.SystemDesignContextID != "" {
 		if _, ok := m.systemDesigns[memoryScopedKey{workspace: workspace, id: session.SystemDesignContextID}]; !ok {
-			return core.PlanningSession{}, fmt.Errorf("system design %s not found", session.SystemDesignContextID)
+			return core.PlanningSession{}, Refusef("system design %s not found", session.SystemDesignContextID)
 		}
 	}
 	goal, err := core.NormalizePlanningSessionGoal(session.Goal)
 	if err != nil {
-		return core.PlanningSession{}, err
+		return core.PlanningSession{}, Refuse(err)
 	}
 	session.Goal = goal
 	now := time.Now().UTC()
@@ -801,7 +820,7 @@ func (m *memory) GetPlanningSession(ctx context.Context, id string) (core.Planni
 	defer m.mu.RUnlock()
 	session, ok := m.planningSessions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: id}]
 	if !ok {
-		return core.PlanningSession{}, fmt.Errorf("planning session %s not found", id)
+		return core.PlanningSession{}, Missingf("planning session %s not found", id)
 	}
 	return clonePlanningSession(session), nil
 }
@@ -1109,7 +1128,7 @@ func (m *memory) AbandonPlanningSession(ctx context.Context, sessionID string, r
 		key := memoryScopedKey{workspace: workspace, id: sessionID}
 		session, ok := m.planningSessions[key]
 		if !ok {
-			return fmt.Errorf("planning session %s not found", sessionID)
+			return Missingf("planning session %s not found", sessionID)
 		}
 		if session.Status == core.PlanningSessionAbandoned {
 			abandoned = clonePlanningSession(session)
@@ -1117,7 +1136,7 @@ func (m *memory) AbandonPlanningSession(ctx context.Context, sessionID string, r
 		}
 		if session.Status == core.PlanningSessionFinalized {
 			// Abandoning would strand what the session produced.
-			return fmt.Errorf("planning session %s is already finalized", sessionID)
+			return Refusef("planning session %s is already finalized", sessionID)
 		}
 		session.Status = core.PlanningSessionAbandoned
 		session.UpdatedAt = time.Now().UTC()

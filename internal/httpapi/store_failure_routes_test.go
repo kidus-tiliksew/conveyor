@@ -10,9 +10,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -27,10 +31,13 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
@@ -462,6 +469,227 @@ func (f *storeFaults) ListTasksFilteredWithoutBody(ctx context.Context, filter s
 		return f.members, nil
 	}
 	return f.Backend.ListTasksFilteredWithoutBody(ctx, filter)
+}
+
+func (f *storeFaults) GetRequirement(ctx context.Context, a string) (core.Requirement, error) {
+	return faulted(f, "GetRequirement", func() (core.Requirement, error) { return f.Backend.GetRequirement(ctx, a) })
+}
+
+func (f *storeFaults) GetSystemDesign(ctx context.Context, a string) (core.SystemDesign, error) {
+	return faulted(f, "GetSystemDesign", func() (core.SystemDesign, error) { return f.Backend.GetSystemDesign(ctx, a) })
+}
+
+func (f *storeFaults) GetDecision(ctx context.Context, a string) (core.Decision, error) {
+	return faulted(f, "GetDecision", func() (core.Decision, error) { return f.Backend.GetDecision(ctx, a) })
+}
+
+func (f *storeFaults) GetPlanningSession(ctx context.Context, a string) (core.PlanningSession, error) {
+	return faulted(f, "GetPlanningSession", func() (core.PlanningSession, error) { return f.Backend.GetPlanningSession(ctx, a) })
+}
+
+func (f *storeFaults) GetPlanningBundle(ctx context.Context, a string) (core.PlanningBundle, error) {
+	return faulted(f, "GetPlanningBundle", func() (core.PlanningBundle, error) { return f.Backend.GetPlanningBundle(ctx, a) })
+}
+
+func (f *storeFaults) GetWorkOrder(ctx context.Context, a string) (core.WorkOrder, error) {
+	return faulted(f, "GetWorkOrder", func() (core.WorkOrder, error) { return f.Backend.GetWorkOrder(ctx, a) })
+}
+
+func (f *storeFaults) GetTask(ctx context.Context, a string) (core.Task, error) {
+	return faulted(f, "GetTask", func() (core.Task, error) { return f.Backend.GetTask(ctx, a) })
+}
+
+func (f *storeFaults) GetReferenceDocument(ctx context.Context, a string) (core.ReferenceDocument, error) {
+	return faulted(f, "GetReferenceDocument", func() (core.ReferenceDocument, error) { return f.Backend.GetReferenceDocument(ctx, a) })
+}
+
+func (f *storeFaults) GetReferenceDocumentVersion(ctx context.Context, a string, b int) (core.ReferenceDocumentVersion, error) {
+	return faulted(f, "GetReferenceDocumentVersion", func() (core.ReferenceDocumentVersion, error) { return f.Backend.GetReferenceDocumentVersion(ctx, a, b) })
+}
+
+func (f *storeFaults) GetRequirementVersion(ctx context.Context, a string, b int) (core.RequirementVersion, error) {
+	return faulted(f, "GetRequirementVersion", func() (core.RequirementVersion, error) { return f.Backend.GetRequirementVersion(ctx, a, b) })
+}
+
+func (f *storeFaults) GetSystemDesignVersion(ctx context.Context, a string, b int) (core.SystemDesignVersion, error) {
+	return faulted(f, "GetSystemDesignVersion", func() (core.SystemDesignVersion, error) { return f.Backend.GetSystemDesignVersion(ctx, a, b) })
+}
+
+func (f *storeFaults) LineageNodeExists(ctx context.Context, a core.LineageNode) (bool, error) {
+	return faulted(f, "LineageNodeExists", func() (bool, error) { return f.Backend.LineageNodeExists(ctx, a) })
+}
+
+func (f *storeFaults) ProposeRequirementVersion(ctx context.Context, a core.RequirementVersion) (core.RequirementVersion, error) {
+	return faulted(f, "ProposeRequirementVersion", func() (core.RequirementVersion, error) { return f.Backend.ProposeRequirementVersion(ctx, a) })
+}
+
+func (f *storeFaults) AcknowledgeRequirementStaleness(ctx context.Context, a core.RequirementStalenessAcknowledgment) (core.RequirementStalenessAcknowledgment, error) {
+	return faulted(f, "AcknowledgeRequirementStaleness", func() (core.RequirementStalenessAcknowledgment, error) {
+		return f.Backend.AcknowledgeRequirementStaleness(ctx, a)
+	})
+}
+
+func (f *storeFaults) ProposeSystemDesignVersion(ctx context.Context, a core.SystemDesignVersion) (core.SystemDesignVersion, error) {
+	return faulted(f, "ProposeSystemDesignVersion", func() (core.SystemDesignVersion, error) { return f.Backend.ProposeSystemDesignVersion(ctx, a) })
+}
+
+func (f *storeFaults) ProposeDecision(ctx context.Context, a core.Decision) (core.Decision, error) {
+	return faulted(f, "ProposeDecision", func() (core.Decision, error) { return f.Backend.ProposeDecision(ctx, a) })
+}
+
+func (f *storeFaults) ConfirmDecision(ctx context.Context, a string) (core.Decision, error) {
+	return faulted(f, "ConfirmDecision", func() (core.Decision, error) { return f.Backend.ConfirmDecision(ctx, a) })
+}
+
+func (f *storeFaults) DismissDecision(ctx context.Context, a string) (core.Decision, error) {
+	return faulted(f, "DismissDecision", func() (core.Decision, error) { return f.Backend.DismissDecision(ctx, a) })
+}
+
+func (f *storeFaults) DismissDecisionSupersessionSweep(ctx context.Context, a string, b string, c string) (core.DecisionSupersessionSweepEntry, error) {
+	return faulted(f, "DismissDecisionSupersessionSweep", func() (core.DecisionSupersessionSweepEntry, error) {
+		return f.Backend.DismissDecisionSupersessionSweep(ctx, a, b, c)
+	})
+}
+
+func (f *storeFaults) ListPlanningSessions(ctx context.Context) ([]core.PlanningSession, error) {
+	return faulted(f, "ListPlanningSessions", func() ([]core.PlanningSession, error) { return f.Backend.ListPlanningSessions(ctx) })
+}
+
+func (f *storeFaults) CreatePlanningSession(ctx context.Context, a core.PlanningSession) (core.PlanningSession, error) {
+	return faulted(f, "CreatePlanningSession", func() (core.PlanningSession, error) { return f.Backend.CreatePlanningSession(ctx, a) })
+}
+
+func (f *storeFaults) ResolveDrift(ctx context.Context, a string, b string, c string) (monitor.Drift, error) {
+	return faulted(f, "ResolveDrift", func() (monitor.Drift, error) { return f.Backend.ResolveDrift(ctx, a, b, c) })
+}
+
+func (f *storeFaults) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
+	return faulted(f, "ListUnresolvedDrift", func() ([]monitor.Drift, error) { return f.Backend.ListUnresolvedDrift(ctx) })
+}
+
+func (f *storeFaults) ListTaskContextEvents(ctx context.Context, a string) ([]core.Event, error) {
+	return faulted(f, "ListTaskContextEvents", func() ([]core.Event, error) { return f.Backend.ListTaskContextEvents(ctx, a) })
+}
+
+func (f *storeFaults) ReadVerificationPage(ctx context.Context, a store.VerificationAccess, b store.VerificationPageRequest) (store.VerificationReadPage, error) {
+	return faulted(f, "ReadVerificationPage", func() (store.VerificationReadPage, error) {
+		return f.Backend.(store.VerificationReader).ReadVerificationPage(ctx, a, b)
+	})
+}
+
+func (f *storeFaults) ReadVerificationDetail(ctx context.Context, a store.VerificationAccess, b string, c string) (store.VerificationEvidenceRecord, error) {
+	return faulted(f, "ReadVerificationDetail", func() (store.VerificationEvidenceRecord, error) {
+		return f.Backend.(store.VerificationReader).ReadVerificationDetail(ctx, a, b, c)
+	})
+}
+
+func (f *storeFaults) ArchiveRequirement(ctx context.Context, a string, b string, c []string) error {
+	if err := f.enter("ArchiveRequirement"); err != nil {
+		return err
+	}
+	return f.Backend.ArchiveRequirement(ctx, a, b, c)
+}
+
+func (f *storeFaults) RestoreRequirement(ctx context.Context, a string, b string) error {
+	if err := f.enter("RestoreRequirement"); err != nil {
+		return err
+	}
+	return f.Backend.RestoreRequirement(ctx, a, b)
+}
+
+func (f *storeFaults) ArchiveSystemDesign(ctx context.Context, a string, b string, c []string) error {
+	if err := f.enter("ArchiveSystemDesign"); err != nil {
+		return err
+	}
+	return f.Backend.ArchiveSystemDesign(ctx, a, b, c)
+}
+
+func (f *storeFaults) RestoreSystemDesign(ctx context.Context, a string, b string) error {
+	if err := f.enter("RestoreSystemDesign"); err != nil {
+		return err
+	}
+	return f.Backend.RestoreSystemDesign(ctx, a, b)
+}
+
+func (f *storeFaults) ValidateTaskDependencies(ctx context.Context, a []string) error {
+	if err := f.enter("ValidateTaskDependencies"); err != nil {
+		return err
+	}
+	return f.Backend.ValidateTaskDependencies(ctx, a)
+}
+
+func (f *storeFaults) AbandonPlanningSession(ctx context.Context, a string, b ...string) (core.PlanningSession, error) {
+	return faulted(f, "AbandonPlanningSession", func() (core.PlanningSession, error) { return f.Backend.AbandonPlanningSession(ctx, a, b...) })
+}
+
+func (f *storeFaults) CreateRequirement(ctx context.Context, a core.Requirement, b core.RequirementVersion) (core.Requirement, core.RequirementVersion, error) {
+	if err := f.enter("CreateRequirement"); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	return f.Backend.CreateRequirement(ctx, a, b)
+}
+
+func (f *storeFaults) ConfirmRequirementVersion(ctx context.Context, a string, b int, c ...int) (core.Requirement, core.RequirementVersion, error) {
+	if err := f.enter("ConfirmRequirementVersion"); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	return f.Backend.ConfirmRequirementVersion(ctx, a, b, c...)
+}
+
+func (f *storeFaults) DismissRequirementVersion(ctx context.Context, a string, b int) (core.Requirement, core.RequirementVersion, error) {
+	if err := f.enter("DismissRequirementVersion"); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	return f.Backend.DismissRequirementVersion(ctx, a, b)
+}
+
+func (f *storeFaults) CreateSystemDesign(ctx context.Context, a core.SystemDesign, b core.SystemDesignVersion) (core.SystemDesign, core.SystemDesignVersion, error) {
+	if err := f.enter("CreateSystemDesign"); err != nil {
+		return core.SystemDesign{}, core.SystemDesignVersion{}, err
+	}
+	return f.Backend.CreateSystemDesign(ctx, a, b)
+}
+
+func (f *storeFaults) ConfirmSystemDesignVersion(ctx context.Context, a string, b int, c ...int) (core.SystemDesign, core.SystemDesignVersion, error) {
+	if err := f.enter("ConfirmSystemDesignVersion"); err != nil {
+		return core.SystemDesign{}, core.SystemDesignVersion{}, err
+	}
+	return f.Backend.ConfirmSystemDesignVersion(ctx, a, b, c...)
+}
+
+func (f *storeFaults) DismissSystemDesignVersion(ctx context.Context, a string, b int) (core.SystemDesign, core.SystemDesignVersion, error) {
+	if err := f.enter("DismissSystemDesignVersion"); err != nil {
+		return core.SystemDesign{}, core.SystemDesignVersion{}, err
+	}
+	return f.Backend.DismissSystemDesignVersion(ctx, a, b)
+}
+
+func (f *storeFaults) GetArtifact(ctx context.Context, a string) (core.Artifact, []byte, error) {
+	if err := f.enter("GetArtifact"); err != nil {
+		return core.Artifact{}, nil, err
+	}
+	return f.Backend.GetArtifact(ctx, a)
+}
+
+func (f *storeFaults) GetArtifactForPlanningSession(ctx context.Context, a, b string) (core.Artifact, []byte, error) {
+	if err := f.enter("GetArtifactForPlanningSession"); err != nil {
+		return core.Artifact{}, nil, err
+	}
+	return f.Backend.GetArtifactForPlanningSession(ctx, a, b)
+}
+
+func (f *storeFaults) GetSpecVersion(ctx context.Context, a string, b int) (core.SpecVersion, bool, error) {
+	if err := f.enter("GetSpecVersion"); err != nil {
+		return core.SpecVersion{}, false, err
+	}
+	return f.Backend.GetSpecVersion(ctx, a, b)
+}
+
+func (f *storeFaults) GetLatestSpecVersion(ctx context.Context, a string) (core.SpecVersion, bool, error) {
+	if err := f.enter("GetLatestSpecVersion"); err != nil {
+		return core.SpecVersion{}, false, err
+	}
+	return f.Backend.GetLatestSpecVersion(ctx, a)
 }
 
 // Send records the mail and sends none.
@@ -2242,6 +2470,613 @@ func TestHTTPIDSafeContext(t *testing.T) {
 			}
 			if line := fmt.Sprintf("httpapi: authorize intake plan approval: request_id=%q error=%q\n", want, httpIDCause()); captured.String() != line {
 				t.Fatalf("log=%q, want %q", captured.String(), line)
+			}
+		})
+	}
+}
+
+// corpusRecordSuffix is a credential in every caller-chosen ID, which the path
+// of a failure line holds. No line and no failure answer may show it.
+const corpusRecordSuffix = failingStoreCredential
+
+const (
+	corpusDocumentBody = "# %s\n\n```conveyor:requirements\n- id: REQ-1\n  statement: %s\n```"
+	corpusDesignBody   = "# %s\n\n```conveyor:governs\n- repo: app\n  paths:\n    - docs/**\n```"
+)
+
+func corpusRequirement(title, statement string) core.RequirementVersion {
+	return core.RequirementVersion{Content: "# " + title, Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: statement}}}
+}
+
+// corpusRecords stores one record of each kind that the document, planning,
+// drift, lineage and plan routes read.
+func corpusRecords(t *testing.T, f *failureFixture) {
+	t.Helper()
+	ctx, st := f.ctx, f.st
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := func(kind string) string {
+		f.vars[kind] = kind + "-" + corpusRecordSuffix
+		return f.vars[kind]
+	}
+	requirement := name("requirement")
+	_, _, err := st.CreateRequirement(ctx, core.Requirement{ID: requirement, Title: "Matrix requirement"}, corpusRequirement("Matrix requirement", "First."))
+	ok(err)
+	_, _, err = st.ConfirmRequirementVersion(ctx, requirement, 1)
+	ok(err)
+	// The merged task served the first version, and the second one became current
+	// before the merge, so the requirement carries a staleness signal.
+	delivery := core.Task{ID: name("delivery"), Workspace: "alpha", Title: "Delivery", Repo: "app", BaseBranch: "main", Branch: "conveyor/delivery", State: core.TaskMerged, CreatedAt: time.Now().UTC()}
+	ok(st.CreateTask(ctx, delivery))
+	ok(st.AppendEvent(ctx, core.Event{TaskID: delivery.ID, Kind: store.TaskContextRequirementAdded, Payload: core.JSONPayload(map[string]any{"id": requirement, "version": 1})}))
+	second := corpusRequirement("Matrix requirement", "Second.")
+	second.RequirementID = requirement
+	_, err = st.ProposeRequirementVersion(ctx, second)
+	ok(err)
+	_, _, err = st.ConfirmRequirementVersion(ctx, requirement, 2)
+	ok(err)
+	ok(st.AppendEvent(ctx, core.Event{TaskID: delivery.ID, Kind: "merge.confirmed", At: time.Now().UTC().Add(time.Minute), Payload: core.JSONPayload(map[string]any{"url": "https://example.test/pull/1"})}))
+	third := corpusRequirement("Matrix requirement", "Third.")
+	third.RequirementID = requirement
+	_, err = st.ProposeRequirementVersion(ctx, third)
+	ok(err)
+	var view requirementView
+	decodeEnvironmentBody(t, f.want(http.StatusOK, http.MethodGet, "/v1/requirements/"+requirement, ""), &view)
+	if len(view.Staleness.Deliveries) != 1 {
+		t.Fatalf("staleness=%+v, want one delivery", view.Staleness)
+	}
+	f.vars["signal"] = view.Staleness.Deliveries[0].SignalID
+
+	design := name("design")
+	_, _, err = st.CreateSystemDesign(ctx, core.SystemDesign{ID: design, Title: "Matrix design", Category: "Architecture"}, core.SystemDesignVersion{Content: fmt.Sprintf(corpusDesignBody, "Matrix design"), Origin: core.SystemDesignOriginOperator})
+	ok(err)
+	_, err = st.ProposeDecision(ctx, core.Decision{ID: "DEC-1", Statement: "First.", Context: "Because.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	ok(err)
+	_, _, err = st.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: name("reference"), Name: "Guide"}, core.ReferenceDocumentVersion{Filename: "guide.md", ContentType: "text/markdown", Content: "# One"})
+	ok(err)
+
+	session := name("planning")
+	_, err = st.CreatePlanningSession(ctx, core.PlanningSession{ID: session, Title: "Matrix session", Goal: core.PlanningGoalBundle})
+	ok(err)
+	member := corpusRequirement("Bundled", "Bundled.")
+	_, _, err = st.CreateRequirement(ctx, core.Requirement{ID: "req-bundled", Title: "Bundled"}, member)
+	ok(err)
+	_, err = st.CreatePlanningBundle(ctx, core.PlanningBundle{ID: name("bundle"), SessionID: session, Title: "Matrix bundle", Documents: []core.PlanningBundleDocument{{Kind: core.PlanningBundleRequirement, ID: "req-bundled", Version: 1}}, Tasks: []core.PlanningBundleTask{{MemberID: "one", Title: "Task", Body: "Body", Repo: "app"}}})
+	ok(err)
+	_, err = st.CreatePlanningSession(ctx, core.PlanningSession{ID: name("finalized"), Title: "Finalized", Goal: core.PlanningGoalRequirement})
+	ok(err)
+	_, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{SessionID: f.vars["finalized"], RequirementID: requirement})
+	ok(err)
+	artifact, err := st.CreateArtifact(ctx, core.Artifact{Name: "brief.txt", ContentType: "text/plain", PlanningSessionID: session}, []byte("brief"))
+	ok(err)
+	f.vars["artifact"] = artifact.ID
+
+	now := time.Now().UTC()
+	order := name("order")
+	ok(st.CreateJob(ctx, core.Job{ID: order, TaskID: f.vars["task"], Stage: core.StageImplement, State: core.JobPending}))
+	ok(storetest.For(f.st).CreateWorkOrder(ctx, core.WorkOrder{ID: order, JobID: order, TaskID: f.vars["task"], Stage: core.StageImplement, State: core.WorkOrderQueued, CreatedAt: now, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)}))
+	_, err = st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: f.vars["task"], Content: "# Plan"})
+	ok(err)
+	drift := func(kind, design string) {
+		_, _, err := st.RecordDrift(ctx, monitor.Drift{ID: name(kind), WorkspaceID: "alpha", Repository: "app", Kind: monitor.DirectPush, SourceURL: "https://github.com/org/app/commit/" + kind, CommitSHA: kind, SystemDesignID: design, TaskID: f.vars["task"], DetectedAt: now})
+		ok(err)
+	}
+	drift("drift", "")
+	drift("designdrift", design)
+}
+
+// planningService gives the server a planning service whose snapshots cannot be
+// closed when broken is set.
+func planningService(broken bool) func(*testing.T, *failureFixture) {
+	return func(t *testing.T, f *failureFixture) {
+		t.Helper()
+		corpusRecords(t, f)
+		f.server.Planning = &planning.Service{Store: f.faults, Agent: planningHTTPAgent{output: `{"response_text":"Read.","tool_calls":[]}`}, Model: "planner", Prompt: planningHTTPPrompt}
+		if broken {
+			manager := gitx.NewManager(nil, 0)
+			root := filepath.Join(t.TempDir(), "snapshots")
+			if err := os.WriteFile(root, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			manager.Root = root
+			f.server.Planning.Git = manager
+		}
+	}
+}
+
+func corpusBody(title, statement string) string {
+	return matrixJSON(map[string]string{"content": fmt.Sprintf(corpusDocumentBody, title, statement)})
+}
+
+const (
+	corpusRequirementPath = "/v1/requirements/{requirement}"
+	corpusDesignPath      = "/v1/system-designs/{design}"
+	corpusPlanningPath    = "/v1/planning-sessions/{planning}"
+	corpusVerification    = "/v1/tasks/{task}/verification"
+)
+
+func corpusDerivation(document string) map[string]any {
+	return map[string]any{"document_id": document, "version": 1, "section_anchor": "one", "target_id": "REQ-1"}
+}
+
+// lineageReadSites has one row for each record kind that a lineage root names.
+func lineageReadSites() []failureSite {
+	sites := []failureSite{}
+	for _, root := range []struct{ kind, id, step string }{
+		{"task", "{task}", "GetTask"}, {"blueprint", "{task}", "GetTask"}, {"requirement", "{requirement}", "GetRequirement"},
+		{"reference_document", "{reference}", "GetReferenceDocument"}, {"system_design", "{design}", "GetSystemDesign"}, {"decision", "DEC-1", "GetDecision"},
+		{"planning_session", "{planning}", "GetPlanningSession"}, {"planning_bundle", "{bundle}", "GetPlanningBundle"}, {"work_order", "{order}", "GetWorkOrder"},
+		{"evidence", "{artifact}", "GetArtifact"}, {"blueprint_version", "{task}:v1", "GetSpecVersion"}, {"requirement_version", "{requirement}:v1", "GetRequirementVersion"},
+		{"reference_document_version", "{reference}:v1", "GetReferenceDocumentVersion"}, {"system_design_version", "{design}:v1", "GetSystemDesignVersion"},
+	} {
+		sites = append(sites, failureSite{name: "lineage " + root.kind, method: http.MethodGet, path: "/v1/lineage/" + root.kind + "/" + root.id, prepare: corpusRecords, step: root.step, ok: 200})
+	}
+	return sites
+}
+
+// TestStoreFailureDocumentRouteMatrix covers the document, planning, drift,
+// lineage, plan, verification and intake routes, one row for each place that
+// once answered a store failure as a missing record, a refusal or a success.
+func TestStoreFailureDocumentRouteMatrix(t *testing.T) {
+	const post, get = http.MethodPost, http.MethodGet
+	derived := map[string]any{"id": "req-derived", "title": "Derived", "content": fmt.Sprintf(corpusDocumentBody, "Derived", "Derived."), "derived_from": corpusDerivation("{reference}")}
+	runFailureSites(t, append([]failureSite{
+		{name: "requirement events", method: get, path: corpusRequirementPath + "/events", prepare: corpusRecords, step: "GetRequirement", ok: 200},
+		{name: "design events", method: get, path: corpusDesignPath + "/events", prepare: corpusRecords, step: "GetSystemDesign", ok: 200},
+		// Requirements.
+		{name: "requirement", method: get, path: corpusRequirementPath, prepare: corpusRecords, step: "GetRequirement", ok: 200},
+		{name: "requirement versions", method: get, path: corpusRequirementPath + "/versions", prepare: corpusRecords, step: "GetRequirement", ok: 200},
+		{name: "requirement candidates", method: get, path: corpusRequirementPath + "/checkpoint-context-candidates", prepare: corpusRecords, step: "GetRequirement", ok: 200},
+		{name: "acknowledge read", method: post, path: corpusRequirementPath + "/staleness/{signal}/acknowledge", prepare: corpusRecords, step: "GetRequirement", ok: 201},
+		{name: "acknowledge view", method: post, path: corpusRequirementPath + "/staleness/{signal}/acknowledge", prepare: corpusRecords, step: "ListPlanningSessions", ok: 201},
+		{name: "acknowledge write", method: post, path: corpusRequirementPath + "/staleness/{signal}/acknowledge", prepare: corpusRecords, step: "AcknowledgeRequirementStaleness", ok: 201},
+		{name: "follow-up read", method: post, path: corpusRequirementPath + "/staleness/{signal}/follow-up", prepare: corpusRecords, step: "GetRequirement", ok: 201},
+		{name: "follow-up task", method: post, path: corpusRequirementPath + "/staleness/{signal}/follow-up", prepare: corpusRecords, step: "GetTask", ok: 201},
+		{name: "requirement create", method: post, path: "/v1/requirements", body: matrixJSON(map[string]string{"id": "req-new", "title": "New", "content": fmt.Sprintf(corpusDocumentBody, "New", "New.")}), step: "CreateRequirement", ok: 201},
+		{name: "requirement create source", method: post, path: "/v1/requirements", body: matrixJSON(derived), prepare: corpusRecords, step: "GetReferenceDocumentVersion", ok: 201},
+		{name: "requirement propose read", method: post, path: corpusRequirementPath + "/versions", body: corpusBody("Matrix requirement", "Fourth."), prepare: corpusRecords, step: "GetRequirement", ok: 201},
+		{name: "requirement propose source", method: post, path: corpusRequirementPath + "/versions", body: matrixJSON(derived), prepare: corpusRecords, step: "GetReferenceDocumentVersion", ok: 201},
+		{name: "requirement propose", method: post, path: corpusRequirementPath + "/versions", body: corpusBody("Matrix requirement", "Fourth."), prepare: corpusRecords, step: "ProposeRequirementVersion", ok: 201},
+		{name: "requirement confirm", method: post, path: corpusRequirementPath + "/versions/3/confirm", prepare: corpusRecords, step: "ConfirmRequirementVersion", ok: 200},
+		{name: "requirement dismiss", method: post, path: corpusRequirementPath + "/versions/3/dismiss", prepare: corpusRecords, step: "DismissRequirementVersion", ok: 200},
+		{name: "requirement archive", method: post, path: corpusRequirementPath + "/archive", body: `{}`, prepare: corpusRecords, step: "ArchiveRequirement", ok: 200},
+		{name: "requirement restore", method: post, path: corpusRequirementPath + "/restore", prepare: corpusRecords, step: "RestoreRequirement", ok: 200},
+		{name: "requirement archived read", method: post, path: corpusRequirementPath + "/archive", body: `{}`, prepare: corpusRecords, step: "GetRequirement", ok: 200},
+		// System Designs and decisions.
+		{name: "design", method: get, path: corpusDesignPath, prepare: corpusRecords, step: "GetSystemDesign", ok: 200},
+		{name: "design drift", method: get, path: corpusDesignPath, prepare: corpusRecords, step: "ListUnresolvedDrift", ok: 200},
+		{name: "design create", method: post, path: "/v1/system-designs", body: matrixJSON(map[string]string{"id": "design-new", "title": "New", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "New")}), step: "CreateSystemDesign", ok: 201},
+		{name: "design propose", method: post, path: corpusDesignPath + "/versions", body: matrixJSON(map[string]string{"content": fmt.Sprintf(corpusDesignBody, "Matrix design")}), prepare: corpusRecords, step: "ProposeSystemDesignVersion", ok: 201},
+		{name: "design confirm", method: post, path: corpusDesignPath + "/versions/1/confirm", prepare: corpusRecords, step: "ConfirmSystemDesignVersion", ok: 200},
+		{name: "design dismiss", method: post, path: corpusDesignPath + "/versions/1/dismiss", prepare: corpusRecords, step: "DismissSystemDesignVersion", ok: 200},
+		{name: "design archive", method: post, path: corpusDesignPath + "/archive", body: `{}`, prepare: confirmedDesign, step: "ArchiveSystemDesign", ok: 200},
+		{name: "design restore", method: post, path: corpusDesignPath + "/restore", prepare: confirmedDesign, step: "RestoreSystemDesign", ok: 200},
+		{name: "design archived read", method: post, path: corpusDesignPath + "/archive", body: `{}`, prepare: confirmedDesign, step: "GetSystemDesign", ok: 200},
+		{name: "decision", method: get, path: "/v1/decisions/DEC-1", prepare: corpusRecords, step: "GetDecision", ok: 200},
+		{name: "decision propose", method: post, path: "/v1/decisions", body: `{"statement":"Second.","context":"Because.","alternatives_rejected":"None."}`, step: "ProposeDecision", ok: 201},
+		{name: "decision confirm", method: post, path: "/v1/decisions/DEC-1/confirm", prepare: corpusRecords, step: "ConfirmDecision", ok: 200},
+		{name: "decision dismiss", method: post, path: "/v1/decisions/DEC-1/dismiss", prepare: corpusRecords, step: "DismissDecision", ok: 200},
+		{name: "decision sweep", method: post, path: "/v1/decisions/DEC-2/sweep/requirement/{citing}/dismiss", prepare: openSweep, step: "DismissDecisionSupersessionSweep", ok: 200},
+		// Planning sessions.
+		{name: "session", method: get, path: corpusPlanningPath, prepare: corpusRecords, step: "GetPlanningSession", ok: 200},
+		{name: "bundle", method: get, path: "/v1/planning-bundles/{bundle}", prepare: corpusRecords, step: "GetPlanningBundle", ok: 200},
+		{name: "session messages", method: get, path: corpusPlanningPath + "/messages", prepare: corpusRecords, step: "GetPlanningSession", ok: 200},
+		{name: "session message", method: post, path: corpusPlanningPath + "/messages", body: `{"content":"Hello"}`, prepare: planningService(false), step: "GetPlanningSession", ok: 200},
+		{name: "session attachment", method: post, path: corpusPlanningPath + "/messages", body: `{"message":{"role":"user","parts":[{"type":"text","text":"Read it."},{"type":"file","artifactId":"{artifact}"}]}}`, prepare: planningService(false), step: "GetArtifactForPlanningSession", ok: 200},
+		{name: "session create", method: post, path: "/v1/planning-sessions", body: `{"goal":"bundle"}`, step: "CreatePlanningSession", ok: 201},
+		{name: "session create source", method: post, path: "/v1/planning-sessions", body: matrixJSON(map[string]any{"goal": "requirement", "promotion": corpusDerivation("{reference}")}), prepare: corpusRecords, step: "GetReferenceDocumentVersion", ok: 201},
+		{name: "session abandon", method: post, path: corpusPlanningPath + "/abandon", prepare: corpusRecords, step: "AbandonPlanningSession", ok: 200},
+		// Work orders and drift.
+		{name: "work order", method: get, path: "/v1/work-orders/{order}", prepare: corpusRecords, step: "GetWorkOrder", ok: 200},
+		{name: "drift", method: post, path: "/v1/monitor/drift/{drift}/resolve", body: `{"outcome":"conflict_resolved"}`, prepare: corpusRecords, step: "ResolveDrift", ok: 200},
+		// A root without a record is looked up on the links.
+		{name: "lineage link", method: get, path: "/v1/lineage/repository_path/{linked}", prepare: linkedPath, step: "LineageNodeExists", ok: 200},
+		// The plan of a task.
+		{name: "plan", method: get, path: "/v1/tasks/{task}/spec", prepare: corpusRecords, step: "GetLatestSpecVersion", ok: 200},
+		{name: "plan children", method: get, path: "/v1/tasks/{task}/spec", prepare: corpusRecords, step: "GetTask", ok: 200},
+		// Verification reads.
+		{name: "verification", method: get, path: corpusVerification, step: "ReadVerificationPage", ok: 200},
+		{name: "verification task", method: get, path: corpusVerification, step: "GetTask", ok: 200},
+		// Task intake.
+		{name: "intake dependencies", method: post, path: "/v1/tasks", body: `{"body":"work","repo":"app","depends_on":["{task}"]}`, step: "ValidateTaskDependencies", ok: 201},
+	}, lineageReadSites()...))
+}
+
+func confirmedDesign(t *testing.T, f *failureFixture) {
+	t.Helper()
+	corpusRecords(t, f)
+	if _, _, err := f.st.ConfirmSystemDesignVersion(f.ctx, f.vars["design"], 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openSweep supersedes DEC-1, which a confirmed requirement still cites.
+func openSweep(t *testing.T, f *failureFixture) {
+	t.Helper()
+	corpusRecords(t, f)
+	f.vars["citing"] = "citing-" + corpusRecordSuffix
+	_, err := f.st.ConfirmDecision(f.ctx, "DEC-1")
+	if err == nil {
+		_, _, err = f.st.CreateRequirement(f.ctx, core.Requirement{ID: f.vars["citing"], Title: "Follows DEC-1"}, corpusRequirement("Follows DEC-1", "Follow it."))
+	}
+	if err == nil {
+		_, _, err = f.st.ConfirmRequirementVersion(f.ctx, f.vars["citing"], 1)
+	}
+	if err == nil {
+		_, err = f.st.ProposeDecision(f.ctx, core.Decision{ID: "DEC-2", Statement: "Second.", Context: "Because.", AlternativesRejected: "None.", Supersedes: "DEC-1", Origin: core.DecisionOriginOperator})
+	}
+	if err == nil {
+		_, err = f.st.ConfirmDecision(f.ctx, "DEC-2")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// linkedPath records a design that governs a repository path, whose node ID
+// holds slashes.
+func linkedPath(t *testing.T, f *failureFixture) {
+	t.Helper()
+	f.vars["linked"] = url.PathEscape("app:internal/httpapi/**")
+	design := core.SystemDesignVersion{Content: "# Paths\n\n```conveyor:governs\n- repo: app\n  paths:\n    - internal/httpapi/**\n```", Origin: core.SystemDesignOriginOperator}
+	if _, _, err := f.st.CreateSystemDesign(f.ctx, core.SystemDesign{ID: "design-paths", Title: "Paths", Category: "Architecture"}, design); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.st.ConfirmSystemDesignVersion(f.ctx, "design-paths", 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// keptRefusal is a real request that a store refuses or finds nothing for, and
+// the whole answer it gets.
+type keptRefusal struct {
+	name, method, path, body string
+	prepare                  func(*testing.T, *failureFixture)
+	// step is the store call that decides the answer.
+	step   string
+	status int
+	answer string
+}
+
+// TestDocumentRouteRefusalsKeepTheirAnswer has one row for each missing record
+// and each refusal of the routes above. The store itself refuses, so a refusal
+// that loses its type turns into a server error here.
+func TestDocumentRouteRefusalsKeepTheirAnswer(t *testing.T) {
+	const post, get = http.MethodPost, http.MethodGet
+	const missing, bad, conflict, invalid = http.StatusNotFound, http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity
+	document := func(id, title string) string {
+		return matrixJSON(map[string]string{"id": id, "title": title, "content": fmt.Sprintf(corpusDocumentBody, title, "Kept.")})
+	}
+	promotion := func(goal string, source map[string]any) string {
+		return matrixJSON(map[string]any{"goal": goal, "promotion": source})
+	}
+	absentSource := corpusDerivation("ref-absent")
+	absentSection := corpusDerivation("{reference}")
+	absentSection["section_anchor"] = "two"
+	resolve := func(outcome string) string { return matrixJSON(map[string]string{"outcome": outcome}) }
+	for _, row := range []keptRefusal{
+		// Missing requirements and versions.
+		{"requirement", get, "/v1/requirements/absent", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"requirement events", get, "/v1/requirements/absent/events", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"requirement versions", get, "/v1/requirements/absent/versions", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"requirement candidates", get, "/v1/requirements/absent/checkpoint-context-candidates", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"requirement propose", post, "/v1/requirements/absent/versions", corpusBody("Absent", "None."), nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"requirement confirm", post, "/v1/requirements/absent/versions/1/confirm", "", nil, "ConfirmRequirementVersion", missing, "requirement absent not found"},
+		{"requirement confirm version", post, corpusRequirementPath + "/versions/9/confirm", "", corpusRecords, "ConfirmRequirementVersion", missing, "requirement {requirement} has no version 9"},
+		{"requirement dismiss", post, "/v1/requirements/absent/versions/1/dismiss", "", nil, "DismissRequirementVersion", missing, "resource not found: requirement absent"},
+		{"requirement archive", post, "/v1/requirements/absent/archive", "{}", nil, "ArchiveRequirement", missing, "resource not found: requirement absent"},
+		{"acknowledge", post, "/v1/requirements/absent/staleness/signal/acknowledge", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		{"follow-up", post, "/v1/requirements/absent/staleness/signal/follow-up", "", nil, "GetRequirement", missing, "resource not found: requirement absent"},
+		// Refused requirement writes.
+		{"acknowledge signal", post, corpusRequirementPath + "/staleness/other/acknowledge", "", corpusRecords, "ListPlanningSessions", conflict, "staleness signal other is no longer actionable"},
+		{"follow-up signal", post, corpusRequirementPath + "/staleness/other/follow-up", "", corpusRecords, "ListPlanningSessions", conflict, "staleness signal other is no longer actionable"},
+		{"requirement ID", post, "/v1/requirements", document("{requirement}", "Another title"), corpusRecords, "CreateRequirement", conflict, "requirement {requirement} already exists"},
+		{"requirement slug", post, "/v1/requirements", document("req-other", "Matrix requirement"), corpusRecords, "CreateRequirement", conflict, "requirement slug already exists: matrix-requirement"},
+		{"requirement high water", post, corpusRequirementPath + "/versions", matrixJSON(map[string]string{"content": "# Matrix requirement\n\n```conveyor:requirements\n- id: REQ-9\n  statement: Skips.\n- id: REQ-3\n  statement: Reused.\n```"}), retiredStatement, "ProposeRequirementVersion", bad, "requirement statement REQ-3 reuses a retired identifier; new statements must exceed REQ-5"},
+		{"requirement archived propose", post, corpusRequirementPath + "/versions", corpusBody("Matrix requirement", "Late."), archivedRequirement, "ProposeRequirementVersion", conflict, `{"error":"requirement_archived","message":"requirement {requirement} is archived"}`},
+		{"requirement archived dismiss", post, corpusRequirementPath + "/versions/3/dismiss", "", archivedRequirement, "DismissRequirementVersion", bad, "requirement {requirement} is archived"},
+		{"requirement seed", post, "/v1/requirements/req-seed/versions/1/confirm", "", migrationSeed, "ConfirmRequirementVersion", conflict, "requirement version 1 has no REQ-n statements to confirm"},
+		{"requirement source", post, "/v1/requirements", matrixJSON(map[string]any{"id": "req-derived", "title": "Derived", "content": fmt.Sprintf(corpusDocumentBody, "Derived", "Derived."), "derived_from": absentSource}), nil, "GetReferenceDocumentVersion", bad, "validate promotion source: resource not found: reference document ref-absent"},
+		{"requirement source section", post, corpusRequirementPath + "/versions", matrixJSON(map[string]any{"content": fmt.Sprintf(corpusDocumentBody, "Derived", "Derived."), "derived_from": absentSection}), corpusRecords, "GetReferenceDocumentVersion", bad, "reference document {reference} version 1 has no section anchor #two"},
+		// System Designs and decisions.
+		{"design", get, "/v1/system-designs/absent", "", nil, "GetSystemDesign", missing, "resource not found: system design absent"},
+		{"design events", get, "/v1/system-designs/absent/events", "", nil, "GetSystemDesign", missing, "resource not found: system design absent"},
+		{"design propose", post, "/v1/system-designs/absent/versions", matrixJSON(map[string]string{"content": fmt.Sprintf(corpusDesignBody, "Absent")}), nil, "ProposeSystemDesignVersion", missing, "resource not found: system design absent"},
+		{"design confirm", post, "/v1/system-designs/absent/versions/1/confirm", "", nil, "ConfirmSystemDesignVersion", missing, "resource not found: system design absent"},
+		{"design dismiss", post, "/v1/system-designs/absent/versions/1/dismiss", "", nil, "DismissSystemDesignVersion", missing, "resource not found: system design absent"},
+		{"design archive", post, "/v1/system-designs/absent/archive", "{}", nil, "ArchiveSystemDesign", missing, "resource not found: system design absent"},
+		{"design ID", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "{design}", "title": "Other", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "Other")}), corpusRecords, "CreateSystemDesign", conflict, "system design id already exists: {design}"},
+		{"design slug", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "design-other", "title": "Matrix design", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "Matrix design")}), corpusRecords, "CreateSystemDesign", conflict, "system design slug already exists: matrix-design"},
+		{"decision", get, "/v1/decisions/DEC-9", "", nil, "GetDecision", missing, "resource not found: decision DEC-9"},
+		{"decision ID", post, "/v1/decisions", `{"id":"DEC-1","statement":"Again.","context":"Because.","alternatives_rejected":"None."}`, corpusRecords, "ProposeDecision", conflict, "decision id already exists: DEC-1"},
+		{"decision confirm", post, "/v1/decisions/DEC-9/confirm", "", nil, "ConfirmDecision", missing, "confirm decision: resource not found: decision DEC-9"},
+		{"decision dismiss", post, "/v1/decisions/DEC-9/dismiss", "", nil, "DismissDecision", missing, "dismiss decision: resource not found: decision DEC-9"},
+		{"decision sweep", post, "/v1/decisions/DEC-9/sweep/requirement/absent/dismiss", "", nil, "DismissDecisionSupersessionSweep", missing, "dismiss decision supersession sweep: resource not found: decision sweep entry DEC-9/requirement/absent"},
+		// Planning sessions.
+		{"session", get, "/v1/planning-sessions/absent", "", nil, "GetPlanningSession", missing, "planning session absent not found"},
+		{"session messages", get, "/v1/planning-sessions/absent/messages", "", nil, "GetPlanningSession", missing, "planning session absent not found"},
+		{"session message", post, "/v1/planning-sessions/absent/messages", `{"content":"Hello"}`, planningService(false), "GetPlanningSession", missing, "planning session absent not found"},
+		{"session attachment", post, corpusPlanningPath + "/messages", `{"message":{"role":"user","parts":[{"type":"text","text":"Read it."},{"type":"file","artifactId":"absent"}]}}`, planningService(false), "GetArtifactForPlanningSession", bad, "artifact absent is not owned by planning session {planning}"},
+		{"session abandon", post, "/v1/planning-sessions/absent/abandon", "", nil, "AbandonPlanningSession", missing, "planning session absent not found"},
+		{"session finalized", post, "/v1/planning-sessions/{finalized}/abandon", "", corpusRecords, "AbandonPlanningSession", conflict, "planning session {finalized} is already finalized"},
+		{"session requirement", post, "/v1/planning-sessions", `{"goal":"requirement","requirement_context_id":"absent"}`, nil, "CreatePlanningSession", bad, "requirement absent not found"},
+		{"session design", post, "/v1/planning-sessions", `{"goal":"requirement","system_design_context_id":"absent"}`, nil, "CreatePlanningSession", bad, "system design absent not found"},
+		{"session goal", post, "/v1/planning-sessions", promotion("bundle", absentSource), nil, "", bad, "promotion requires a requirement goal"},
+		{"session source", post, "/v1/planning-sessions", promotion("requirement", absentSource), nil, "GetReferenceDocumentVersion", bad, "validate promotion source: resource not found: reference document ref-absent"},
+		{"bundle", get, "/v1/planning-bundles/absent", "", nil, "GetPlanningBundle", missing, "planning bundle absent: resource not found"},
+		// Work orders, drift, lineage, plans, verification and intake.
+		{"work order", get, "/v1/work-orders/absent", "", nil, "GetWorkOrder", missing, "work order not found"},
+		{"drift", post, "/v1/monitor/drift/absent/resolve", resolve("conflict_resolved"), nil, "ResolveDrift", missing, "drift absent not found"},
+		{"drift outcome", post, "/v1/monitor/drift/{drift}/resolve", resolve("other"), corpusRecords, "ResolveDrift", conflict, `unsupported audited reconciliation outcome "other"`},
+		{"drift without design", post, "/v1/monitor/drift/{drift}/resolve", resolve("design_document_updated"), corpusRecords, "ResolveDrift", conflict, "drift {drift} cannot resolve as design_document_updated without a system design"},
+		{"drift design version", post, "/v1/monitor/drift/{designdrift}/resolve", resolve("design_document_updated"), corpusRecords, "ResolveDrift", conflict, "drift {designdrift} requires a confirmed replacement version for system design {design}"},
+		{"drift requirement", post, "/v1/monitor/drift/{drift}/resolve", resolve("requirements_amended"), corpusRecords, "ResolveDrift", invalid, "monitor requirement_id is missing: drift {drift} cannot resolve as requirements_amended"},
+		{"lineage", get, "/v1/lineage/requirement/absent", "", nil, "LineageNodeExists", missing, "lineage node not found"},
+		{"plan", get, "/v1/tasks/{task}/spec", "", nil, "GetLatestSpecVersion", missing, "spec not found"},
+		{"verification", get, "/v1/tasks/absent/verification", "", nil, "ReadVerificationPage", missing, "verification access refused"},
+		{"intake missing", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["absent"]}`, nil, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: dependency task absent not found"}`},
+		{"intake duplicate", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["{task}","{task}"]}`, nil, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: depends_on contains an empty or duplicate task id"}`},
+		{"intake closed", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["{delivery}"]}`, corpusRecords, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: dependency task {delivery} is not open"}`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			site := failureSite{method: row.method, path: row.path, body: row.body, prepare: row.prepare}
+			f := site.prepared(t)
+			captured := captureStandardLog(t)
+			response := f.send(site)
+			trace := f.faults.take()
+			want := row.answer
+			for name, value := range f.vars {
+				want = strings.ReplaceAll(want, "{"+name+"}", value)
+			}
+			if response.Code != row.status || response.Body.String() != want+"\n" {
+				t.Fatalf("status=%d body=%q, want %d %q", response.Code, response.Body, row.status, want)
+			}
+			if row.step != "" && !slices.Contains(trace, row.step) {
+				t.Fatalf("the request ran %q, want %q", trace, row.step)
+			}
+			if strings.Contains(captured.String(), "failure") {
+				t.Fatalf("log=%q, want no failure line", captured)
+			}
+		})
+	}
+}
+
+// retiredStatement raises the high-water mark, so a lower ID that no version
+// issued counts as retired.
+func retiredStatement(t *testing.T, f *failureFixture) {
+	t.Helper()
+	corpusRecords(t, f)
+	version := corpusRequirement("Matrix requirement", "Third.")
+	version.RequirementID, version.Statements[0].ID = f.vars["requirement"], "REQ-5"
+	if _, err := f.st.ProposeRequirementVersion(f.ctx, version); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func archivedRequirement(t *testing.T, f *failureFixture) {
+	t.Helper()
+	corpusRecords(t, f)
+	if err := f.st.ArchiveRequirement(f.ctx, f.vars["requirement"], "user:usr_owner", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// migrationSeed stores a requirement whose only version has no statements.
+func migrationSeed(t *testing.T, f *failureFixture) {
+	t.Helper()
+	seed := core.RequirementVersion{Content: "# Seed\n\nOld text.", Origin: core.RequirementOriginFeatureMigration}
+	if _, _, err := f.st.CreateRequirement(f.ctx, core.Requirement{ID: "req-seed", Title: "Seed"}, seed); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAbandonReportsAFailedSnapshotCleanup: the abandoned session's files stay
+// on disk, which is a failure of the server and names no path.
+func TestAbandonReportsAFailedSnapshotCleanup(t *testing.T) {
+	site := failureSite{method: http.MethodPost, path: corpusPlanningPath + "/abandon", prepare: planningService(true)}
+	f := site.prepared(t)
+	captured := captureStandardLog(t)
+	response := f.send(site)
+	if trace := f.faults.take(); !slices.Contains(trace, "AbandonPlanningSession") {
+		t.Fatalf("the request ran %q", trace)
+	}
+	if response.Code != http.StatusInternalServerError || response.Body.String() != genericFailure {
+		t.Fatalf("status=%d body=%q, want 500 %q", response.Code, response.Body, genericFailure)
+	}
+	logged := captured.String()
+	if strings.Count(logged, "httpapi: store failure: ") != 1 || !strings.Contains(logged, `request_id="replaced-`) || !strings.Contains(logged, "snapshots") || strings.Contains(logged, failingStoreCredential) {
+		t.Fatalf("log=%q, want one failure line with the cause and without the credential", logged)
+	}
+}
+
+// TestCreatedTaskKeepsItsContextWhenTheReadFails: the task exists when its
+// context is read, so the answer stays a creation with the context that the
+// request set, and a retry returns the same task.
+func TestCreatedTaskKeepsItsContextWhenTheReadFails(t *testing.T) {
+	var form strings.Builder
+	fields := multipart.NewWriter(&form)
+	for _, field := range [][2]string{{"task", `{"body":"work","repo":"app","requirement_ids":["{requirement}"]}`}, {"idempotency_key", "context-" + failingStoreCredential}} {
+		if err := fields.WriteField(field[0], field[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fields.Close(); err != nil {
+		t.Fatal(err)
+	}
+	site := failureSite{method: http.MethodPost, path: "/v1/tasks", prepare: corpusRecords, header: map[string]string{"Content-Type": fields.FormDataContentType()}, body: form.String()}
+	control := site.prepared(t)
+	if response := control.send(site); response.Code != http.StatusCreated || !slices.Contains(control.faults.take(), "ListTaskContextEvents") {
+		t.Fatalf("control: status=%d body=%s", response.Code, response.Body)
+	}
+	f := site.prepared(t)
+	captured := captureStandardLog(t)
+	before, err := f.st.ListTasks(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.faults.step, f.faults.err = "ListTaskContextEvents", errors.New(failingStoreDriverText)
+	response := f.send(site)
+	if trace := f.faults.take(); !slices.Contains(trace, "ListTaskContextEvents") {
+		t.Fatalf("the request ran %q, want the context read", trace)
+	}
+	var created core.Task
+	decodeEnvironmentBody(t, response, &created)
+	if response.Code != http.StatusCreated || len(created.Context.Requirements) != 1 || created.Context.Requirements[0].ID != f.vars["requirement"] {
+		t.Fatalf("status=%d context=%+v, want 201 with the requested requirement", response.Code, created.Context)
+	}
+	lines := []string{}
+	for _, line := range strings.Split(captured.String(), "\n") {
+		if strings.Contains(line, failureMarker) {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], `request_id="replaced-`) || !strings.Contains(lines[0], created.ID) || strings.Contains(captured.String(), failingStoreCredential) || strings.Contains(captured.String(), unsafeRequestID) {
+		t.Fatalf("log=%q, want one redacted line with the request ID", captured)
+	}
+	f.faults.err = nil
+	var retried core.Task
+	again := f.send(site)
+	decodeEnvironmentBody(t, again, &retried)
+	after, err := f.st.ListTasks(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Code != http.StatusOK || retried.ID != created.ID || len(after) != len(before)+1 {
+		t.Fatalf("retry: status=%d task=%s tasks=%d, want 200 %s and %d", again.Code, retried.ID, len(after), created.ID, len(before)+1)
+	}
+}
+
+// TestPlanningSessionCreationClassifiesItsReads: a failed settings, credential
+// or repository read keeps its own answer, except when it holds a database
+// failure or an interrupted read.
+func TestPlanningSessionCreationClassifiesItsReads(t *testing.T) {
+	type readFault struct {
+		name   string
+		err    error
+		status int
+	}
+	// The network reports this timeout, which is no context.DeadlineExceeded.
+	timedOutRead := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	refusedDial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("the remedy is here")}
+	for _, step := range []string{"settings", "credential", "pin"} {
+		faults := []readFault{
+			{"ordinary", errors.New("the remedy is here"), http.StatusBadRequest},
+			{"database", fmt.Errorf("%s: %w", failingStoreDriverText, store.ErrBackendOperation), http.StatusInternalServerError},
+			{"retryable", fmt.Errorf("%s: %w", failingStoreDriverText, store.ErrRetryable), http.StatusInternalServerError},
+			{"canceled", fmt.Errorf("%s: %w", failingStoreDriverText, context.Canceled), http.StatusInternalServerError},
+			{"timed out", fmt.Errorf("%s: %w", failingStoreDriverText, context.DeadlineExceeded), http.StatusInternalServerError},
+			{"network timeout", fmt.Errorf("%s: %w", failingStoreDriverText, timedOutRead), http.StatusInternalServerError},
+			{"forge timeout", fmt.Errorf("%s: %w", failingStoreDriverText, &github.Error{Category: github.ForgeRequest, Err: timedOutRead}), http.StatusInternalServerError},
+			{"forge network", &github.Error{Category: github.ForgeRequest, Err: refusedDial}, http.StatusBadRequest},
+		}
+		if step == "pin" {
+			// Only GitHub is behind the pin, so its refused connection keeps its answer.
+			faults = append(faults, readFault{"network", refusedDial, http.StatusBadRequest})
+		}
+		for _, fault := range faults {
+			t.Run(step+"/"+fault.name, func(t *testing.T) {
+				reached := ""
+				fail := func(at string) error {
+					reached = at
+					if at == step {
+						return fault.err
+					}
+					return nil
+				}
+				site := failureSite{method: http.MethodPost, path: "/v1/planning-sessions", body: `{"goal":"bundle"}`, prepare: func(_ *testing.T, f *failureFixture) {
+					cfg := &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "app", URL: "https://github.com/org/app", Base: "main"}}, PlanningModels: []string{"planner"},
+						ExecutionSettings: &config.ContextualExecutionSettings{ControlPlane: config.ControlPlaneSettings{Planning: config.PlanningSettings{Model: "planner"}}}}
+					f.server.Planning = &planning.Service{Store: f.faults, Git: gitx.NewManager(pinAPI{fail: fail}, 0),
+						ConfigProvider:    func(context.Context) (*config.Config, error) { return cfg, fail("settings") },
+						CredentialContext: func(ctx context.Context, _ string) (context.Context, error) { return ctx, fail("credential") }}
+				}}
+				f := site.prepared(t)
+				captured := captureStandardLog(t)
+				response := f.send(site)
+				if reached != step {
+					t.Fatalf("the request reached %q, want %q", reached, step)
+				}
+				if trace := f.faults.take(); slices.Contains(trace, "CreatePlanningSession") {
+					t.Fatalf("the request ran %q, want no session", trace)
+				}
+				if response.Code != fault.status {
+					t.Fatalf("status=%d body=%q, want %d", response.Code, response.Body, fault.status)
+				}
+				if fault.status == http.StatusBadRequest {
+					if !strings.Contains(response.Body.String(), "the remedy is here") || strings.Contains(captured.String(), "failure") {
+						t.Fatalf("body=%q log=%q, want the remedy and no failure line", response.Body, captured)
+					}
+					return
+				}
+				if response.Body.String() != genericFailure {
+					t.Fatalf("body=%q, want %q", response.Body, genericFailure)
+				}
+				requireOneFailureLine(t, fault.name, captured.String(), site)
+			})
+		}
+	}
+}
+
+// pinAPI answers only the commit read that pins a repository.
+type pinAPI struct {
+	gitx.SnapshotAPI
+	fail func(string) error
+}
+
+func (api pinAPI) ResolveCommit(context.Context, string, string) (string, error) {
+	return strings.Repeat("a", 40), api.fail("pin")
+}
+
+// TestLineageReadsAcceptIDsWithASlash: the walk, impact and related reads decode
+// the record ID exactly once.
+func TestLineageReadsAcceptIDsWithASlash(t *testing.T) {
+	f := newFailureFixture(t)
+	linkedPath(t, f)
+	for i, id := range []string{"team/checkout", "team%2Fcheckout", "team/a%2Fb", "team%41", "team checkout"} {
+		title := fmt.Sprintf("Slash %d", i)
+		if _, _, err := f.st.CreateRequirement(f.ctx, core.Requirement{ID: id, Title: title}, corpusRequirement(title, "Hold.")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := f.st.ConfirmRequirementVersion(f.ctx, id, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, read := range []struct {
+		name, path, root string
+		status           int
+	}{
+		{"path", "repository_path/" + url.PathEscape("app:internal/httpapi/**"), "app:internal/httpapi/**", 200},
+		{"walk", "requirement/team%2Fcheckout", "team/checkout", 200},
+		{"impact", "requirement/team%2Fcheckout/impact", "team/checkout", 200},
+		{"related", "requirement/team%2Fcheckout/related", "team/checkout", 200},
+		{"walk percent", "requirement/team%252Fcheckout", "team%2Fcheckout", 200},
+		{"impact percent", "requirement/team%252Fcheckout/impact", "team%2Fcheckout", 200},
+		{"related percent", "requirement/team%252Fcheckout/related", "team%2Fcheckout", 200},
+		// The router matches the encoded path here, which is decoded once.
+		{"walk both", "requirement/team%2Fa%252Fb", "team/a%2Fb", 200},
+		{"impact both", "requirement/team%2Fa%252Fb/impact", "team/a%2Fb", 200},
+		{"related both", "requirement/team%2Fa%252Fb/related", "team/a%2Fb", 200},
+		// The router matches the decoded path here, so a second decoding would
+		// look for teamA.
+		{"decoded path", "requirement/team%2541", "team%41", 200},
+		{"space", "requirement/team%20checkout", "team checkout", 200},
+		{"unknown walk", "requirement/team%2Fabsent", "", 404},
+		{"unknown impact", "requirement/team%2Fabsent/impact", "", 404},
+		{"unknown related", "requirement/team%2Fabsent/related", "", 404},
+		// The route holds one segment for the ID, so a plain slash matches none.
+		{"plain slash", "requirement/team/checkout", "", 404},
+	} {
+		t.Run(read.name, func(t *testing.T) {
+			response := f.send(failureSite{method: http.MethodGet, path: "/v1/lineage/" + read.path})
+			if response.Code != read.status {
+				t.Fatalf("status=%d body=%s, want %d", response.Code, response.Body, read.status)
+			}
+			if read.status == http.StatusOK && !strings.Contains(response.Body.String(), `"id":`+matrixJSON(read.root)) {
+				t.Fatalf("body=%s, want the root %q", response.Body, read.root)
 			}
 		})
 	}

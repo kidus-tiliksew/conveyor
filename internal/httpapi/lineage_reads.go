@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -199,7 +197,7 @@ func (s *Server) walkLineage(r *http.Request, request lineageWalkRequest) (any, 
 	}
 	budget, err := s.lineageReadBudget(r.Context())
 	if err != nil {
-		log.Printf("resolve lineage traversal budget: %v", err)
+		logStoreFailure(r, err)
 		return nil, errLineageConfigurationUnusable
 	}
 	pick := func(value, fallback int) int {
@@ -260,7 +258,7 @@ func (s *Server) walkLineage(r *http.Request, request lineageWalkRequest) (any, 
 }
 
 // writeLineageError maps a walk or impact error to its HTTP status.
-func writeLineageError(w http.ResponseWriter, err error) {
+func writeLineageError(w http.ResponseWriter, r *http.Request, err error) {
 	var refused lineageRequestError
 	switch {
 	case errors.As(err, &refused):
@@ -270,8 +268,7 @@ func writeLineageError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errLineageConfigurationUnusable):
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	default:
-		log.Printf("handle lineage request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 	}
 }
 
@@ -365,17 +362,17 @@ func parseLineageImpactQuery(r *http.Request, root core.LineageNode) (lineageImp
 // (component-lineage; req-260802-72fc68 AC-5.2).
 func (s *Server) getLineageImpact(w http.ResponseWriter, r *http.Request) {
 	root := core.LineageNode{
-		Type: core.LineageNodeType(strings.TrimSpace(chi.URLParam(r, "type"))),
-		ID:   strings.TrimSpace(chi.URLParam(r, "id")),
+		Type: core.LineageNodeType(strings.TrimSpace(exactURLParam(r, "type"))),
+		ID:   strings.TrimSpace(exactURLParam(r, "id")),
 	}
 	request, err := parseLineageImpactQuery(r, root)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	view, err := s.lineageImpact(r.Context(), request)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)

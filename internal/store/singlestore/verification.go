@@ -157,14 +157,14 @@ func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a st
 	}
 	var found string
 	if err = tx.QueryRowContext(ctx, "SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE", ws, a.TaskID).Scan(&found); err != nil {
-		return core.WorkOrder{}, store.ErrVerificationAccess
+		return core.WorkOrder{}, verificationReadMissing(err)
 	}
 	if a.UserID != "" && a.WorkOrderID == "" {
 		return core.WorkOrder{}, nil
 	}
 	order, err := getOrderRow(ctx, tx, a.WorkOrderID)
 	if err != nil {
-		return core.WorkOrder{}, store.ErrVerificationAccess
+		return core.WorkOrder{}, verificationReadMissing(err)
 	}
 	if a.UserID != "" {
 		return order, nil
@@ -377,7 +377,7 @@ func (s *Store) ReadVerificationArtifact(ctx context.Context, a store.Verificati
 		}
 		err = tx.QueryRowContext(ctx, "SELECT name,content_type,size_bytes,content,created_at FROM artifacts WHERE workspace_id=? AND id=?", ws, artifactID).Scan(&artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &content, &artifact.CreatedAt)
 		if err != nil {
-			return store.ErrVerificationAccess
+			return verificationReadMissing(err)
 		}
 		if fmt.Sprintf("%x", sha256.Sum256(content)) != artifactID {
 			return fmt.Errorf("verification artifact integrity failure")

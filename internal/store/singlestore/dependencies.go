@@ -42,19 +42,23 @@ func (s *Store) ValidateTaskDependencies(ctx context.Context, dependencyIDs []st
 	for _, dependencyID := range dependencyIDs {
 		dependencyID = strings.TrimSpace(dependencyID)
 		if dependencyID == "" || seen[dependencyID] {
-			return fmt.Errorf("depends_on contains an empty or duplicate task id")
+			return store.Refusef("depends_on contains an empty or duplicate task id")
 		}
 		seen[dependencyID] = true
 		var dependencyWorkspace, dependencyState string
 		if err := documentRow(ctx, s.db, `SELECT workspace_id, state FROM tasks WHERE id=?`, dependencyID).
 			Scan(&dependencyWorkspace, &dependencyState); err != nil {
-			return notFound(err, "dependency task %s", dependencyID)
+			err = notFound(err, "dependency task %s", dependencyID)
+			if errors.Is(err, store.ErrNotFound) {
+				return store.Refuse(err)
+			}
+			return err
 		}
 		if dependencyWorkspace != documentWorkspace(ctx) {
-			return fmt.Errorf("dependency task %s belongs to another workspace", dependencyID)
+			return store.Refusef("dependency task %s belongs to another workspace", dependencyID)
 		}
 		if core.TaskTerminal(core.TaskState(dependencyState)) {
-			return fmt.Errorf("dependency task %s is not open", dependencyID)
+			return store.Refusef("dependency task %s is not open", dependencyID)
 		}
 	}
 	return nil

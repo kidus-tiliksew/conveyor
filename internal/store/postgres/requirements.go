@@ -22,22 +22,22 @@ import (
 func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirement, first core.RequirementVersion) (core.Requirement, core.RequirementVersion, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "CreateRequirement")
 	if requirement.ID == "" {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement id is required")
+		return core.Requirement{}, core.RequirementVersion{}, store.Refusef("requirement id is required")
 	}
 	if requirement.Title == "" {
-		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("requirement title is required")
+		return core.Requirement{}, core.RequirementVersion{}, store.Refusef("requirement title is required")
 	}
 	if requirement.Slug == "" {
 		requirement.Slug = core.RequirementSlug(requirement.Title)
 	}
 	if err := core.ValidateRequirementOrigin(first); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
 	}
 	if err := core.ValidateRequirementStatements(first.Statements); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
 	}
 	if err := store.NormalizeRequirementVersionDocument(&first); err != nil {
-		return core.Requirement{}, core.RequirementVersion{}, err
+		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
 	}
 	now := time.Now().UTC()
 	requirement.Workspace = workspace(ctx)
@@ -72,12 +72,18 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO requirements
+		// A repeated ID is a conflict that the caller can act on, so the insert
+		// skips it and the row count reports it.
+		inserted, err := tx.Exec(ctx, `INSERT INTO requirements
 			(workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at)
-			VALUES ($1,$2,$3,$4,NULL,$5,$6,$7)`,
+			VALUES ($1,$2,$3,$4,NULL,$5,$6,$7) ON CONFLICT (workspace_id,id) DO NOTHING`,
 			requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title,
-			requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt); err != nil {
+			requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt)
+		if err != nil {
 			return err
+		}
+		if inserted.RowsAffected() == 0 {
+			return &store.RequirementExistsError{RequirementID: requirement.ID}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO requirement_versions
 			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from)
@@ -102,6 +108,13 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err != nil {
 		// inTx translates the slug constraint to its sentinel; name the slug.
 		if err == store.ErrRequirementSlugConflict {
+			// Two creations of one ID at the same moment also share the slug, and
+			// the slug's index can answer first. The ID names the conflict then.
+			if _, readErr := s.GetRequirement(ctx, requirement.ID); readErr == nil {
+				return core.Requirement{}, core.RequirementVersion{}, &store.RequirementExistsError{RequirementID: requirement.ID}
+			} else if !errors.Is(readErr, store.ErrNotFound) {
+				return core.Requirement{}, core.RequirementVersion{}, readErr
+			}
 			return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("%w: %s", store.ErrRequirementSlugConflict, requirement.Slug)
 		}
 		return core.Requirement{}, core.RequirementVersion{}, err
@@ -332,10 +345,10 @@ func (s *Store) AcknowledgeRequirementStaleness(ctx context.Context, acknowledgm
 	ctx = dbmetrics.WithReadLabel(ctx, "AcknowledgeRequirementStaleness")
 	actor := store.ActorFromContext(ctx)
 	if actor.Role != core.ActorHuman {
-		return core.RequirementStalenessAcknowledgment{}, fmt.Errorf("requirement staleness acknowledgments require a human operator")
+		return core.RequirementStalenessAcknowledgment{}, store.Refusef("requirement staleness acknowledgments require a human operator")
 	}
 	if acknowledgment.SignalID == "" || acknowledgment.DeliveryTaskID == "" || acknowledgment.DeliveryEventID <= 0 || acknowledgment.AcknowledgedThrough.IsZero() {
-		return core.RequirementStalenessAcknowledgment{}, fmt.Errorf("complete requirement staleness acknowledgment is required")
+		return core.RequirementStalenessAcknowledgment{}, store.Refusef("complete requirement staleness acknowledgment is required")
 	}
 	acknowledgment.AcknowledgedBy = actor.ID
 	acknowledgment.AcknowledgedAt = time.Now().UTC()
@@ -360,10 +373,10 @@ func (s *Store) AcknowledgeRequirementStaleness(ctx context.Context, acknowledgm
 func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.RequirementVersion) (core.RequirementVersion, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ProposeRequirementVersion")
 	if err := core.ValidateRequirementOrigin(version); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, store.Refuse(err)
 	}
 	if err := store.NormalizeRequirementVersionDocument(&version); err != nil {
-		return core.RequirementVersion{}, err
+		return core.RequirementVersion{}, store.Refuse(err)
 	}
 	version.Workspace = workspace(ctx)
 	version.Confirmed = false
@@ -386,7 +399,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			 WHERE workspace_id=$1 AND id=$2 FOR UPDATE`,
 			version.Workspace, version.RequirementID).Scan(&highWaterMark); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("requirement %s not found", version.RequirementID)
+				return store.Missingf("requirement %s not found", version.RequirementID)
 			}
 			return err
 		}
@@ -442,7 +455,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			rows.Close()
 		}
 		if err := core.ValidateRequirementRevision(highWaterMark, issued, version.Statements); err != nil {
-			return err
+			return store.Refuse(err)
 		}
 		version.Version = latestVersion + 1
 		statements, err := marshalRequirementStatements(version.Statements)
@@ -490,7 +503,7 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 	)
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if len(expectedCurrentVersion) > 1 {
-			return fmt.Errorf("at most one expected current requirement version may be supplied")
+			return store.Refusef("at most one expected current requirement version may be supplied")
 		}
 		var currentVersion *int32
 		var highWaterMark int
@@ -503,7 +516,7 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 			 WHERE workspace_id=$1 AND id=$2 FOR UPDATE`,
 			workspace(ctx), requirementID).Scan(&currentVersion, &highWaterMark, &previousTitle); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("requirement %s not found", requirementID)
+				return store.Missingf("requirement %s not found", requirementID)
 			}
 			return err
 		}
@@ -542,7 +555,7 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 		// Confirmation is where a real statement block becomes mandatory, so a
 		// migration seed cannot become current intent unedited.
 		if err := core.ConfirmableRequirementVersion(stored); err != nil {
-			return err
+			return store.Refuse(err)
 		}
 		// Confirmation moves forward only: re-confirming a superseded version
 		// would silently revert intent the operator already advanced past.
@@ -794,7 +807,7 @@ func requirementServesFromTaskContextProposal(proposal core.TaskContextProposal)
 func (s *Store) CreatePlanningSession(ctx context.Context, session core.PlanningSession) (core.PlanningSession, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "CreatePlanningSession")
 	if session.ID == "" {
-		return core.PlanningSession{}, fmt.Errorf("planning session id is required")
+		return core.PlanningSession{}, store.Refusef("planning session id is required")
 	}
 	now := time.Now().UTC()
 	session.Workspace = workspace(ctx)
@@ -813,7 +826,7 @@ func (s *Store) CreatePlanningSession(ctx context.Context, session core.Planning
 	}
 	goal, err := core.NormalizePlanningSessionGoal(session.Goal)
 	if err != nil {
-		return core.PlanningSession{}, err
+		return core.PlanningSession{}, store.Refuse(err)
 	}
 	session.Goal = goal
 	pins, err := json.Marshal(session.PinnedRevisions)
@@ -825,6 +838,25 @@ func (s *Store) CreatePlanningSession(ctx context.Context, session core.Planning
 		return core.PlanningSession{}, fmt.Errorf("encode planning promotion: %w", err)
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// A foreign key would report a missing context document as a database
+		// failure, so each one is read first. The share lock keeps it in place
+		// until the insert.
+		for _, parent := range []struct{ table, noun, id string }{
+			{"requirements", "requirement", session.RequirementContextID},
+			{"system_designs", "system design", session.SystemDesignContextID},
+		} {
+			if parent.id == "" {
+				continue
+			}
+			var found int
+			err := tx.QueryRow(ctx, `SELECT 1 FROM `+parent.table+` WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE`, session.Workspace, parent.id).Scan(&found)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return store.Refusef("%s %s not found", parent.noun, parent.id)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO planning_sessions
 			(workspace_id,id,title,status,goal,requirement_context_id,system_design_context_id,model,effort,
 			 exploration_output_tokens,exploration_tokens_used,primary_repo,pinned_revisions,
@@ -1145,7 +1177,7 @@ func (s *Store) AbandonPlanningSession(ctx context.Context, sessionID string, re
 			}
 			if existing.Status == core.PlanningSessionFinalized {
 				// Abandoning would strand what the session produced.
-				return fmt.Errorf("planning session %s is already finalized", sessionID)
+				return store.Refusef("planning session %s is already finalized", sessionID)
 			}
 			if _, err := tx.Exec(lockedCtx, `UPDATE planning_sessions
 				SET status='abandoned', updated_at=$3
@@ -1309,7 +1341,7 @@ func scanRequirementVersionRow(row pgx.Row) (core.RequirementVersion, error) {
 func scanPlanningSession(row pgx.Row, id string) (core.PlanningSession, error) {
 	session, err := scanPlanningSessionRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return core.PlanningSession{}, fmt.Errorf("planning session %s not found", id)
+		return core.PlanningSession{}, store.Missingf("planning session %s not found", id)
 	}
 	return session, err
 }

@@ -4,11 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
+
+// verificationReadMissing answers the access refusal only for a record that is
+// not there. A failed read keeps its error, so an outage never reads as a
+// refused access.
+func verificationReadMissing(err error) error {
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrNotFound) {
+		return store.ErrVerificationAccess
+	}
+	return err
+}
 
 // component-verification-evidence / DEC-43: backend-bounded metadata selection, separate from claim-bound snapshots.
 func (s *Store) ReadVerificationPage(ctx context.Context, a store.VerificationAccess, p store.VerificationPageRequest) (store.VerificationReadPage, error) {
@@ -29,7 +40,7 @@ func (s *Store) ReadVerificationPage(ctx context.Context, a store.VerificationAc
 		if p.ContextID != "" {
 			var found string
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM verification_contexts WHERE workspace_id=? AND task_id=? AND id=?`, ws, a.TaskID, p.ContextID).Scan(&found); err != nil {
-				return store.ErrVerificationAccess
+				return verificationReadMissing(err)
 			}
 		}
 		// ValidateVerificationPage selects kind from the closed collection set.
@@ -88,7 +99,7 @@ func (s *Store) ReadVerificationDetail(ctx context.Context, a store.Verification
 		}
 		var raw []byte
 		if err := tx.QueryRowContext(ctx, `SELECT e.body FROM verification_evidence e JOIN verification_contexts c ON c.workspace_id=e.workspace_id AND c.task_id=e.task_id AND c.id=e.context_id WHERE e.workspace_id=? AND e.task_id=? AND e.context_id=? AND e.id=? AND e.state='evidence'`, documentWorkspace(ctx), a.TaskID, contextID, evidenceID).Scan(&raw); err != nil {
-			return store.ErrVerificationAccess
+			return verificationReadMissing(err)
 		}
 		if json.Unmarshal(raw, &result) != nil || store.VerificationEvidenceDigest(result.Envelope) != result.Digest {
 			return store.ErrVerificationInvalid

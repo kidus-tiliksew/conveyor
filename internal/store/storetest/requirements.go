@@ -1009,6 +1009,9 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		}
 	})
 
+	t.Run("missing records and refusals have a type", func(t *testing.T) { runTypedRequirementRefusals(t, factory) })
+	t.Run("a duplicate requirement ID is a conflict of its own", func(t *testing.T) { runDuplicateRequirementID(t, factory) })
+
 	t.Run("creation commits a pending document and its first version", func(t *testing.T) {
 		st, ctx, workspace := newRequirementFixture(t, factory)
 		id := "req-" + core.NewTaskID()
@@ -3130,5 +3133,133 @@ func assertDriftAmendmentTitleEvents(t *testing.T, x *driftAmendmentFixture, old
 	}
 	if len(matched) != 1 {
 		t.Fatalf("title events for version %d=%d, want 1: %+v", version, len(matched), events)
+	}
+}
+
+// requireTyped checks that an error is of the wanted kind and no database
+// failure. A missing record that a route addresses is never a refusal as well. A
+// refusal can name a missing record, because the request held its ID.
+func requireTyped(t *testing.T, name string, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) || errors.Is(err, store.ErrBackendOperation) || want == store.ErrNotFound && errors.Is(err, store.ErrRefusal) {
+		t.Fatalf("%s: err=%v, want %v", name, err, want)
+	}
+}
+
+func runTypedRequirementRefusals(t *testing.T, factory RequirementFactory) {
+	st, ctx, _ := newRequirementFixture(t, factory)
+	statement := []core.RequirementStatement{requirementStatement("REQ-1", "Refusals have a type.")}
+	version := func(id string) core.RequirementVersion {
+		return core.RequirementVersion{RequirementID: id, Content: "# Typed", Origin: core.RequirementOriginOperator, Statements: statement}
+	}
+	id := "req-" + core.NewTaskID()
+	if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: "Typed " + id}, version(id)); err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := st.CreateArtifact(ctx, core.Artifact{Name: "note.txt", ContentType: "text/plain", RequirementID: id}, []byte("typed refusals"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := core.NewPlanningSessionID()
+	if _, err := st.CreatePlanningSession(ctx, core.PlanningSession{ID: session, Title: "Typed", Goal: core.PlanningGoalRequirement, RequirementContextID: id}); err != nil {
+		t.Fatalf("control: a session about a stored requirement: %v", err)
+	}
+	if _, err := st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{SessionID: session, RequirementID: id}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, proposeErr := st.ProposeRequirementVersion(ctx, version("req-absent"))
+	_, _, confirmErr := st.ConfirmRequirementVersion(ctx, "req-absent", 1)
+	_, _, confirmVersionErr := st.ConfirmRequirementVersion(ctx, id, 9)
+	_, _, dismissErr := st.DismissRequirementVersion(ctx, "req-absent", 1)
+	_, _, dismissVersionErr := st.DismissRequirementVersion(ctx, id, 9)
+	_, sessionErr := st.GetPlanningSession(ctx, "session-absent")
+	_, abandonErr := st.AbandonPlanningSession(ctx, "session-absent")
+	_, _, artifactErr := st.GetArtifactForPlanningSession(ctx, "artifact-absent", session)
+	_, _, foreignArtifactErr := st.GetArtifactForPlanningSession(ctx, artifact.ID, session)
+	for name, err := range map[string]error{
+		"propose": proposeErr, "confirm": confirmErr, "confirm version": confirmVersionErr, "dismiss": dismissErr, "dismiss version": dismissVersionErr,
+		"session": sessionErr, "abandon": abandonErr, "artifact": artifactErr, "artifact of another owner": foreignArtifactErr,
+	} {
+		requireTyped(t, name, err, store.ErrNotFound)
+	}
+
+	refused := map[string]error{}
+	_, refused["finalized session"] = st.AbandonPlanningSession(ctx, session)
+	_, refused["session requirement"] = st.CreatePlanningSession(ctx, core.PlanningSession{ID: core.NewPlanningSessionID(), RequirementContextID: "req-absent"})
+	_, refused["session design"] = st.CreatePlanningSession(ctx, core.PlanningSession{ID: core.NewPlanningSessionID(), SystemDesignContextID: "design-absent"})
+	_, refused["session goal"] = st.CreatePlanningSession(ctx, core.PlanningSession{ID: core.NewPlanningSessionID(), Goal: "epic"})
+	_, refused["session ID"] = st.CreatePlanningSession(ctx, core.PlanningSession{})
+	foreignOrigin := version(id)
+	foreignOrigin.OriginTaskID = "task"
+	_, refused["origin"] = st.ProposeRequirementVersion(ctx, foreignOrigin)
+	incoherent := version(id)
+	incoherent.Content = "# Typed\n\n```conveyor:requirements\n- id: REQ-1\n  statement: Another text.\n```"
+	_, refused["coherence"] = st.ProposeRequirementVersion(ctx, incoherent)
+	jump := version(id)
+	jump.Statements = []core.RequirementStatement{requirementStatement("REQ-7", "A later statement.")}
+	if _, err := st.ProposeRequirementVersion(ctx, jump); err != nil {
+		t.Fatal(err)
+	}
+	recycled := version(id)
+	recycled.Statements = []core.RequirementStatement{requirementStatement("REQ-4", "A retired identifier.")}
+	_, refused["high water"] = st.ProposeRequirementVersion(ctx, recycled)
+	_, _, refused["create without title"] = st.CreateRequirement(ctx, core.Requirement{ID: "req-untitled"}, version("req-untitled"))
+	_, _, refused["create without statements"] = st.CreateRequirement(ctx, core.Requirement{ID: "req-empty", Title: "Empty"}, core.RequirementVersion{Content: "# Empty", Origin: core.RequirementOriginOperator})
+	seed := "req-" + core.NewTaskID()
+	if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: seed, Title: "Seed " + seed}, core.RequirementVersion{Content: "# Seed", Origin: core.RequirementOriginFeatureMigration}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, refused["confirm seed"] = st.ConfirmRequirementVersion(ctx, seed, 1)
+	human := store.WithActor(ctx, store.Actor{ID: requirementConformanceActor, Role: core.ActorHuman})
+	_, refused["incomplete acknowledgment"] = st.AcknowledgeRequirementStaleness(human, core.RequirementStalenessAcknowledgment{RequirementID: id})
+	_, refused["acknowledgment by an agent"] = st.AcknowledgeRequirementStaleness(store.WithActor(ctx, store.Actor{ID: "agent", Role: core.ActorAgent}), core.RequirementStalenessAcknowledgment{RequirementID: id, SignalID: "signal", DeliveryTaskID: "task", DeliveryEventID: 1, AcknowledgedThrough: time.Now().UTC()})
+	for name, err := range refused {
+		requireTyped(t, name, err, store.ErrRefusal)
+	}
+}
+
+// runDuplicateRequirementID covers a repeated ID, alone and at the same moment,
+// next to the other key of a requirement: the slug.
+func runDuplicateRequirementID(t *testing.T, factory RequirementFactory) {
+	st, ctx, _ := newRequirementFixture(t, factory)
+	create := func(id, title string) error {
+		_, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: title}, core.RequirementVersion{Content: "# " + title, Origin: core.RequirementOriginOperator,
+			Statements: []core.RequirementStatement{requirementStatement("REQ-1", "One ID names one requirement.")}})
+		return err
+	}
+	duplicate := func(name string, err error, id string) {
+		t.Helper()
+		var exists *store.RequirementExistsError
+		if !errors.As(err, &exists) || exists.RequirementID != id || err.Error() != "requirement "+id+" already exists" || errors.Is(err, store.ErrRequirementSlugConflict) {
+			t.Fatalf("%s: err=%v, want requirement %s already exists", name, err, id)
+		}
+	}
+	id := "req-" + core.NewTaskID()
+	if err := create(id, "Held "+id); err != nil {
+		t.Fatal(err)
+	}
+	duplicate("another title", create(id, "Other "+id), id)
+	duplicate("the same title", create(id, "Held "+id), id)
+	var exists *store.RequirementExistsError
+	if err := create("req-"+core.NewTaskID(), "Held "+id); !errors.Is(err, store.ErrRequirementSlugConflict) || errors.As(err, &exists) {
+		t.Fatalf("a held slug under a new ID: err=%v, want the slug conflict", err)
+	}
+	if versions, err := st.ListRequirementVersions(ctx, id); err != nil || len(versions) != 1 {
+		t.Fatalf("versions=%d err=%v, want the first version alone", len(versions), err)
+	}
+	for _, titles := range [][2]string{{"Race", "Race"}, {"Race one", "Race two"}} {
+		raced := "req-" + core.NewTaskID()
+		errs := raceArchive(func() error { return create(raced, titles[0]+" "+raced) }, func() error { return create(raced, titles[1]+" "+raced) })
+		if errs[0] != nil {
+			errs[0], errs[1] = errs[1], errs[0]
+		}
+		if errs[0] != nil {
+			t.Fatalf("race %q: both creations failed: %v and %v", titles, errs[0], errs[1])
+		}
+		duplicate(fmt.Sprintf("race %q", titles), errs[1], raced)
+		if versions, err := st.ListRequirementVersions(ctx, raced); err != nil || len(versions) != 1 {
+			t.Fatalf("race %q: versions=%d err=%v, want one", titles, len(versions), err)
+		}
 	}
 }

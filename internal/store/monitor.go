@@ -578,12 +578,12 @@ func (m *memory) ResolveDrift(ctx context.Context, id, outcome, requirementID st
 	key := monitorKey(workspace, id)
 	drift, ok := m.monitorDrift[key]
 	if !ok {
-		return monitor.Drift{}, fmt.Errorf("drift %s not found", id)
+		return monitor.Drift{}, Missingf("drift %s not found", id)
 	}
 	outcome = strings.TrimSpace(outcome)
 	requirementID = strings.TrimSpace(requirementID)
 	if outcome != "requirements_amended" && outcome != "design_document_updated" && outcome != "conflict_resolved" && outcome != "change_reverted" {
-		return monitor.Drift{}, fmt.Errorf("unsupported audited reconciliation outcome %q", outcome)
+		return monitor.Drift{}, Refusef("unsupported audited reconciliation outcome %q", outcome)
 	}
 	if outcome != "requirements_amended" && requirementID != "" {
 		return monitor.Drift{}, fmt.Errorf("%w: outcome %s", monitor.ErrRequirementIDNotAllowed, outcome)
@@ -600,16 +600,16 @@ func (m *memory) ResolveDrift(ctx context.Context, id, outcome, requirementID st
 	}
 	if outcome == "design_document_updated" {
 		if drift.SystemDesignID == "" {
-			return monitor.Drift{}, fmt.Errorf("drift %s cannot resolve as design_document_updated without a system design", id)
+			return monitor.Drift{}, Refusef("drift %s cannot resolve as design_document_updated without a system design", id)
 		}
 		designKey := memoryScopedKey{workspace: workspace, id: drift.SystemDesignID}
 		document, exists := m.systemDesigns[designKey]
 		if !exists || document.CurrentVersion <= drift.SystemDesignVersion {
-			return monitor.Drift{}, fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
+			return monitor.Drift{}, Refusef("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 		}
 		versions := m.systemDesignVersions[designKey]
 		if document.CurrentVersion > len(versions) || !versions[document.CurrentVersion-1].Confirmed {
-			return monitor.Drift{}, fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
+			return monitor.Drift{}, Refusef("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 		}
 	}
 	drift.Outcome, drift.ResolvedAt = outcome, now
@@ -669,7 +669,7 @@ func (m *memory) proposeDriftAmendmentLocked(ctx context.Context, workspace, key
 	current := versions[requirement.CurrentVersion-1]
 	proposal, err := DriftAmendmentVersion(drift, current)
 	if err != nil {
-		return monitor.Drift{}, err
+		return monitor.Drift{}, Refuse(err)
 	}
 	var issued []string
 	for _, existing := range versions {
@@ -678,7 +678,7 @@ func (m *memory) proposeDriftAmendmentLocked(ctx context.Context, workspace, key
 		}
 	}
 	if err = core.ValidateRequirementRevision(requirement.StatementHighWaterMark, issued, proposal.Statements); err != nil {
-		return monitor.Drift{}, err
+		return monitor.Drift{}, Refuse(err)
 	}
 	proposal.Workspace, proposal.RequirementID = workspace, requirement.ID
 	proposal.Version, proposal.CreatedAt = len(versions)+1, now

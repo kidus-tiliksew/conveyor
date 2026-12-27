@@ -286,7 +286,7 @@ func (s *Store) ReadVerificationArtifact(ctx context.Context, a store.Verificati
 		}
 		err = tx.QueryRow(ctx, "SELECT name,content_type,size_bytes,content,created_at FROM artifacts WHERE workspace_id=$1 AND id=$2", workspace(ctx), artifactID).Scan(&artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &content, &artifact.CreatedAt)
 		if err != nil {
-			return store.ErrVerificationAccess
+			return verificationReadMissing(err)
 		}
 		if fmt.Sprintf("%x", sha256.Sum256(content)) != artifactID {
 			return fmt.Errorf("verification artifact integrity failure")

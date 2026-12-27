@@ -471,7 +471,7 @@ func scanResolutionDrift(ctx context.Context, tx pgx.Tx, id, suffix string) (mon
 		Scan(&drift.ID, &drift.Repository, &kind, &drift.SourceURL, &drift.CommitSHA,
 			&drift.RequirementID, &drift.SystemDesignID, &drift.SystemDesignVersion, &drift.CausalEventID, &drift.MatchingPaths, &drift.TaskID, &drift.DetectedAt, &resolvedAt, &drift.Outcome); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return monitor.Drift{}, fmt.Errorf("drift %s not found", id)
+			return monitor.Drift{}, store.Missingf("drift %s not found", id)
 		}
 		return monitor.Drift{}, err
 	}
@@ -486,7 +486,7 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 	ctx = dbmetrics.WithReadLabel(ctx, "ResolveDrift")
 	requirementID = strings.TrimSpace(requirementID)
 	if outcome != "requirements_amended" && outcome != "design_document_updated" && outcome != "conflict_resolved" && outcome != "change_reverted" {
-		return monitor.Drift{}, fmt.Errorf("unsupported audited reconciliation outcome %q", outcome)
+		return monitor.Drift{}, store.Refusef("unsupported audited reconciliation outcome %q", outcome)
 	}
 	if outcome != "requirements_amended" && requirementID != "" {
 		return monitor.Drift{}, fmt.Errorf("%w: outcome %s", monitor.ErrRequirementIDNotAllowed, outcome)
@@ -511,6 +511,9 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			}
 			if designID = discovered.SystemDesignID; designID != "" && discovered.ResolvedAt.IsZero() {
 				if err = tx.QueryRow(ctx, `SELECT current_version FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), designID).Scan(&designVersion); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return store.Refusef("drift %s requires a confirmed replacement version for system design %s", id, designID)
+					}
 					return err
 				}
 			}
@@ -524,21 +527,24 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 		now := time.Now().UTC()
 		if outcome == "design_document_updated" {
 			if drift.SystemDesignID == "" {
-				return fmt.Errorf("drift %s cannot resolve as design_document_updated without a system design", id)
+				return store.Refusef("drift %s cannot resolve as design_document_updated without a system design", id)
 			}
 			if drift.SystemDesignID != designID {
 				// The locked design is not the one this drift names now.
 				return store.ErrRetryable
 			}
 			if designVersion == nil || *designVersion <= drift.SystemDesignVersion {
-				return fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
+				return store.Refusef("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 			}
 			var confirmed bool
 			if err := tx.QueryRow(ctx, `SELECT confirmed FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspace(ctx), drift.SystemDesignID, *designVersion).Scan(&confirmed); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return store.Refusef("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
+				}
 				return err
 			}
 			if !confirmed {
-				return fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
+				return store.Refusef("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE repository_drift SET requirement_id=NULLIF($3,''),resolved_at=$4,outcome=$5
@@ -651,7 +657,7 @@ func proposeDriftAmendmentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id, 
 	}
 	proposal, err := store.DriftAmendmentVersion(drift, current)
 	if err != nil {
-		return monitor.Drift{}, err
+		return monitor.Drift{}, store.Refuse(err)
 	}
 	var latestVersion int
 	var issued []string
@@ -669,7 +675,7 @@ func proposeDriftAmendmentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id, 
 		return monitor.Drift{}, err
 	}
 	if err = core.ValidateRequirementRevision(highWaterMark, issued, proposal.Statements); err != nil {
-		return monitor.Drift{}, err
+		return monitor.Drift{}, store.Refuse(err)
 	}
 	statements, err := marshalRequirementStatements(proposal.Statements)
 	if err != nil {

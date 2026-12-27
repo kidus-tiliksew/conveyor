@@ -91,7 +91,7 @@ func (s *Server) getWorkOrder(w http.ResponseWriter, r *http.Request) {
 	// workspace is as missing as an unknown ID.
 	order, err := s.Store.GetWorkOrder(r.Context(), id)
 	if err != nil {
-		http.Error(w, "work order not found", http.StatusNotFound)
+		writeClassifiedStoreError(w, r, err, refuseSentinel(store.ErrNotFound, http.StatusNotFound, "work order not found"))
 		return
 	}
 	if s.WorkOrders != nil {

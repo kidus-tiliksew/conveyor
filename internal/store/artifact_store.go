@@ -242,14 +242,14 @@ func (m *memory) GetArtifactForPlanningSession(ctx context.Context, id, sessionI
 	defer m.mu.RUnlock()
 	artifact, ok := m.artifactForRead(ctx, id)
 	if !ok {
-		return core.Artifact{}, nil, fmt.Errorf("artifact %s not found", id)
+		return core.Artifact{}, nil, fmt.Errorf("%w: artifact %s", ErrNotFound, id)
 	}
 	for _, link := range artifact.links {
 		if sessionID != "" && link.PlanningSessionID == sessionID {
 			return link, append([]byte(nil), artifact.content...), nil
 		}
 	}
-	return core.Artifact{}, nil, fmt.Errorf("artifact %s not found", id)
+	return core.Artifact{}, nil, fmt.Errorf("%w: artifact %s", ErrNotFound, id)
 }
 
 func (m *memory) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {

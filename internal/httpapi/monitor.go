@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 // CreateMonitorTask is the only monitor-to-task bridge. It deliberately calls
@@ -208,12 +209,15 @@ func (s *Server) resolveMonitorDrift(w http.ResponseWriter, r *http.Request) {
 	}
 	drift, err := s.Monitor.Resolve(r.Context(), driftID, request.Outcome, request.RequirementID)
 	if err != nil {
-		status := http.StatusConflict
-		if errors.Is(err, monitor.ErrRequirementIDMissing) || errors.Is(err, monitor.ErrUnknownRequirementID) ||
-			errors.Is(err, monitor.ErrRequirementIDInvalid) || errors.Is(err, monitor.ErrRequirementIDNotAllowed) {
-			status = http.StatusUnprocessableEntity
-		}
-		http.Error(w, err.Error(), status)
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(monitor.ErrRequirementIDMissing, http.StatusUnprocessableEntity),
+			refuseNamed(monitor.ErrUnknownRequirementID, http.StatusUnprocessableEntity),
+			refuseNamed(monitor.ErrRequirementIDInvalid, http.StatusUnprocessableEntity),
+			refuseNamed(monitor.ErrRequirementIDNotAllowed, http.StatusUnprocessableEntity),
+			refuseTyped[*store.RequirementArchivedError](http.StatusConflict),
+			refuseNamed(store.ErrNotFound, http.StatusNotFound),
+			refuseNamed(store.ErrRefusal, http.StatusConflict),
+		)
 		return
 	}
 	writeJSON(w, http.StatusOK, drift)
