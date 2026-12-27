@@ -286,7 +286,7 @@ func (s *Server) callMCPRead(r *http.Request, name string, args map[string]any) 
 	if name == "get_document" && mcpDocumentPartialRead(args) {
 		page, partialErr := s.mcpDocumentPartial(ctx, args, limit)
 		if partialErr != nil {
-			return nil, partialErr
+			return nil, mcpReadFailure(partialErr)
 		}
 		s.recordDocumentConsultation(ctx, credential, workspace, args, page)
 		return page, nil
@@ -550,7 +550,10 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 		}
 	case "get_task", "get_task_context":
 		task, e := s.Store.GetTask(ctx, readString(a, "task_id"))
-		if workspace, _ := store.WorkspaceFromContext(ctx); e != nil || task.Workspace != workspace {
+		if e != nil {
+			return nil, mcpReadFailure(e)
+		}
+		if workspace, _ := store.WorkspaceFromContext(ctx); task.Workspace != workspace {
 			return nil, store.ErrNotFound
 		}
 		if name == "get_task" {
@@ -593,7 +596,7 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 		}
 		task.Context, e = store.TaskContextForTask(ctx, s.Store, task.ID)
 		if e != nil {
-			return nil, e
+			return nil, mcpReadFailure(e)
 		}
 		for _, v := range task.Context.Requirements {
 			d, e := s.Store.GetRequirement(ctx, v.ID)
@@ -620,8 +623,10 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 		for _, v := range proposals {
 			item := map[string]any{"relation": "proposal", "proposal": v, "active_authority": false}
 			target, targetErr := s.mcpDocumentIdentity(ctx, map[string]any{"kind": string(v.TargetKind), "document_id": v.TargetID, "include_archived": true})
-			if targetErr != nil {
+			if errors.Is(targetErr, store.ErrNotFound) {
 				item["target_missing"] = true
+			} else if targetErr != nil {
+				return nil, targetErr
 			} else {
 				item["archived"] = target["archived"]
 				item["current_version"] = target["current_version"]
@@ -682,7 +687,7 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 	case "get_decision":
 		v, e := s.Store.GetDecision(ctx, readString(a, "decision_id"))
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		if v.Status != core.DecisionConfirmed && !readBool(a, "include_history") {
 			return nil, fmt.Errorf("noncurrent decision requires include_history")

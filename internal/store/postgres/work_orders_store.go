@@ -2728,13 +2728,24 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			}
 		}
 
+		// Only a missing or foreign row is a mismatch. The caller must see any
+		// other failed read as itself, because a retry can clear it.
 		job, err := q.GetJob(ctx, db.GetJobParams{ID: decision.JobID, WorkspaceID: workspace(ctx)})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		if err != nil || job.TaskID != decision.TaskID {
 			return fmt.Errorf("job %s does not belong to task %s in workspace %s", decision.JobID, decision.TaskID, workspace(ctx))
 		}
+		lockedOrder := func() (core.WorkOrder, error) {
+			return scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), decision.ReviewWorkOrderID))
+		}
 		var order core.WorkOrder
 		if decision.ClaimSession != "" {
-			order, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), decision.ReviewWorkOrderID))
+			order, err = lockedOrder()
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 			if err != nil || order.TaskID != decision.TaskID || order.JobID != decision.JobID || order.Stage != core.StageReview {
 				return fmt.Errorf("review work order %s does not belong to task %s in workspace %s", decision.ReviewWorkOrderID, decision.TaskID, workspace(ctx))
 			}
@@ -2750,6 +2761,18 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				return s.settleAcceptedReviewTx(ctx, tx, q, order, jobFromDB(job), time.Now().UTC())
 			}
 			return nil
+		}
+		if decision.ClaimSession == "" {
+			// A review that runs inside Conveyor can have no order. One that
+			// has an order answers that order's round and seat.
+			if order, err = lockedOrder(); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if order.ID != "" {
+			if err := store.ValidateReviewDecisionSeat(order, decision); err != nil {
+				return err
+			}
 		}
 		// A verdict not yet accepted for a fail-fast round that already
 		// settled is late; it changes no round, bounce, or order. The task row

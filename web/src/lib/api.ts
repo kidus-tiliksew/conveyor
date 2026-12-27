@@ -2334,7 +2334,9 @@ export async function uploadReferenceDocument(workspace: string, file: File, id?
   body.set('file', file)
   if (!id) body.set('name', file.name.replace(/\.(md|markdown)$/i, ''))
   const path = id ? `/v1/reference-documents/${encodeURIComponent(id)}/versions` : '/v1/reference-documents'
-  const response = await fetch(workspaceURL(path, workspace), { method: 'POST', headers: mutationHeaders(), body })
+  // The browser names the form's content type itself, because only it knows
+  // the boundary between the parts.
+  const response = await fetch(workspaceURL(path, workspace), { method: 'POST', headers: mutationAuthHeaders(), body })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   return response.json()
 }

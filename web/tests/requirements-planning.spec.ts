@@ -2,6 +2,7 @@ import { type BrowserContext, expect, type Locator, type Page, type Route, test 
 import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
+import { waitForSheetSettled } from './helpers/sheet'
 
 const requirement = {
   requirement: {
@@ -1659,6 +1660,12 @@ test('reference documents upload safely, load history on demand, compare both si
     }
     if (method === 'POST' && (url.pathname === '/v1/reference-documents' || versions)) {
       uploads.push(url.pathname)
+      // The server refuses a body that is not a form, so the mock does too.
+      const contentType = route.request().headers()['content-type'] ?? ''
+      const boundary = /^multipart\/form-data; *boundary=(\S+)$/.exec(contentType)?.[1]
+      const body = route.request().postData() ?? ''
+      if (!boundary || !body.startsWith(`--${boundary}\r\n`) || !body.includes('name="file"'))
+        return route.fulfill({ status: 400, body: `The upload is not form data: ${contentType}` })
       await heldUpload?.promise
       if (id && !uploadAnswer) newer(id)
       return route.fulfill(uploadAnswer ?? { status: 201, json: {} })
@@ -1724,6 +1731,21 @@ test('reference documents upload safely, load history on demand, compare both si
   const addInput = tree.locator('label').filter({ hasText: 'Add Markdown' }).locator('input[type=file]')
   await addInput.setInputFiles({ name: 'new.md', mimeType: 'application/octet-stream', buffer: Buffer.from('# New') })
   await expect.poll(() => uploads).toEqual(['/v1/reference-documents'])
+  await expect(addInput).toBeEnabled()
+  await expect(page.getByText('The upload is not form data')).toHaveCount(0)
+  const uploadShots = process.env.CONVEYOR_VISUAL_CHECK_DIR
+  if (uploadShots) {
+    const size = page.viewportSize()
+    await page.setViewportSize({ width: 1366, height: 900 })
+    await page.screenshot({ path: `${uploadShots}/overview-uploaded-1366.png` })
+    // A phone keeps the document tree in a drawer.
+    await page.setViewportSize({ width: 375, height: 900 })
+    await page.getByRole('button', { name: 'Documents' }).click()
+    await waitForSheetSettled(page.getByRole('dialog', { name: 'Document tree' }))
+    await page.screenshot({ path: `${uploadShots}/overview-uploaded-375.png` })
+    await page.getByRole('button', { name: 'Close document list' }).click()
+    if (size) await page.setViewportSize(size)
+  }
   uploadAnswer = { status: 400, body: 'reference document content is not Markdown' }
   await expect(addInput).toBeEnabled()
   await addInput.setInputFiles({ name: 'bad.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') })

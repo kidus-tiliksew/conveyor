@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
+	"gopkg.in/yaml.v3"
 )
 
 // intakeAccess is a dispatcher whose intake runs against the fake GitHub, with
@@ -254,5 +256,55 @@ func TestWebhookAppAccess(t *testing.T) {
 				t.Fatalf("requests %q labels %q tasks %q", got, f.moved, f.sources(t))
 			}
 		})
+	}
+}
+
+// An issue of a repository that was saved without a base branch becomes a task
+// with main, and one with a stated base keeps it. The row that a person saved
+// before the fix still holds the empty base.
+func TestIssueTaskUsesMainWithoutBase(t *testing.T) {
+	const workspace = "acme-space"
+	repos := []config.Repo{{Name: "alias-rocket", URL: "https://github.com/acme/rocket", GitHub: "acme/rocket"}, {Name: "alias-moon", URL: "https://github.com/acme/moon", GitHub: "acme/moon", Base: "develop"}}
+	for _, saved := range []bool{true, false} {
+		backend := store.NewVolatileBackend()
+		t.Cleanup(backend.Close)
+		g, d, ctx := newAppAccess(t, backend, workspace, repos...)
+		g.issues["acme/rocket"] = `[{"number":1,"title":"Issue of rocket","body":"Text","html_url":"https://github.com/acme/rocket/issues/1"}]`
+		g.issues["acme/moon"] = `[{"number":2,"title":"Issue of moon","body":"Text","html_url":"https://github.com/acme/moon/issues/2"}]`
+		d.MarkIssueDispatched = func(context.Context, string, int, string) error { return nil }
+		deployment := &config.Config{Workspace: workspace}
+		d.ConfigProvider = func(ctx context.Context) (*config.Config, error) { return backend.RuntimeConfig(ctx, deployment) }
+		if _, err := backend.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: repos}); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := backend.WorkspaceConfig(ctx)
+		if err != nil || stored.Document.Repos[0].Base != "" {
+			t.Fatalf("the seeded row holds %+v, want a repository without a base: %v", stored.Document.Repos, err)
+		}
+		if saved {
+			text, err := yaml.Marshal(stored.Document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := config.ParseWorkspaceDocument(text, deployment, "saved settings")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := backend.UpdateWorkspaceConfig(ctx, stored.Version, next); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d.PollOnce(ctx)
+		tasks, err := backend.ListTasksFiltered(ctx, store.TaskFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bases := map[string]string{}
+		for _, task := range tasks {
+			bases[task.Source] = task.BaseBranch
+		}
+		if want := map[string]string{"github:acme/rocket#1": "main", "github:acme/moon#2": "develop"}; !maps.Equal(bases, want) {
+			t.Fatalf("saved=%t: the issues became tasks with the bases %q, want %q", saved, bases, want)
+		}
 	}
 }

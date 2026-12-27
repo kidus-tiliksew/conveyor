@@ -129,7 +129,7 @@ function BoardMapView() {
 
   const [chainOnly, setChainOnly] = useState(false)
   const [highlight, setHighlight] = useState<Set<string>>(new Set())
-  const [requirement, setRequirement] = useState('')
+  const [chosenRequirement, setRequirement] = useState('')
   const [query, setQuery] = useState('')
   const [hover, setHover] = useState<string>()
   // The tasks a hovered insight panel row names (req-requirement-insights
@@ -157,6 +157,23 @@ function BoardMapView() {
     () => (grouping === 'dependencies' ? undefined : buildDocIndex(model, 'requirement', data?.requirements ?? [])),
     [model, grouping, data],
   )
+
+  const requirements = useMemo(() => {
+    const counts = new Map<string, { title: string; count: number }>()
+    for (const task of model.tasks.values()) {
+      if (DONE.has(task.status)) continue
+      for (const entry of task.requirements) {
+        const current = counts.get(entry.id)
+        counts.set(entry.id, { title: entry.title, count: (current?.count ?? 0) + 1 })
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1].count - a[1].count)
+  }, [model])
+  // The filter applies only while the menu offers the chosen requirement, so
+  // the tasks on the map always match what the menu shows. The menu and the
+  // map read the same answer, so a filter that is loading new data stays on
+  // until that data arrives.
+  const requirement = requirements.some(([id]) => id === chosenRequirement) ? chosenRequirement : ''
 
   // Open work narrowed by the filters; finished work only on request.
   const visible = useMemo(() => {
@@ -377,17 +394,6 @@ function BoardMapView() {
   // workspace rather than from what the filtered read returned.
   const { data: workspaceInfo } = useWorkspace()
   const repos = useMemo(() => (workspaceInfo?.repos ?? []).map((entry) => entry.name).sort(), [workspaceInfo])
-  const requirements = useMemo(() => {
-    const counts = new Map<string, { title: string; count: number }>()
-    for (const task of model.tasks.values()) {
-      if (DONE.has(task.status)) continue
-      for (const entry of task.requirements) {
-        const current = counts.get(entry.id)
-        counts.set(entry.id, { title: entry.title, count: (current?.count ?? 0) + 1 })
-      }
-    }
-    return [...counts.entries()].sort((a, b) => b[1].count - a[1].count)
-  }, [model])
   const counted = useMemo(
     () =>
       scene
