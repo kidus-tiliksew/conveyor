@@ -432,6 +432,18 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			}
 			return nil
 		}
+		if decision.ClaimSession == "" {
+			// A review that runs inside Conveyor can have no order. One that
+			// has an order answers that order's round and seat.
+			if order, err = lockedOrderRow(ctx, tx, decision.ReviewWorkOrderID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if order.ID != "" {
+			if err := store.ValidateReviewDecisionSeat(order, decision); err != nil {
+				return err
+			}
+		}
 		// A verdict not yet accepted for a fail-fast round that already
 		// settled is late; it changes no round, bounce, or order. The task
 		// transaction lock serializes racing verdicts.

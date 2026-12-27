@@ -759,6 +759,19 @@ func workOrderRetryDelay(release core.WorkOrderRelease, retry int) time.Duration
 	return delay
 }
 
+// ValidateReviewDecisionSeat refuses a decision that names another round or
+// seat than the review order it answers. Such a decision would count toward
+// the wrong round and could settle it before every seat has judged the change.
+// Each store calls it after its repeat check, so that a replay of an accepted
+// verdict stays a repeat.
+func ValidateReviewDecisionSeat(order core.WorkOrder, decision core.ReviewDecision) error {
+	if decision.ReviewRound == order.ReviewRound && decision.ReviewSeat == order.ReviewSeat {
+		return nil
+	}
+	return fmt.Errorf("review decision names round %d seat %d, but review work order %s is round %d seat %d",
+		decision.ReviewRound, decision.ReviewSeat, order.ID, order.ReviewRound, order.ReviewSeat)
+}
+
 func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.TaskLease, decision core.ReviewDecision) error {
 	if _, err := RequireActor(ctx); err != nil {
 		return err
@@ -844,6 +857,11 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			return m.settleAcceptedReviewLocked(ctx, decision, order, job, time.Now().UTC())
 		}
 		return nil
+	}
+	if order.ID != "" {
+		if err := ValidateReviewDecisionSeat(order, decision); err != nil {
+			return err
+		}
 	}
 	// An enforcing task's ratings, authors, and live trust state decide the
 	// merge hold when the round settles. The memory store cannot roll back, so
