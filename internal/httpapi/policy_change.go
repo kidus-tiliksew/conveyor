@@ -99,5 +99,5 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 	// Changing the task's policy is the person's participation in the task
 	// (req-operator-notifications AC-5.4).
 	s.participate(r.Context(), "", chi.URLParam(r, "id"))
-	s.writeTaskJSON(w, r, http.StatusOK, result)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, result)
 }

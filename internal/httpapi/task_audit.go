@@ -28,6 +28,12 @@ func (s *Server) getTaskAudit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// A recorded event is never rewritten, so a secret it holds is hidden here.
+	redactor, err := s.requestRedactor(r.Context())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	kind, recordID := chi.URLParam(r, "kind"), chi.URLParam(r, "record_id")
 	switch kind {
 	case "event":
@@ -48,7 +54,12 @@ func (s *Server) getTaskAudit(w http.ResponseWriter, r *http.Request) {
 					writeStoreFailure(w, r, err)
 					return
 				}
-				writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "event": presented[0]})
+				shown, err := redactEventForRead(presented[0], redactor)
+				if err != nil {
+					writeStoreFailure(w, r, err)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "event": shown})
 				return
 			}
 		}
@@ -59,7 +70,12 @@ func (s *Server) getTaskAudit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err == nil && order.TaskID == taskID {
-			writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "work_order": order})
+			shown, err := redactedJSON(order, redactor)
+			if err != nil {
+				writeStoreFailure(w, r, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "work_order": shown})
 			return
 		}
 	default:

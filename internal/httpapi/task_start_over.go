@@ -74,7 +74,7 @@ func (s *Server) restartTask(w http.ResponseWriter, r *http.Request) {
 	if result.Created {
 		status = http.StatusCreated
 	}
-	s.writeTaskJSON(w, r, status, result)
+	s.writeRedactedTaskJSON(w, r, status, result)
 }
 
 func writeRestartError(w http.ResponseWriter, r *http.Request, err error) {

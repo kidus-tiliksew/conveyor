@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -105,6 +106,12 @@ func (s *Server) getTaskHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	redactor, err := s.requestRedactor(ctx)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	ctx = withRequestRedactor(ctx, redactor)
 	codec, err := s.historyCursorCodec()
 	if err != nil {
 		log.Printf("handle API request: %v", err)
@@ -265,6 +272,9 @@ func fitTaskEventSection(rendered []json.RawMessage, newestFirst bool, build fun
 
 // renderTaskEventWindow presents a window's events in ascending order. known
 // maps event IDs to complete stored payloads already loaded by the caller.
+// Each event and each loaded payload is redacted before it is presented: the
+// presentation cuts and indexes the text, and a cut can split a secret so that
+// the redactor misses it.
 func (s *Server) renderTaskEventWindow(ctx context.Context, read store.TaskEventWindowQuery, window store.TaskEventWindow, known map[int64]json.RawMessage) ([]json.RawMessage, error) {
 	full, err := s.omittedTaskEventPayloads(ctx, read, window, known)
 	if err != nil {
@@ -273,9 +283,21 @@ func (s *Server) renderTaskEventWindow(ctx context.Context, read store.TaskEvent
 	if err := s.annotateEventActorOwners(ctx, window.Events); err != nil {
 		return nil, err
 	}
+	redactor, err := s.requestRedactor(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rendered := make([]json.RawMessage, 0, len(window.Events))
 	for _, event := range window.Events {
-		view, err := renderTaskEventView(event, window.OmittedPayloadBytes[event.ID], full[event.ID], window.AuditKeysOmitted[event.ID])
+		clean, err := redactEventForRead(event, redactor)
+		if err != nil {
+			return nil, fmt.Errorf("event %d: %w", event.ID, err)
+		}
+		loaded, err := redactEventForRead(core.Event{Payload: full[event.ID]}, redactor)
+		if err != nil {
+			return nil, fmt.Errorf("event %d: %w", event.ID, err)
+		}
+		view, err := renderTaskEventView(clean, window.OmittedPayloadBytes[event.ID], loaded.Payload, window.AuditKeysOmitted[event.ID])
 		if err != nil {
 			return nil, err
 		}
