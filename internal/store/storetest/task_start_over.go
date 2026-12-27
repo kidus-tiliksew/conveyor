@@ -560,6 +560,7 @@ func runTaskStartOver(t *testing.T, factory Factory) {
 	})
 
 	t.Run("RestartCopyFields", func(t *testing.T) { runRestartCopyFields(t, factory.fresh(t, nil)) })
+	t.Run("RestartBase", func(t *testing.T) { runRestartBase(t, factory.fresh(t, nil)) })
 	t.Run("RestartDesignPinTwo", func(t *testing.T) { runRestartDesignPinTwo(t, factory.fresh(t, nil)) })
 }
 
@@ -627,6 +628,28 @@ func runRestartCopyFields(t *testing.T, x Fixture) {
 		}
 		if c.task.Workspace != x.Workspace {
 			t.Fatalf("%s successor workspace = %q, want %q", c.name, c.task.Workspace, x.Workspace)
+		}
+	}
+}
+
+// runRestartBase proves that a successor of a task without a base branch has
+// main, that a stated base is copied, and that the retired task keeps its own.
+func runRestartBase(t *testing.T, x Fixture) {
+	for i, c := range []struct{ base, want string }{{"", "main"}, {"  ", "main"}, {"release", "release"}} {
+		old := core.Task{ID: fixtureTaskID(), Workspace: x.Workspace, Repo: "conveyor", BaseBranch: c.base, Title: "Restart base", Body: "Restart the base branch.", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+		old.Branch = "conveyor/task-" + old.ID
+		requireOK(t, x.Backend.CreateTask(x.Context, old))
+		got, err := taskops.New(x.Backend).StartOver(x.Context, core.TaskStartOverRequest{TaskID: old.ID, RequestID: fmt.Sprintf("restart-base-%d", i), Reason: "Try again"})
+		requireOK(t, err)
+		stored, err := x.Backend.GetTask(x.Context, got.Successor.ID)
+		requireOK(t, err)
+		if stored.ID == old.ID || got.Successor.BaseBranch != c.want || stored.BaseBranch != c.want {
+			t.Fatalf("base %q: successor base returned %q, stored %q, want %q", c.base, got.Successor.BaseBranch, stored.BaseBranch, c.want)
+		}
+		retired, err := x.Backend.GetTask(x.Context, old.ID)
+		requireOK(t, err)
+		if retired.SupersededBy != stored.ID || retired.BaseBranch != c.base {
+			t.Fatalf("base %q: the retired task has base %q and successor %q", c.base, retired.BaseBranch, retired.SupersededBy)
 		}
 	}
 }

@@ -130,7 +130,7 @@ func StartOverSuccessor(old core.Task, r core.TaskStartOverRequest, secrets Task
 		direction += "\nOperator note: " + r.Note
 	}
 	return core.Task{ID: id, Workspace: old.Workspace, Source: old.Source, Title: title, Body: old.Body,
-		Repo: old.Repo, BaseBranch: old.BaseBranch, Branch: gitx.BranchName(id),
+		Repo: old.Repo, BaseBranch: NewTaskBaseBranch(old.BaseBranch), Branch: gitx.BranchName(id),
 		PlanState: StartOverPlanState(old), SpecApproval: SpecApprovalBridge(StartOverPlanState(old)), MergeApproval: old.MergeApproval, PolicyVersion: old.PolicyVersion,
 		SetupContract: old.SetupContract, State: core.TaskQueued, NextStage: core.StageTriage,
 		Supersedes: old.ID, IntakeOperatorDirection: direction, CreatedAt: time.Now().UTC()}, stats, nil

@@ -1316,7 +1316,7 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx pgx.Tx, q *db.Qu
 			workspace(ctx), strings.TrimSpace(item.Repo)).Scan(&baseBranch); err != nil {
 			return nil, nil, fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, workspace(ctx))
 		}
-		baseBranches[item.ID] = baseBranch
+		baseBranches[item.ID] = store.NewTaskBaseBranch(baseBranch)
 	}
 	childrenBySub := map[string]core.Task{}
 	rows, err := tx.Query(ctx, `SELECT id,origin_sub_id FROM tasks
