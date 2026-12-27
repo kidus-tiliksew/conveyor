@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -49,17 +48,17 @@ func (s *Server) rebuildLineage(w http.ResponseWriter, r *http.Request) {
 // without them answers exactly as before (component-lineage).
 func (s *Server) getLineage(w http.ResponseWriter, r *http.Request) {
 	root := core.LineageNode{
-		Type: core.LineageNodeType(strings.TrimSpace(chi.URLParam(r, "type"))),
-		ID:   strings.TrimSpace(chi.URLParam(r, "id")),
+		Type: core.LineageNodeType(strings.TrimSpace(exactURLParam(r, "type"))),
+		ID:   strings.TrimSpace(exactURLParam(r, "id")),
 	}
 	request, err := parseLineageWalkQuery(r, root)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	graph, err := s.walkLineage(r, request)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, graph)
@@ -112,65 +111,68 @@ func (s *Server) effectiveLineageBudget(ctx context.Context) (lineagecontext.Bud
 
 func (s *Server) lineageNodeExists(r *http.Request, node core.LineageNode) (bool, error) {
 	found := false
+	var err error
 	switch node.Type {
 	case core.LineageTask, core.LineageBlueprint:
-		_, err := s.Store.GetTask(r.Context(), node.ID)
+		_, err = s.Store.GetTask(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageRequirement:
-		_, err := s.Store.GetRequirement(r.Context(), node.ID)
+		_, err = s.Store.GetRequirement(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageReferenceDocument:
-		_, err := s.Store.GetReferenceDocument(r.Context(), node.ID)
+		_, err = s.Store.GetReferenceDocument(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageSystemDesign:
-		_, err := s.Store.GetSystemDesign(r.Context(), node.ID)
+		_, err = s.Store.GetSystemDesign(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageDecision:
-		_, err := s.Store.GetDecision(r.Context(), node.ID)
+		_, err = s.Store.GetDecision(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageRepositoryPath:
 		return s.Store.LineageNodeExists(r.Context(), node)
 	case core.LineagePlanningSession:
-		_, err := s.Store.GetPlanningSession(r.Context(), node.ID)
+		_, err = s.Store.GetPlanningSession(r.Context(), node.ID)
 		found = err == nil
 	case core.LineagePlanningBundle:
-		_, err := s.Store.GetPlanningBundle(r.Context(), node.ID)
+		_, err = s.Store.GetPlanningBundle(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageWorkOrder:
-		_, err := s.Store.GetWorkOrder(r.Context(), node.ID)
+		_, err = s.Store.GetWorkOrder(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageEvidence:
-		_, _, err := s.Store.GetArtifact(r.Context(), node.ID)
+		_, _, err = s.Store.GetArtifact(r.Context(), node.ID)
 		found = err == nil
 	case core.LineageBlueprintVersion:
 		id, version, ok := versionNodeID(node.ID)
 		if ok {
-			_, exists, err := s.Store.GetSpecVersion(r.Context(), id, version)
-			if err != nil {
-				return false, err
-			}
-			found = exists
+			_, found, err = s.Store.GetSpecVersion(r.Context(), id, version)
 		}
 	case core.LineageRequirementVersion:
 		id, version, ok := versionNodeID(node.ID)
 		if ok {
-			_, err := s.Store.GetRequirementVersion(r.Context(), id, version)
+			_, err = s.Store.GetRequirementVersion(r.Context(), id, version)
 			found = err == nil
 		}
 	case core.LineageReferenceDocumentVersion:
 		id, version, ok := versionNodeID(node.ID)
 		if ok {
-			_, err := s.Store.GetReferenceDocumentVersion(r.Context(), id, version)
+			_, err = s.Store.GetReferenceDocumentVersion(r.Context(), id, version)
 			found = err == nil
 		}
 	case core.LineageSystemDesignVersion:
 		id, version, ok := versionNodeID(node.ID)
 		if ok {
-			_, err := s.Store.GetSystemDesignVersion(r.Context(), id, version)
+			_, err = s.Store.GetSystemDesignVersion(r.Context(), id, version)
 			found = err == nil
 		}
 	case core.LineagePullRequest, core.LineageCommitRange, core.LineageVerdict:
 		return s.Store.LineageNodeExists(r.Context(), node)
+	}
+	// Only a missing record lets the walk look for a link. The generic reader
+	// refuses typed verification evidence, which a link still names. Any other
+	// error is a failed read and never means that the record is missing.
+	if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrVerificationAccess) {
+		return false, err
 	}
 	if found {
 		return true, nil

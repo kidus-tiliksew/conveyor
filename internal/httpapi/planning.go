@@ -108,7 +108,7 @@ func (s *Server) createPlanningSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getPlanningSession(w http.ResponseWriter, r *http.Request) {
 	session, err := s.Store.GetPlanningSession(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, session)
@@ -134,7 +134,7 @@ func (s *Server) listPlanningBundles(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getPlanningBundle(w http.ResponseWriter, r *http.Request) {
 	bundle, err := s.Store.GetPlanningBundle(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, bundle)
@@ -222,7 +222,7 @@ func (s *Server) listPlanningMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.Store.GetPlanningSession(r.Context(), chi.URLParam(r, "id")); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	messages, total, err := s.Store.ListPlanningMessagePage(r.Context(), chi.URLParam(r, "id"), page.query())
@@ -254,12 +254,13 @@ func (s *Server) abandonPlanningSession(w http.ResponseWriter, r *http.Request) 
 	}
 	session, err := s.Store.AbandonPlanningSession(r.Context(), chi.URLParam(r, "id"), request.Reason)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrRefusal, http.StatusConflict))
 		return
 	}
 	if s.Planning != nil {
 		if err = s.Planning.CloseSessionSnapshot(r.Context(), session.ID); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 			return
 		}
 	}
@@ -273,7 +274,7 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := chi.URLParam(r, "id")
 	if _, err := s.Store.GetPlanningSession(r.Context(), sessionID); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	reader, err := boundedJSONReader(w, r, maxPlanningRequestBytes)
@@ -287,7 +288,7 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = s.validatePlanningAttachments(r.Context(), sessionID, message.Parts); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeClassifiedStoreError(w, r, err, refuseNamed(store.ErrRefusal, http.StatusBadRequest))
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -387,17 +388,19 @@ func (s *Server) validatePlanningAttachments(ctx context.Context, sessionID stri
 		ArtifactID string `json:"artifactId"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return fmt.Errorf("message parts: %w", err)
+		return store.Refusef("message parts: %w", err)
 	}
 	for _, part := range parts {
 		if part.Type != "file" && part.Type != "attachment" {
 			continue
 		}
 		if strings.TrimSpace(part.ArtifactID) == "" {
-			return fmt.Errorf("planning file part requires an artifactId")
+			return store.Refusef("planning file part requires an artifactId")
 		}
-		if _, _, err := s.Store.GetArtifactForPlanningSession(ctx, part.ArtifactID, sessionID); err != nil {
-			return fmt.Errorf("artifact %s is not owned by planning session %s", part.ArtifactID, sessionID)
+		if _, _, err := s.Store.GetArtifactForPlanningSession(ctx, part.ArtifactID, sessionID); errors.Is(err, store.ErrNotFound) {
+			return store.Refusef("artifact %s is not owned by planning session %s", part.ArtifactID, sessionID)
+		} else if err != nil {
+			return err
 		}
 	}
 	return nil

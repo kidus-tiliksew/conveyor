@@ -157,14 +157,14 @@ func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a st
 	}
 	var found string
 	if err = tx.QueryRowContext(ctx, "SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE", ws, a.TaskID).Scan(&found); err != nil {
-		return core.WorkOrder{}, store.ErrVerificationAccess
+		return core.WorkOrder{}, verificationReadMissing(err)
 	}
 	if a.UserID != "" && a.WorkOrderID == "" {
 		return core.WorkOrder{}, nil
 	}
 	order, err := getOrderRow(ctx, tx, a.WorkOrderID)
 	if err != nil {
-		return core.WorkOrder{}, store.ErrVerificationAccess
+		return core.WorkOrder{}, verificationReadMissing(err)
 	}
 	if a.UserID != "" {
 		return order, nil

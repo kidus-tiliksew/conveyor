@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -199,7 +198,7 @@ func (s *Server) walkLineage(r *http.Request, request lineageWalkRequest) (any, 
 	}
 	budget, err := s.lineageReadBudget(r.Context())
 	if err != nil {
-		log.Printf("resolve lineage traversal budget: %v", err)
+		logStoreFailure(r, err)
 		return nil, errLineageConfigurationUnusable
 	}
 	pick := func(value, fallback int) int {
@@ -260,7 +259,7 @@ func (s *Server) walkLineage(r *http.Request, request lineageWalkRequest) (any, 
 }
 
 // writeLineageError maps a walk or impact error to its HTTP status.
-func writeLineageError(w http.ResponseWriter, err error) {
+func writeLineageError(w http.ResponseWriter, r *http.Request, err error) {
 	var refused lineageRequestError
 	switch {
 	case errors.As(err, &refused):
@@ -270,8 +269,7 @@ func writeLineageError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errLineageConfigurationUnusable):
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	default:
-		log.Printf("handle lineage request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 	}
 }
 
@@ -370,12 +368,12 @@ func (s *Server) getLineageImpact(w http.ResponseWriter, r *http.Request) {
 	}
 	request, err := parseLineageImpactQuery(r, root)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	view, err := s.lineageImpact(r.Context(), request)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)

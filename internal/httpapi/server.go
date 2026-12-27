@@ -2210,17 +2210,20 @@ func (s *Server) listInterventions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getLatestSpec(w http.ResponseWriter, r *http.Request) {
 	spec, ok, err := s.Store.GetLatestSpecVersion(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		log.Printf("handle API request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if !ok {
 		http.Error(w, "spec not found", http.StatusNotFound)
 		return
 	}
-	if task, taskErr := s.Store.GetTask(r.Context(), chi.URLParam(r, "id")); taskErr == nil {
-		spec.MaterializedChildren = materializedChildrenForSpec(task.Children, spec.Version)
+	// A plan without its child tasks would look like a plan that has none.
+	task, err := s.Store.GetTask(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeTaskReadFailure(w, r, err)
+		return
 	}
+	spec.MaterializedChildren = materializedChildrenForSpec(task.Children, spec.Version)
 	writeJSON(w, http.StatusOK, spec)
 }
 

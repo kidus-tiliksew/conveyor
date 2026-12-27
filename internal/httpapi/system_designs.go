@@ -151,14 +151,14 @@ func (s *Server) listSystemDesigns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getSystemDesign(w http.ResponseWriter, r *http.Request) {
 	item, err := s.Store.GetSystemDesign(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	var drift []monitor.Drift
 	if s.Monitor != nil {
 		unresolved, statusErr := s.Monitor.ListUnresolvedDrift(r.Context())
 		if statusErr != nil {
-			http.Error(w, statusErr.Error(), http.StatusInternalServerError)
+			writeStoreFailure(w, r, statusErr)
 			return
 		}
 		drift = unresolved
@@ -258,7 +258,7 @@ func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 	}
 	document, version, err := s.Store.CreateSystemDesign(r.Context(), core.SystemDesign{ID: strings.TrimSpace(input.ID), Title: strings.TrimSpace(input.Title), Category: strings.TrimSpace(input.Category)}, input.version(input.ID))
 	if err != nil {
-		http.Error(w, err.Error(), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "", err)
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
@@ -292,7 +292,7 @@ func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "system_design_archived", "message": archived.Error()})
 			return
 		}
-		http.Error(w, err.Error(), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "", err)
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
@@ -337,7 +337,7 @@ func (s *Server) confirmSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "system_design_version_conflict", "message": conflict.Error(), "document_id": conflict.DocumentID, "requested_version": conflict.Requested, "current_version": conflict.Current})
 			return
 		}
-		http.Error(w, err.Error(), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"document": document, "version": confirmed})
@@ -380,13 +380,13 @@ func (s *Server) setSystemDesignArchiveState(w http.ResponseWriter, r *http.Requ
 		} else if errors.As(err, &reference) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "superseded_by_invalid", "detail": reference.Error(), "document_id": reference.DocumentID, "reason": reference.Reason})
 		} else {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 		}
 		return
 	}
 	document, err := s.Store.GetSystemDesign(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, document)
@@ -419,7 +419,7 @@ func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusConflict, body)
 			return
 		}
-		http.Error(w, err.Error(), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"document": document, "version": dismissed})
@@ -458,7 +458,7 @@ func (s *Server) listDecisionCitations(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getDecision(w http.ResponseWriter, r *http.Request) {
 	item, err := s.Store.GetDecision(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, decisionDetailWithSizeWarnings(item))
@@ -506,7 +506,7 @@ func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.Store.ProposeDecision(r.Context(), input)
 	if err != nil {
-		http.Error(w, err.Error(), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "", err)
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
@@ -517,7 +517,7 @@ func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 func (s *Server) confirmDecision(w http.ResponseWriter, r *http.Request) {
 	item, err := s.Store.ConfirmDecision(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("confirm decision: %v", err), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "confirm decision: ", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
@@ -525,7 +525,7 @@ func (s *Server) confirmDecision(w http.ResponseWriter, r *http.Request) {
 func (s *Server) dismissDecision(w http.ResponseWriter, r *http.Request) {
 	item, err := s.Store.DismissDecision(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("dismiss decision: %v", err), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "dismiss decision: ", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
@@ -534,20 +534,28 @@ func (s *Server) dismissDecision(w http.ResponseWriter, r *http.Request) {
 func (s *Server) dismissDecisionSupersessionSweep(w http.ResponseWriter, r *http.Request) {
 	entry, err := s.Store.DismissDecisionSupersessionSweep(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "tier"), chi.URLParam(r, "document_id"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("dismiss decision supersession sweep: %v", err), systemDesignMutationStatus(err))
+		writeSystemDesignMutationError(w, r, "dismiss decision supersession sweep: ", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, entry)
 }
 
-func systemDesignMutationStatus(err error) int {
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return http.StatusNotFound
-	case errors.Is(err, store.ErrSystemDesignIDConflict), errors.Is(err, store.ErrSystemDesignSlugConflict),
-		errors.Is(err, store.ErrDecisionIDConflict), errors.Is(err, store.ErrDecisionSupersessionConflict), errors.Is(err, store.ErrDecisionSweepTransition):
-		return http.StatusConflict
-	default:
-		return http.StatusInternalServerError
+// writeSystemDesignMutationError answers a refused design or decision write by
+// its type, with act before the refusal's text. Any other error is a store
+// failure.
+func writeSystemDesignMutationError(w http.ResponseWriter, r *http.Request, act string, err error) {
+	refusals := []storeRefusal{refuseNamed(store.ErrNotFound, http.StatusNotFound)}
+	for _, conflict := range []error{
+		store.ErrSystemDesignIDConflict, store.ErrSystemDesignSlugConflict,
+		store.ErrDecisionIDConflict, store.ErrDecisionSupersessionConflict, store.ErrDecisionSweepTransition,
+	} {
+		refusals = append(refusals, refuseNamed(conflict, http.StatusConflict))
 	}
+	for _, refusal := range refusals {
+		if status, message, refused := refusal(err); refused {
+			http.Error(w, act+message, status)
+			return
+		}
+	}
+	writeStoreFailure(w, r, err)
 }

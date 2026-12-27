@@ -181,10 +181,32 @@ func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summaries)
 }
 
+// refuseNamed answers status with the refusal's own text when err wraps target.
+// Only the store writes that text, and it names the record or the rule.
+func refuseNamed(target error, status int) storeRefusal {
+	return func(err error) (int, string, bool) {
+		return status, err.Error(), errors.Is(err, target) && !errors.Is(err, store.ErrBackendOperation)
+	}
+}
+
+// refuseTyped is refuseNamed for a typed refusal.
+func refuseTyped[T error](status int) storeRefusal {
+	return func(err error) (int, string, bool) {
+		var typed T
+		return status, err.Error(), errors.As(err, &typed)
+	}
+}
+
+// writeRecordReadFailure answers a failed read of the record a route addresses:
+// a missing record is 404 with its name, and anything else is a store failure.
+func writeRecordReadFailure(w http.ResponseWriter, r *http.Request, err error) {
+	writeClassifiedStoreError(w, r, err, refuseNamed(store.ErrNotFound, http.StatusNotFound))
+}
+
 func (s *Server) getRequirement(w http.ResponseWriter, r *http.Request) {
 	requirement, err := s.Store.GetRequirement(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	views, err := s.requirementViews(r, []core.Requirement{requirement}, true)
@@ -261,7 +283,7 @@ func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, err := s.Store.GetRequirement(r.Context(), id); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	versions, total, err := s.Store.ListRequirementVersionPage(r.Context(), id, page.query())
@@ -272,7 +294,8 @@ func (s *Server) acknowledgeRequirementStaleness(w http.ResponseWriter, r *http.
 	requirementID, signalID := chi.URLParam(r, "id"), chi.URLParam(r, "signal")
 	delivery, err := s.currentRequirementDelivery(r, requirementID, signalID, false)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrRefusal, http.StatusConflict))
 		return
 	}
 	acknowledgment, err := s.Store.AcknowledgeRequirementStaleness(r.Context(), core.RequirementStalenessAcknowledgment{
@@ -280,7 +303,7 @@ func (s *Server) acknowledgeRequirementStaleness(w http.ResponseWriter, r *http.
 		DeliveryEventID: delivery.DeliveryEventID, AcknowledgedThrough: delivery.At,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), requirementMutationStatus(err))
+		writeRequirementMutationError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, acknowledgment)
@@ -290,12 +313,13 @@ func (s *Server) createRequirementStalenessFollowUp(w http.ResponseWriter, r *ht
 	requirementID, signalID := chi.URLParam(r, "id"), chi.URLParam(r, "signal")
 	delivery, err := s.currentRequirementDelivery(r, requirementID, signalID, true)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrRefusal, http.StatusConflict))
 		return
 	}
 	deliveryTask, err := s.Store.GetTask(r.Context(), delivery.TaskID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeTaskReadFailure(w, r, err)
 		return
 	}
 	comparison := "No served-version skew was recorded."
@@ -336,7 +360,7 @@ func (s *Server) currentRequirementDelivery(r *http.Request, requirementID, sign
 			return delivery, nil
 		}
 	}
-	return requirementDelivery{}, fmt.Errorf("staleness signal %s is no longer actionable", signalID)
+	return requirementDelivery{}, store.Refusef("staleness signal %s is no longer actionable", signalID)
 }
 
 type requirementMutation struct {
@@ -407,7 +431,7 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 	}
 	requirement, version, err := s.Store.CreateRequirement(r.Context(), core.Requirement{ID: id, Title: title}, version)
 	if err != nil {
-		http.Error(w, err.Error(), requirementMutationStatus(err))
+		writeRequirementMutationError(w, r, err)
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
@@ -430,7 +454,7 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 	id := chi.URLParam(r, "id")
 	requirement, err := s.Store.GetRequirement(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	version, err := s.operatorRequirementVersion(r, id, input)
@@ -447,7 +471,7 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 		}
 		// The store owns content coherence, high-water, and additive AC rules;
 		// violations are safe, specific client errors rather than SQL details.
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeRequirementMutationError(w, r, err)
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
@@ -456,15 +480,17 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusCreated, version)
 }
 
-func requirementMutationStatus(err error) int {
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return http.StatusNotFound
-	case errors.Is(err, store.ErrRequirementSlugConflict), strings.Contains(err.Error(), "already exists"):
-		return http.StatusConflict
-	default:
-		return http.StatusBadRequest
-	}
+// writeRequirementMutationError answers a refused requirement write by its
+// type: a missing requirement or version is 404, a taken ID or slug is 409, and
+// a rule the request broke is 400. Any other error is a store failure.
+func writeRequirementMutationError(w http.ResponseWriter, r *http.Request, err error) {
+	writeClassifiedStoreError(w, r, err,
+		refuseNamed(store.ErrNotFound, http.StatusNotFound),
+		refuseNamed(store.ErrRequirementSlugConflict, http.StatusConflict),
+		refuseTyped[*store.RequirementExistsError](http.StatusConflict),
+		refuseTyped[*store.RequirementArchivedError](http.StatusBadRequest),
+		refuseNamed(store.ErrRefusal, http.StatusBadRequest),
+	)
 }
 
 func (s *Server) confirmRequirementVersion(w http.ResponseWriter, r *http.Request) {
@@ -518,7 +544,8 @@ func (s *Server) confirmRequirementVersion(w http.ResponseWriter, r *http.Reques
 			})
 			return
 		}
-		http.Error(w, err.Error(), http.StatusConflict)
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrRefusal, http.StatusConflict))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -566,13 +593,13 @@ func (s *Server) setRequirementArchiveState(w http.ResponseWriter, r *http.Reque
 		} else if errors.As(err, &reference) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "superseded_by_invalid", "detail": reference.Error(), "document_id": reference.DocumentID, "reason": reference.Reason})
 		} else {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 		}
 		return
 	}
 	document, err := s.Store.GetRequirement(r.Context(), id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, document)
@@ -605,7 +632,7 @@ func (s *Server) dismissRequirementVersion(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusConflict, body)
 			return
 		}
-		http.Error(w, err.Error(), requirementMutationStatus(err))
+		writeRequirementMutationError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requirement": requirement, "version": dismissed})
@@ -614,7 +641,7 @@ func (s *Server) dismissRequirementVersion(w http.ResponseWriter, r *http.Reques
 func (s *Server) listCheckpointContextCandidates(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.Store.GetRequirement(r.Context(), id); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	candidates, err := s.Store.ListCheckpointContextCandidates(r.Context(), id)

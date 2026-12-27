@@ -25,7 +25,7 @@ func (s *Server) listDocumentEventPage(w http.ResponseWriter, r *http.Request, k
 		_, err = s.Store.GetSystemDesign(r.Context(), id)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeRecordReadFailure(w, r, err)
 		return
 	}
 	query, _, err := parseTaskOperationsQuery(r)

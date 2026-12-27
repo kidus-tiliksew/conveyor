@@ -785,7 +785,7 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 	ctx = dbmetrics.WithReadLabel(ctx, "ResolveDrift")
 	requirementID = strings.TrimSpace(requirementID)
 	if outcome != "requirements_amended" && outcome != "design_document_updated" && outcome != "conflict_resolved" && outcome != "change_reverted" {
-		return monitor.Drift{}, fmt.Errorf("unsupported audited reconciliation outcome %q", outcome)
+		return monitor.Drift{}, store.Refusef("unsupported audited reconciliation outcome %q", outcome)
 	}
 	if outcome != "requirements_amended" && requirementID != "" {
 		return monitor.Drift{}, monitor.ErrRequirementIDNotAllowed
@@ -809,6 +809,9 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			}
 			if designID = discovered.SystemDesignID; designID != "" && discovered.ResolvedAt.IsZero() {
 				if err = tx.QueryRowContext(ctx, "SELECT current_version FROM system_designs WHERE workspace_id=? AND id=? FOR UPDATE", ws, designID).Scan(&current); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return store.Refusef("drift requires a confirmed replacement design version")
+					}
 					return translateBackendConflict(err)
 				}
 			}
@@ -822,21 +825,24 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 		}
 		if outcome == "design_document_updated" {
 			if d.SystemDesignID == "" {
-				return errors.New("design_document_updated requires a system design")
+				return store.Refusef("design_document_updated requires a system design")
 			}
 			if d.SystemDesignID != designID {
 				// The locked design is not the one this drift names now.
 				return store.ErrRetryable
 			}
 			if !current.Valid || current.Int64 <= int64(d.SystemDesignVersion) {
-				return errors.New("drift requires a confirmed replacement design version")
+				return store.Refusef("drift requires a confirmed replacement design version")
 			}
 			var confirmed bool
 			if err = tx.QueryRowContext(ctx, "SELECT confirmed FROM system_design_versions WHERE workspace_id=? AND document_id=? AND version=?", ws, d.SystemDesignID, current.Int64).Scan(&confirmed); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return store.Refusef("drift requires a confirmed replacement design version")
+				}
 				return translateBackendConflict(err)
 			}
 			if !confirmed {
-				return errors.New("drift requires a confirmed replacement design version")
+				return store.Refusef("drift requires a confirmed replacement design version")
 			}
 		}
 		d.ResolvedAt = time.Now().UTC().Truncate(time.Microsecond)

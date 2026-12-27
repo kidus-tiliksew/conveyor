@@ -19,8 +19,9 @@ func verificationUserAccess(r *http.Request) (store.VerificationAccess, error) {
 	return store.VerificationAccess{TaskID: chi.URLParam(r, "id"), UserID: c.OwnerUserID}, nil
 }
 
-func verificationReadError(w http.ResponseWriter, err error) {
-	code, message := http.StatusInternalServerError, "verification request failed"
+func verificationReadError(w http.ResponseWriter, r *http.Request, err error) {
+	var code int
+	var message string
 	switch {
 	case errors.Is(err, store.ErrVerificationAccess):
 		code, message = 404, "verification access refused"
@@ -28,6 +29,9 @@ func verificationReadError(w http.ResponseWriter, err error) {
 		code, message = 400, "invalid verification request"
 	case errors.Is(err, store.ErrVerificationConflict) || errors.Is(err, store.ErrVerificationState):
 		code, message = 409, "verification transition or retry conflict"
+	default:
+		writeStoreFailure(w, r, err)
+		return
 	}
 	http.Error(w, message, code)
 }
@@ -61,17 +65,17 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	a, err := verificationUserAccess(r)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	b, ok := s.Store.(store.VerificationReader)
 	if !ok {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	p, err := verificationPageRequest(r, "contexts")
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	if p.Limit == 0 {
@@ -79,19 +83,22 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 	}
 	contexts, err := b.ReadVerificationPage(r.Context(), a, p)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	task, err := s.Store.GetTask(r.Context(), a.TaskID)
 	if err != nil {
-		verificationReadError(w, store.ErrVerificationAccess)
+		if errors.Is(err, store.ErrNotFound) {
+			err = store.ErrVerificationAccess
+		}
+		verificationReadError(w, r, err)
 		return
 	}
 	latest := contexts
 	if p.Cursor != "" {
 		latest, err = b.ReadVerificationPage(r.Context(), a, store.VerificationPageRequest{Kind: "contexts", Limit: 1})
 		if err != nil {
-			verificationReadError(w, err)
+			verificationReadError(w, r, err)
 			return
 		}
 	}
@@ -108,7 +115,7 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 		for _, kind := range []string{"selections", "obligations", "assertions", "operations", "publications"} {
 			page, err := b.ReadVerificationPage(r.Context(), a, store.VerificationPageRequest{Kind: kind, ContextID: current, Limit: 5})
 			if err != nil {
-				verificationReadError(w, err)
+				verificationReadError(w, r, err)
 				return
 			}
 			overview[kind] = page
@@ -121,22 +128,22 @@ func (s *Server) getTaskVerificationPage(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Cache-Control", "no-store")
 	a, err := verificationUserAccess(r)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	b, ok := s.Store.(store.VerificationReader)
 	if !ok {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	p, err := verificationPageRequest(r, chi.URLParam(r, "collection"))
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	page, err := b.ReadVerificationPage(r.Context(), a, p)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	writeJSON(w, 200, page)
@@ -146,17 +153,17 @@ func (s *Server) getTaskVerificationEvidence(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Cache-Control", "no-store")
 	a, err := verificationUserAccess(r)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	b, ok := s.Store.(store.VerificationReader)
 	if !ok {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	detail, err := b.ReadVerificationDetail(r.Context(), a, chi.URLParam(r, "context_id"), chi.URLParam(r, "evidence_id"))
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	artifactID := chi.URLParam(r, "artifact_id")
@@ -173,12 +180,12 @@ func (s *Server) getTaskVerificationEvidence(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if ref == nil {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	writer, ok := s.Store.(store.VerificationStore)
 	if !ok {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	meta, content, err := writer.ReadVerificationArtifact(r.Context(), a, detail.Envelope.ID, artifactID)
@@ -186,7 +193,7 @@ func (s *Server) getTaskVerificationEvidence(w http.ResponseWriter, r *http.Requ
 		err = store.VerifyRetainedVerificationArtifact(*ref, content)
 	}
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", meta.ContentType)
@@ -201,12 +208,12 @@ func (s *Server) recordTaskVerificationObservation(w http.ResponseWriter, r *htt
 	w.Header().Set("Cache-Control", "no-store")
 	a, err := verificationUserAccess(r)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	b, ok := s.Store.(store.VerificationStore)
 	if !ok {
-		verificationReadError(w, store.ErrVerificationAccess)
+		verificationReadError(w, r, store.ErrVerificationAccess)
 		return
 	}
 	raw, err := readBoundedBody(w, r, 64<<10)
@@ -215,17 +222,17 @@ func (s *Server) recordTaskVerificationObservation(w http.ResponseWriter, r *htt
 		return
 	}
 	if err != nil {
-		verificationReadError(w, store.ErrVerificationInvalid)
+		verificationReadError(w, r, store.ErrVerificationInvalid)
 		return
 	}
 	var input store.VerificationOperatorObservation
 	if core.DecodeVerificationRequest(raw, &input) != nil {
-		verificationReadError(w, store.ErrVerificationInvalid)
+		verificationReadError(w, r, store.ErrVerificationInvalid)
 		return
 	}
 	receipt, err := store.RecordVerificationOperatorObservation(r.Context(), b, a, input)
 	if err != nil {
-		verificationReadError(w, err)
+		verificationReadError(w, r, err)
 		return
 	}
 	writeJSON(w, 200, receipt)

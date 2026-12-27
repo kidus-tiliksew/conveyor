@@ -31,6 +31,16 @@ func (s *Store) verificationReadTx(ctx context.Context, fn func(pgx.Tx, *db.Quer
 	return translateBackendConflict(tx.Commit(ctx))
 }
 
+// verificationReadMissing answers the access refusal only for a record that is
+// not there. A failed read keeps its error, so an outage never reads as a
+// refused access.
+func verificationReadMissing(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.ErrVerificationAccess
+	}
+	return err
+}
+
 // verificationReadScopeTx is the inspection twin of verificationScopeTx. It
 // checks membership, task and order ownership, and claim binding inside the
 // read transaction with plain SELECTs; mutations keep verificationScopeTx and
@@ -45,14 +55,14 @@ func (s *Store) verificationReadScopeTx(ctx context.Context, tx pgx.Tx, q *db.Qu
 	}
 	var found string
 	if err := tx.QueryRow(ctx, "SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2", ws, a.TaskID).Scan(&found); err != nil {
-		return core.WorkOrder{}, store.ErrVerificationAccess
+		return core.WorkOrder{}, verificationReadMissing(err)
 	}
 	var order core.WorkOrder
 	if a.UserID == "" || a.WorkOrderID != "" {
 		var err error
 		order, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", ws, a.WorkOrderID))
 		if err != nil {
-			return core.WorkOrder{}, store.ErrVerificationAccess
+			return core.WorkOrder{}, verificationReadMissing(err)
 		}
 	}
 	if a.UserID == "" {
@@ -128,7 +138,7 @@ func (s *Store) ReadVerificationPage(ctx context.Context, a store.VerificationAc
 		if p.ContextID != "" {
 			var found string
 			if err := tx.QueryRow(ctx, `SELECT id FROM verification_contexts WHERE workspace_id=$1 AND task_id=$2 AND id=$3`, workspace(ctx), a.TaskID, p.ContextID).Scan(&found); err != nil {
-				return store.ErrVerificationAccess
+				return verificationReadMissing(err)
 			}
 		}
 		rows, err := q.ListVerificationReadPage(ctx, workspace(ctx), a.TaskID, p.Kind, p.ContextID, cursor.At, cursor.ID, p.Limit+1)
@@ -174,7 +184,7 @@ func (s *Store) ReadVerificationDetail(ctx context.Context, a store.Verification
 		}
 		var raw []byte
 		if err := tx.QueryRow(ctx, `SELECT e.body FROM verification_evidence e JOIN verification_contexts c ON c.workspace_id=e.workspace_id AND c.task_id=e.task_id AND c.id=e.context_id WHERE e.workspace_id=$1 AND e.task_id=$2 AND e.context_id=$3 AND e.id=$4 AND e.state='evidence'`, workspace(ctx), a.TaskID, contextID, evidenceID).Scan(&raw); err != nil {
-			return store.ErrVerificationAccess
+			return verificationReadMissing(err)
 		}
 		if json.Unmarshal(raw, &result) != nil || store.VerificationEvidenceDigest(result.Envelope) != result.Digest {
 			return store.ErrVerificationInvalid

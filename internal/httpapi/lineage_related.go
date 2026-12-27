@@ -231,12 +231,12 @@ type relatedVerdictView struct {
 func (s *Server) getLineageRelated(w http.ResponseWriter, r *http.Request) {
 	root, limit, err := parseLineageRelated(r)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	view, err := s.lineageRelated(r.Context(), root, limit)
 	if err != nil {
-		writeLineageError(w, err)
+		writeLineageError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
