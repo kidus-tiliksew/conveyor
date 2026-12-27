@@ -251,6 +251,9 @@ func provisionIdentityUserInTx(ctx context.Context, tx pgx.Tx, q *db.Queries, em
 	if err := lockIdentityEmail(ctx, tx, email); err != nil {
 		return db.User{}, err
 	}
+	if err := lockInvitedWorkspaces(ctx, tx, email); err != nil {
+		return db.User{}, err
+	}
 	var row db.User
 	err := tx.QueryRow(ctx, `SELECT id,email,display_name,status,created_at FROM users WHERE email=$1 FOR UPDATE`, email).Scan(
 		&row.ID, &row.Email, &row.DisplayName, &row.Status, &row.CreatedAt,
@@ -278,6 +281,9 @@ func provisionIdentityUserInTx(ctx context.Context, tx pgx.Tx, q *db.Queries, em
 	return row, nil
 }
 
+// redeemWorkspaceInvitations turns every invitation of the account into a role
+// under the rules of a direct role change. The caller holds the email lock and
+// the locks of lockInvitedWorkspaces.
 func redeemWorkspaceInvitations(ctx context.Context, tx pgx.Tx, q *db.Queries, user db.User, byLink bool) error {
 	rows, err := tx.Query(ctx, `SELECT workspace_id,role,invited_by
 		FROM workspace_membership_invitations WHERE email=$1 ORDER BY workspace_id FOR UPDATE`, user.Email)
@@ -304,28 +310,27 @@ func redeemWorkspaceInvitations(ctx context.Context, tx pgx.Tx, q *db.Queries, u
 	}
 	rows.Close()
 	for _, item := range pending {
-		if _, err := tx.Exec(ctx, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role)
-			VALUES($1,$2,$3) ON CONFLICT(workspace_id,user_id) DO UPDATE SET role=excluded.role,updated_at=now()`,
-			item.workspaceID, user.ID, item.role); err != nil {
+		actorID := store.UserActorID(item.invitedBy)
+		if byLink {
+			actorID = store.UserActorID(user.ID)
+		}
+		// The redemption establishes its own attributed actor, so the event
+		// context binds it explicitly (component-persistence, Actor context).
+		eventCtx := store.WithActor(store.WithWorkspace(ctx, item.workspaceID), store.Actor{ID: actorID, Role: core.ActorUser})
+		if err := setMemberRoleTx(eventCtx, tx, q, item.workspaceID, user.ID, item.role); err != nil {
 			return fmt.Errorf("redeem workspace invitation binding: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM workspace_membership_invitations
 			WHERE workspace_id=$1 AND email=$2`, item.workspaceID, user.Email); err != nil {
 			return fmt.Errorf("consume workspace invitation: %w", err)
 		}
-		eventCtx := store.WithWorkspace(ctx, item.workspaceID)
-		actorID := store.UserActorID(item.invitedBy)
 		payload := map[string]any{
 			"workspace_id": item.workspaceID, "user_id": user.ID, "email": user.Email, "role": item.role,
 			"invitation": false, "redemption": true, "granted_by": item.invitedBy,
 		}
 		if byLink {
-			actorID = store.UserActorID(user.ID)
 			payload["invited_by"] = item.invitedBy
 		}
-		// The redemption establishes its own attributed actor, so the event
-		// context binds it explicitly (component-persistence, Actor context).
-		eventCtx = store.WithActor(eventCtx, store.Actor{ID: actorID, Role: core.ActorUser})
 		if err := insertWorkspaceEvent(eventCtx, q, core.Event{
 			Kind: "workspace.membership_granted", ActorID: actorID, ActorRole: core.ActorUser,
 			Payload: core.JSONPayload(payload),
@@ -743,6 +748,9 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 			// An account that was off at the grant still has invitations, and
 			// this link is the act that accepts them. The email lock already
 			// orders this step with a grant, a revocation and a deactivation.
+			if err := lockInvitedWorkspaces(ctx, tx, email); err != nil {
+				return err
+			}
 			if err := redeemWorkspaceInvitations(ctx, tx, q, db.User{ID: user.ID, Email: user.Email}, true); err != nil {
 				return err
 			}
@@ -1211,6 +1219,28 @@ func lockDeploymentOwner(ctx context.Context, tx pgx.Tx) (string, bool, error) {
 		return "", false, fmt.Errorf("lock deployment owner: %w", err)
 	}
 	return ownerID, status == store.AccountActive, nil
+}
+
+// lockInvitedWorkspaces locks, in ID order, each workspace that invites the
+// address, archived ones too, because the use of the invitations can lower a
+// role there. A direct role change takes the same lock. The caller holds the
+// email lock, so no invitation can join the set, and it locks no account row
+// yet, which is the order that a deactivation keeps.
+func lockInvitedWorkspaces(ctx context.Context, tx pgx.Tx, email string) error {
+	rows, err := tx.Query(ctx, `SELECT workspace_id FROM workspace_membership_invitations WHERE email=$1 ORDER BY workspace_id`, email)
+	if err != nil {
+		return fmt.Errorf("list invited workspaces: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("list invited workspaces: %w", err)
+	}
+	for _, id := range ids {
+		if _, _, err := lockWorkspaceState(ctx, tx, id); err != nil {
+			return fmt.Errorf("lock invited workspace: %w", err)
+		}
+	}
+	return nil
 }
 
 // lockOperatedWorkspaces locks, in ID order, each workspace that the account

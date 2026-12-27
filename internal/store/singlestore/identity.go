@@ -148,22 +148,21 @@ func provisionIdentity(ctx context.Context, tx *sql.Tx, email, name string, byLi
 		if err = identityWorkspace(ctx, tx, i.ws); err != nil {
 			return u, translateBackendConflict(err)
 		}
-		if _, err = activityExec(ctx, tx, i.ws, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", i.ws, u.ID, i.role); err != nil {
-			return u, translateBackendConflict(err)
+		actorID := store.UserActorID(i.by)
+		if byLink {
+			actorID = store.UserActorID(u.ID)
 		}
-		if err = claim.recordRole(ctx, tx, u.ID, core.WorkspaceRole(i.role)); err != nil {
+		actorCtx := store.WithActor(store.WithWorkspace(ctx, i.ws), store.Actor{ID: actorID, Role: core.ActorUser})
+		if err = setMemberRole(actorCtx, tx, claim, u.ID, core.WorkspaceRole(i.role)); err != nil {
 			return u, translateBackendConflict(err)
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM workspace_membership_invitations WHERE workspace_id=? AND email=?", i.ws, email); err != nil {
 			return u, translateBackendConflict(err)
 		}
-		actorID := store.UserActorID(i.by)
 		payload := map[string]any{"workspace_id": i.ws, "user_id": u.ID, "email": u.Email, "role": i.role, "invitation": false, "redemption": true, "granted_by": i.by}
 		if byLink {
-			actorID = store.UserActorID(u.ID)
 			payload["invited_by"] = i.by
 		}
-		actorCtx := store.WithActor(ctx, store.Actor{ID: actorID, Role: core.ActorUser})
 		if _, err = appendWorkspaceEvent(actorCtx, tx, i.ws, "workspace.membership_granted", payload); err != nil {
 			return u, translateBackendConflict(err)
 		}

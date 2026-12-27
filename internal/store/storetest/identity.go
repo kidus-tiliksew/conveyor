@@ -3531,6 +3531,30 @@ func accountConcurrent(t *testing.T, factory Factory) {
 					t.Fatalf("%d roles are left", len(left))
 				}
 			}},
+		{name: "an invitation's use", wait: IdentityWaitWorkspace, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				operated(t, c, user)
+				peer := c.user(t, peerEmail)
+				c.grantIn(t, peerEmail, c.second, core.WorkspaceRoleOperator)
+				deactivateUser(t, c.x, c.ctx, peer.ID)
+				c.grantIn(t, peerEmail, c.second, core.WorkspaceRoleViewer)
+				c.x.ReactivateUser(t, c.ctx, peer.ID)
+				var err error
+				link, err = c.st.IssueSignInLink(systemContext(c.x.Context), peerEmail)
+				requireOK(t, err)
+			},
+			contend: func(c *accountCase, ctx context.Context, _ core.IdentityUser) error {
+				_, _, err := c.st.RedeemSignInLink(ctx, link.Value)
+				return err
+			},
+			check: func(t *testing.T, c *accountCase, _ core.IdentityUser, err error) {
+				requireOK(t, err)
+				for _, row := range c.x.RevocationSnapshot(t, c.ctx, peerEmail) {
+					if row.Table == RevocationInvitations || row.Table == RevocationBindings && row.Value != string(core.WorkspaceRoleViewer) {
+						t.Fatalf("the use of the invitation left %s with %s", row.Table, row.Value)
+					}
+				}
+			}},
 		{name: "an archive", wait: IdentityWaitWorkspace, setup: operated, first: vacant,
 			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
 				_, err := c.st.ArchiveWorkspace(userContext(ctx, user.ID), c.second, c.second)
@@ -3725,6 +3749,8 @@ func runMemberRecoveryLink(t *testing.T, factory Factory) {
 		{"outcome", memberLinkOutcome},
 		{"pending", memberLinkPending},
 		{"publicNamed", memberLinkPublicNamed},
+		{"lastOperator", memberLinkLastOperator},
+		{"lowered", memberLinkLowered},
 		{"replay", memberLinkReplay},
 		{"replayControl", memberLinkReplayControl},
 	} {
@@ -4127,6 +4153,147 @@ func memberLinkPublicNamed(t *testing.T, c *memberLinkCase) {
 		t.Fatalf("the refused link left %d accounts and %d sessions, want the same active account without a session", len(users), len(after.table(RevocationSessions)))
 	}
 	c.signsIn(t, twin, kept, keptRow, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleMaintainer})
+}
+
+// assigned creates a task of workspace that user holds.
+func (c *memberLinkCase) assigned(t *testing.T, workspace string, user core.IdentityUser) string {
+	t.Helper()
+	ctx := c.in(workspace, c.owner)
+	task := createTask(t, c.st, ctx, workspace, core.TaskQueued, core.StageImplement)
+	if _, err := taskops.New(c.st).SetAssignee(ctx, task, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	c.holds(t, workspace, task, user.ID)
+	return task
+}
+
+// holds proves that userID is the task's assignee, or that nobody is when it is
+// empty.
+func (c *memberLinkCase) holds(t *testing.T, workspace, task, userID string) {
+	t.Helper()
+	stored, err := c.st.GetTask(c.in(workspace, c.owner), task)
+	requireOK(t, err)
+	if held := stored.Assignee != nil && stored.Assignee.UserID == userID; held != (userID != "") || userID == "" && stored.Assignee != nil {
+		t.Fatalf("task %s in %s has the assignee %+v, want %q", task, workspace, stored.Assignee, userID)
+	}
+}
+
+func (c *memberLinkCase) taskEvents(t *testing.T, workspace, task string) []core.Event {
+	t.Helper()
+	events, err := c.st.ListEvents(c.in(workspace, c.owner), task)
+	requireOK(t, err)
+	return events
+}
+
+// requireCleared proves that the redemption cleared the task's assignee with
+// one event by the account.
+func (c *memberLinkCase) requireCleared(t *testing.T, workspace, task string, before []core.Event, member core.IdentityUser) {
+	t.Helper()
+	c.holds(t, workspace, task, "")
+	added := requireAppended(t, "assignment ledger", before, c.taskEvents(t, workspace, task))
+	if len(added) != 1 || added[0].Kind != "task.assignee.cleared" || added[0].ActorID != store.UserActorID(member.ID) || added[0].ActorRole != core.ActorUser {
+		t.Fatalf("the redemption recorded %+v for the task, want one cleared assignment by the account", added)
+	}
+	if payload := eventPayload(t, added[0]); !reflect.DeepEqual(payload, map[string]any{"assignee_user_id": "", "revoked_user_id": member.ID}) {
+		t.Fatalf("the cleared assignment's payload is %v", payload)
+	}
+}
+
+// memberLinkLastOperator proves that no way to use an invitation lowers the
+// last operator of a workspace. A refusal keeps the person's safe invitation
+// too, and the same link works once another operator exists. One link names the
+// account and the other was sent while the account was off.
+func memberLinkLastOperator(t *testing.T, c *memberLinkCase) {
+	for _, named := range []bool{true, false} {
+		suffix := fmt.Sprintf("-named-%v@example.test", named)
+		scope := newForeignWorkspace(t, c.x, fmt.Sprintf("last-%v", named))
+		links := c.links
+		links.second = scope
+		member := c.member(t, "link-last"+suffix, scope, core.WorkspaceRoleOperator)
+		other := c.member(t, "link-other"+suffix, scope, core.WorkspaceRoleOperator)
+		task := c.assigned(t, scope, member)
+
+		c.act(t, deactivateAct, c.ctx, member.Email, accountResult("deactivated", 0))
+		links.grant(t, member.Email, c.x.Workspace, core.WorkspaceRoleMaintainer)
+		links.grant(t, member.Email, scope, core.WorkspaceRoleViewer)
+		send := func() core.IssuedSignInLink {
+			link, err := c.st.IssueInvitationSignInLink(c.ctx, scope, member.Email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			return link
+		}
+		var link core.IssuedSignInLink
+		if !named {
+			link = send()
+		}
+		c.act(t, reactivateAct, c.ctx, member.Email, accountResult("active", 0))
+		if named {
+			link = send()
+		}
+		row := links.issued(t, member.Email, link)
+		if (row.UserID != "") != named {
+			t.Fatalf("the link names account %q, want a named link=%v", row.UserID, named)
+		}
+		requireOK(t, c.st.RevokeWorkspaceRole(c.ctx, other.ID, scope))
+
+		before, events := links.state(t, member.Email), c.taskEvents(t, scope, task)
+		unchanged := func(what string) {
+			t.Helper()
+			requireSameState(t, what, before, links.state(t, member.Email))
+			c.holds(t, scope, task, member.ID)
+			if added := requireAppended(t, what, events, c.taskEvents(t, scope, task)); len(added) != 0 {
+				t.Fatalf("%s recorded %d events for the task", what, len(added))
+			}
+		}
+		session, user, err := c.st.RedeemSignInLink(c.x.Context, link.Value)
+		if !errors.Is(err, store.ErrLastWorkspaceOperator) || session != (core.DashboardSession{}) || user != (core.IdentityUser{}) {
+			t.Fatalf("a link that lowers the last operator (named=%v) opened session %q for %q: error=%v, want the last operator refusal", named, session.ID, user.ID, err)
+		}
+		unchanged("the refused link")
+		if _, err := c.st.ProvisionIdentityUser(c.ctx, member.Email, "Again"); !errors.Is(err, store.ErrLastWorkspaceOperator) {
+			t.Fatalf("provisioning that lowers the last operator: error=%v, want the last operator refusal", err)
+		}
+		unchanged("the refused provisioning")
+
+		c.grantIn(t, other.Email, scope, core.WorkspaceRoleOperator)
+		links.redeemed(t, member.Email, link, row, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleMaintainer, scope: core.WorkspaceRoleViewer})
+		links.usedUp(t, member.Email, link)
+		c.requireCleared(t, scope, task, events, member)
+	}
+}
+
+// memberLinkLowered proves that an invitation that takes away the right to
+// claim work clears the person's assignments in that workspace only. A lower
+// role that keeps the right keeps the assignments, and so does another member.
+func memberLinkLowered(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-lowered@example.test", c.x.Workspace, core.WorkspaceRoleContributor)
+	c.grantIn(t, member.Email, c.second, core.WorkspaceRoleContributor)
+	peer := c.member(t, "link-lowered-peer@example.test", c.x.Workspace, core.WorkspaceRoleContributor)
+	lost := []string{c.assigned(t, c.x.Workspace, member), c.assigned(t, c.x.Workspace, member)}
+	kept, others := c.assigned(t, c.second, member), c.assigned(t, c.x.Workspace, peer)
+
+	c.act(t, deactivateAct, c.ctx, member.Email, accountResult("deactivated", 0))
+	c.links.grant(t, member.Email, c.x.Workspace, core.WorkspaceRoleViewer)
+	c.links.grant(t, member.Email, c.second, core.WorkspaceRoleExecutor)
+	c.act(t, reactivateAct, c.ctx, member.Email, accountResult("active", 0))
+	link, row := c.hostLink(t, member.Email)
+	before := map[string][]core.Event{}
+	for _, task := range append(slices.Clone(lost), others) {
+		before[task] = c.taskEvents(t, c.x.Workspace, task)
+	}
+	before[kept] = c.taskEvents(t, c.second, kept)
+
+	c.signsIn(t, member, link, row, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer, c.second: core.WorkspaceRoleExecutor})
+	for _, task := range lost {
+		c.requireCleared(t, c.x.Workspace, task, before[task], member)
+	}
+	c.holds(t, c.second, kept, member.ID)
+	c.holds(t, c.x.Workspace, others, peer.ID)
+	if added := requireAppended(t, "kept assignment", before[kept], c.taskEvents(t, c.second, kept)); len(added) != 0 {
+		t.Fatalf("the redemption recorded %d events for a kept assignment", len(added))
+	}
+	if added := requireAppended(t, "another member's assignment", before[others], c.taskEvents(t, c.x.Workspace, others)); len(added) != 0 {
+		t.Fatalf("the redemption recorded %d events for another member's task", len(added))
+	}
 }
 
 // memberLinkReplay proves that the event gives the lineage projector nothing
