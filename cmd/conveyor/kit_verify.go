@@ -22,6 +22,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
@@ -780,17 +781,44 @@ func (v *kitVerifier) checkCheckout(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(v.snapshot.Contexts) > 0 && len(v.snapshot.Contexts[0].Revisions) > 0 && normalizeKitRemote(string(remote)) != normalizeKitRemote(v.snapshot.Contexts[0].Revisions[0].RemoteIdentity) {
-		return fmt.Errorf("verification repository identity differs from context")
+	if len(v.snapshot.Contexts) > 0 && len(v.snapshot.Contexts[0].Revisions) > 0 {
+		return kitSameRepository(string(remote), v.snapshot.Contexts[0].Revisions[0].RemoteIdentity)
 	}
 	return nil
 }
-func normalizeKitRemote(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "git@github.com:")
-	s = strings.TrimPrefix(s, "https://github.com/")
-	s = strings.TrimPrefix(s, "ssh://git@github.com/")
-	return strings.TrimSuffix(s, ".git")
+
+// kitSameRepository compares the checkout's origin with the repository address
+// of the verification context by identity, so another spelling of the same
+// address is the same repository. An address can carry a user name, a password
+// or a token, and the parse error repeats the whole address. The error here
+// therefore names only which address could not be read.
+func kitSameRepository(origin, expected string) error {
+	observedIdentity, err := gitx.NormalizeRepositoryIdentity(origin)
+	if err != nil {
+		return errors.New("the checkout's origin address is not a repository address that Conveyor can read")
+	}
+	expectedIdentity, err := gitx.NormalizeRepositoryIdentity(expected)
+	if err != nil {
+		return errors.New("the verification context's repository address is not one that Conveyor can read")
+	}
+	if observedIdentity != expectedIdentity {
+		return fmt.Errorf("verification repository identity differs from context: the checkout's origin is %s, the context names %s", kitShownRepository(observedIdentity), kitShownRepository(expectedIdentity))
+	}
+	return nil
+}
+
+// kitPlainRepository matches a normalized identity that has only a host with an
+// optional port, or the file prefix, and plain path segments.
+var kitPlainRepository = regexp.MustCompile(`^(?:file:|[a-z0-9.-]+(?::[0-9]+)?)(?:/[A-Za-z0-9._~ -]+)+$`)
+
+// kitShownRepository returns the identity as a message may show it. A malformed
+// address can normalize with its credential inside the path, so only a plain
+// identity is shown.
+func kitShownRepository(identity string) string {
+	if !kitPlainRepository.MatchString(identity) {
+		return "an address that is not shown because it may hold a credential"
+	}
+	return identity
 }
 
 // kitContextPollStart and kitContextPollMax bound how often the verifier reads
