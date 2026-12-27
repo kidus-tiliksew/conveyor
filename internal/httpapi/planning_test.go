@@ -1015,9 +1015,6 @@ func TestPlanningHistoryReadOrder(t *testing.T) {
 	t.Run("failure", func(t *testing.T) {
 		each(t, func(t *testing.T, route planningHistoryRoute) {
 			for i, name := range route.reads {
-				if name == "GetPlanningSession" {
-					continue
-				}
 				t.Run(name, func(t *testing.T) {
 					captured := captureStandardLog(t)
 					probe := f.probe()

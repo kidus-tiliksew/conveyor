@@ -3023,7 +3023,7 @@ func (api pinAPI) ResolveCommit(context.Context, string, string) (string, error)
 func TestLineageReadsAcceptIDsWithASlash(t *testing.T) {
 	f := newFailureFixture(t)
 	linkedPath(t, f)
-	for i, id := range []string{"team/checkout", "team%2Fcheckout", "team%41", "team checkout"} {
+	for i, id := range []string{"team/checkout", "team%2Fcheckout", "team/a%2Fb", "team%41", "team checkout"} {
 		title := fmt.Sprintf("Slash %d", i)
 		if _, _, err := f.st.CreateRequirement(f.ctx, core.Requirement{ID: id, Title: title}, corpusRequirement(title, "Hold.")); err != nil {
 			t.Fatal(err)
@@ -3043,6 +3043,10 @@ func TestLineageReadsAcceptIDsWithASlash(t *testing.T) {
 		{"walk percent", "requirement/team%252Fcheckout", "team%2Fcheckout", 200},
 		{"impact percent", "requirement/team%252Fcheckout/impact", "team%2Fcheckout", 200},
 		{"related percent", "requirement/team%252Fcheckout/related", "team%2Fcheckout", 200},
+		// The router matches the encoded path here, which is decoded once.
+		{"walk both", "requirement/team%2Fa%252Fb", "team/a%2Fb", 200},
+		{"impact both", "requirement/team%2Fa%252Fb/impact", "team/a%2Fb", 200},
+		{"related both", "requirement/team%2Fa%252Fb/related", "team/a%2Fb", 200},
 		// The router matches the decoded path here, so a second decoding would
 		// look for teamA.
 		{"decoded path", "requirement/team%2541", "team%41", 200},

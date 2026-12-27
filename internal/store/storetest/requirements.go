@@ -3136,17 +3136,13 @@ func assertDriftAmendmentTitleEvents(t *testing.T, x *driftAmendmentFixture, old
 	}
 }
 
-// requireTyped checks that an error is of the wanted kind and of no other: a
-// caller answers a missing record, a refusal and a failure differently.
+// requireTyped checks that an error is of the wanted kind and no database
+// failure. A missing record that a route addresses is never a refusal as well. A
+// refusal can name a missing record, because the request held its ID.
 func requireTyped(t *testing.T, name string, err, want error) {
 	t.Helper()
-	if !errors.Is(err, want) || errors.Is(err, store.ErrBackendOperation) {
+	if !errors.Is(err, want) || errors.Is(err, store.ErrBackendOperation) || want == store.ErrNotFound && errors.Is(err, store.ErrRefusal) {
 		t.Fatalf("%s: err=%v, want %v", name, err, want)
-	}
-	for _, other := range []error{store.ErrNotFound, store.ErrRefusal} {
-		if other != want && errors.Is(err, other) {
-			t.Fatalf("%s: err=%v is also %v", name, err, other)
-		}
 	}
 }
 

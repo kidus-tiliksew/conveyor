@@ -827,12 +827,12 @@ func (s *Store) CreatePlanningSession(ctx context.Context, session core.Planning
 	}
 	err = s.documentTx(ctx, func(tx *sql.Tx) error {
 		if err := documentParent(ctx, tx, "requirements", session.RequirementContextID); errors.Is(err, store.ErrNotFound) {
-			return store.Refusef("requirement %s not found", session.RequirementContextID)
+			return store.Refuse(err)
 		} else if err != nil {
 			return err
 		}
 		if err := documentParent(ctx, tx, "system_designs", session.SystemDesignContextID); errors.Is(err, store.ErrNotFound) {
-			return store.Refusef("system design %s not found", session.SystemDesignContextID)
+			return store.Refuse(err)
 		} else if err != nil {
 			return err
 		}
