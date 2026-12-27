@@ -244,7 +244,7 @@ func TestGitHubSourceLaggingLookupOnSecondParentIsNotADirectPush(t *testing.T) {
 		}
 	})
 	taskPull := `{"number":9,"html_url":"https://example/pr/9","merged_at":"2026-11-05T11:00:00Z","merged_by":{"login":"operator"},"merge_commit_sha":"merge","head":{"ref":"conveyor/task-known","sha":"branch-head"}}`
-	green := `{"check_runs":[{"id":1,"name":"ci","html_url":"https://example/check/1","conclusion":"success","run_attempt":1}]}`
+	green := `[{"check_runs":[{"id":1,"name":"ci","html_url":"https://example/check/1","status":"completed","conclusion":"success","run_attempt":1}]}]`
 	t.Run("unrecorded merge with no second-parent pulls stays a direct push", func(t *testing.T) {
 		forge := &firstParentForge{commits: commits}
 		var audits []suppressedAudit
@@ -368,13 +368,13 @@ func TestGitHubSourceFastForwardOntoRecordedHeadStaysVisible(t *testing.T) {
 // AC-4.6; component-monitor-drift invariant 10).
 func TestGitHubSourceBranchCommitCheckFailureCountsForNothing(t *testing.T) {
 	pull := `{"number":9,"html_url":"https://example/pr/9","merged_at":"2026-11-05T12:00:00Z","merged_by":{"login":"operator"},"merge_commit_sha":"merge","head":{"ref":"conveyor/task-known","sha":"branch-head"}}`
-	failed := `{"check_runs":[{"id":7,"name":"ci","html_url":"https://example/check/7","conclusion":"failure","run_attempt":1}]}`
+	failed := `[{"check_runs":[{"id":7,"name":"ci","html_url":"https://example/check/7","status":"completed","conclusion":"failure","run_attempt":1}]}]`
 	for _, test := range []struct {
 		name, mergeChecks string
 		want              []string
 	}{
 		{"merge commit fails too", failed, []string{"post_merge_failure:commit:merge:attempt:1"}},
-		{"merge commit recovers", `{"check_runs":[{"id":8,"conclusion":"success","run_attempt":1}]}`, []string{"post_merge_failure:recovery:commit:merge"}},
+		{"merge commit recovers", `[{"check_runs":[{"id":8,"status":"completed","conclusion":"success","run_attempt":1}]}]`, []string{"post_merge_failure:recovery:commit:merge"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			forge := &firstParentForge{

@@ -128,7 +128,7 @@ func (f *tipForge) run(_ context.Context, args ...string) ([]byte, error) {
 	case strings.HasSuffix(endpoint, "/check-runs"):
 		commit := f.commits[strings.Split(endpoint, "/")[1]]
 		if commit == nil || commit.checks == "" {
-			return []byte(`{"check_runs":[]}`), nil
+			return []byte(`[{"check_runs":[]}]`), nil
 		}
 		return []byte(commit.checks), nil
 	case strings.HasSuffix(endpoint, "/pulls"):
@@ -523,7 +523,7 @@ func TestLineagedCommitFailedCheckIsObservedAfterThePushPoll(t *testing.T) {
 	s.seedTip()
 	merge := s.forge.push("merge", s.now.Add(time.Minute), "internal/merge.go")
 	merge.pull = 41
-	merge.checks = `{"check_runs":[{"id":7,"name":"ci","conclusion":""}]}`
+	merge.checks = `[{"check_runs":[{"id":7,"name":"ci","status":"in_progress","conclusion":null}]}]`
 	s.lineaged["merge"] = true
 	s.now = s.now.Add(2 * time.Minute)
 	s.mustPoll()
@@ -534,7 +534,7 @@ func TestLineagedCommitFailedCheckIsObservedAfterThePushPoll(t *testing.T) {
 		t.Fatalf("tip=%q success=%s", s.tip(), s.status().LastSuccessfulAt)
 	}
 
-	merge.checks = `{"check_runs":[{"id":7,"name":"ci","html_url":"https://github.com/acme/conveyor/runs/7","conclusion":"failure","run_attempt":1}]}`
+	merge.checks = `[{"check_runs":[{"id":7,"name":"ci","html_url":"https://github.com/acme/conveyor/runs/7","status":"completed","conclusion":"failure","run_attempt":1}]}]`
 	s.now = s.now.Add(10 * time.Minute)
 	s.mustPoll()
 	observations := s.status().Observations
