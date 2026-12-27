@@ -199,10 +199,12 @@ func TestTaskIntakeUsesRepoBaseWhenCrateHasNoBranch(t *testing.T) {
 // that repository without a base branch has main too.
 func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
 	for _, base := range []string{"", " \t"} {
-		server, backend, _, ctx := composedRuntimeServer(t)
-		server.ConfigStore = backend
-		server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Task without a base", nil }
-		handler := server.Handler()
+		f := newBoundsFixture(t)
+		// Intake reads the saved settings, as it does on a running server.
+		f.server.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
+			return f.st.RuntimeConfig(ctx, f.server.Deployment)
+		}
+		handler := f.server.Handler()
 		call := func(method, path string, body any, version string, want int) string {
 			t.Helper()
 			data, err := json.Marshal(body)
@@ -210,7 +212,7 @@ func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
 				t.Fatal(err)
 			}
 			request := httptest.NewRequest(method, path, strings.NewReader(string(data)))
-			request.Header.Set("Authorization", "Bearer token")
+			request.Header.Set("Authorization", "Bearer "+boundsOwnerToken)
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("If-Match", version)
 			response := httptest.NewRecorder()
@@ -228,7 +230,7 @@ func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
 		if err := json.Unmarshal([]byte(call(http.MethodGet, "/v1/workspaces/demo/config", nil, "", http.StatusOK)), &read); err != nil {
 			t.Fatal(err)
 		}
-		stored, err := backend.WorkspaceConfig(ctx)
+		stored, err := f.st.WorkspaceConfig(f.ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +246,7 @@ func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
 			if err := json.Unmarshal([]byte(call(http.MethodPost, "/v1/tasks?workspace_id=demo", map[string]any{"body": "Work without a stated base", "repo": repo}, "", http.StatusCreated)), &filed); err != nil {
 				t.Fatal(err)
 			}
-			task, err := backend.GetTask(ctx, filed.ID)
+			task, err := f.st.GetTask(f.ctx, filed.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
