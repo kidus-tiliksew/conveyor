@@ -515,6 +515,39 @@ func TestOtherTaskAnswersRedactRowsStoredRaw(t *testing.T) {
 					t.Fatal(err)
 				}
 			}},
+		{name: "staleness follow-up", method: http.MethodPost, status: http.StatusCreated, want: []string{`"created":true`, "Delivery link: https://example.test/pull/1?key=[REDACTED:pattern]"},
+			task: func(task *core.Task) { task.State = core.TaskMerged },
+			prepare: func(t *testing.T, run *rawRouteRun) {
+				statement := []core.RequirementStatement{{ID: "REQ-1", Statement: "Delivery stays aligned."}}
+				requirement, first, err := run.st.CreateRequirement(run.ctx, core.Requirement{ID: "req-raw", Title: "Raw"}, core.RequirementVersion{Content: "# First intent.", Statements: statement, Origin: core.RequirementOriginOperator})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err = run.st.ConfirmRequirementVersion(run.ctx, requirement.ID, first.Version); err != nil {
+					t.Fatal(err)
+				}
+				if err = run.st.AppendEvent(run.ctx, core.Event{TaskID: run.id, Kind: store.TaskContextRequirementAdded, Payload: core.JSONPayload(map[string]any{"id": requirement.ID, "version": first.Version})}); err != nil {
+					t.Fatal(err)
+				}
+				second, err := run.st.ProposeRequirementVersion(run.ctx, core.RequirementVersion{RequirementID: requirement.ID, Content: "# Second intent.", Statements: statement, Origin: core.RequirementOriginOperator})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err = run.st.ConfirmRequirementVersion(run.ctx, requirement.ID, second.Version); err != nil {
+					t.Fatal(err)
+				}
+				if err = run.st.AppendEvent(run.ctx, core.Event{TaskID: run.id, Kind: "merge.confirmed", At: time.Now().UTC().Add(time.Minute), Payload: core.JSONPayload(map[string]any{"url": "https://example.test/pull/1?key=" + rawRowToken, "task_title": "Raw"})}); err != nil {
+					t.Fatal(err)
+				}
+				run.server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Investigate stale delivery", nil }
+				read := httptest.NewRecorder()
+				run.server.Handler().ServeHTTP(read, authenticatedMemoryRead(run.server, httptest.NewRequest(http.MethodGet, "/v1/requirements/"+requirement.ID, nil)))
+				var view requirementView
+				if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &view) != nil || len(view.Staleness.Deliveries) != 1 {
+					t.Fatalf("requirement status=%d deliveries=%d", read.Code, len(view.Staleness.Deliveries))
+				}
+				run.path = fmt.Sprintf("/v1/requirements/%s/staleness/%s/follow-up", requirement.ID, view.Staleness.Deliveries[0].SignalID)
+			}},
 		{name: "request changes", method: http.MethodPost, path: "/v1/tasks/{id}/request-changes", body: mustJSONText(t, map[string]any{"feedback": "Remove " + rawRowToken}), status: http.StatusAccepted, want: []string{shownRawBody, `"feedback":"Remove [REDACTED:pattern]"`},
 			task: func(task *core.Task) {
 				task.NextStage, task.RecoveryStage, task.Branch = core.StageReview, core.StageImplement, "conveyor/task-raw-route"
