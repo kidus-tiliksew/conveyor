@@ -929,13 +929,26 @@ test('the check count covers every page of one verification or is not stated', a
 
 test('the merge gate keeps a failed verification read apart from a missing verification', async ({ page }) => {
   const missing = 'No sealed verification at the head under review.'
+  const verdict = 'Verification passed'
+  const count = '1 of 2 assertions'
+  const unknown = 'The verification could not be loaded: the verification is unavailable'
   const rows = [
-    { name: 'the first page fails', failsAt: '', current: 'current', after: 'Verification passed' },
-    { name: 'a later page fails', failsAt: 'earlier', current: '', after: missing },
+    { name: 'the first page fails', shot: '', failsAt: '', current: 'current', text: unknown, after: verdict },
+    { name: 'a later page fails', shot: '-later', failsAt: 'earlier', current: '', text: unknown, after: missing },
+    {
+      name: 'a later page fails after the verdict is known',
+      shot: '-earlier-runs',
+      failsAt: 'earlier',
+      current: 'current',
+      text: 'The earlier verification runs could not be loaded: the verification is unavailable',
+      after: verdict,
+    },
   ]
   for (const row of rows) {
     await test.step(row.name, async () => {
+      const known = row.current !== '' && row.failsAt !== ''
       const held = answerGate()
+      const retried = answerGate()
       let failing = true
       let failures = 0
       await fixture(page, {
@@ -951,6 +964,7 @@ test('the merge gate keeps a failed verification read apart from a missing verif
             await route.fulfill({ status: 500, body: 'the verification is unavailable' }).catch(() => undefined)
             return true
           }
+          if (known && !failing && cursor !== '') await retried.wait()
           await route
             .fulfill({
               json: {
@@ -973,13 +987,46 @@ test('the merge gate keeps a failed verification read apart from a missing verif
       await expect(gate).not.toContainText(missing)
       held.release()
       const alert = gate.getByRole('alert')
-      await expect(alert).toContainText('The verification could not be loaded: the verification is unavailable')
+      await expect(alert).toContainText(row.text)
       await expect(gate).not.toContainText(missing)
-      await captureVerifyCard(page, gate, `gate-failed${row.failsAt && '-later'}`, 1366)
-      await captureVerifyCard(page, gate, `gate-failed${row.failsAt && '-later'}`, 375)
+      await captureVerifyCard(page, gate, `gate-failed${row.shot}`, 1366)
+      await captureVerifyCard(page, gate, `gate-failed${row.shot}`, 375)
       expect(failures).toBeGreaterThan(0)
+      const older = entries(page).filter({ hasText: `at ${'c'.repeat(7)}` })
+      if (known) {
+        await expect(gate).toContainText(verdict)
+        await expect(gate).toContainText(count)
+        await expect(older).toHaveCount(0)
+        // Every later change of the page is read, so a verdict that goes away
+        // for one moment counts too.
+        await page.evaluate(
+          ([text, tally]) => {
+            const seen = { changes: 0, lost: 0 }
+            Object.assign(window, { verdictSeen: seen })
+            new MutationObserver(() => {
+              const shown = document.querySelector('[aria-label="Human gate"]')?.textContent ?? ''
+              seen.changes++
+              if (!shown.includes(text) || !shown.includes(tally)) seen.lost++
+            }).observe(document.body, { childList: true, characterData: true, subtree: true })
+          },
+          [verdict, count],
+        )
+      }
       failing = false
       await alert.getByRole('button', { name: 'Retry' }).click()
+      if (known) {
+        await expect.poll(retried.waiting).toBe(1)
+        await expect(gate).toContainText(verdict)
+        await expect(gate).toContainText(count)
+        retried.release()
+        await expect(older).toBeVisible()
+        await expect(alert).toHaveCount(0)
+        const seen = await page.evaluate(
+          () => (window as unknown as { verdictSeen: { changes: number; lost: number } }).verdictSeen,
+        )
+        expect(seen.changes).toBeGreaterThan(0)
+        expect(seen.lost).toBe(0)
+      }
       await expect(gate).toContainText(row.after)
       await expect(alert).toHaveCount(0)
     })

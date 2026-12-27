@@ -1154,11 +1154,22 @@ function VerdictLine({ item }: { item: ActivityItem }) {
       </a>
     </p>
   )
-  if (!assertions.error) return line
+  if (!assertions.error && !summary.error) return line
   return (
     <div>
       {line}
-      <ReadFailure what="The assertions" error={assertions.error} onRetry={assertions.retry} />
+      {assertions.error && <ReadFailure what="The assertions" error={assertions.error} onRetry={assertions.retry} />}
+      {/* The first page already named this verdict, so only the runs before it
+          are missing, and the text says no more than that. */}
+      {summary.error && (
+        <div className={cn(assertions.error && 'pt-2')}>
+          <ReadFailure
+            what="The earlier verification runs"
+            error={summary.error}
+            onRetry={() => void summary.refetch()}
+          />
+        </div>
+      )}
     </div>
   )
 }
