@@ -12,6 +12,7 @@ import type {
 import { absoluteTime, cn, duration } from '../../lib/utils'
 import { pinDriftWarnings } from '../../lib/verification-drift'
 import { Badge } from '../ui/badge'
+import { Button } from '../ui/button'
 import { useTaskVerification, useVerificationPages } from './use-task-detail'
 import { JobProgress } from './implementation-entry'
 import {
@@ -82,6 +83,29 @@ function items(query: ReturnType<typeof useVerificationPages>) {
   return query.data?.pages.flatMap((page) => page.items) ?? []
 }
 
+// The most rows the server puts in one page.
+const fullPageLimit = 50
+
+// Reads a collection to its last page. A count from some of the pages would be
+// false, so callers state one only when `complete` is true. A failed page
+// stops the reading. Retry reads every page again, so the rows of two reads
+// never add up to one count.
+function useWholeCollection(taskId: string, contextId: string, collection: VerificationCollection) {
+  const query = useVerificationPages(taskId, contextId, collection, fullPageLimit)
+  const { hasNextPage, isFetching, error, fetchNextPage } = query
+  useEffect(() => {
+    // Two parts of the page can read one collection. The second one joins the
+    // read that is under way and does not restart it.
+    if (hasNextPage && !isFetching && !error) void fetchNextPage({ cancelRefetch: false })
+  }, [hasNextPage, isFetching, error, fetchNextPage])
+  return {
+    items: items(query),
+    complete: query.isSuccess && !hasNextPage && !isFetching,
+    error: isFetching ? null : error,
+    retry: () => void query.refetch(),
+  }
+}
+
 // Exercises are the attempts a kit ran (one per fixture); an assertion's
 // run_id names the attempt it belongs to, which is how the row gets a name
 // a person recognises instead of a hash.
@@ -114,11 +138,12 @@ export function VerificationEntry({
     (order ? undefined : contexts.find((candidate) => candidate.id === first?.current_context_id))
   const superseded = Boolean(context && first?.current_context_id && context.id !== first.current_context_id)
   // An older run's context may sit on a later summary page: keep paging
-  // until this entry finds its own or the pages run out.
-  const { hasNextPage, isFetchingNextPage, fetchNextPage } = summary
+  // until this entry finds its own or the pages run out. A failed page stops
+  // the paging, which would otherwise cancel the retry at the merge gate.
+  const { hasNextPage, isFetchingNextPage, fetchNextPage, error } = summary
   useEffect(() => {
-    if (!context && summary.data && hasNextPage && !isFetchingNextPage) void fetchNextPage()
-  }, [context, summary.data, hasNextPage, isFetchingNextPage, fetchNextPage])
+    if (!context && summary.data && hasNextPage && !isFetchingNextPage && !error) void fetchNextPage()
+  }, [context, summary.data, hasNextPage, isFetchingNextPage, error, fetchNextPage])
   const outcome = outcomeOf(context, order, job)
   const badge = outcomeBadge[outcome]
   const anchor = context ? `verification-${context.id}` : undefined
@@ -181,9 +206,9 @@ function ContextBody({
   // table read one attempt list that pages on until every ground's attempt
   // row is loaded.
   const attempts = useVerificationPages(taskId, context.id, 'attempts', groundPageLimit)
-  const assertions = useVerificationPages(taskId, context.id, 'assertions')
-  const selections = useVerificationPages(taskId, context.id, 'selections')
-  const publications = useVerificationPages(taskId, context.id, 'publications')
+  const assertions = useWholeCollection(taskId, context.id, 'assertions')
+  const selections = useWholeCollection(taskId, context.id, 'selections')
+  const publications = useWholeCollection(taskId, context.id, 'publications')
   const attemptList = items(attempts)
   const reference =
     order?.checkpoint?.verification?.context_id === context.id ? order.checkpoint.verification : undefined
@@ -199,18 +224,20 @@ function ContextBody({
     attemptByRun.set(attempt.id, attempt)
     if (attempt.run_id) attemptByRun.set(attempt.run_id, attempt)
   }
-  const assertionList = items(assertions)
+  const assertionList = assertions.items
   const passed = assertionList.filter((assertion) => assertion.metadata.outcome === 'pass').length
-  const kits = items(selections)
+  const kits = selections.items
   const eligible = kits.filter((kit) => kit.metadata.eligibility === 'eligible')
   const drifted = kits.flatMap((kit) =>
     pinDriftWarnings(kit.metadata.reasons).map((drift, index) => ({ key: `${kit.id}:${index}`, kit, drift })),
   )
-  const publicationList = items(publications)
+  const publicationList = publications.items
   const publication =
     publicationList.find((entry) => entry.metadata.current === 'true') ??
     [...publicationList].sort((a, b) => Number(b.metadata.generation ?? 0) - Number(a.metadata.generation ?? 0))[0]
-  const earlierPublications = publicationList.filter((entry) => entry.id !== publication?.id).length
+  const earlierPublications = publications.complete
+    ? publicationList.filter((entry) => entry.id !== publication?.id).length
+    : 0
   const running = attemptList.filter((attempt) => ['running', 'pending'].includes(attempt.state))
   const note = context.metadata.reason?.trim() || context.metadata.required_action?.trim()
 
@@ -221,7 +248,7 @@ function ContextBody({
         context={context}
         outcome={outcome}
         passed={passed}
-        total={assertionList.length}
+        total={assertions.complete ? assertionList.length : 0}
         reference={reference}
         attempts={attempts}
         groundSearch={groundSearch}
@@ -235,7 +262,7 @@ function ContextBody({
                   {kit.metadata.kit_id}
                 </Badge>
               ))}
-              {kits.length > eligible.length && (
+              {selections.complete && kits.length > eligible.length && (
                 <span className="text-xs text-muted">
                   {kits.length - eligible.length} not eligible for this revision
                 </span>
@@ -261,9 +288,11 @@ function ContextBody({
           </Row>
         )}
         <CaptureGallery taskId={taskId} contextId={context.id} attemptByRun={attemptByRun} />
-        {(assertionList.length > 0 || attemptList.length > 0) && (
+        {(assertionList.length > 0 || attemptList.length > 0 || assertions.error) && (
           <Row label="Assertions">
-            {assertions.isPending || attempts.isPending ? (
+            {assertions.error ? (
+              <ReadFailure what="The assertions" error={assertions.error} onRetry={assertions.retry} />
+            ) : !assertions.complete || attempts.isPending ? (
               <span className="text-xs text-muted">Loading…</span>
             ) : (
               <AssertionTable
@@ -341,6 +370,22 @@ function ContextBody({
         </div>
       </Fold>
     </>
+  )
+}
+
+function ReadFailure({ what, error, onRetry }: { what: string; error: Error; onRetry: () => void }) {
+  return (
+    <div role="alert" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-attention">
+      <span className="flex min-w-0 items-start gap-2">
+        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+        <span className="min-w-0 break-words">
+          {what} could not be loaded: {error.message}
+        </span>
+      </span>
+      <Button variant="outline" size="sm" onClick={onRetry}>
+        Retry
+      </Button>
+    </div>
   )
 }
 
@@ -1063,19 +1108,30 @@ function VerdictLine({ item }: { item: ActivityItem }) {
   const first = summary.data?.pages[0]
   const contexts = summary.data?.pages.flatMap((page) => page.contexts?.items ?? []) ?? []
   const current = contexts.find((context) => context.id === first?.current_context_id)
-  const assertions = useVerificationPages(item.task.id, current?.id ?? '', 'assertions')
-  if (summary.isPending) return null
+  const assertions = useWholeCollection(item.task.id, current?.id ?? '', 'assertions')
+  if (summary.isPending)
+    return (
+      <p role="status" className="py-2 text-sm text-muted">
+        Loading verification…
+      </p>
+    )
+  if (!current && summary.error)
+    return (
+      <div className="py-2">
+        <ReadFailure what="The verification" error={summary.error} onRetry={() => void summary.refetch()} />
+      </div>
+    )
   if (!current)
     return (
       <p className="flex items-center gap-2 py-2 text-sm text-muted">
         <AlertTriangle className="size-4 text-attention" /> No sealed verification at the head under review.
       </p>
     )
-  const list = items(assertions)
+  const list = assertions.items
   const passed = list.filter((assertion) => assertion.metadata.outcome === 'pass').length
   const outcome = current.metadata.outcome
   const ok = outcome === 'succeeded'
-  return (
+  const line = (
     <p
       className={cn(
         'flex flex-wrap items-center gap-x-2 gap-y-1 py-2 text-sm',
@@ -1087,14 +1143,33 @@ function VerdictLine({ item }: { item: ActivityItem }) {
         {ok ? 'Verification passed' : `Verification ${outcome?.replaceAll('_', ' ')}`}
       </span>
       <span className="font-mono text-xs text-muted">at {short(current.metadata.source_sha)}</span>
-      {list.length > 0 && (
+      {assertions.complete && list.length > 0 && (
         <span className="text-xs text-muted">
           · {passed} of {list.length} assertions
         </span>
       )}
+      {!assertions.complete && !assertions.error && <span className="text-xs text-muted">· Loading…</span>}
       <a href={`#verification-${current.id}`} className="text-xs text-primary hover:underline">
         See the run
       </a>
     </p>
+  )
+  if (!assertions.error && !summary.error) return line
+  return (
+    <div>
+      {line}
+      {assertions.error && <ReadFailure what="The assertions" error={assertions.error} onRetry={assertions.retry} />}
+      {/* The first page already named this verdict, so only the runs before it
+          are missing, and the text says no more than that. */}
+      {summary.error && (
+        <div className={cn(assertions.error && 'pt-2')}>
+          <ReadFailure
+            what="The earlier verification runs"
+            error={summary.error}
+            onRetry={() => void summary.refetch()}
+          />
+        </div>
+      )}
+    </div>
   )
 }
