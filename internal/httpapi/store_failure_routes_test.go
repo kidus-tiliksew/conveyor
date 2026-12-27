@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2953,18 +2954,30 @@ func TestCreatedTaskKeepsItsContextWhenTheReadFails(t *testing.T) {
 // or repository read keeps its own answer, except when it holds a database
 // failure or an interrupted read.
 func TestPlanningSessionCreationClassifiesItsReads(t *testing.T) {
+	type readFault struct {
+		name   string
+		err    error
+		status int
+	}
+	// The network reports this timeout, which is no context.DeadlineExceeded.
+	timedOutRead := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	refusedDial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("the remedy is here")}
 	for _, step := range []string{"settings", "credential", "pin"} {
-		for _, fault := range []struct {
-			name   string
-			err    error
-			status int
-		}{
+		faults := []readFault{
 			{"ordinary", errors.New("the remedy is here"), http.StatusBadRequest},
 			{"database", fmt.Errorf("%s: %w", failingStoreDriverText, store.ErrBackendOperation), http.StatusInternalServerError},
 			{"retryable", fmt.Errorf("%s: %w", failingStoreDriverText, store.ErrRetryable), http.StatusInternalServerError},
 			{"canceled", fmt.Errorf("%s: %w", failingStoreDriverText, context.Canceled), http.StatusInternalServerError},
 			{"timed out", fmt.Errorf("%s: %w", failingStoreDriverText, context.DeadlineExceeded), http.StatusInternalServerError},
-		} {
+			{"network timeout", fmt.Errorf("%s: %w", failingStoreDriverText, timedOutRead), http.StatusInternalServerError},
+			{"forge timeout", fmt.Errorf("%s: %w", failingStoreDriverText, &github.Error{Category: github.ForgeRequest, Err: timedOutRead}), http.StatusInternalServerError},
+			{"forge network", &github.Error{Category: github.ForgeRequest, Err: refusedDial}, http.StatusBadRequest},
+		}
+		if step == "pin" {
+			// Only GitHub is behind the pin, so its refused connection keeps its answer.
+			faults = append(faults, readFault{"network", refusedDial, http.StatusBadRequest})
+		}
+		for _, fault := range faults {
 			t.Run(step+"/"+fault.name, func(t *testing.T) {
 				reached := ""
 				fail := func(at string) error {

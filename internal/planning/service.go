@@ -179,6 +179,14 @@ func refuseUnlessInterrupted(ctx context.Context, err error) error {
 			return err
 		}
 	}
+	// A network read can time out while the request goes on. Its error reports
+	// the timeout and need not match context.DeadlineExceeded. A GitHub client
+	// that writes its own error text hides the timeout, so that failure stays a
+	// refusal.
+	var network net.Error
+	if errors.As(err, &network) && network.Timeout() {
+		return err
+	}
 	return store.Refuse(err)
 }
 

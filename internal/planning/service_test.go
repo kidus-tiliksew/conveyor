@@ -2864,6 +2864,11 @@ func TestCreateSessionMarksOnlyRefusals(t *testing.T) {
 	ordinary := errors.New(remedy)
 	forge := github.AppRepositoryPermission("demo", "planning/primary")
 	refusedDial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	// The network reports this timeout, which is no context.DeadlineExceeded.
+	timedOutRead := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	if !timedOutRead.Timeout() || errors.Is(timedOutRead, context.DeadlineExceeded) || refusedDial.Timeout() {
+		t.Fatal("the fixture errors do not separate a timeout from a refused connection")
+	}
 	type outcome struct {
 		err     error
 		refused bool
@@ -2875,6 +2880,11 @@ func TestCreateSessionMarksOnlyRefusals(t *testing.T) {
 		"retryable": {store.ErrRetryable, false},
 		"canceled":  {context.Canceled, false},
 		"timed out": {context.DeadlineExceeded, false},
+		// A GitHub error that keeps its cause still shows the timeout, and a
+		// refused connection beside it keeps its answer.
+		"network timeout": {timedOutRead, false},
+		"forge timeout":   {&github.Error{Category: github.ForgeRequest, Err: timedOutRead}, false},
+		"forge network":   {&github.Error{Category: github.ForgeRequest, Err: refusedDial}, true},
 	}
 	for _, step := range []string{"settings", "credential", "pin"} {
 		cases := maps.Clone(faults)
