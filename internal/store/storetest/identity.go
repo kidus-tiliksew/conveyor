@@ -4074,7 +4074,7 @@ func (c *memberLinkCase) signsIn(t *testing.T, member core.IdentityUser, link co
 // memberLinkPending proves that sending a recovery link leaves the member's
 // pending invitations pending, that the end of an invitation still ends an
 // unused recovery link, and that using a link turns only the invitations that
-// are left into roles.
+// are left, one or several, into roles.
 func memberLinkPending(t *testing.T, c *memberLinkCase) {
 	member := c.member(t, "link-pending@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
 	c.invited(t, member, c.x.Workspace, c.second)
@@ -4096,6 +4096,11 @@ func memberLinkPending(t *testing.T, c *memberLinkCase) {
 	c.invited(t, member, c.second)
 	revoked(c.second)
 	link, row = c.send(t, c.x.Workspace, c.owner, member)
+	c.signsIn(t, member, link, row, want)
+
+	c.invited(t, member, c.x.Workspace, c.second)
+	link, row = c.send(t, c.x.Workspace, c.owner, member)
+	want[c.second] = core.WorkspaceRoleMaintainer
 	c.signsIn(t, member, link, row, want)
 }
 
