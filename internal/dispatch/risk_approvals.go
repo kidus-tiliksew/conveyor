@@ -229,7 +229,8 @@ func (d *Dispatcher) recordApprovalLocked(ctx context.Context, current core.Task
 		return evaluation, err
 	}
 	if state != "MERGEABLE" {
-		return evaluation, &ErrGateMergeNotReady{State: state}
+		cause, causeErr := d.gateUnknownCause(ctx, current, pr, state)
+		return evaluation, &ErrGateMergeNotReady{State: state, Cause: cause, causeErr: causeErr}
 	}
 	if evaluation.ReviewRound < 1 || evaluation.Head == "" || evaluation.Head != pr.HeadSHA {
 		return evaluation, &ErrGateMergeNotReady{State: "STALE"}
@@ -309,7 +310,7 @@ func (d *Dispatcher) RecordApproval(ctx context.Context, task core.Task, actor c
 		out, err = d.recordApprovalLocked(lockedCtx, current, userID, pr, "approval", evaluation)
 		// A recorded approval can complete the head's requirements
 		// (req-risk-based-review AC-10.1).
-		d.syncReviewPolicyStatusAfter(lockedCtx, current, true)
+		d.syncReviewPolicyStatusUnlessUnread(lockedCtx, current, err)
 		return err
 	})
 	return out, err

@@ -62,6 +62,9 @@ func approvedMergeFixtureWithScopeAndGate(t *testing.T, githubRepo, scope string
 		t.Fatal(err)
 	}
 	d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", GitHub: githubRepo}}}, nil)
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	if mergeApproval {
 		d.Store = mergeIdentityStore{st}
 	}
@@ -2410,6 +2413,9 @@ func conflictFixDeferralFixture(t *testing.T, taskState core.TaskState, claim bo
 		t.Fatal(err)
 	}
 	d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", GitHub: "acme/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}, nil)
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	d.DisableMemoryQueueForTest()
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
 		return githubtrigger.PullRequest{Number: 1098, State: "open", Mergeable: "MERGEABLE", HeadSHA: "fix-head", URL: "https://github.com/acme/app/pull/1098"}, nil

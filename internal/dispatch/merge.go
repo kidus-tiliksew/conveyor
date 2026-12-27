@@ -45,8 +45,44 @@ type MergeReadiness struct {
 	Number  int    `json:"number,omitempty"`
 }
 
-func (d *Dispatcher) reviewedHeadFromEvents(ctx context.Context, taskID string) string {
-	events, _ := d.Store.ListCompactEvents(ctx, taskID)
+// reviewedHeadReadError reports that the event log could not say which commit
+// passed review. The act that asked stops before it writes anything, so it can
+// be tried again.
+type reviewedHeadReadError struct {
+	taskID string
+	err    error
+}
+
+func (e *reviewedHeadReadError) Error() string {
+	return fmt.Sprintf("read the reviewed commit of task %s: %v", e.taskID, e.err)
+}
+func (e *reviewedHeadReadError) Unwrap() error { return e.err }
+
+// syncReviewPolicyStatusUnlessUnread is syncReviewPolicyStatusAfter for an act
+// that ended with err and holds the task side-effect lock. An act that could
+// not read the reviewed commit changed nothing, so it queues no status either.
+// The same holds for a refusal whose explanation could not be read. A refusal
+// that was read in full still evaluates the status.
+func (d *Dispatcher) syncReviewPolicyStatusUnlessUnread(ctx context.Context, task core.Task, err error) {
+	var unread *reviewedHeadReadError
+	if errors.As(err, &unread) {
+		return
+	}
+	var notReady *ErrGateMergeNotReady
+	if errors.As(err, &notReady) && notReady.causeErr != nil {
+		return
+	}
+	d.syncReviewPolicyStatusAfter(ctx, task, true)
+}
+
+// reviewedHeadFromEvents is the commit the latest recorded review names, or
+// empty when no review names one. A failed read is an error, because an empty
+// answer would say that nothing was reviewed.
+func (d *Dispatcher) reviewedHeadFromEvents(ctx context.Context, taskID string) (string, error) {
+	events, err := d.Store.ListCompactEvents(ctx, taskID)
+	if err != nil {
+		return "", &reviewedHeadReadError{taskID: taskID, err: err}
+	}
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Kind != "review.round_completed" && events[i].Kind != "review.completed" {
 			continue
@@ -57,42 +93,46 @@ func (d *Dispatcher) reviewedHeadFromEvents(ctx context.Context, taskID string) 
 		}
 		if json.Unmarshal(events[i].Payload, &payload) == nil {
 			if payload.ApprovedHeadSHA != "" {
-				return payload.ApprovedHeadSHA
+				return payload.ApprovedHeadSHA, nil
 			}
 			if payload.ReviewedCommitSHA != "" {
-				return payload.ReviewedCommitSHA
+				return payload.ReviewedCommitSHA, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // observedMergeExpectedHead is the head an observed forge merge must match.
-// Callers decide eligibility; the writer has no state filter.
-func (d *Dispatcher) observedMergeExpectedHead(ctx context.Context, task core.Task) (string, bool) {
+// Callers decide eligibility; the writer has no state filter. A failed read of
+// the reviewed commit is an error, never an ineligible task.
+func (d *Dispatcher) observedMergeExpectedHead(ctx context.Context, task core.Task) (string, bool, error) {
 	switch task.State {
 	case core.TaskApproved:
 		if task.ApprovalStale {
-			return "", false
+			return "", false, nil
 		}
 		head := task.ApprovedHeadSHA
 		if head == "" {
 			head = task.ReviewedHeadSHA
 		}
-		return head, head != ""
+		return head, head != "", nil
 	case core.TaskAwaiting:
 		// Defensive: an awaiting merge gate is not approval for a changed head.
 		// Imported or concurrently observed stale state must finish refresh first.
 		if task.GateKind != core.GateKindMergeApproval || task.ApprovalStale {
-			return "", false
+			return "", false, nil
 		}
 		head := task.ReviewedHeadSHA
 		if head == "" {
-			head = d.reviewedHeadFromEvents(ctx, task.ID)
+			var err error
+			if head, err = d.reviewedHeadFromEvents(ctx, task.ID); err != nil {
+				return "", false, err
+			}
 		}
-		return head, head != ""
+		return head, head != "", nil
 	default:
-		return "", false
+		return "", false, nil
 	}
 }
 
@@ -307,7 +347,9 @@ func (d *Dispatcher) refreshDocumentationEvidence(ctx context.Context, cfg *conf
 		return &evidence, nil
 	}
 	switch declaration.State {
-	case "", "absent", "unknown":
+	case "", "absent":
+		// Only a proven absence means that the repository has no rules. An
+		// unknown state is a failed read, so it holds below as unavailable.
 		return nil, ctx.Err()
 	case "present":
 		if declaration.Policy == nil || declaration.Revision != observed.BaseSHA {
@@ -550,6 +592,15 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 // and no approval is recorded or bound (req-review-gates-evidence AC-4.7;
 // DEC-185(3); DEC-64(4)).
 func (d *Dispatcher) beginRefreshOutcomeLocked(ctx context.Context, task core.Task, observed github.PullRequest, reason string, conflict bool) (rebound bool, outcome GateRefreshOutcome, err error) {
+	atGate := store.AtMergeApprovalGate(task)
+	gateHead := ""
+	if atGate {
+		// Read before the policy status is scheduled: a failed read starts no
+		// refresh, so there is nothing to evaluate again.
+		if gateHead, err = d.gateReviewedHead(ctx, task); err != nil {
+			return false, "", err
+		}
+	}
 	// A refresh rates the new head and stales the old approval, so the
 	// policy status of both heads is evaluated again (req-risk-based-review
 	// AC-10.1).
@@ -559,9 +610,8 @@ func (d *Dispatcher) beginRefreshOutcomeLocked(ctx context.Context, task core.Ta
 	if baseline == "" {
 		baseline = task.ReviewedHeadSHA
 	}
-	atGate := store.AtMergeApprovalGate(task)
 	if atGate {
-		baseline, conflict = d.gateReviewedHead(ctx, task), false
+		baseline, conflict = gateHead, false
 	}
 	if baseline == "" || newHead == "" || baseline == newHead {
 		return false, "", fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
@@ -689,7 +739,7 @@ func (d *Dispatcher) ReadMergeReadiness(ctx context.Context, task core.Task) (Me
 	err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		result, lockedErr = d.readMergeReadinessLocked(lockedCtx, task, readByPerson)
-		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
+		d.syncReviewPolicyStatusUnlessUnread(lockedCtx, task, lockedErr)
 		return lockedErr
 	})
 	return result, err
@@ -810,7 +860,10 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 			result.State = "UNKNOWN"
 			return result, d.refuseUnrecordedReadLocked(ctx, current, repo.GitHub, pr, reader)
 		}
-		head, eligible := d.observedMergeExpectedHead(ctx, current)
+		head, eligible, headErr := d.observedMergeExpectedHead(ctx, current)
+		if headErr != nil {
+			return MergeReadiness{}, headErr
+		}
 		if !eligible {
 			result.State = "MERGED_HEAD_MISMATCH"
 			return result, d.refuseUnrecordedReadLocked(ctx, current, repo.GitHub, pr, reader)
@@ -822,7 +875,7 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		}
 		matched, matchErr := d.reconcileForgeMergeLocked(ctx, current, repo.GitHub, pr, head, "merged_outside_conveyor")
 		if matchErr != nil {
-			return result, matchErr
+			return MergeReadiness{}, matchErr
 		}
 		if matched {
 			result.State = "MERGED"
@@ -834,8 +887,10 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	// A merge_approval gate answers the side-effect-free peek, which offers
 	// the one-act merge only at MERGEABLE (DEC-64(2,3)).
 	if !background && current.State == core.TaskAwaiting && current.GateKind == core.GateKindMergeApproval {
-		result.State, err = d.peekGateMergeReadinessLocked(ctx, current, pr)
-		return result, err
+		if result.State, err = d.peekGateMergeReadinessLocked(ctx, current, pr); err != nil {
+			return MergeReadiness{}, err
+		}
+		return result, nil
 	}
 	// A task waiting for a person starts no conflict fix and binds no
 	// approval: either one would act on an approval the person never gave. A
@@ -1939,7 +1994,10 @@ func (d *Dispatcher) ReconcileObservedPullRequest(ctx context.Context, repositor
 			}
 			return nil
 		}
-		head, eligible := d.observedMergeExpectedHead(lockedCtx, task)
+		head, eligible, err := d.observedMergeExpectedHead(lockedCtx, task)
+		if err != nil {
+			return err
+		}
 		if !eligible {
 			return nil
 		}

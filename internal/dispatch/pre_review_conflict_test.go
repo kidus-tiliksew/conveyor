@@ -380,6 +380,9 @@ func TestReadinessRefreshSkipsPreDispatchCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := dispatch.New(st, cfg, nil)
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	d.DisableMemoryQueueForTest()
 	reads := 0
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {

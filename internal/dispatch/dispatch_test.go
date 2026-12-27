@@ -3311,7 +3311,12 @@ func TestDispatchFoldsMatchOverCompactEvents(t *testing.T) {
 	}
 	results := func(values ...any) []any { return values }
 	full, compact := &Dispatcher{Store: fullLedgerStore{st}}, &Dispatcher{Store: st}
-	same("reviewedHeadFromEvents", full.reviewedHeadFromEvents(ctx, id), compact.reviewedHeadFromEvents(ctx, id))
+	fullHead, fullHeadErr := full.reviewedHeadFromEvents(ctx, id)
+	compactHead, compactHeadErr := compact.reviewedHeadFromEvents(ctx, id)
+	same("reviewedHeadFromEvents", results(fullHead, fullHeadErr), results(compactHead, compactHeadErr))
+	if fullHeadErr != nil || fullHead != "approved-head" {
+		t.Fatalf("reviewedHeadFromEvents=%q/%v, want the approved head", fullHead, fullHeadErr)
+	}
 	fullEpisode, fullOK, fullErr := full.currentMergeConflictEpisode(ctx, id)
 	compactEpisode, compactOK, compactErr := compact.currentMergeConflictEpisode(ctx, id)
 	same("currentMergeConflictEpisode", results(fullEpisode, fullOK, fullErr), results(compactEpisode, compactOK, compactErr))

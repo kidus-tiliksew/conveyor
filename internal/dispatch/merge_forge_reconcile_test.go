@@ -82,6 +82,9 @@ func newForgeDispatcher(st store.Store) *Dispatcher {
 	d.PublishPolicyStatus = func(context.Context, githubtrigger.PolicyStatusPublication) (githubtrigger.PolicyStatusResult, error) {
 		return githubtrigger.PolicyStatusResult{Written: true}, nil
 	}
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	return d
 }
 
@@ -938,6 +941,9 @@ func (s *backgroundPairStore) CreateConflictFixCommand(ctx context.Context, leas
 
 // wrapBackgroundPair records every step that d takes on st.
 func wrapBackgroundPair(ctx context.Context, st store.Store, d *Dispatcher) *backgroundPairFixture {
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	f := &backgroundPairFixture{ctx: ctx, raw: st, d: d, pulls: map[string]githubtrigger.PullRequest{}, readErr: map[string]error{},
 		now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
 	d.Store = &backgroundPairStore{mergeIdentityStore{st}, f}

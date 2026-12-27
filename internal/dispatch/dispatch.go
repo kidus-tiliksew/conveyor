@@ -1235,7 +1235,11 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 		}
 		fmt.Fprintf(&prompt, "\n# Confirmed corpus tools\n\nOnly these read-only tools are available. List results contain summaries; bodies require an explicit read. Hard limits: %d tool calls across %d model iterations.\n\n%s\n", maxTriageToolCalls, maxTriageIterations, tools)
 	}
-	events, _ := d.Store.ListCompactEvents(ctx, task.ID)
+	events, err := d.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		// Without the events the model would repeat a rejected answer unwarned.
+		return input, fmt.Errorf("read the previous output of stage %s: %w", stage, err)
+	}
 	invalidKind := string(stage) + ".output_invalid"
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Kind != invalidKind {
@@ -2363,7 +2367,9 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 			}
 			head := current.ReviewedHeadSHA
 			if head == "" {
-				head = d.reviewedHeadFromEvents(lockedCtx, current.ID)
+				if head, err = d.reviewedHeadFromEvents(lockedCtx, current.ID); err != nil {
+					return err
+				}
 			}
 			if strings.TrimSpace(head) == "" {
 				return fmt.Errorf("%w for task %s; publish and review a task head before approving", ErrReviewedHeadUnavailable, current.ID)
@@ -2434,37 +2440,61 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 
 // approvePlanAtGate approves spec, the version waiting at the task's
 // plan_approval gate, and leaves the gate for implementation. It reaches no
-// other gate. Once the approval committed, a failed child read or publication
-// never keeps the task at the gate: the transition and the dispatch come
-// first, and the failure is returned after them.
+// other gate. A version that is already approved, because an earlier approval
+// failed before it left the gate, keeps that approval: only the missing steps
+// run, and nothing is approved or created a second time. An automatic approval
+// can also stop before it created an older plan's child tasks, so those are
+// created here when they are missing. Once the approval committed, a failed
+// child read or publication never keeps the task at the gate: the transition
+// and the dispatch come first, and the failure is returned after them.
+//
+// The move applies only while spec is still the approved version at the gate.
+// When a newer plan replaced it, the act is refused and starts nothing.
 func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
-	// Recovery path when spec.Approved is already true: this also finishes
-	// operator approvals that already committed before transitioning out of
-	// plan_approval.
 	var children []core.Task
 	var err, childRead error
-	if spec.LegacyGate {
-		children, err = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+	if !spec.Approved {
+		if spec.LegacyGate {
+			children, err = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+			var approvalCommitted *store.SpecApprovalCommittedError
+			if errors.As(err, &approvalCommitted) {
+				childRead, err = err, nil
+			}
+		} else {
+			err = d.Store.ApproveSpecVersion(ctx, task.ID, spec.Version)
+		}
+		if err != nil {
+			return err
+		}
+		*committed = true
+	} else if spec.LegacyGate {
+		var atGate bool
+		children, atGate, err = d.Store.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, spec.Version)
 		var approvalCommitted *store.SpecApprovalCommittedError
 		if errors.As(err, &approvalCommitted) {
 			childRead, err = err, nil
 		}
-	} else {
-		err = d.Store.ApproveSpecVersion(ctx, task.ID, spec.Version)
+		if err != nil {
+			return err
+		}
+		if !atGate {
+			return planLeftGateRefusal(task.ID, spec.Version)
+		}
 	}
-	if err != nil {
-		return err
-	}
-	*committed = true
 	// The approval recorded planning completed with the version; the
 	// command's move covers a legacy materializing approval and is a
 	// no-op otherwise (component-task-lifecycle invariant 54).
-	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	if err == nil && outcome.NoOp {
+		err = planLeftGateRefusal(task.ID, spec.Version)
+	}
+	if err != nil {
 		if childRead == nil {
 			return err
 		}
 		return errors.Join(childRead, err)
 	}
+	*committed = true
 	for _, child := range children {
 		d.Enqueue(ctx, child.ID)
 	}
@@ -2472,6 +2502,13 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 		return err
 	}
 	return errors.Join(childRead, err)
+}
+
+// planLeftGateRefusal refuses an approve whose plan version no longer waits at
+// the gate. Success would record the person's approval for a plan that they
+// did not decide on.
+func planLeftGateRefusal(taskID string, version int) error {
+	return store.Refusef("plan version %d of task %s no longer waits for approval; read the task again before you decide", version, taskID)
 }
 
 // maybeAutoApprovePlanAtGate evaluates whether an enforcing task waiting at
@@ -2707,9 +2744,8 @@ func (d *Dispatcher) pendingSpecGate(
 	if !ok {
 		return core.SpecVersion{}, false, nil
 	}
-	if spec.Approved {
-		return core.SpecVersion{}, false, nil
-	}
+	// An approved version still waits here when the move that follows its
+	// approval failed. The gate stays a plan gate until that move succeeds.
 	return spec, true, nil
 }
 

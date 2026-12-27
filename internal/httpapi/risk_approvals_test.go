@@ -77,6 +77,9 @@ func approvalHTTPFixture(t *testing.T) approvalHTTP {
 	cfg := &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "conveyor", GitHub: "acme/conveyor"}}}
 	pr := &githubtrigger.PullRequest{Number: 9, State: "open", Mergeable: "MERGEABLE", HeadSHA: approvalHead}
 	d := dispatch.New(st, cfg, nil)
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return *pr, nil }
 	d.RequestMerge = func(context.Context, string, int) error { t.Fatal("an approval requested a merge"); return nil }
 	server := NewServer(st)
