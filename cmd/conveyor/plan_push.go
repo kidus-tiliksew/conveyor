@@ -60,6 +60,9 @@ type planPushEntry struct {
 	State planProposalState
 	// PendingVersions preserves prior pending versions across a pending v2 amendment.
 	PendingVersions []int
+	// Dismissed is the version whose dismissal led to this push; zero means
+	// that the draft had no dismissal before it.
+	Dismissed int
 }
 
 type planPusher struct {
@@ -286,12 +289,12 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 			if err != nil {
 				return err
 			}
-			entry.PendingVersions = pending
+			entry.PendingVersions, entry.Dismissed = pending, record.Version
 			entry.Action = planActionPost
 		}
 	case record.Phase == PlanPushIntent:
 		entry.Action = planActionPost
-		entry.PendingVersions = append([]int(nil), record.PendingVersions...)
+		entry.PendingVersions, entry.Dismissed = append([]int(nil), record.PendingVersions...), record.Version
 		if item.Kind != PlanKindRequirement && item.Kind != PlanKindSystemDesign {
 			// Decisions and tasks recover at their turn to post, once the
 			// draft-local IDs they cite are resolved.
@@ -301,11 +304,14 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		// resolved from earlier layers' records.
 		body, _ := p.sendBody(entry.Request)
 		content, _ := body["content"].(string)
-		recovery, err := p.recoverDocument(ctx, item, content, len(record.PendingVersions) > 0)
+		recovery, err := p.recoverDocument(ctx, item, content, record, entry.Digest)
 		if err != nil {
 			return err
 		}
 		switch {
+		case recovery.Unclaimed > 0:
+			entry.Action = planActionRefused
+			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer and the item changed since, so pending %s v%d can be that push; restore the earlier text and push again to recover it, or, when v%d is not from this draft, let its owner confirm or dismiss it first", item.ID, recovery.Unclaimed, recovery.Unclaimed)
 		case recovery.Adopted > 0:
 			entry.Action, entry.Adopted = planActionAdopt, recovery.Adopted
 		case recovery.Held:
@@ -590,12 +596,16 @@ func (p *planPusher) saveRecord(itemID string, record PlanPushRecord) error {
 	return nil
 }
 
+// intentRecord is the record of a post without an answer yet. Its version is
+// the dismissed one that the post follows, so a later push knows that a lost
+// post can hide a version that this draft must not forget.
 func (p *planPusher) intentRecord(entry *planPushEntry) PlanPushRecord {
 	now := p.opts.Now().UTC()
 	return PlanPushRecord{
 		Digest:          entry.Digest,
 		Phase:           PlanPushIntent,
 		IntentAt:        &now,
+		Version:         entry.Dismissed,
 		PendingVersions: append([]int(nil), entry.PendingVersions...),
 	}
 }
