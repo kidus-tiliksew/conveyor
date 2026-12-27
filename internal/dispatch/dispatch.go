@@ -1898,7 +1898,14 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 	round, seat := 0, 0
 	requiredModel, requiredHarness, requiredEffort, enforcement := model, "", "", "self-reported"
 	decisionReviewKind, decisionReviewScope, decisionBaseline, decisionHead := "", "", "", ""
-	if order, orderErr := d.Store.GetWorkOrder(ctx, reviewWorkOrderID); orderErr == nil {
+	// The order names the round and seat this verdict answers. Without them the
+	// round would settle on this verdict alone, so a failed read refuses the
+	// verdict. Only a review that runs inside Conveyor can have no order.
+	order, orderErr := d.Store.GetWorkOrder(ctx, reviewWorkOrderID)
+	if orderErr != nil && (claimAuthorized || !errors.Is(orderErr, store.ErrNotFound)) {
+		return fmt.Errorf("read review work order %s: %w", reviewWorkOrderID, orderErr)
+	}
+	if orderErr == nil {
 		round, seat = order.ReviewRound, order.ReviewSeat
 		requiredModel, requiredHarness, requiredEffort = order.RequiredModel, order.RequiredHarness, order.RequiredEffort
 		if order.ModelEnforcement != "" {
@@ -1915,7 +1922,12 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 		}
 		reviewedCommitSHA = decisionHead
 	} else {
-		events, _ := d.Store.ListCompactEvents(ctx, task.ID)
+		// A verdict without its reviewed commit would settle the round for no
+		// commit, so a failed read refuses the verdict.
+		events, eventsErr := d.Store.ListCompactEvents(ctx, task.ID)
+		if eventsErr != nil {
+			return fmt.Errorf("read the reviewed commit of task %s: %w", task.ID, eventsErr)
+		}
 		for i := len(events) - 1; i >= 0; i-- {
 			if events[i].Kind != "pull_request.opened" {
 				continue
