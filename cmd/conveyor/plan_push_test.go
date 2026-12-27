@@ -89,6 +89,16 @@ type planFakeDesign struct {
 	versions []core.SystemDesignVersion
 }
 
+// onlyProposalDismissed reports whether a dismissal archives the document. As
+// in the real stores, another pending version keeps it open.
+func (r *planFakeRequirement) onlyProposalDismissed() bool {
+	return r.doc.CurrentVersion == 0 && !slices.ContainsFunc(r.versions, func(v core.RequirementVersion) bool { return !v.Confirmed && !v.Retired })
+}
+
+func (d *planFakeDesign) onlyProposalDismissed() bool {
+	return d.doc.CurrentVersion == 0 && !slices.ContainsFunc(d.versions, func(v core.SystemDesignVersion) bool { return !v.Confirmed && !v.Dismissed })
+}
+
 type planFakePost struct {
 	Path      string
 	Body      map[string]any
@@ -385,6 +395,10 @@ func (f *planFakeFactory) proposeDesignVersion(w http.ResponseWriter, r *http.Re
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if design.doc.Archived {
+		http.Error(w, "system design is archived", http.StatusConflict)
+		return
+	}
 	content, _ := body["content"].(string)
 	version := core.SystemDesignVersion{DocumentID: design.doc.ID, Version: len(design.versions) + 1, Content: core.NormalizeSystemDesignContent(content), Origin: core.SystemDesignOriginOperator, Workspace: "demo"}
 	design.versions = append(design.versions, version)
@@ -549,7 +563,7 @@ func (f *planFakeFactory) dismissRequirement(id string, number int) {
 	defer f.mu.Unlock()
 	requirement := f.requirements[id]
 	requirement.versions[number-1].Retired = true
-	if requirement.doc.CurrentVersion == 0 {
+	if requirement.onlyProposalDismissed() {
 		requirement.doc.Archived, requirement.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
 	}
 }
@@ -559,7 +573,7 @@ func (f *planFakeFactory) dismissDesign(id string, number int) {
 	defer f.mu.Unlock()
 	design := f.designs[id]
 	design.versions[number-1].Dismissed = true
-	if design.doc.CurrentVersion == 0 {
+	if design.onlyProposalDismissed() {
 		design.doc.Archived, design.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
 	}
 }
@@ -2166,7 +2180,7 @@ func (f *planFakeFactory) dismissRequirementVersion(w http.ResponseWriter, r *ht
 		return
 	}
 	v.Retired = true
-	if req.doc.CurrentVersion == 0 {
+	if req.onlyProposalDismissed() {
 		req.doc.Archived, req.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
 	}
 	planFakeJSON(w, http.StatusOK, map[string]any{"requirement": req.doc, "version": *v})
@@ -2225,7 +2239,7 @@ func (f *planFakeFactory) dismissDesignVersion(w http.ResponseWriter, r *http.Re
 		return
 	}
 	v.Dismissed = true
-	if design.doc.CurrentVersion == 0 {
+	if design.onlyProposalDismissed() {
 		design.doc.Archived, design.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
 	}
 	planFakeJSON(w, http.StatusOK, map[string]any{"document": design.doc, "version": *v})

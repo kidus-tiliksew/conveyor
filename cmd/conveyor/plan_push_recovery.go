@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -125,6 +126,27 @@ func (p *planPusher) proposalState(ctx context.Context, item PlanItem, record Pl
 	return planProposalState{}, fmt.Errorf("%s: unknown item kind %q", item.ID, item.Kind)
 }
 
+// earlierPendingVersions returns the earlier versions of a dismissed record
+// that still wait for a decision. The next record must keep them, or a later
+// drop would report success while one of them can still be confirmed. A failed
+// read, or a version missing from the factory's list, is an error, because a
+// shorter list would forget that version.
+func (p *planPusher) earlierPendingVersions(ctx context.Context, item PlanItem, record PlanPushRecord) ([]int, error) {
+	var pending []int
+	for _, version := range record.PendingVersions {
+		earlier := record
+		earlier.Version = version
+		state, err := p.proposalState(ctx, item, earlier)
+		if err != nil {
+			return nil, err
+		}
+		if state.State == planProposalPending {
+			pending = append(pending, version)
+		}
+	}
+	return pending, nil
+}
+
 // dismissalArchived reports whether a created document item's document was
 // archived because its only proposal was dismissed. Such a document refuses
 // new versions and cannot be restored, so it takes no new proposal
@@ -173,54 +195,121 @@ type planDocumentRecovery struct {
 	Adopted int
 	// Held reports a created document's ID held with no matching version.
 	Held bool
+	// Unclaimed is a pending version that can be the lost post of an item
+	// that changed since; zero means there is none.
+	Unclaimed int
+	// Ambiguous names every version that can be the lost post when the text
+	// fits more than one and at least one of them still waits.
+	Ambiguous []string
 }
 
 // recoverDocument resolves a requirement or System Design intent record by
 // the LP-5 recovery column. A create adopts the newest version whose
 // normalized content equals the request; a 404 posts again. A revise adopts
-// the newest such version above base_version; none posts again.
-func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, hasPendingVersions bool) (planDocumentRecovery, error) {
+// the newest such version above base_version; none posts again. digest is the
+// item's current digest. When it differs from the digest of a post that
+// followed a dismissal, the text no longer identifies that post. A pending
+// version newer than every version the record names is then reported, because
+// it can be the lost post or a version of another person. The same text does
+// not identify the post either when two such versions hold it, because no
+// version names its author.
+func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
 		number  int
 		content string
+		closed  bool
 	}
 	var versions []version
+	current := 0
 	switch item.Kind {
 	case PlanKindRequirement:
-		_, found, err := p.api.requirement(ctx, item.ID)
+		requirement, found, err := p.api.requirement(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s: %w", item.ID, err)
 		}
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
+		current = requirement.CurrentVersion
 		listed, err := p.api.requirementVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content})
+			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Retired})
 		}
 	case PlanKindSystemDesign:
-		_, found, err := p.api.systemDesign(ctx, item.ID)
+		design, found, err := p.api.systemDesign(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s: %w", item.ID, err)
 		}
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
+		current = design.CurrentVersion
 		listed, err := p.api.systemDesignVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content})
+			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed})
 		}
 	}
 	want := planNormalizeContent(item.Kind, content)
+	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
+	// foreign reports a waiting version that is older than one the record
+	// names and is not named itself. It is not the lost post, so another
+	// person's text must not lead to its adoption.
+	foreign := func(version) bool { return false }
+	if record.Version > 0 {
+		named := append([]int{record.Version}, record.PendingVersions...)
+		newest := slices.Max(named)
+		held := map[int]bool{}
+		for _, candidate := range versions {
+			held[candidate.number] = true
+		}
+		for _, number := range named {
+			// A list without a version that the record names is incomplete,
+			// so it can also lack the lost post.
+			if !held[number] {
+				return planDocumentRecovery{}, fmt.Errorf("%s: the server holds no version v%d of %s %s", item.ID, number, planDocumentNoun(item.Kind), item.ID)
+			}
+		}
+		var equal []string
+		equalWaits := false
+		for _, candidate := range versions {
+			if candidate.number <= newest {
+				continue
+			}
+			if record.Digest != digest {
+				// An equal text proves nothing here: it can be the text of
+				// another person.
+				if waits(candidate) {
+					return planDocumentRecovery{Unclaimed: candidate.number}, nil
+				}
+				continue
+			}
+			if planNormalizeContent(item.Kind, candidate.content) != want {
+				continue
+			}
+			// A closed version counts, because it can be the lost post while
+			// the waiting one belongs to another person.
+			state := "closed"
+			if waits(candidate) {
+				state, equalWaits = "pending", true
+			}
+			equal = append(equal, fmt.Sprintf("v%d (%s)", candidate.number, state))
+		}
+		if len(equal) > 1 && equalWaits {
+			return planDocumentRecovery{Ambiguous: equal}, nil
+		}
+		foreign = func(candidate version) bool {
+			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)
+		}
+	}
 	adopted := 0
 	for _, candidate := range versions {
-		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion {
+		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion || foreign(candidate) {
 			continue
 		}
 		if candidate.number > adopted && planNormalizeContent(item.Kind, candidate.content) == want {
@@ -230,7 +319,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil
 	}
-	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && !hasPendingVersions}, nil
+	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && len(record.PendingVersions) == 0}, nil
 }
 
 // planDecisionEqual compares a server decision with the fields push sends.
