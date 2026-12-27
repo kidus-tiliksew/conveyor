@@ -8,7 +8,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -195,58 +194,48 @@ type planDocumentRecovery struct {
 	Adopted int
 	// Held reports a created document's ID held with no matching version.
 	Held bool
-	// Unclaimed is a pending version that can be the lost post of an item
-	// that changed since; zero means there is none.
-	Unclaimed int
 }
 
 // recoverDocument resolves a requirement or System Design intent record by
 // the LP-5 recovery column. A create adopts the newest version whose
 // normalized content equals the request; a 404 posts again. A revise adopts
-// the newest such version above base_version; none posts again. digest is the
-// item's current digest: when it differs from the intent's, the content no
-// longer identifies the lost post, so a newer pending version that the record
-// does not list is reported instead of being forgotten.
-func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
+// the newest such version above base_version; none posts again.
+func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, hasPendingVersions bool) (planDocumentRecovery, error) {
 	type version struct {
 		number  int
 		content string
-		closed  bool
 	}
 	var versions []version
-	current := 0
 	switch item.Kind {
 	case PlanKindRequirement:
-		requirement, found, err := p.api.requirement(ctx, item.ID)
+		_, found, err := p.api.requirement(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s: %w", item.ID, err)
 		}
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
-		current = requirement.CurrentVersion
 		listed, err := p.api.requirementVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Retired})
+			versions = append(versions, version{entry.Version, entry.Content})
 		}
 	case PlanKindSystemDesign:
-		design, found, err := p.api.systemDesign(ctx, item.ID)
+		_, found, err := p.api.systemDesign(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s: %w", item.ID, err)
 		}
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
-		current = design.CurrentVersion
 		listed, err := p.api.systemDesignVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed})
+			versions = append(versions, version{entry.Version, entry.Content})
 		}
 	}
 	want := planNormalizeContent(item.Kind, content)
@@ -259,25 +248,10 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			adopted = candidate.number
 		}
 	}
-	// An adopted version that the record already lists is an earlier post, so
-	// it does not account for the lost one.
-	lostPostFound := adopted > 0 && !slices.Contains(record.PendingVersions, adopted)
-	held := item.Mode == PlanModeCreate && len(record.PendingVersions) == 0
-	if record.Digest != digest && !lostPostFound && !held {
-		newest := current
-		for _, version := range record.PendingVersions {
-			newest = max(newest, version)
-		}
-		for _, candidate := range versions {
-			if !candidate.closed && candidate.number > newest {
-				return planDocumentRecovery{Unclaimed: candidate.number}, nil
-			}
-		}
-	}
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil
 	}
-	return planDocumentRecovery{Held: held}, nil
+	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && !hasPendingVersions}, nil
 }
 
 // planDecisionEqual compares a server decision with the fields push sends.

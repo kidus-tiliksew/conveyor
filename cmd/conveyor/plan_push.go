@@ -301,14 +301,11 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		// resolved from earlier layers' records.
 		body, _ := p.sendBody(entry.Request)
 		content, _ := body["content"].(string)
-		recovery, err := p.recoverDocument(ctx, item, content, record, entry.Digest)
+		recovery, err := p.recoverDocument(ctx, item, content, len(record.PendingVersions) > 0)
 		if err != nil {
 			return err
 		}
 		switch {
-		case recovery.Unclaimed > 0:
-			entry.Action = planActionRefused
-			p.refuse(item.ID, "AC-3.13", "the item changed after a push that got no recorded answer, and pending %s v%d can be that push; restore the earlier text and push again to recover it, or confirm or dismiss %s v%d first", item.ID, recovery.Unclaimed, item.ID, recovery.Unclaimed)
 		case recovery.Adopted > 0:
 			entry.Action, entry.Adopted = planActionAdopt, recovery.Adopted
 		case recovery.Held:
