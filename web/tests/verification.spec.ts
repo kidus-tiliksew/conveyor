@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, type Locator, type Page, type Route } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
@@ -124,6 +125,8 @@ async function fixture(
     drift?: boolean
     checkpoint?: boolean
     cancel?: boolean
+    // Answers a verification read in place of the fixture when it returns true.
+    verification?: (route: Route, url: URL) => Promise<boolean>
   } = {},
 ) {
   const counts = new Map<string, number>()
@@ -298,6 +301,7 @@ async function fixture(
           },
         },
       })
+    if (path.includes('/verification') && (await options.verification?.(route, url))) return
     if (path.endsWith('/verification')) {
       if (url.searchParams.get('cursor'))
         return route.fulfill({
@@ -741,6 +745,245 @@ test('merge gate shows one verdict line and loads cited evidence independently',
   await expect(page.getByText(/Review deciding actor: user:reviewer \(owned by usr_reviewer_owner\)/)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Open evidence e1', exact: true })).toBeVisible()
   expect(counts.get('/v1/tasks/verification-fixture/verification/contexts/current/evidence/e1')).toBeUndefined()
+})
+
+const gateOf = (page: Page) => page.getByRole('region', { name: 'Human gate' })
+const anyCount = /\d+ of \d+/
+
+// Pages rows as the server does: 10 unless the read asks for more, 50 at most.
+function servePage(route: Route, url: URL, rows: unknown[]) {
+  const limit = Number(url.searchParams.get('limit') ?? 10)
+  if (limit > 50) return route.fulfill({ status: 400, body: 'invalid verification request' })
+  const start = Number(url.searchParams.get('cursor') || 0)
+  const next = start + limit
+  return route.fulfill({
+    json: { items: rows.slice(start, next), ...(next < rows.length ? { next_cursor: String(next) } : {}) },
+  })
+}
+
+const checks = (total: number, failed: number[], context = 'current') =>
+  Array.from({ length: total }, (_, index) =>
+    metadata(
+      `${context}-check-${index + 1}`,
+      {
+        assertion_id: `check-${index + 1}`,
+        outcome: failed.includes(index + 1) ? 'fail' : 'pass',
+        required: 'true',
+      },
+      'evidence',
+      context,
+    ),
+  )
+
+// Stops chosen answers until the test lets them go.
+function answerGate() {
+  const waiting: Array<() => void> = []
+  return {
+    waiting: () => waiting.length,
+    wait: () => new Promise<void>((resume) => waiting.push(resume)),
+    release: () => {
+      for (const resume of waiting.splice(0)) resume()
+    },
+  }
+}
+
+test('the check count covers every page of one verification or is not stated', async ({ page }) => {
+  // Four fresh fixtures run in one test.
+  test.setTimeout(90_000)
+  const open = async (verification: (route: Route, url: URL) => Promise<boolean>) => {
+    await fixture(page, { review: true, verification })
+    await page.goto('/w/demo/tasks/verification-fixture/full')
+    const entry = entries(page).filter({ hasText: `at ${sha.slice(0, 7)}` })
+    await expect(entry).toBeVisible()
+    return { entry, gate: gateOf(page) }
+  }
+  const list = (url: URL, context: string, kind: string) => url.pathname.endsWith(`/contexts/${context}/${kind}`)
+
+  await test.step('fifteen checks with number twelve failed', async () => {
+    const reads: string[] = []
+    const { entry, gate } = await open(async (route, url) => {
+      if (list(url, 'current', 'assertions')) {
+        reads.push(`${url.searchParams.get('limit')}:${url.searchParams.get('cursor')}`)
+        await servePage(route, url, checks(15, [12]))
+      } else if (list(url, 'current', 'selections')) {
+        const kits = Array.from({ length: 13 }, (_, index) =>
+          metadata(`kit-${index}`, { kit_id: `kit-${index}`, eligibility: index ? 'ineligible' : 'eligible' }),
+        )
+        await servePage(route, url, kits)
+      } else if (list(url, 'current', 'publications')) {
+        const publications = Array.from({ length: 12 }, (_, index) =>
+          metadata(`publication-${index}`, { generation: String(12 - index), current: String(index === 0) }),
+        )
+        await servePage(route, url, publications)
+      } else return false
+      return true
+    })
+    await expect(entry).toContainText('14 of 15 assertions passed')
+    await expect(gate).toContainText('14 of 15 assertions')
+    await expect(entry.getByText(/check-\d+/)).toHaveCount(15)
+    const failed = entry.getByRole('listitem').filter({ hasText: 'check-12' })
+    await expect(failed.getByText('Failed', { exact: true })).toHaveCount(1)
+    await expect(entry).toContainText('12 not eligible for this revision')
+    await expect(entry).toContainText('11 earlier generations')
+    // One page of the largest size holds all fifteen.
+    expect(new Set(reads)).toEqual(new Set(['50:']))
+    await captureVerifyCard(page, entry, 'fifteen-checks', 1366)
+    await captureVerifyCard(page, entry, 'fifteen-checks', 375)
+    await captureVerifyCard(page, gate, 'gate-count', 1366)
+    await captureVerifyCard(page, gate, 'gate-count', 375)
+  })
+
+  await test.step('a second page that is still loading', async () => {
+    const held = answerGate()
+    const { entry, gate } = await open(async (route, url) => {
+      if (!list(url, 'current', 'assertions')) return false
+      if (url.searchParams.get('cursor')) await held.wait()
+      await servePage(route, url, checks(60, [57]))
+      return true
+    })
+    await expect.poll(held.waiting).toBe(1)
+    await expect(entry).toContainText('Loading…')
+    await expect(gate).toContainText('Loading…')
+    await expect(entry).not.toContainText(anyCount)
+    await expect(gate).not.toContainText(anyCount)
+    held.release()
+    await expect(entry).toContainText('59 of 60 assertions passed')
+    await expect(gate).toContainText('59 of 60 assertions')
+    await expect(entry).not.toContainText('Loading…')
+  })
+
+  await test.step('a second page that fails, then a second read of another size', async () => {
+    let run = checks(60, [57])
+    let failing = true
+    let laterReads = 0
+    const held = answerGate()
+    const { entry, gate } = await open(async (route, url) => {
+      if (!list(url, 'current', 'assertions')) return false
+      if (url.searchParams.get('cursor')) {
+        laterReads++
+        if (failing) {
+          await route.fulfill({ status: 500, body: 'the checks are unavailable' })
+          return true
+        }
+        await held.wait()
+      }
+      await servePage(route, url, run)
+      return true
+    })
+    for (const place of [entry, gate]) {
+      await expect(place.getByRole('alert')).toContainText(
+        'The assertions could not be loaded: the checks are unavailable',
+      )
+      await expect(place).not.toContainText(anyCount)
+    }
+    await captureVerifyCard(page, entry, 'checks-failed', 1366)
+    await captureVerifyCard(page, entry, 'checks-failed', 375)
+    await captureVerifyCard(page, gate, 'gate-checks-failed', 1366)
+    await captureVerifyCard(page, gate, 'gate-checks-failed', 375)
+    expect(laterReads).toBe(1)
+    run = checks(55, [3, 54])
+    failing = false
+    await gate.getByRole('button', { name: 'Retry' }).click()
+    await expect.poll(held.waiting).toBe(1)
+    await expect(gate).toContainText('Loading…')
+    await expect(entry).not.toContainText(anyCount)
+    await expect(gate).not.toContainText(anyCount)
+    held.release()
+    await expect(entry).toContainText('53 of 55 assertions passed')
+    await expect(gate).toContainText('53 of 55 assertions')
+    await expect(entry.getByText(/check-\d+/)).toHaveCount(55)
+  })
+
+  await test.step('another verification that takes over while pages load', async () => {
+    const held = answerGate()
+    let replaced = false
+    const { gate } = await open(async (route, url) => {
+      if (url.pathname.endsWith('/verification') && replaced) {
+        const next = metadata('next', { ...current.metadata, source_sha: 'd'.repeat(40) }, 'sealed', 'next')
+        await route.fulfill({
+          json: { head_sha: 'd'.repeat(40), current_context_id: 'next', contexts: { items: [next] }, overview: {} },
+        })
+      } else if (list(url, 'next', 'assertions')) await servePage(route, url, checks(3, [2], 'next'))
+      else if (list(url, 'current', 'assertions')) {
+        if (url.searchParams.get('cursor')) await held.wait()
+        // The page has left this read by the time it is answered.
+        await servePage(route, url, checks(60, [57])).catch(() => undefined)
+      } else return false
+      return true
+    })
+    await expect.poll(held.waiting).toBe(1)
+    replaced = true
+    await page.evaluate(() =>
+      (window as unknown as { __conveyorQueryClient: QueryClient }).__conveyorQueryClient.invalidateQueries({
+        queryKey: ['verification-summary'],
+      }),
+    )
+    const entry = entries(page).filter({ hasText: `at ${'d'.repeat(7)}` })
+    await expect(entry).toContainText('2 of 3 assertions passed')
+    await expect(gate).toContainText('2 of 3 assertions')
+    held.release()
+    await expect(entry.getByText(/check-\d+/)).toHaveCount(3)
+    await expect(gate).toContainText('2 of 3 assertions')
+  })
+})
+
+test('the merge gate keeps a failed verification read apart from a missing verification', async ({ page }) => {
+  const missing = 'No sealed verification at the head under review.'
+  const rows = [
+    { name: 'the first page fails', failsAt: '', current: 'current', after: 'Verification passed' },
+    { name: 'a later page fails', failsAt: 'earlier', current: '', after: missing },
+  ]
+  for (const row of rows) {
+    await test.step(row.name, async () => {
+      const held = answerGate()
+      let failing = true
+      let failures = 0
+      await fixture(page, {
+        review: true,
+        verification: async (route, url) => {
+          if (!url.pathname.endsWith('/verification')) return false
+          const cursor = url.searchParams.get('cursor') ?? ''
+          if (failing && cursor === '') await held.wait()
+          if (failing && cursor === row.failsAt) {
+            failures++
+            // React's development rehearsal gives up its first read, so nobody
+            // may be there to take the answer.
+            await route.fulfill({ status: 500, body: 'the verification is unavailable' }).catch(() => undefined)
+            return true
+          }
+          await route
+            .fulfill({
+              json: {
+                head_sha: sha,
+                current_context_id: row.current,
+                contexts: cursor
+                  ? { items: [oldest] }
+                  : { items: row.current ? [current, historical] : [historical], next_cursor: 'earlier' },
+                overview: {},
+              },
+            })
+            .catch(() => undefined)
+          return true
+        },
+      })
+      await page.goto('/w/demo/tasks/verification-fixture/full')
+      const gate = gateOf(page)
+      await expect.poll(held.waiting).toBeGreaterThan(0)
+      await expect(gate.getByRole('status').filter({ hasText: 'Loading verification…' })).toBeVisible()
+      await expect(gate).not.toContainText(missing)
+      held.release()
+      const alert = gate.getByRole('alert')
+      await expect(alert).toContainText('The verification could not be loaded: the verification is unavailable')
+      await expect(gate).not.toContainText(missing)
+      await captureVerifyCard(page, gate, `gate-failed${row.failsAt && '-later'}`, 1366)
+      await captureVerifyCard(page, gate, `gate-failed${row.failsAt && '-later'}`, 375)
+      expect(failures).toBeGreaterThan(0)
+      failing = false
+      await alert.getByRole('button', { name: 'Retry' }).click()
+      await expect(gate).toContainText(row.after)
+      await expect(alert).toHaveCount(0)
+    })
+  }
 })
 
 // component-web-task-surfaces invariant 52; component-verification-service

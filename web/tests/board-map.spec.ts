@@ -1057,6 +1057,82 @@ test('repository and Finished filters travel to the one map read in both arrange
   }
 })
 
+test('the requirement filter hides tasks only while the menu shows its requirement', async ({ page }) => {
+  let server = defaultServer
+  await mockMap(page, (read) => server(read))
+  const reads = await holdMapReads(page)
+  await page.goto('/?view=map&arrangement=dependencies')
+  const menu = page.getByRole('combobox', { name: 'Requirement', exact: true })
+  const repository = page.getByRole('combobox', { name: 'Repository' })
+  const shown = menu.locator('option:checked')
+  await expect(node(page, 'n1')).toHaveCount(1)
+  await menu.selectOption('req-alpha')
+  await expect(node(page, 'n1')).toHaveCount(0)
+  await expect(node(page, 'a1')).toHaveCount(1)
+  await expect(shown).toHaveText(/^Alpha delivery/)
+
+  // The choice stays on while the other repository's tasks load: n1 is in that
+  // repository and does not serve the requirement, so nothing shows yet. Once
+  // the tasks arrive without the requirement, the menu and the map drop it.
+  reads.hold = true
+  await repository.selectOption('web')
+  await expect.poll(() => reads.waiting()).toBeGreaterThan(0)
+  await expect(shown).toHaveText(/^Alpha delivery/)
+  await expect(page.getByText('No tasks match these filters.')).toBeVisible()
+  await expect(node(page, 'n1')).toHaveCount(0)
+  reads.release()
+  await expect(node(page, 'n1')).toHaveCount(1)
+  await expect(shown).toHaveText('All requirements')
+  await expect(node(page, 'a1')).toHaveCount(0)
+
+  // The menu still reads "All requirements" while finished tasks load for the
+  // same repository, so the map hides nothing yet.
+  reads.hold = true
+  await page.getByRole('button', { name: 'Finished', exact: true }).click()
+  await expect.poll(() => reads.waiting()).toBeGreaterThan(0)
+  await expect(shown).toHaveText('All requirements')
+  await expect(node(page, 'n1')).toHaveCount(1)
+  reads.release()
+  await page.getByRole('button', { name: 'Finished', exact: true }).click()
+
+  // The requirement's return shows in the menu and on the map together.
+  await repository.selectOption('')
+  await expect(node(page, 'a1')).toHaveCount(1)
+  await expect(shown).toHaveText(/^Alpha delivery/)
+  await expect(node(page, 'n1')).toHaveCount(0)
+
+  // New data for the same repositories can drop the requirement too.
+  server = (read) =>
+    serveTasks(
+      openTasks.map((item) => ({
+        ...item,
+        requirements: item.requirements.filter((entry) => entry.id !== 'req-alpha'),
+      })),
+      read,
+    )
+  await refreshMap(page)
+  await expect(shown).toHaveText('All requirements')
+  await expect(node(page, 'n1')).toHaveCount(1)
+  await expect(node(page, 'a1')).toHaveCount(1)
+
+  // Pictures for the visual check of a changed screen, kept outside the
+  // checkout. They come last, because a new width moves the camera.
+  const shots = process.env.CONVEYOR_VISUAL_CHECK_DIR
+  if (!shots) return
+  const save = async (name: string) => {
+    for (const width of [375, 1366]) {
+      await page.setViewportSize({ width, height: 900 })
+      await waitForCamera(taskNodes(page).first())
+      await page.screenshot({ path: `${shots}/map-filter-${name}-${width}.png` })
+    }
+  }
+  await save('gone')
+  server = defaultServer
+  await refreshMap(page)
+  await expect(shown).toHaveText(/^Alpha delivery/)
+  await save('chosen')
+})
+
 test('opening a task shows the Board sheet over the map, and closing it returns to the same position', async ({
   page,
 }) => {
