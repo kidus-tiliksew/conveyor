@@ -444,6 +444,12 @@ func TestAdvisoryPolishFallbackToDelta(t *testing.T) {
 			wantReason: "diff_unreadable",
 		},
 		{
+			name:       "file section without a readable name",
+			location:   "internal/foo.go:10",
+			diffText:   "diff --git a/x b/y b/z\nold mode 100644\nnew mode 100755\n",
+			wantReason: "diff_unreadable",
+		},
+		{
 			name:       "finding_missing_location",
 			location:   "",
 			diffText:   "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -1,1 +1,1 @@\n-a\n+b\n",
@@ -945,9 +951,9 @@ func TestParseUnifiedDiffScopeHunkTracking(t *testing.T) {
 		"+added-2",
 		"+added-3",
 	}, "\n") + "\n"
-	paths, totalLines, binary := parseUnifiedDiffScope(diff)
-	if binary {
-		t.Fatal("expected binary=false")
+	paths, totalLines, binary, readable := parseUnifiedDiffScope(diff)
+	if binary || !readable {
+		t.Fatalf("binary=%v readable=%v, want false and true", binary, readable)
 	}
 	if len(paths) != 1 || paths[0] != "internal/foo.go" {
 		t.Fatalf("paths=%v, want [internal/foo.go]", paths)

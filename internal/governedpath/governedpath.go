@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Matcher reuses a compiled repository-relative doublestar pattern.
@@ -49,7 +50,11 @@ func Compile(glob string) (Matcher, error) {
 		case '?':
 			b.WriteString("[^/]")
 		default:
-			b.WriteString(regexp.QuoteMeta(string(glob[i])))
+			// A letter can take several bytes in UTF-8. Copy all of them
+			// together, because one byte alone names a different letter.
+			_, size := utf8.DecodeRuneInString(glob[i:])
+			b.WriteString(regexp.QuoteMeta(glob[i : i+size]))
+			i += size - 1
 		}
 	}
 	b.WriteByte('$')
