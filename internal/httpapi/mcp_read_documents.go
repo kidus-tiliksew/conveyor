@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -59,6 +60,24 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 	})
 	return result, nil
 }
+
+// mcpReadFailure is the error a read tool answers for a failed store read.
+// Only a record that is really missing reads as not found, so an agent never
+// takes an outage for a fact about the record. The missing answer drops the
+// store's detail. A canceled or timed-out read is marked as a backend failure,
+// so its answer names the request ID as every other failed read does.
+func mcpReadFailure(err error) error {
+	switch {
+	case err == nil || errors.Is(err, store.ErrBackendOperation):
+		return err
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", store.ErrBackendOperation, err)
+	case errors.Is(err, store.ErrNotFound):
+		return store.ErrNotFound
+	}
+	return err
+}
+
 func (s *Server) mcpDocumentIdentity(ctx context.Context, a map[string]any) (map[string]any, error) {
 	kind, id := readString(a, "kind"), readString(a, "document_id")
 	var p map[string]any
@@ -66,21 +85,21 @@ func (s *Server) mcpDocumentIdentity(ctx context.Context, a map[string]any) (map
 	case "requirement":
 		v, e := s.Store.GetRequirement(ctx, id)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
 		addDocumentArchiveReason(p, v.ArchiveReason)
 	case "system_design":
 		v, e := s.Store.GetSystemDesign(ctx, id)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
 		addDocumentArchiveReason(p, v.ArchiveReason)
 	case "reference":
 		v, e := s.Store.GetReferenceDocument(ctx, id)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p = documentReadIdentity(kind, v.ID, v.Name, v.CurrentVersion, !v.DeletedAt.IsZero(), nil)
 	default:
@@ -108,7 +127,7 @@ func (s *Server) mcpDocumentRead(ctx context.Context, a map[string]any) (map[str
 	case "requirement":
 		v, e := s.Store.GetRequirementVersion(ctx, readString(a, "document_id"), version)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p["content"] = v.Content
 		p["statements"] = v.Statements
@@ -121,7 +140,7 @@ func (s *Server) mcpDocumentRead(ctx context.Context, a map[string]any) (map[str
 	case "system_design":
 		v, e := s.Store.GetSystemDesignVersion(ctx, readString(a, "document_id"), version)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p["content"] = v.Content
 		p["governs"] = v.Governs
@@ -135,7 +154,7 @@ func (s *Server) mcpDocumentRead(ctx context.Context, a map[string]any) (map[str
 	case "reference":
 		v, e := s.Store.GetReferenceDocumentVersion(ctx, readString(a, "document_id"), version)
 		if e != nil {
-			return nil, store.ErrNotFound
+			return nil, mcpReadFailure(e)
 		}
 		p["content"] = v.Content
 		p["created_by"] = v.CreatedBy
