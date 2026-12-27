@@ -2,6 +2,7 @@ package companions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -582,5 +583,71 @@ func TestAssignmentThroughPlaneRecordsClaimable(t *testing.T) {
 	}
 	if got := len(feed(t, f, connection.ID)); got != 1 {
 		t.Fatalf("a failing emitter recorded %d events in total, want 1", got)
+	}
+}
+
+// TestRequestChangesGateEvent runs Plane.RequestChanges on the volatile backend
+// with the Companion watch installed. Below the bounce limit the request sends
+// the task back, which closes the merge gate, so the feed gets one event for
+// that committed move. At the limit the task stays at the gate and the same feed
+// gets nothing more.
+func TestRequestChangesGateEvent(t *testing.T) {
+	f := newFixture(t)
+	connection := f.create(t, "Requests", store.CompanionConnectionInput{SubscribedEventTypes: []string{store.CompanionEventGateResolved}})
+	plane := taskops.New(f.st)
+	// request opens the merge gate of a new task, asks for changes, and returns
+	// the committed state change of the request.
+	request := func(id string, maxBounces int) (int64, taskTransition) {
+		t.Helper()
+		task := core.Task{ID: id, Workspace: "alpha", Repo: "app", Title: id, Body: "fixture", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageReview, RecoveryStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+		if err := f.st.CreateTask(f.opCtx, task); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plane.Perform(f.system, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true}); err != nil {
+			t.Fatal(err)
+		}
+		hooks := &Hooks{Emitter: &Emitter{Store: f.st}, Store: f.st}
+		taskops.InstallCompanionWatch(hooks.Watch)
+		defer taskops.InstallCompanionWatch(nil)
+		if _, err := plane.RequestChanges(f.opCtx, taskops.RequestChanges{TaskID: id, Feedback: "rebase on main", MaxBounces: maxBounces}); err != nil {
+			t.Fatalf("request changes of %s: %v", id, err)
+		}
+		events, err := f.st.ListEvents(f.opCtx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i].Kind == TaskStateChangedEvent {
+				var moved taskTransition
+				if err := json.Unmarshal(events[i].Payload, &moved); err != nil {
+					t.Fatal(err)
+				}
+				return events[i].ID, moved
+			}
+		}
+		t.Fatalf("no state change of %s", id)
+		return 0, taskTransition{}
+	}
+	t.Cleanup(func() { taskops.InstallCompanionWatch(nil) })
+
+	closed, moved := request("below", 3)
+	if moved != (taskTransition{From: core.TaskAwaiting, To: core.TaskQueued}) {
+		t.Fatalf("below the limit the task moved %+v", moved)
+	}
+	events := feed(t, f, connection.ID)
+	if len(events) != 1 || events[0].EventID != GateResolvedEventID("below", closed) || events[0].EventType != store.CompanionEventGateResolved {
+		t.Fatalf("below the limit the feed holds %+v, want one closed gate for state change %d", events, closed)
+	}
+	payload := events[0].Payload
+	if want := (store.CompanionEventPayload{TaskID: "below", ActorType: string(core.ActorUser)}); !reflect.DeepEqual(payload, want) {
+		t.Fatalf("event payload %+v, want %+v", payload, want)
+	}
+
+	held, stayed := request("limit", 1)
+	if held == 0 || stayed != (taskTransition{From: core.TaskAwaiting, To: core.TaskAwaiting}) {
+		t.Fatalf("at the limit the task moved %+v", stayed)
+	}
+	if after := feed(t, f, connection.ID); !reflect.DeepEqual(after, events) {
+		t.Fatalf("at the limit the feed changed to %+v", after)
 	}
 }

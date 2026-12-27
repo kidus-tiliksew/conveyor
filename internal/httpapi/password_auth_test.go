@@ -105,7 +105,7 @@ func TestPasswordSourceProxyBudget(t *testing.T) {
 				want[passwordAccountLimitKey(email(attempt))] = 1
 			}
 			sixth := call(6, tc.peer, tc.forwarded)
-			want[passwordAccountLimitKey(email(6))] = 1
+			// The source is over its limit, so its sixth address adds no key.
 			if sixth.Code != http.StatusTooManyRequests {
 				t.Errorf("sixth attempt status = %d, want 429", sixth.Code)
 			}
@@ -154,6 +154,149 @@ func TestPasswordLimiterRecoversAndStaysBounded(t *testing.T) {
 	if len(limiter.windows) > passwordLimiterMaxKeys {
 		t.Fatalf("limiter keys=%d", len(limiter.windows))
 	}
+}
+
+// TestPasswordLimitSurvivesInventedAddresses uses up one account's tries and
+// then floods the table with more invented addresses than it holds.
+func TestPasswordLimitSurvivesInventedAddresses(t *testing.T) {
+	server := NewServer(nil)
+	server.InvitationSessions = &invitationSessionFixture{}
+	server.InvitationDelivery.PublicURL = "https://conveyor.example"
+	server.TrustedProxies = nil
+	handler := server.Handler()
+	limiter := server.passwordAttempts()
+	start := time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)
+	now := start
+	limiter.now = func() time.Time { return now }
+	call := func(email, source string) int {
+		request := httptest.NewRequest(http.MethodPost, "/v1/sign-in/password", strings.NewReader(`{"email":"`+email+`","password":"not-the-password"}`))
+		request.RemoteAddr = source + ":4321"
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Conveyor-CSRF", "1")
+		request.Header.Set("Origin", "https://conveyor.example")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if size := len(limiter.windows); size > passwordLimiterMaxKeys {
+			t.Fatalf("the table holds %d keys, want at most %d", size, passwordLimiterMaxKeys)
+		}
+		return response.Code
+	}
+	const account = "limited@example.test"
+	fresh := 0
+	try := func(when string, want int) {
+		t.Helper()
+		fresh++
+		if code := call(account, fmt.Sprintf("192.0.2.%d", fresh)); code != want {
+			t.Fatalf("a try on the account %s answered %d, want %d", when, code, want)
+		}
+	}
+	for range passwordAttemptBudget {
+		try("within the limit", http.StatusUnauthorized)
+	}
+	try("over the limit", http.StatusTooManyRequests)
+
+	const invented = passwordLimiterMaxKeys + 20
+	flood := func(name string, source func(int) string) (admitted int) {
+		for index := range invented {
+			// Each address is newer than the last, so the account stays oldest.
+			now = now.Add(time.Millisecond)
+			if call(fmt.Sprintf("%s-%d@example.test", name, index), source(index)) == http.StatusUnauthorized {
+				admitted++
+			}
+		}
+		return admitted
+	}
+	before := len(limiter.windows)
+	if admitted := flood("one", func(int) string { return "198.51.100.1" }); admitted != passwordAttemptBudget {
+		t.Fatalf("one source had %d addresses admitted, want %d", admitted, passwordAttemptBudget)
+	}
+	if added := len(limiter.windows) - before; added != passwordAttemptBudget+1 {
+		t.Fatalf("one source added %d keys, want itself and its %d admitted addresses", added, passwordAttemptBudget)
+	}
+	try("after one source's flood", http.StatusTooManyRequests)
+
+	if admitted := flood("many", func(index int) string { return fmt.Sprintf("10.0.%d.%d", index/256, index%256) }); admitted != invented {
+		t.Fatalf("many sources had %d addresses admitted, want all %d", admitted, invented)
+	}
+	if size := len(limiter.windows); size != passwordLimiterMaxKeys {
+		t.Fatalf("the table holds %d keys after the flood, want a full table of %d", size, passwordLimiterMaxKeys)
+	}
+	try("after many sources' flood", http.StatusTooManyRequests)
+
+	now = start.Add(passwordAttemptWindow - time.Nanosecond)
+	try("just before its window ends", http.StatusTooManyRequests)
+	now = start.Add(passwordAttemptWindow)
+	try("when its window ends", http.StatusUnauthorized)
+}
+
+// TestPasswordLimiterMakesRoom fills the table and adds one key more.
+func TestPasswordLimiterMakesRoom(t *testing.T) {
+	start := time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)
+	full := func(t *testing.T, count int) (*passwordAttemptLimiter, *time.Time) {
+		t.Helper()
+		limiter, now := newPasswordAttemptLimiter(), start
+		limiter.now = func() time.Time { return now }
+		for index := range passwordLimiterMaxKeys {
+			for range count {
+				if !limiter.allow(fmt.Sprintf("held-%d", index)) {
+					t.Fatalf("held-%d was refused while the table filled", index)
+				}
+			}
+			now = now.Add(time.Millisecond)
+		}
+		if size := len(limiter.windows); size != passwordLimiterMaxKeys {
+			t.Fatalf("the table holds %d keys, want %d", size, passwordLimiterMaxKeys)
+		}
+		return limiter, &now
+	}
+	held := func(limiter *passwordAttemptLimiter, index int) bool {
+		_, ok := limiter.windows[fmt.Sprintf("held-%d", index)]
+		return ok
+	}
+
+	t.Run("UsedUp", func(t *testing.T) {
+		limiter, now := full(t, passwordAttemptBudget)
+		before := maps.Clone(limiter.windows)
+		if limiter.allow("new") {
+			t.Fatal("a table of used-up windows took a new key")
+		}
+		if !maps.Equal(limiter.windows, before) {
+			t.Fatal("the refused key changed the table")
+		}
+		*now = start.Add(passwordAttemptWindow)
+		if !limiter.allow("new") || held(limiter, 0) || !held(limiter, 1) {
+			t.Fatal("the end of one window did not make room for one key")
+		}
+	})
+	t.Run("Finished", func(t *testing.T) {
+		limiter, now := full(t, 1)
+		// The first window is used up by late tries, and still ends on time.
+		*now = start.Add(passwordAttemptWindow - time.Second)
+		for range passwordAttemptBudget - 1 {
+			if !limiter.allow("held-0") {
+				t.Fatal("a late try within the limit was refused")
+			}
+		}
+		*now = start.Add(passwordAttemptWindow)
+		if !limiter.allow("new") {
+			t.Fatal("a new key was refused beside a finished window")
+		}
+		if held(limiter, 0) || !held(limiter, 1) {
+			t.Fatalf("finished window kept=%v, oldest live window kept=%v", held(limiter, 0), held(limiter, 1))
+		}
+	})
+	t.Run("Oldest", func(t *testing.T) {
+		limiter, _ := full(t, 1)
+		for range passwordAttemptBudget - 1 {
+			limiter.allow("held-0")
+		}
+		if !limiter.allow("new") {
+			t.Fatal("a new key was refused beside windows with tries left")
+		}
+		if !held(limiter, 0) || held(limiter, 1) || !held(limiter, 2) {
+			t.Fatalf("used-up window kept=%v, oldest with tries left kept=%v, next kept=%v", held(limiter, 0), held(limiter, 1), held(limiter, 2))
+		}
+	})
 }
 
 func TestSessionVerificationRefreshesCookie(t *testing.T) {

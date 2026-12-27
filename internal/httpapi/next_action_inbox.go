@@ -140,7 +140,7 @@ func (s *Server) listNextActionsUncached(w http.ResponseWriter, r *http.Request)
 		memoHorizon(r.Context(), act.At.Add(factoryActWindow))
 	}
 	page.writeHeaders(w, total)
-	s.writeTaskJSON(w, r, http.StatusOK, map[string]any{"items": items[start:end], "acts": acts})
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, map[string]any{"items": items[start:end], "acts": acts})
 }
 
 // readInbox builds the operator inbox in server order. GET /v1/next-actions

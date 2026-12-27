@@ -192,8 +192,9 @@ func renderProgressReportText(event core.Event, redactor *redact.Redactor) (stri
 }
 
 // renderProgressReportClosings fills the text of every closing report in the
-// bounded view's summary. It builds the redactor only when a closing report
-// exists, and a failed redaction fails the read.
+// bounded view's summary. It uses the redactor that the request already built,
+// so the page reads the stored secrets once. A failed redaction fails the
+// read.
 func (s *Server) renderProgressReportClosings(ctx context.Context, reports map[string]*taskProgressReportSummary) error {
 	var redactor *redact.Redactor
 	for _, summary := range reports {
@@ -202,7 +203,7 @@ func (s *Server) renderProgressReportClosings(ctx context.Context, reports map[s
 		}
 		if redactor == nil {
 			var err error
-			if redactor, err = s.mcpReadRedactor(ctx); err != nil {
+			if redactor, err = s.requestRedactor(ctx); err != nil {
 				return err
 			}
 		}

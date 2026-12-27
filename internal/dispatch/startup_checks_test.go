@@ -34,6 +34,8 @@ type driftStore struct {
 	failures  map[string]int
 	tasks     map[string]string
 	appendErr error
+	// deliveries, when set, is the verification delivery pass.
+	deliveries func(context.Context) error
 }
 
 func (s *driftStore) pass(ctx context.Context, name string) (int, error) {
@@ -72,6 +74,9 @@ func (s *driftStore) ReconcileReviewPublications(ctx context.Context) (int, erro
 func (s *driftStore) ReconcileVerificationDeliveries(ctx context.Context) error {
 	if store.ActorFromContext(ctx).ID != "verification-publication" {
 		return errors.New("verification deliveries reconciled without the verification-publication actor")
+	}
+	if s.deliveries != nil {
+		return s.deliveries(ctx)
 	}
 	_, err := s.pass(ctx, store.DriftPassVerificationDeliveries)
 	return err
@@ -1786,4 +1791,27 @@ func TestStartupPRErrorTypesKeepTextAndUnwrapping(t *testing.T) {
 			t.Errorf("error %q unwraps to %v, want %q and %v", tc.typed, errors.Unwrap(tc.typed), tc.plain, errors.Unwrap(tc.plain))
 		}
 	}
+}
+
+// The start-up delivery pass can stop one summary and find another pull request
+// locked. The committed stop sends its one notice, and the pass runs again.
+func TestStartupStopNotice(t *testing.T) {
+	ctx, st, checks, log := newDriftFixture(t)
+	ledger := &stopLedger{Backend: st, ctx: ctx, jobs: &jobRecorder{}}
+	ledger.running(t, st, "stops")
+	ledger.running(t, st, "waits")
+	checks.Dispatcher.Notifications = notificationService(st, &notifyStore{}, ledger.jobs)
+	pass := &committingPass{stops: "stops", waits: "waits", append: st.Backend.AppendEvent}
+	st.deliveries = pass.run
+	checks.RunDrift(ctx, []string{"test"})
+	checks.retries.Wait()
+	if failed := log.matching("start-up check failed", "pass="+store.DriftPassVerificationDeliveries, store.ErrVerificationDeliveryBusy.Error()); pass.runs != 2 || len(failed) != 1 {
+		t.Fatalf("the pass ran %d times with failures %v, want one busy run and one more", pass.runs, failed)
+	}
+	stops, waits := ledger.failures(t, "stops"), ledger.failures(t, "waits")
+	if len(stops) != 1 || len(waits) != 1 {
+		t.Fatalf("the pass stored %d and %d failures, want one each", len(stops), len(waits))
+	}
+	ledger.requireStopEmails(t, "start-up", "stops", stops[0])
+	ledger.requireStopEmails(t, "a failure with a planned round", "waits")
 }

@@ -32,7 +32,7 @@ func (s *Server) attachTaskBranch(w http.ResponseWriter, r *http.Request) {
 	if outcome.Committed() {
 		s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, task)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, task)
 }
 
 func writeTaskBranchAttachError(w http.ResponseWriter, r *http.Request, err error) {

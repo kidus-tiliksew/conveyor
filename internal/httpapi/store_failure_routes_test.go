@@ -972,7 +972,7 @@ func TestStoreFailureRouteMatrix(t *testing.T) {
 		{name: "delivery", method: post, path: "/v1/workspaces/alpha/members", body: `{"email":"new@example.test","role":"viewer"}`, prepare: mailing, step: "IssueInvitationSignInLink", after: []string{"RecordInvitationDelivery"}, ok: 201},
 		{name: "outcome", method: post, path: "/v1/workspaces/alpha/members", body: `{"email":"new@example.test","role":"viewer"}`, prepare: mailing, step: "RecordInvitationDelivery", ok: 201},
 		{name: "resend", method: post, path: "/v1/workspaces/alpha/invitations/invited@example.test/resend", prepare: invitedLink, step: "IssueInvitationSignInLink", after: []string{"RecordInvitationDelivery"}, ok: 200},
-		{name: "redeem", as: "nobody", method: post, path: "/v1/sign-in/redeem", body: `{"token":"{link}"}`, prepare: invitedLink, step: "RedeemSignInLink", ok: 200, refusals: []failureRefusal{{core.ErrInvalidCredential, http.StatusUnauthorized, "invalid or expired sign-in link\n"}}},
+		{name: "redeem", as: "nobody", method: post, path: "/v1/sign-in/redeem", body: `{"token":"{link}"}`, prepare: invitedLink, step: "RedeemSignInLink", ok: 200, refusals: []failureRefusal{{core.ErrInvalidCredential, http.StatusUnauthorized, "invalid or expired sign-in link\n"}, soleOperator}},
 		{name: "logout", as: "session", method: post, path: "/v1/sign-out", prepare: refreshing, step: "RevokeDashboardSession", ok: 204, refusals: []failureRefusal{{store.ErrNotFound, http.StatusUnauthorized, "session unavailable\n"}}},
 		{name: "record", method: get, path: "/v1/workspaces/alpha", step: "GetWorkspace", ok: 200, ordinaryID: true, refusals: []failureRefusal{hidden}},
 		// The GitHub App.
@@ -1148,7 +1148,7 @@ func TestStoreFailureAdmissionMatrix(t *testing.T) {
 		{name: "instance permission", as: "owner", method: post, path: "/v1/users", body: `{"email":"new@example.test","display_name":"New"}`, step: "AuthorizeInstanceAdministration", ok: 200},
 		{name: "creation owner check", method: post, path: "/v1/workspaces", body: `{"id":"gamma","name":"Gamma"}`, step: "AuthorizeInstanceAdministration", ok: 201},
 		{name: "creation operator check", method: post, path: "/v1/workspaces", body: `{"id":"gamma","name":"Gamma"}`, step: "AuthorizeDeployment manage_workspace", ok: 201},
-		{name: "provision", as: "owner", method: post, path: "/v1/users", body: `{"email":"new@example.test","display_name":"New"}`, step: "ProvisionIdentityUser", ok: 200},
+		{name: "provision", as: "owner", method: post, path: "/v1/users", body: `{"email":"new@example.test","display_name":"New"}`, step: "ProvisionIdentityUser", ok: 200, refusals: []failureRefusal{{store.ErrLastWorkspaceOperator, http.StatusOK, `{"accepted":true}` + "\n"}}},
 		{name: "revoke", method: del, path: "/v1/workspaces/alpha/invitations/invited@example.test", prepare: invitedLink, step: "RevokeWorkspaceInvitation", ok: 204, refusals: []failureRefusal{{store.ErrNotFound, http.StatusNotFound, workspaceHidden}}},
 		{name: "token list", method: get, path: "/v1/tokens", step: "ListOwnPersonalAccessTokens", ok: 200},
 		{name: "token issue", method: post, path: "/v1/tokens", body: `{"label":"laptop"}`, step: "IssueOwnPersonalAccessToken", ok: 201, refusals: []failureRefusal{{store.ErrNotFound, http.StatusNotFound, "not found\n"}}},

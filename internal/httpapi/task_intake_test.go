@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -191,6 +192,68 @@ func TestTaskIntakeUsesRepoBaseWhenCrateHasNoBranch(t *testing.T) {
 	}
 	if result.Task.BaseBranch != "develop" {
 		t.Fatalf("base branch = %q, want repo base", result.Task.BaseBranch)
+	}
+}
+
+// A settings save without a base branch reads back main, and a task filed for
+// that repository without a base branch has main too.
+func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
+	for _, base := range []string{"", " \t"} {
+		f := newBoundsFixture(t)
+		// Intake reads the saved settings, as it does on a running server.
+		f.server.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
+			return f.st.RuntimeConfig(ctx, f.server.Deployment)
+		}
+		handler := f.server.Handler()
+		call := func(method, path string, body any, version string, want int) string {
+			t.Helper()
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(method, path, strings.NewReader(string(data)))
+			request.Header.Set("Authorization", "Bearer "+boundsOwnerToken)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("If-Match", version)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != want {
+				t.Fatalf("base %q: %s %s: status %d: %s", base, method, path, response.Code, response.Body)
+			}
+			return response.Body.String()
+		}
+		document := contextualWorkspaceDocument()
+		document.Repos = []config.Repo{{Name: "api", URL: "https://github.com/example/api", Base: base}, {Name: "web", URL: "https://github.com/example/web", Base: "develop"}}
+		call(http.MethodPut, "/v1/workspaces/demo/config", map[string]any{"document": document}, "1", http.StatusOK)
+
+		var read config.VersionedDocument
+		if err := json.Unmarshal([]byte(call(http.MethodGet, "/v1/workspaces/demo/config", nil, "", http.StatusOK)), &read); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := f.st.WorkspaceConfig(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for path, record := range map[string]config.VersionedDocument{"read": read, "stored": stored} {
+			if repos := record.Document.Repos; record.Version != 2 || len(repos) != 2 || repos[0].Base != "main" || repos[1].Base != "develop" {
+				t.Fatalf("base %q: %s version %d with repositories %+v, want version 2 with main and develop", base, path, record.Version, repos)
+			}
+		}
+		for repo, want := range map[string]string{"api": "main", "web": "develop"} {
+			var filed struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(call(http.MethodPost, "/v1/tasks?workspace_id=demo", map[string]any{"body": "Work without a stated base", "repo": repo}, "", http.StatusCreated)), &filed); err != nil {
+				t.Fatal(err)
+			}
+			task, err := f.st.GetTask(f.ctx, filed.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.Repo != repo || task.BaseBranch != want {
+				t.Fatalf("base %q: the task for %s has repository %q and base %q, want base %q", base, repo, task.Repo, task.BaseBranch, want)
+			}
+		}
 	}
 }
 

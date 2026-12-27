@@ -1595,3 +1595,54 @@ func TestProgressReportIntervalProjections(t *testing.T) {
 		t.Fatalf("frozen policy carries the progress report interval: %s", frozen)
 	}
 }
+
+// A repository without a base branch uses main, whichever way its settings are
+// read, and a stated base stays as it was written.
+func TestWorkspaceRepositoryWithoutBaseUsesMain(t *testing.T) {
+	deployment, err := normalizeDeployment(validConfig(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, base, want string }{
+		{"no key", "", "main"},
+		{"empty", "    base: \"\"\n", "main"},
+		{"null", "    base: null\n", "main"},
+		{"spaces", "    base: \"  \"\n", "main"},
+		{"tab", "    base: \"\\t\"\n", "main"},
+		{"stated", "    base: develop\n", "develop"},
+	} {
+		// The repository under test is the second one, so a fix that reaches
+		// only the first one, or a loop copy, does not pass.
+		row := []byte("workspace: " + deployment.Workspace + "\nrepos:\n  - name: first\n    url: https://example.test/first\n    base: trunk\n  - name: second\n    url: https://example.test/second\n" + tc.base)
+		saved, err := ParseWorkspaceDocument(row, deployment, "saved settings")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		stored, _, err := ParseStoredWorkspaceDocument(row, deployment, "stored row")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		running, err := ParseRuntimeWorkspaceDocument(row, deployment, "stored row")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for path, cfg := range map[string]*Config{"saved": saved, "stored": stored, "running": running} {
+			if len(cfg.Repos) != 2 || cfg.Repos[0].Base != "trunk" || cfg.Repos[1].Base != tc.want {
+				t.Fatalf("%s, %s: repositories %+v, want the bases trunk and %s", tc.name, path, cfg.Repos, tc.want)
+			}
+		}
+		// A start compares the stored text with this text, so reading and
+		// writing it again must not change it.
+		text, err := MarshalPolicyDocument(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, _, err := ParseStoredWorkspaceDocument(text, deployment, "stored row")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rewritten, err := MarshalPolicyDocument(again); err != nil || string(rewritten) != string(text) {
+			t.Fatalf("%s: the saved text changed when it was read and written again: %v\n%s\n%s", tc.name, err, text, rewritten)
+		}
+	}
+}

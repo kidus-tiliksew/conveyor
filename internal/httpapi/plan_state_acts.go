@@ -106,7 +106,7 @@ func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {
 	// the person's participation in the task (req-operator-notifications
 	// AC-5.4).
 	s.participate(r.Context(), "", request.TaskID)
-	s.writeTaskJSON(w, r, http.StatusOK, result)
+	s.writeRedactedTaskJSON(w, r, http.StatusOK, result)
 }
 
 // attachPlan runs the attach under the task side-effect lock and the

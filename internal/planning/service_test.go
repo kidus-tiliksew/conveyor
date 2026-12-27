@@ -2769,6 +2769,35 @@ func TestPromptKeepsOrder(t *testing.T) {
 	untrustedtest.RequireOrder(t, prompt, testPlanningPrompt, "Configured workspace repositories:", "You are exploring read-only snapshots:", "Strict exploration tool schemas:", "Durable conversation context (", planningContextBegin, `"session":`, `"messages":`, planningContextEnd)
 }
 
+// A bundle member without a base branch, or with a blank one, takes the base of
+// its repository, and a stated base stays.
+func TestBundleMemberWithoutBaseTakesRepositoryBase(t *testing.T) {
+	ctx, st, session := goalPlanningFixture(t, "session-bundle-base", core.PlanningGoalBundle)
+	requirement, first, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-bundle-base", Title: "Bundle"}, core.RequirementVersion{Content: "# Bundle", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Deliver a bundle."}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) {
+		return &config.Config{Workspace: "demo", ExecutionSettings: &config.ContextualExecutionSettings{}, Repos: []config.Repo{{Name: "conveyor", Base: "develop"}}}, nil
+	}}
+	args := bundleArgs{Title: "Bundle delivery", Documents: []core.PlanningBundleDocument{{Kind: core.PlanningBundleRequirement, ID: requirement.ID, Version: first.Version}}, Tasks: []core.PlanningBundleTask{
+		{MemberID: "unset", Title: "Unset", Body: "Unset", Repo: "conveyor"},
+		{MemberID: "blank", Title: "Blank", Body: "Blank", Repo: "conveyor", BaseBranch: "  "},
+		{MemberID: "stated", Title: "Stated", Body: "Stated", Repo: "conveyor", BaseBranch: "release"},
+	}}
+	result, err := service.bundleTool(ctx, session, toolCall{ID: "bundle", Name: "finalize_bundle", ArgumentsJSON: jsonString(t, args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bases := map[string]string{}
+	for _, member := range result.Output.(map[string]any)["bundle"].(core.PlanningBundle).Tasks {
+		bases[member.MemberID] = member.BaseBranch
+	}
+	if len(bases) != 3 || bases["unset"] != "develop" || bases["blank"] != "develop" || bases["stated"] != "release" {
+		t.Fatalf("bundle member bases %q, want develop, develop, and release", bases)
+	}
+}
+
 // TestBundleMembersTakeTheWorkspaceDefaultPlanState proves every bundle member
 // takes the workspace default plan state, which overwrites any plan_state or
 // spec_approval a call supplies and is needed without configuration, and

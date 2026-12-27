@@ -251,8 +251,11 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 		// An archived workspace does not run, so its settings must not stop a
 		// start. Its row can appear between the caller's own check and this
 		// one. Historical migration fixtures stop before the column exists.
+		// The lock holds the row until the commit below, so a settings save
+		// lands before the read of the text or after this start is done, and
+		// the rewrite never replaces a newer text with the one read here.
 		var archived bool
-		if err := tx.QueryRow(ctx, `SELECT COALESCE((to_jsonb(w)->>'archived')::boolean,false) FROM workspaces w WHERE id=$1`, cfg.Workspace).Scan(&archived); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE((to_jsonb(w)->>'archived')::boolean,false) FROM workspaces w WHERE id=$1 FOR UPDATE`, cfg.Workspace).Scan(&archived); err != nil {
 			return false, err
 		}
 		if archived {
@@ -271,8 +274,12 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 			if marshalErr != nil {
 				return false, marshalErr
 			}
-			if _, updateErr := tx.Exec(ctx, "UPDATE workspaces SET config_yaml = $1 WHERE id = $2", string(canonical), cfg.Workspace); updateErr != nil {
-				return false, updateErr
+			// The parser also reports a row that already holds the current
+			// text, and a start has nothing to write then.
+			if string(canonical) != row.ConfigYaml {
+				if _, updateErr := tx.Exec(ctx, "UPDATE workspaces SET config_yaml = $1 WHERE id = $2", string(canonical), cfg.Workspace); updateErr != nil {
+					return false, updateErr
+				}
 			}
 		}
 	} else if err != nil {

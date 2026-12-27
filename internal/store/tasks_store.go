@@ -342,6 +342,17 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 	return children, err
 }
 
+// NewTaskBaseBranch is the base branch of a new task whose source states base.
+// A source written by an earlier release can hold an empty one, and a task
+// without a base branch can be neither checked out nor submitted. A stated base
+// stays as it is.
+func NewTaskBaseBranch(base string) string {
+	if strings.TrimSpace(base) == "" {
+		return "main"
+	}
+	return base
+}
+
 // approveSpecVersionAndMaterializeLocked approves a materializing version
 // under m.mu. It returns every child of the decomposition and, in the same
 // order, the IDs of those this call created.
@@ -386,7 +397,7 @@ func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, tas
 		if !exists {
 			return nil, nil, fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, parent.Workspace)
 		}
-		baseBranches[item.ID] = baseBranch
+		baseBranches[item.ID] = NewTaskBaseBranch(baseBranch)
 	}
 	createdAt := time.Now().UTC()
 	childrenBySub := map[string]core.Task{}
