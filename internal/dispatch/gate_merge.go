@@ -112,11 +112,12 @@ func pendingGateMergeRequest(events []core.Event) (gateMergeRequest, bool) {
 }
 
 // gateReviewedHead is the head the merge_approval gate offers to merge.
-func (d *Dispatcher) gateReviewedHead(ctx context.Context, task core.Task) string {
+func (d *Dispatcher) gateReviewedHead(ctx context.Context, task core.Task) (string, error) {
 	if head := strings.TrimSpace(task.ReviewedHeadSHA); head != "" {
-		return head
+		return head, nil
 	}
-	return strings.TrimSpace(d.reviewedHeadFromEvents(ctx, task.ID))
+	head, err := d.reviewedHeadFromEvents(ctx, task.ID)
+	return strings.TrimSpace(head), err
 }
 
 // peekGateMergeReadinessLocked classifies a merge_approval gate's unmerged
@@ -130,7 +131,10 @@ func (d *Dispatcher) peekGateMergeReadinessLocked(ctx context.Context, task core
 	} else if active {
 		return "UNKNOWN", nil
 	}
-	reviewed := d.gateReviewedHead(ctx, task)
+	reviewed, err := d.gateReviewedHead(ctx, task)
+	if err != nil {
+		return "", err
+	}
 	if reviewed == "" || pr.HeadSHA == "" {
 		return "UNKNOWN", nil
 	}
@@ -158,7 +162,7 @@ func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core
 		// The act may record an approval, a merge, or neither; the policy
 		// status follows what the head has now (req-risk-based-review
 		// AC-10.1).
-		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
+		d.syncReviewPolicyStatusUnlessUnread(lockedCtx, task, lockedErr)
 		return lockedErr
 	})
 	return out, err
@@ -167,15 +171,26 @@ func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core
 // gateUnknownCause names what made a readiness peek UNKNOWN, by the peek's
 // own conditions: an open conflict fix, or a reviewed or pull request head
 // that Conveyor does not know. It returns empty for any other state and for
-// the forge's own unknown answer. A failed read names no cause.
+// the forge's own unknown answer. A failed read names no cause: the refusal
+// stands without one, and the log keeps the failure.
 func (d *Dispatcher) gateUnknownCause(ctx context.Context, task core.Task, pr github.PullRequest, state string) GateUnknownCause {
 	if state != "UNKNOWN" {
 		return ""
 	}
-	if _, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict"); err == nil && active {
+	_, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict")
+	if err != nil {
+		log.Printf("gate readiness cause for %s: read the open conflict fix: %s", task.ID, store.DriverLogMessage(err.Error()))
+		return ""
+	}
+	if active {
 		return GateUnknownFixPending
 	}
-	if d.gateReviewedHead(ctx, task) == "" || pr.HeadSHA == "" {
+	reviewed, err := d.gateReviewedHead(ctx, task)
+	if err != nil {
+		log.Printf("gate readiness cause for %s: %s", task.ID, store.DriverLogMessage(err.Error()))
+		return ""
+	}
+	if reviewed == "" || pr.HeadSHA == "" {
 		return GateUnknownHeadMissing
 	}
 	return ""
@@ -296,7 +311,10 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 // reconcileGateMergedLocked runs the shared observed-merge reconcile for a
 // gate whose pull request is already merged when the act arrives.
 func (d *Dispatcher) reconcileGateMergedLocked(ctx context.Context, current core.Task, githubRepo string, pr github.PullRequest) (core.Task, error) {
-	head, eligible := d.observedMergeExpectedHead(ctx, current)
+	head, eligible, err := d.observedMergeExpectedHead(ctx, current)
+	if err != nil {
+		return core.Task{}, err
+	}
 	if !eligible || pr.MergeCommitSHA == "" {
 		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownHeadMissing}
 	}
@@ -376,7 +394,16 @@ func (d *Dispatcher) creditPendingGateMergeLocked(ctx context.Context, task core
 		return false, nil
 	}
 	request, pending := pendingGateMergeRequest(events)
-	if !pending || request.HeadSHA != pr.HeadSHA || request.HeadSHA != d.gateReviewedHead(ctx, task) {
+	if !pending || request.HeadSHA != pr.HeadSHA {
+		return false, nil
+	}
+	// Answering "no credit" after a failed read would record the person's own
+	// merge as one made outside Conveyor.
+	reviewed, err := d.gateReviewedHead(ctx, task)
+	if err != nil {
+		return false, err
+	}
+	if request.HeadSHA != reviewed {
 		return false, nil
 	}
 	author := core.ForgeAuthoringIdentity{Class: core.ForgeAuthorApprovingOperator, UserID: request.OperatorUserID, DisplayName: request.DisplayName}
@@ -425,7 +452,10 @@ func (d *Dispatcher) creditVisibleGateMergeLocked(ctx context.Context, task core
 	// which evaluates the requirements at the merged head before any credit
 	// and records a bypass when they are unmet (component-submission-merge
 	// invariants 49 and 66).
-	head, eligible := d.observedMergeExpectedHead(ctx, task)
+	head, eligible, err := d.observedMergeExpectedHead(ctx, task)
+	if err != nil {
+		return false, err
+	}
 	if !eligible || pr.MergeCommitSHA == "" || request.HeadSHA != pr.HeadSHA || head != pr.HeadSHA {
 		return false, nil
 	}
@@ -487,7 +517,10 @@ func (d *Dispatcher) refreshMovedGateHeadLocked(ctx context.Context, task core.T
 	} else if active {
 		return "", nil
 	}
-	reviewed := d.gateReviewedHead(ctx, task)
+	reviewed, err := d.gateReviewedHead(ctx, task)
+	if err != nil {
+		return "", err
+	}
 	head := strings.TrimSpace(pr.HeadSHA)
 	if reviewed == "" || head == "" || reviewed == head {
 		return "", nil
@@ -615,7 +648,11 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	// order keeps the gate, still never lets approve bind the old reviewed
 	// head. The act answers UNKNOWN, as the merge act's readiness peek does,
 	// and the fix stays in control (req-review-gates-evidence AC-4.7).
-	if d.gateReviewedHead(ctx, task) != head {
+	reviewed, err := d.gateReviewedHead(ctx, task)
+	if err != nil {
+		return err
+	}
+	if reviewed != head {
 		return &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownFixPending}
 	}
 	return nil

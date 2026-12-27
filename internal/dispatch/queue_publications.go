@@ -222,7 +222,12 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 		return w.failEarly(ctx, job, publication, fmt.Errorf("GitHub repository is not configured for %s", task.Repo), "resolve review publication repository")
 	}
 	var bounceHistory []string
-	events, _ := w.dispatcher.Store.ListCompactEvents(ctx, task.ID)
+	// Without the events the round looks unfinished, and its pending status
+	// would be posted as the final one.
+	events, err := w.dispatcher.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		return w.failEarly(ctx, job, publication, err, "load events for review publication")
+	}
 	for _, event := range events {
 		if event.Kind != "pipeline.bounced" {
 			continue

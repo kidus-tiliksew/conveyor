@@ -72,6 +72,9 @@ func runMergeRoute(t *testing.T, tc mergeRouteCase) (int, core.RefusalBody, bool
 		}
 	}
 	d := dispatch.New(base, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", GitHub: "acme/app"}}}, nil)
+	d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+	}
 	if tc.approver || tc.gate {
 		d.Store = routeIdentityStore{base}
 	}
