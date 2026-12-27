@@ -50,16 +50,49 @@ func snapshotBRE(pattern string) (string, error) {
 	var out strings.Builder
 	inClass := false
 	classStart := 0
+	// Git reads ^ as an anchor only where an expression starts: at the start of
+	// the pattern, and right after \( or \|. Anywhere else it is a plain letter.
+	expressionStart := true
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		if inClass {
+			// The ] of a named class such as [:alpha:] does not close the
+			// bracket, so copy the whole name in one step.
+			if strings.HasPrefix(pattern[i:], "[:") {
+				if end := strings.Index(pattern[i+2:], ":]"); end >= 0 {
+					end += i + 4
+					out.WriteString(pattern[i:end])
+					i = end - 1
+					continue
+				}
+			}
+			// Git reads a backslash in a bracket as a plain backslash. The Go
+			// engine reads it as an escape unless it is doubled.
+			if c == '\\' {
+				out.WriteByte('\\')
+			}
 			out.WriteByte(c)
 			if c == ']' && i > classStart+1 && !(i == classStart+2 && pattern[classStart+1] == '^') {
 				inClass = false
 			}
 			continue
 		}
+		atStart := expressionStart
+		expressionStart = false
 		switch c {
+		case '^':
+			if !atStart {
+				out.WriteByte('\\')
+			}
+			out.WriteByte(c)
+		case '$':
+			// Git reads $ as an anchor only where an expression ends. That keeps
+			// a search for a shell or Make variable a search for its name.
+			rest := pattern[i+1:]
+			if rest != "" && !strings.HasPrefix(rest, `\)`) && !strings.HasPrefix(rest, `\|`) {
+				out.WriteByte('\\')
+			}
+			out.WriteByte(c)
 		case '[':
 			inClass = true
 			classStart = i
@@ -76,6 +109,7 @@ func snapshotBRE(pattern string) (string, error) {
 			switch c {
 			case '(', ')', '{', '}', '+', '?', '|':
 				out.WriteByte(c)
+				expressionStart = c == '(' || c == '|'
 			case '<':
 				out.WriteString(`\b(?=\w)`)
 			case '>':
