@@ -190,45 +190,62 @@ func resolveDaemonServiceWithEnvironment(platform daemonServicePlatform, configP
 	return paths, nil
 }
 
-// isOwnedDaemonService matches the whole recorded config path, because one
-// setup's path can begin with the path of another. The path ends at the env
-// field, or, in a definition from before that field existed, at the end of the
-// comment or of its line. A path can itself hold the env field text or a line
-// break. The record then has two readings, and the path that the service starts
-// with decides. When that path decides nothing, the service is not owned.
+// launchAgentHead is the text that stands before the owner record in every
+// launch agent definition.
+const launchAgentHead = `<?xml version="1.0" encoding="UTF-8"?>` + "\n<!-- "
+
+// isOwnedDaemonService reports whether the setup with configPath wrote the
+// definition. The owner record holds its path without quotes, so some other
+// path can always look like it, and the record alone proves nothing. It must
+// stand at its real place and hold the whole path, and the service must start
+// with exactly that path. The recorded path ends at the env field, or, in a
+// definition from before that field existed, at the end of the comment or of its
+// line. Any doubt means that the service is not owned.
 func isOwnedDaemonService(definition, configPath string) bool {
-	marker := daemonServiceOwner + " config=" + xmlCommentEscape(configPath)
-	if !slices.ContainsFunc([]string{" env=", " -->", "\n"}, func(end string) bool {
-		return strings.Contains(definition, marker+end)
-	}) {
+	startsWith := systemdUnitStartsWith
+	record, found := strings.CutPrefix(definition, "# ")
+	if !found {
+		startsWith = launchAgentStartsWith
+		if record, found = strings.CutPrefix(definition, launchAgentHead); !found {
+			return false
+		}
+	}
+	owner := daemonServiceOwner + " config=" + xmlCommentEscape(configPath)
+	return slices.ContainsFunc([]string{" env=", " -->", "\n"}, func(end string) bool {
+		return strings.HasPrefix(record, owner+end)
+	}) && startsWith(definition, configPath)
+}
+
+// systemdUnitStartsWith reports whether the unit's only start command is one
+// program with configPath as its only -config argument. Other lines hold raw
+// paths, and a line break in one of them can bring a start command of its own.
+// A unit with a second such line is therefore refused. The first builds quoted
+// an argument as a Go string, so both quoted forms count.
+func systemdUnitStartsWith(definition, configPath string) bool {
+	parts := strings.Split(definition, "\nExecStart=")
+	if len(parts) != 2 {
 		return false
 	}
-	return daemonServiceMarkerHasOneReading(definition) || daemonServiceRunsConfig(definition, configPath)
-}
-
-// daemonServiceMarkerHasOneReading reports whether the owner comment can name
-// only one config path. Text that looks like the env field can be part of the
-// path. So can a line break, unless the comment is closed or the unit starts on
-// the next line.
-func daemonServiceMarkerHasOneReading(definition string) bool {
-	_, record, _ := strings.Cut(definition, daemonServiceOwner+" config=")
-	line, next, _ := strings.Cut(record, "\n")
-	return !strings.Contains(line, " env=") && (strings.HasSuffix(line, " -->") || strings.HasPrefix(next, "[Unit]"))
-}
-
-// daemonServiceRunsConfig reports whether the service starts with configPath as
-// its -config argument. The quoting and the XML escaping keep a path from
-// imitating the argument. The first builds quoted a systemd argument as a Go
-// string, so both forms count.
-func daemonServiceRunsConfig(definition, configPath string) bool {
-	if strings.Contains(definition, "<string>-config</string><string>"+html.EscapeString(configPath)+"</string>") {
-		return true
+	program, err := strconv.QuotedPrefix(parts[1])
+	if err != nil {
+		return false
 	}
-	_, command, _ := strings.Cut(definition, "\nExecStart=")
-	command, _, _ = strings.Cut(command, "\nRestart=")
-	return slices.ContainsFunc([]string{serviceunit.QuoteArg(configPath), strconv.Quote(configPath)}, func(argument string) bool {
-		return strings.Contains(command+" ", " -config "+argument+" ")
-	})
+	arguments := strings.TrimPrefix(parts[1], program)
+	return strings.HasPrefix(arguments, " -config "+serviceunit.QuoteArg(configPath)+"\n") ||
+		strings.HasPrefix(arguments, " -config "+strconv.Quote(configPath)+"\n")
+}
+
+// launchAgentStartsWith reports whether the launch agent's only argument list is
+// one program with configPath as its only -config argument. The first build
+// wrote its record without escaping, so a path there can bring a list of its
+// own. A definition with a second list is therefore refused.
+func launchAgentStartsWith(definition, configPath string) bool {
+	parts := strings.Split(definition, "<key>ProgramArguments</key><array><string>")
+	if len(parts) != 2 {
+		return false
+	}
+	_, arguments, _ := strings.Cut(parts[1], "</string>")
+	return strings.HasPrefix(arguments, "<string>-config</string><string>"+html.EscapeString(configPath)+"</string></array>")
 }
 
 func xmlCommentEscape(value string) string {

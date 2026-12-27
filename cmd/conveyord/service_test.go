@@ -1053,10 +1053,8 @@ func TestDaemonServiceNeverTouchesASetupWithASharedPathPrefix(t *testing.T) {
 // config path. Its owner must keep it, and a shorter path must not take it.
 func TestDaemonServiceRecognizesADefinitionWithoutTheEnvField(t *testing.T) {
 	const config = "/srv/conveyor.yaml.staging"
-	for goos, definition := range map[string]string{
-		"linux":  "# conveyord-service-v1 config=" + config + "\n[Unit]\nDescription=Conveyor control-plane daemon\n",
-		"darwin": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- conveyord-service-v1 config=" + config + " -->\n<plist version=\"1.0\"></plist>\n",
-	} {
+	for _, goos := range []string{"linux", "darwin"} {
+		definition := olderDefinition(goos, config)
 		for _, act := range daemonServiceActs {
 			t.Run(goos+" "+act.name, func(t *testing.T) {
 				root := t.TempDir()
@@ -1095,8 +1093,8 @@ func olderDefinition(goos, configPath string) string {
 }
 
 // A config path or an env file path can hold the text that ends the recorded
-// path. The path that the service starts with then decides: the other setup is
-// refused and changes nothing, and the owner's command succeeds.
+// path. Only the setup whose path the service starts with owns it: the other
+// setup is refused and changes nothing, and the owner's command succeeds.
 func TestDaemonServiceOwnerIsTheConfigItStartsWith(t *testing.T) {
 	const short, long = "/srv/app", "/srv/app env=staging.yaml"
 	for _, tc := range []struct {
@@ -1113,6 +1111,10 @@ func TestDaemonServiceOwnerIsTheConfigItStartsWith(t *testing.T) {
 		{name: "env file holds the field text", owner: short, other: short + " env=ROOT/a", envName: "a env=b"},
 		{name: "path like a whole env field", owner: short + " env=/srv/.env", other: short, envName: ".env"},
 		{name: "older path like a whole env field", owner: short + " env=/srv/.env", other: short, older: true},
+		{name: "line break and unit start", owner: short + "\n[Unit]staging.yaml", other: short, envName: ".env"},
+		{name: "older line break and unit start", owner: short + "\n[Unit]staging.yaml", other: short, older: true},
+		{name: "owner record in the path", owner: "/srv/conveyord-service-v1 config=/srv/app", other: short, envName: ".env"},
+		{name: "older owner record in the path", owner: "/srv/conveyord-service-v1 config=/srv/app", other: short, older: true},
 		{name: "quoted characters", owner: short + ` env=100%$"\&.yaml`, other: short, envName: ".env"},
 		{name: "older quoted characters", owner: short + ` env=100%$"\&.yaml`, other: short, older: true},
 	} {
@@ -1156,28 +1158,128 @@ func TestDaemonServiceOwnerIsTheConfigItStartsWith(t *testing.T) {
 	}
 }
 
-// A record with two readings and no start command that settles them belongs to
-// nobody, so no verb acts on it. The same record with its start command still
-// belongs to its owner.
+// requireDefinitionRefused installs definition as the service of a new root and
+// runs each verb for configPath. A refusal must run and change nothing.
+func requireDefinitionRefused(t *testing.T, goos, definition, configPath string) {
+	t.Helper()
+	for _, act := range daemonServiceActs {
+		platform, paths, recorder := recordedService(t, goos, t.TempDir(), configPath)
+		writeOwnerFile(t, paths.Unit, definition)
+		if err := act.run(t.Context(), platform, paths); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
+			t.Errorf("%s for %q error=%v, want %q", act.name, configPath, err, act.refusal)
+			continue
+		}
+		if got := readDefinition(t, paths.Unit); got != definition || len(recorder.calls) != 0 {
+			t.Errorf("%s for %q ran %q and left:\n%s", act.name, configPath, recorder.commands(), got)
+		}
+	}
+}
+
+// The owner record and the start command must both name the setup. A definition
+// where only one of them does belongs to nobody. The whole definition belongs to
+// its owner in the same test.
 func TestDaemonServiceWithAnUnsettledOwnerIsRefused(t *testing.T) {
-	for _, goos := range []string{"linux", "darwin"} {
-		for _, act := range daemonServiceActs {
-			for _, configPath := range []string{"/srv/app", "/srv/app env=staging.yaml"} {
-				t.Run(goos+" "+act.name+" "+filepath.Base(configPath), func(t *testing.T) {
-					platform, paths, recorder := recordedService(t, goos, t.TempDir(), configPath)
-					whole := olderDefinition(goos, "/srv/app env=staging.yaml")
-					unsettled := strings.ReplaceAll(whole, "-config", "-other")
-					writeOwnerFile(t, paths.Unit, unsettled)
-					if err := act.run(t.Context(), platform, paths); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
-						t.Fatalf("error=%v, want %q", err, act.refusal)
+	const config = "/srv/conveyor.yaml"
+	const record = "conveyord-service-v1 config=" + config
+	const program = "<string>/opt/conveyor/conveyord</string>"
+	const list = "<key>ProgramArguments</key><array>" + program + "<string>-config</string><string>" + config + "</string></array>"
+	for _, tc := range []struct{ goos, name, old, replacement string }{
+		{"linux", "record inside the comment", record, "not " + record},
+		{"linux", "record of another setup", record, "conveyord-service-v1 config=/srv/other.yaml"},
+		{"linux", "no config argument", ` -config "` + config + `"`, ""},
+		{"linux", "another config argument", ` -config "` + config + `"`, ` -config "/srv/other.yaml"`},
+		{"linux", "a second config argument", ` -config "` + config + `"`, ` -config "` + config + `" -config "/srv/other.yaml"`},
+		{"linux", "a second start command", "\nRestart=", "\nExecStart=\"/opt/conveyor/conveyord\" -config \"/srv/other.yaml\"\nRestart="},
+		{"darwin", "record inside the comment", record, "not " + record},
+		{"darwin", "record of another setup", record, "conveyord-service-v1 config=/srv/other.yaml"},
+		{"darwin", "no config argument", "<string>-config</string><string>" + config + "</string>", ""},
+		{"darwin", "another config argument", "<string>" + config + "</string>", "<string>/srv/other.yaml</string>"},
+		{"darwin", "a second config argument", "</string></array>", "</string><string>-config</string><string>/srv/other.yaml</string></array>"},
+		{"darwin", "a second argument list", list, list + strings.ReplaceAll(list, config, "/srv/other.yaml")},
+		{"darwin", "argument outside the list", list, "<key>Other</key><array>" + program + "<string>-config</string><string>" + config + "</string></array>"},
+	} {
+		t.Run(tc.goos+" "+tc.name, func(t *testing.T) {
+			whole := olderDefinition(tc.goos, config)
+			if !isOwnedDaemonService(whole, config) {
+				t.Fatalf("the whole definition has no owner:\n%s", whole)
+			}
+			if count := strings.Count(whole, tc.old); count != 1 {
+				t.Fatalf("definition holds %q %d times:\n%s", tc.old, count, whole)
+			}
+			requireDefinitionRefused(t, tc.goos, strings.Replace(whole, tc.old, tc.replacement, 1), config)
+		})
+	}
+}
+
+// A raw path can bring a whole start command of its own: a line break in a unit
+// path, or an unescaped path in the comment of the first launch agents. The
+// setup that this command names must not own the service.
+func TestDaemonServiceStartCommandInsideAPathIsRefused(t *testing.T) {
+	const short = "/srv/app"
+	imitation := "\nExecStart=\"/opt/conveyor/conveyord\" -config \"" + short + "\"\nRestart=on-failure\nx"
+	list := "<key>ProgramArguments</key><array><string>/opt/conveyor/conveyord</string><string>-config</string><string>" + short + "</string></array>"
+	platform := testDaemonPlatform(t)
+	configPath := short + " env=" + imitation + "/staging.yaml"
+	inConfig, err := resolveDaemonServiceWithEnvironment(platform, configPath, "/srv/.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inEnvFile, err := resolveDaemonServiceWithEnvironment(platform, short+" env=staging.yaml", "/srv/a"+imitation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := short + " env=" + list + "/staging.yaml"
+	firstAgent := strings.Replace(olderDefinition("darwin", owner), xmlCommentEscape(owner), owner, 1)
+	for _, tc := range []struct{ name, goos, definition, imitation string }{
+		{"config path", "linux", inConfig.Definition, imitation},
+		{"env file path", "linux", inEnvFile.Definition, imitation},
+		{"launch agent comment", "darwin", firstAgent, list},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(tc.definition, tc.imitation) {
+				t.Fatalf("definition lacks the imitation:\n%s", tc.definition)
+			}
+			requireDefinitionRefused(t, tc.goos, tc.definition, short)
+		})
+	}
+	// Without the imitation the same setups keep their services.
+	if plain := olderDefinition("darwin", short+" env=staging.yaml"); !isOwnedDaemonService(plain, short+" env=staging.yaml") {
+		t.Fatalf("plain definition lost its owner:\n%s", plain)
+	}
+}
+
+// No path that begins another path can own that path's service, wherever the
+// longer path is cut and whatever text it holds.
+func TestDaemonServiceIsOwnedByTheExactPathOnly(t *testing.T) {
+	for _, owner := range []string{
+		"/srv/app staging.yaml",
+		"/srv/app env=staging.yaml",
+		"/srv/app env=/srv/.env",
+		"/srv/app\n[Unit]staging.yaml",
+		"/srv/app\n[Unit]\nstaging.yaml",
+		"/srv/app -->staging.yaml",
+		"/srv/app -->\n<!DOCTYPE plist>staging.yaml",
+		"/srv/conveyord-service-v1 config=/srv/app",
+		"/srv/app\n# conveyord-service-v1 config=/srv/app\n[Unit]",
+		`/srv/app"staging".yaml`,
+		`/srv/app env=" -config "/srv/app"`,
+		`/srv/app\staging\\.yaml\`,
+		"/srv/app%staging%%.yaml%",
+		"/srv/app$staging$$.yaml$",
+		"/srv/app--staging&amp;<b>'.yaml",
+		"/srv/app env=</string></array><string>-config</string><string>/srv/app</string></array>",
+	} {
+		for _, goos := range []string{"linux", "darwin"} {
+			_, paths, _ := recordedService(t, goos, t.TempDir(), owner)
+			for name, definition := range map[string]string{"current": paths.Definition, "older": olderDefinition(goos, owner)} {
+				if !isOwnedDaemonService(definition, owner) {
+					t.Errorf("%s %s definition of %q lost its owner", goos, name, owner)
+				}
+				for cut := range len(owner) {
+					if isOwnedDaemonService(definition, owner[:cut]) {
+						t.Errorf("%s %s definition of %q belongs to %q", goos, name, owner, owner[:cut])
 					}
-					if got := readDefinition(t, paths.Unit); got != unsettled || len(recorder.calls) != 0 {
-						t.Fatalf("ran %q and left:\n%s", recorder.commands(), got)
-					}
-					if !isOwnedDaemonService(whole, "/srv/app env=staging.yaml") {
-						t.Fatal("the whole definition lost its owner")
-					}
-				})
+				}
 			}
 		}
 	}
