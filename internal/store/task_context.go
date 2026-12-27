@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -268,20 +269,33 @@ func TaskContextForTask(ctx context.Context, st Store, taskID string) (core.Task
 	return result, err
 }
 
+// TaskContextFromEvents resolves the attachments that events fold to. A
+// document that no longer exists is left out. Any other failed read returns
+// its error and no context, because a claim or an agent would otherwise work
+// from a context that silently lost a confirmed document.
 func TaskContextFromEvents(ctx context.Context, st Store, events []core.Event) (core.TaskContext, error) {
 	requirements, designs := ActiveTaskContextReferences(events)
 	result := core.TaskContext{Requirements: []core.TaskRequirementContext{}, Designs: []core.TaskDesignContext{}}
 	for id := range requirements {
 		document, getErr := st.GetRequirement(ctx, id)
-		if getErr != nil || document.CurrentVersion <= 0 {
+		if errors.Is(getErr, ErrNotFound) {
+			continue
+		}
+		if getErr != nil {
+			return core.TaskContext{}, getErr
+		}
+		if document.CurrentVersion <= 0 {
 			continue
 		}
 		result.Requirements = append(result.Requirements, core.TaskRequirementContext{ID: id, Title: document.Title, Version: document.CurrentVersion, Archived: document.Archived, SupersededBy: append([]string(nil), document.SupersededBy...)})
 	}
 	for id, version := range designs {
 		document, getErr := st.GetSystemDesign(ctx, id)
-		if getErr != nil {
+		if errors.Is(getErr, ErrNotFound) {
 			continue
+		}
+		if getErr != nil {
+			return core.TaskContext{}, getErr
 		}
 		result.Designs = append(result.Designs, core.TaskDesignContext{ID: id, Title: document.Title, Version: version, Archived: document.Archived, SupersededBy: append([]string(nil), document.SupersededBy...)})
 	}

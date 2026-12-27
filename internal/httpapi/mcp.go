@@ -790,6 +790,14 @@ func createTaskPolicyArgError(args map[string]any) *taskCreateError {
 			}
 		}
 	}
+	// A mistyped list would be read as an empty or shorter one, so the task
+	// could start before the work it depends on, or lose a document. Null
+	// stays the same as an omitted list.
+	for _, field := range []string{"depends_on", "requirement_ids", "system_design_ids"} {
+		if value := args[field]; value != nil && !isStringArray(value) {
+			return &taskCreateError{Status: http.StatusBadRequest, Message: field + " must be an array of strings; omit it or send null for an empty list"}
+		}
+	}
 	for _, field := range []string{"spec_approval", "merge_approval"} {
 		value, supplied := args[field]
 		if !supplied {
@@ -811,6 +819,21 @@ func createTaskPolicyArgError(args map[string]any) *taskCreateError {
 		}
 	}
 	return nil
+}
+
+// isStringArray reports whether a decoded JSON value is an array that holds
+// only strings.
+func isStringArray(value any) bool {
+	values, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range values {
+		if _, ok := item.(string); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // mcpCapabilities names each tool's capability, checked against the live
@@ -919,7 +942,10 @@ func (s *Server) mcpTaskStatus(ctx context.Context, taskID string) (nextaction.N
 		return nextaction.NextAction{}, errWorkspaceNotVisible
 	}
 	task, err := s.Store.GetTask(ctx, taskID)
-	if workspace, _ := store.WorkspaceFromContext(ctx); err != nil || task.Workspace != workspace {
+	if err != nil {
+		return nextaction.NextAction{}, mcpReadFailure(err)
+	}
+	if workspace, _ := store.WorkspaceFromContext(ctx); task.Workspace != workspace {
 		return nextaction.NextAction{}, store.ErrNotFound
 	}
 	opts, err := s.nextActionOptionsFor(ctx)
