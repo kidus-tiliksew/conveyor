@@ -801,7 +801,8 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 	if err != nil {
 		return core.DashboardSession{}, core.IdentityUser{}, err
 	}
-	if link.UserID == "" {
+	named := link.UserID != ""
+	if !named {
 		user, err := m.provisionUserLocked(ctx, link.Email, link.Email, true)
 		if err != nil {
 			return core.DashboardSession{}, core.IdentityUser{}, err
@@ -811,6 +812,11 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 	user, ok := m.users[link.UserID]
 	if !ok || user.Status != "active" {
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+	}
+	if named {
+		// An account that was off at the grant still has invitations, and
+		// this link is the act that accepts them.
+		m.redeemInvitationsLocked(ctx, user, true)
 	}
 	link.RedeemedAt = timePtr(now)
 	m.signInLinks[link.ID] = link

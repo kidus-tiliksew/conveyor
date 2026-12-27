@@ -724,7 +724,8 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		if err := tx.QueryRow(ctx, `UPDATE invitation_signin_tokens SET redeemed_at=now() WHERE token_hash=$1 AND redeemed_at IS NULL AND expires_at>now() RETURNING id,email,user_id`, hash[:]).Scan(&linkID, &email, &userID); err != nil {
 			return unusableLink(err)
 		}
-		if userID == nil {
+		named := userID != nil
+		if !named {
 			row, err := provisionIdentityUserInTx(ctx, tx, q, email, email, true)
 			if err != nil {
 				return err
@@ -737,6 +738,14 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		}
 		if err := tx.QueryRow(ctx, `SELECT id,email,display_name,status,created_at FROM users WHERE id=$1 AND status='active'`, *userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Status, &user.CreatedAt); err != nil {
 			return unusableLink(err)
+		}
+		if named {
+			// An account that was off at the grant still has invitations, and
+			// this link is the act that accepts them. The email lock already
+			// orders this step with a grant, a revocation and a deactivation.
+			if err := redeemWorkspaceInvitations(ctx, tx, q, db.User{ID: user.ID, Email: user.Email}, true); err != nil {
+				return err
+			}
 		}
 		var mintErr error
 		session, mintErr = mintDashboardSession(ctx, tx, *userID, true)

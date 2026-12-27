@@ -1815,6 +1815,18 @@ func (c revocationCase) redeemed(t *testing.T, email string, link core.IssuedSig
 	}
 }
 
+// usedUp proves that a second use of a redeemed link is refused and changes no
+// row and no ledger.
+func (c revocationCase) usedUp(t *testing.T, email string, link core.IssuedSignInLink) {
+	t.Helper()
+	before := c.state(t, email)
+	session, user, err := c.st.RedeemSignInLink(c.ctx, link.Value)
+	if !errors.Is(err, core.ErrInvalidCredential) || session != (core.DashboardSession{}) || user != (core.IdentityUser{}) {
+		t.Fatalf("second use answered session %q for account %q: error=%v, want the invalid credential error", session.ID, user.ID, err)
+	}
+	requireSameState(t, "second use of a link", before, c.state(t, email))
+}
+
 // fresh redeems a new address through the same reads, so a case that proves a
 // refusal also proves that those reads see an account, a session and a role.
 func (c revocationCase) fresh(t *testing.T, email string) {
@@ -2856,7 +2868,8 @@ func runAccountDeactivation(t *testing.T, factory Factory) {
 }
 
 // accountPreserve proves that neither act touches a role, a pending
-// invitation, a sign-in link, or a task assignment.
+// invitation, a sign-in link, or a task assignment, and that the kept link then
+// turns the kept invitation into a role.
 func accountPreserve(t *testing.T, c *accountCase) {
 	user := c.user(t, "account-preserve@example.test")
 	third := newForeignWorkspace(t, c.x, "account-third")
@@ -2896,10 +2909,17 @@ func accountPreserve(t *testing.T, c *accountCase) {
 	c.requireStatusOnly(t, reactivateAct, c.ownerActor(), user, off, on)
 	requireSameRows(t, "both acts together", before.rows, on.rows)
 
-	// The kept link still opens a session for the same account.
-	if session, redeemed, err := c.st.RedeemSignInLink(c.x.Context, link.Value); err != nil || redeemed.ID != user.ID || session.Value == "" {
-		t.Fatalf("the kept link opened a session for %q: %v", redeemed.ID, err)
+	// The kept link still opens a session for the same account, and turns the
+	// invitation that both acts kept into a role.
+	links := revocationCase{x: c.x, st: c.st, ctx: c.ctx, owner: c.owner, second: c.second}
+	row := links.issued(t, user.Email, link)
+	if row.UserID != user.ID {
+		t.Fatalf("the kept link names account %q, want %s", row.UserID, user.ID)
 	}
+	links.redeemed(t, user.Email, link, row, map[string]core.WorkspaceRole{
+		c.x.Workspace: core.WorkspaceRoleContributor, third: core.WorkspaceRoleOperator, c.second: core.WorkspaceRoleMaintainer,
+	})
+	links.usedUp(t, user.Email, link)
 }
 
 // accountCredentials proves that each kind of credential works before the
@@ -4042,30 +4062,19 @@ func (c *memberLinkCase) invited(t *testing.T, member core.IdentityUser, workspa
 	c.act(t, reactivateAct, c.ctx, member.Email, accountResult("active", 0))
 }
 
-// signsIn redeems a link that names member, and proves that the redemption
-// opened one session and left every role and invitation as it was.
-func (c *memberLinkCase) signsIn(t *testing.T, member core.IdentityUser, link core.IssuedSignInLink) {
+// signsIn redeems a link that names member. It proves that the redemption opened
+// one session and turned every pending invitation into a role with its event,
+// and that a second use is refused and changes nothing.
+func (c *memberLinkCase) signsIn(t *testing.T, member core.IdentityUser, link core.IssuedSignInLink, row RevocationRow, roles map[string]core.WorkspaceRole) {
 	t.Helper()
-	before := c.links.state(t, member.Email)
-	session, user, err := c.st.RedeemSignInLink(c.x.Context, link.Value)
-	requireOK(t, err)
-	after := c.links.state(t, member.Email)
-	if user.ID != member.ID || session.UserID != member.ID || len(after.table(RevocationSessions)) != len(before.table(RevocationSessions))+1 {
-		t.Fatalf("the link signed in %q with %d sessions, want %s with one more", user.ID, len(after.table(RevocationSessions)), member.ID)
-	}
-	for _, table := range []string{RevocationUsers, RevocationBindings, RevocationInvitations} {
-		requireSameRows(t, "redemption of a recovery link", before.table(table), after.table(table))
-	}
-	for scope := range before.workspace {
-		if added := requireAppended(t, "redemption ledger of "+scope, before.workspace[scope], after.workspace[scope]); len(added) != 0 {
-			t.Fatalf("the redemption recorded %d events in %s", len(added), scope)
-		}
-	}
+	c.links.redeemed(t, member.Email, link, row, roles)
+	c.links.usedUp(t, member.Email, link)
 }
 
-// memberLinkPending proves that a recovery link leaves the member's pending
-// invitations pending, here and elsewhere, and that the end of an invitation
-// still ends an unused recovery link.
+// memberLinkPending proves that sending a recovery link leaves the member's
+// pending invitations pending, that the end of an invitation still ends an
+// unused recovery link, and that using a link turns only the invitations that
+// are left into roles.
 func memberLinkPending(t *testing.T, c *memberLinkCase) {
 	member := c.member(t, "link-pending@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
 	c.invited(t, member, c.x.Workspace, c.second)
@@ -4073,16 +4082,21 @@ func memberLinkPending(t *testing.T, c *memberLinkCase) {
 	if roles := held.roles(RevocationInvitations); len(roles) != 2 || held.roles(RevocationBindings)[c.x.Workspace] != core.WorkspaceRoleViewer {
 		t.Fatalf("the member has the invitations %v and the roles %v, want two and the first role", roles, held.roles(RevocationBindings))
 	}
-	link, _ := c.send(t, c.x.Workspace, c.owner, member)
-	c.signsIn(t, member, link)
-	for _, workspace := range []string{c.second, c.x.Workspace} {
+	revoked := func(workspace string) {
 		link, row := c.send(t, c.x.Workspace, c.owner, member)
 		requireRevoked := c.links.revoke(t, member.Email, workspace)
 		c.links.refused(t, member.Email, link, row)
 		requireRevoked(t)
 	}
-	link, _ = c.send(t, c.x.Workspace, c.owner, member)
-	c.signsIn(t, member, link)
+	want := map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleMaintainer}
+	revoked(c.second)
+	link, row := c.send(t, c.x.Workspace, c.owner, member)
+	c.signsIn(t, member, link, row, want)
+
+	c.invited(t, member, c.second)
+	revoked(c.second)
+	link, row = c.send(t, c.x.Workspace, c.owner, member)
+	c.signsIn(t, member, link, row, want)
 }
 
 // memberLinkPublicNamed repeats the revocation of a link that names an
@@ -4100,14 +4114,14 @@ func memberLinkPublicNamed(t *testing.T, c *memberLinkCase) {
 		return user, link, row
 	}
 	user, link, row := resent("link-named@example.test")
-	twin, kept, _ := resent("link-named-twin@example.test")
+	twin, kept, keptRow := resent("link-named-twin@example.test")
 	requireRevoked := c.links.revoke(t, user.Email, c.x.Workspace)
 	after := c.links.refused(t, user.Email, link, row)
 	requireRevoked(t)
 	if users := after.table(RevocationUsers); len(users) != 1 || users[0].ID != user.ID || users[0].Value != "active" || len(after.table(RevocationSessions)) != 0 {
 		t.Fatalf("the refused link left %d accounts and %d sessions, want the same active account without a session", len(users), len(after.table(RevocationSessions)))
 	}
-	c.signsIn(t, twin, kept)
+	c.signsIn(t, twin, kept, keptRow, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleMaintainer})
 }
 
 // memberLinkReplay proves that the event gives the lineage projector nothing

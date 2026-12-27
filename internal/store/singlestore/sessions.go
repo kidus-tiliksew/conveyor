@@ -348,11 +348,14 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		if err := setClaim(ctx, tx, signInLinkClaimKey(email), signInLinkClaimNone); err != nil {
 			return translateBackendConflict(err)
 		}
+		// Resolving the account also turns its pending invitations into roles. An
+		// account that was off at the grant still has invitations, so a link that
+		// names an account takes the same step.
+		u, err := provisionIdentity(ctx, tx, email, email, true)
+		if err != nil {
+			return translateBackendConflict(err)
+		}
 		if !uid.Valid {
-			u, err := provisionIdentity(ctx, tx, email, email, true)
-			if err != nil {
-				return translateBackendConflict(err)
-			}
 			uid = sql.NullString{String: u.ID, Valid: true}
 			if _, err = tx.ExecContext(ctx, "UPDATE invitation_signin_tokens SET user_id=? WHERE id=?", u.ID, id); err != nil {
 				return translateBackendConflict(err)
