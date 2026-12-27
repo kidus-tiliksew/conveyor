@@ -924,30 +924,49 @@ func TestKitBoundedOutputLimitsRealChild(t *testing.T) {
 	}
 }
 
-// kitAfterResponse runs after with the count of finished responses, each time
-// the runner closes a response that it has read.
-type kitAfterResponse struct {
-	closed atomic.Int64
-	after  func(int64)
+// kitCallWatcher runs before with the number of each request just before it is
+// sent, and after when the runner has read that response and closes it.
+type kitCallWatcher struct {
+	sent          atomic.Int64
+	before, after func(int64)
 }
 
-type kitAfterResponseBody struct {
+type kitWatchedBody struct {
 	io.ReadCloser
-	owner *kitAfterResponse
+	closed func()
 }
 
-func (k *kitAfterResponse) RoundTrip(r *http.Request) (*http.Response, error) {
+func (k *kitCallWatcher) RoundTrip(r *http.Request) (*http.Response, error) {
+	n := k.sent.Add(1)
+	k.before(n)
 	response, err := http.DefaultTransport.RoundTrip(r)
 	if err == nil {
-		response.Body = kitAfterResponseBody{response.Body, k}
+		response.Body = kitWatchedBody{response.Body, func() { k.after(n) }}
 	}
 	return response, err
 }
 
-func (b kitAfterResponseBody) Close() error {
+func (b kitWatchedBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.owner.after(b.owner.closed.Add(1))
+	b.closed()
 	return err
+}
+
+// kitCancelAroundCall runs cancel just before call n is sent, so that call
+// fails, or just after its response is read, so that call succeeds and only the
+// next step sees the end. Both are certain, unlike a cancel from the server.
+func kitCancelAroundCall(t *testing.T, n int64, after bool, cancel func()) {
+	t.Helper()
+	at := func(when bool) func(int64) {
+		return func(call int64) {
+			if call == n && when {
+				cancel()
+			}
+		}
+	}
+	previous := http.DefaultClient.Transport
+	t.Cleanup(func() { http.DefaultClient.Transport = previous })
+	http.DefaultClient.Transport = &kitCallWatcher{before: at(!after), after: at(after)}
 }
 
 // A started attempt that fails in the last checks before its child ends as
@@ -974,27 +993,23 @@ func TestKitRunnerFailureJustBeforeStartIsReported(t *testing.T) {
 			e.TimeoutSeconds = 0
 			e.Operations = []verification.Operation{{ID: "create", TargetBinding: "fixture"}}
 		}, "blocked", "verification authority could not be confirmed before operation preparation"},
-		{"the run is cancelled during an operation's registration", func(_ *testing.T, f *kitExecutionFixture, e *verification.Exercise, cancel context.CancelCauseFunc) {
+		{"the run is cancelled during an operation's registration", func(t *testing.T, _ *kitExecutionFixture, e *verification.Exercise, cancel context.CancelCauseFunc) {
 			e.Operations = []verification.Operation{{ID: "create", TargetBinding: "fixture"}}
-			// The renewal and the context read finish; the registration does not.
-			kitCancelAfterResponse(t, 2, func() { cancel(context.Canceled) })
+			// The registration follows the check's two calls.
+			kitCancelAroundCall(t, 3, false, func() { cancel(context.Canceled) })
 		}, "blocked", "declared operation create could not be prepared"},
-		{"the run is cancelled during the check", func(_ *testing.T, f *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
-			f.onContext = func(call int) {
-				if call == 1 {
-					cancel(context.Canceled)
-				}
-			}
+		{"the run is cancelled during the check", func(t *testing.T, _ *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
+			// The check is a renewal and then a context read.
+			kitCancelAroundCall(t, 2, false, func() { cancel(context.Canceled) })
 		}, "blocked", authority},
 		{"the run is cancelled after the check", func(t *testing.T, _ *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
-			// The check is a renewal and then a context read.
-			kitCancelAfterResponse(t, 2, func() { cancel(context.Canceled) })
+			kitCancelAroundCall(t, 2, true, func() { cancel(context.Canceled) })
 		}, "blocked", ended},
 		{"the check finds the claim lost", func(_ *testing.T, f *kitExecutionFixture, _ *verification.Exercise, _ context.CancelCauseFunc) {
 			f.onContext = func(call int) { f.contextFails = call == 1 }
 		}, "", ""},
-		{"a sibling finds the claim lost after the check", func(t *testing.T, f *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
-			kitCancelAfterResponse(t, 2, func() { cancel(errKitClaimLost) })
+		{"a sibling finds the claim lost after the check", func(t *testing.T, _ *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
+			kitCancelAroundCall(t, 2, true, func() { cancel(errKitClaimLost) })
 		}, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1030,19 +1045,6 @@ func TestKitRunnerFailureJustBeforeStartIsReported(t *testing.T) {
 			}
 		})
 	}
-}
-
-// kitCancelAfterResponse runs cancel when the runner has read response n in
-// full, so the call that read it succeeds and the next step sees the end.
-func kitCancelAfterResponse(t *testing.T, n int64, cancel func()) {
-	t.Helper()
-	previous := http.DefaultClient.Transport
-	t.Cleanup(func() { http.DefaultClient.Transport = previous })
-	http.DefaultClient.Transport = &kitAfterResponse{after: func(closed int64) {
-		if closed == n {
-			cancel()
-		}
-	}}
 }
 
 // A variable that counts tokens is a setting. Every other secret name, and a
