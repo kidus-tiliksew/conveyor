@@ -842,3 +842,37 @@ func TestRepositorySnapshotScope(t *testing.T) {
 	next, _ := WithRepositorySnapshot(t.Context())
 	check("the next pass", next, client, "demo", "one", "org/first", "", 1)
 }
+
+// GitHub sets a token's expiry to one hour after its own time. A local clock
+// that is up to a minute behind must still accept the token.
+func TestAppTokenAcceptsASlowerLocalClock(t *testing.T) {
+	_, private := appTestKey(t)
+	local := time.Now().UTC().Truncate(time.Second)
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "demo", AppID: 41, InstallationID: 12}, PrivateKey: private}
+	for _, tc := range []struct {
+		behind   time.Duration
+		accepted bool
+	}{
+		{5 * time.Second, true},
+		{59 * time.Second, true},
+		{61 * time.Second, false},
+	} {
+		mints := 0
+		client := &AppClient{Now: func() time.Time { return local }, Runner: func(string, string) AppRunner {
+			return func(context.Context, ...string) ([]byte, error) {
+				mints++
+				return json.Marshal(map[string]any{"token": "slow-clock-private-token", "expires_at": local.Add(tc.behind + time.Hour)})
+			}
+		}}
+		token, err := client.Token(t.Context(), "demo", app)
+		if mints != 1 {
+			t.Fatalf("%s behind: mints=%d", tc.behind, mints)
+		}
+		if tc.accepted && (err != nil || token != "slow-clock-private-token") {
+			t.Errorf("%s behind: the token was refused: %v", tc.behind, err)
+		}
+		if !tc.accepted && (ErrorCategory(err) != ForgeResponse || token != "" || len(client.cache) != 0) {
+			t.Errorf("%s behind: the token was accepted, or failed as %q", tc.behind, ErrorCategory(err))
+		}
+	}
+}

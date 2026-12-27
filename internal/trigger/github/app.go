@@ -27,6 +27,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 )
 
+// appClockAllowance is how far GitHub's clock may be from the local one. The
+// signed request backdates its issue time by it, and a token's lifetime check
+// adds it.
+const appClockAllowance = time.Minute
+
 // AppCredentials signs only in memory (DEC-59; req-delivery-and-forge AC-1.6).
 type AppCredentials struct {
 	AppID      int64
@@ -50,7 +55,7 @@ func (a AppCredentials) JWT(now time.Time) (string, error) {
 	if err := key.Validate(); err != nil {
 		return "", errors.New("invalid GitHub App RSA identity")
 	}
-	claims, _ := json.Marshal(map[string]any{"iat": now.Add(-time.Minute).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": a.AppID})
+	claims, _ := json.Marshal(map[string]any{"iat": now.Add(-appClockAllowance).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": a.AppID})
 	input := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	digest := sha256.Sum256([]byte(input))
 	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
@@ -194,11 +199,13 @@ func (c *AppClient) TokenWithPermissions(ctx context.Context, workspace string, 
 		return "", nil, forgeResponseError("invalid GitHub App token response")
 	}
 	// Bound expiry from receipt: network time before GitHub mints a token
-	// must not make a legitimate one-hour token appear too long-lived.
+	// must not make a legitimate one-hour token appear too long-lived. GitHub
+	// sets the expiry by its own clock, so a slower local clock needs the
+	// allowance too.
 	now = c.now()
 	// Register even malformed candidate tokens before returning any diagnostic.
 	redact.RegisterSecret(result.Token, result.ExpiresAt)
-	if result.Token == "" || !result.ExpiresAt.After(now.Add(5*time.Minute)) || result.ExpiresAt.After(now.Add(time.Hour)) {
+	if result.Token == "" || !result.ExpiresAt.After(now.Add(5*time.Minute)) || result.ExpiresAt.After(now.Add(time.Hour+appClockAllowance)) {
 		return "", nil, forgeResponseError("invalid GitHub App token expiry")
 	}
 	// The permissions are decoded only now, so a value Conveyor cannot read
