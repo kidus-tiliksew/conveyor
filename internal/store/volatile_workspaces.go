@@ -126,8 +126,12 @@ func (m *volatileMemory) BootstrapWorkspaceConfig(_ context.Context, cfg *config
 			if marshalErr != nil {
 				return false, marshalErr
 			}
-			record.ConfigYAML = string(canonical)
-			m.workspaces[cfg.Workspace] = record
+			// The parser also reports a row that already holds the current
+			// text, and a start has nothing to write then.
+			if string(canonical) != record.ConfigYAML {
+				record.ConfigYAML = string(canonical)
+				m.workspaces[cfg.Workspace] = record
+			}
 		}
 		return false, nil
 	}

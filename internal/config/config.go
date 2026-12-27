@@ -1412,6 +1412,12 @@ func normalizePolicy(next *Config, document WorkspaceDocument) (*Config, error) 
 			return nil, fmt.Errorf("repo %d: name duplicates repo %d", i, first)
 		}
 		seen[repo.Name] = i
+		// A task takes its base branch from here, and a task without one can
+		// be neither checked out nor submitted. The deployment file reads an
+		// empty base the same way.
+		if strings.TrimSpace(repo.Base) == "" {
+			next.Repos[i].Base = "main"
+		}
 	}
 	return next, nil
 }
