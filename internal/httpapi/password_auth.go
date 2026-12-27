@@ -45,19 +45,24 @@ func newPasswordAttemptLimiter() *passwordAttemptLimiter {
 	return &passwordAttemptLimiter{windows: make(map[string]passwordAttemptWindowState), now: time.Now}
 }
 
-// allow counts one attempt against each key in order and stops at the first
-// refusal. Callers name the source before the account, so a source that is over
-// its limit cannot add invented addresses to the table.
+// allow counts one attempt against each key in order. Callers name the source
+// before the account: after a refusal, a later key counts only in a window that
+// it already has, so a source that is over its limit cannot add invented
+// addresses to the table.
 func (l *passwordAttemptLimiter) allow(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now().UTC()
+	allowed := true
 	for _, key := range keys {
-		if !l.countLocked(key, now) {
-			return false
+		if allowed {
+			allowed = l.countLocked(key, now)
+		} else if state, known := l.windows[key]; known && !state.finished(now) {
+			state.count++
+			l.windows[key] = state
 		}
 	}
-	return true
+	return allowed
 }
 
 func (l *passwordAttemptLimiter) countLocked(key string, now time.Time) bool {

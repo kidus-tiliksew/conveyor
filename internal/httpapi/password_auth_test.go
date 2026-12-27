@@ -105,7 +105,7 @@ func TestPasswordSourceProxyBudget(t *testing.T) {
 				want[passwordAccountLimitKey(email(attempt))] = 1
 			}
 			sixth := call(6, tc.peer, tc.forwarded)
-			// The source is over its limit, so its sixth address is not counted.
+			// The source is over its limit, so its sixth address adds no key.
 			if sixth.Code != http.StatusTooManyRequests {
 				t.Errorf("sixth attempt status = %d, want 429", sixth.Code)
 			}
