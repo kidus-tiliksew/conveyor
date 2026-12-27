@@ -57,6 +57,7 @@ func rawRowFixture(t *testing.T, id string, secrets redact.SecretSource, configu
 		{TaskID: id, Kind: "work_order.progress_reported", Payload: core.JSONPayload(map[string]any{"message": "stored raw " + rawRowToken, "nested": map[string]any{"key": rawRowAppKey}})},
 		{TaskID: id, Kind: "artifact.recorded", Payload: core.JSONPayload(map[string]any{"artifact_id": rawRowDigest, "count": 7})},
 		{TaskID: id, Kind: "dispatch.failed", Payload: core.JSONPayload(map[string]any{"error": "failed raw " + rawRowToken, "attempt": 1})},
+		{TaskID: id, Kind: "context.artifact_fetch_observed", Payload: core.JSONPayload(map[string]any{"outcome": "observed raw " + rawRowToken})},
 	} {
 		if err := st.AppendEvent(ctx, event); err != nil {
 			t.Fatal(err)
@@ -400,7 +401,7 @@ func TestTaskPageHistoryAuditAndGateActsRedactRowsStoredRaw(t *testing.T) {
 		task.ReviewedHeadSHA = "reviewed-head"
 	}
 	for _, route := range []rawRoute{
-		{name: "complete activity", method: http.MethodGet, path: "/v1/tasks/{id}/activity", status: http.StatusOK, want: []string{shownRawBody, shownRawEvent, shownRawHuman, rawRowDigest}},
+		{name: "complete activity", method: http.MethodGet, path: "/v1/tasks/{id}/activity", status: http.StatusOK, want: []string{shownRawBody, shownRawEvent, shownRawHuman, "observed raw [REDACTED:pattern]", rawRowDigest}},
 		{name: "bounded activity", method: http.MethodGet, path: "/v1/tasks/{id}/activity?view=bounded", status: http.StatusOK, want: []string{shownRawBody, `"payload":{"attempt":1,"error":"` + shownRawHuman, `"dispatch_failure":{"at":"`, `"error":"` + shownRawHuman + `","event_id":`}},
 		{name: "history", method: http.MethodGet, path: "/v1/tasks/{id}/history", status: http.StatusOK, want: []string{shownRawEvent, shownRawHuman, rawRowDigest}},
 		{name: "human history", method: http.MethodGet, path: "/v1/tasks/{id}/history?selection=human", status: http.StatusOK, want: []string{shownRawHuman}},

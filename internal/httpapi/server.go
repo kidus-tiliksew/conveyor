@@ -3608,11 +3608,18 @@ func (s *Server) requestRedactor(ctx context.Context) (*redact.Redactor, error) 
 	return s.mcpReadRedactor(ctx)
 }
 
-// redactEventsForRead returns redacted copies of events. The recorded events
-// stay as they are.
+// redactEventsForRead returns copies of a task's events with their secrets
+// removed, for the steps of the task page that cut text. The recorded events
+// stay as they are. Context observations keep their payload here: they can
+// hold most of a task's event bytes, no step cuts their text, and the writer
+// redacts the whole answer.
 func redactEventsForRead(events []core.Event, redactor *redact.Redactor) ([]core.Event, error) {
 	shown := make([]core.Event, len(events))
 	for i, event := range events {
+		if strings.HasPrefix(event.Kind, "context.") && strings.HasSuffix(event.Kind, "_observed") {
+			shown[i] = event
+			continue
+		}
 		clean, err := redactEventForRead(event, redactor)
 		if err != nil {
 			return nil, fmt.Errorf("event %d: %w", event.ID, err)
