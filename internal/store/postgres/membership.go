@@ -237,29 +237,8 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 		} else if lookupErr != nil {
 			return lookupErr
 		} else {
-			var previousRole core.WorkspaceRole
-			roleErr := tx.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspaceID, userID).Scan(&previousRole)
-			if roleErr != nil && !errors.Is(roleErr, pgx.ErrNoRows) {
-				return roleErr
-			}
-			if roleErr == nil && previousRole == core.WorkspaceRoleOperator && role != core.WorkspaceRoleOperator {
-				var operators int
-				if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_role_bindings WHERE workspace_id=$1 AND role=$2`, workspaceID, core.WorkspaceRoleOperator).Scan(&operators); err != nil {
-					return err
-				}
-				if operators <= 1 {
-					return store.ErrLastWorkspaceOperator
-				}
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role)
-				VALUES($1,$2,$3) ON CONFLICT(workspace_id,user_id) DO UPDATE SET role=excluded.role,updated_at=now()
-			`, workspaceID, userID, role); err != nil {
+			if err := setMemberRoleTx(ctx, tx, q, workspaceID, userID, role); err != nil {
 				return err
-			}
-			if roleErr == nil && core.RoleAllows(previousRole, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
-				if err := clearMemberAssignmentsTx(ctx, tx, q, workspaceID, userID); err != nil {
-					return err
-				}
 			}
 			if _, err := tx.Exec(ctx, `DELETE FROM workspace_membership_invitations WHERE workspace_id=$1 AND email=$2`, workspaceID, email); err != nil {
 				return err
@@ -272,6 +251,36 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 		})})
 	})
 	return result, err
+}
+
+// setMemberRoleTx gives the account the role in place of any role it has. It
+// refuses to lower the last operator, and it clears the assignments of a member
+// who can no longer claim work. The caller holds the workspace row lock, so no
+// other role change can alter the count of operators before this one commits.
+func setMemberRoleTx(ctx context.Context, tx pgx.Tx, q *db.Queries, workspaceID, userID string, role core.WorkspaceRole) error {
+	var previousRole core.WorkspaceRole
+	roleErr := tx.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspaceID, userID).Scan(&previousRole)
+	if roleErr != nil && !errors.Is(roleErr, pgx.ErrNoRows) {
+		return roleErr
+	}
+	if roleErr == nil && previousRole == core.WorkspaceRoleOperator && role != core.WorkspaceRoleOperator {
+		var operators int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_role_bindings WHERE workspace_id=$1 AND role=$2`, workspaceID, core.WorkspaceRoleOperator).Scan(&operators); err != nil {
+			return err
+		}
+		if operators <= 1 {
+			return store.ErrLastWorkspaceOperator
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role)
+		VALUES($1,$2,$3) ON CONFLICT(workspace_id,user_id) DO UPDATE SET role=excluded.role,updated_at=now()
+	`, workspaceID, userID, role); err != nil {
+		return err
+	}
+	if roleErr == nil && core.RoleAllows(previousRole, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
+		return clearMemberAssignmentsTx(ctx, tx, q, workspaceID, userID)
+	}
+	return nil
 }
 
 // RevokeWorkspaceInvitation removes only an unredeemed invitation. The caller

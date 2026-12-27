@@ -402,11 +402,16 @@ func (m *volatileMemory) provisionUserLocked(ctx context.Context, email, display
 		}
 		return identityUser{}, errors.New("provisioned account is deactivated")
 	}
-	m.redeemInvitationsLocked(ctx, user, byLink)
+	if err := m.redeemInvitationsLocked(user, byLink); err != nil {
+		return identityUser{}, err
+	}
 	return user, nil
 }
 
-func (m *volatileMemory) redeemInvitationsLocked(_ context.Context, user identityUser, byLink bool) {
+// redeemInvitationsLocked turns every invitation of the account into a role.
+// This store cannot roll back, so it checks all of them before the first write:
+// one that would lower a last operator refuses the whole step.
+func (m *volatileMemory) redeemInvitationsLocked(user identityUser, byLink bool) error {
 	var keys []memoryScopedKey
 	for key := range m.invitations {
 		if key.id == user.Email {
@@ -415,9 +420,13 @@ func (m *volatileMemory) redeemInvitationsLocked(_ context.Context, user identit
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].workspace < keys[j].workspace })
 	for _, key := range keys {
+		if m.lowersLastOperatorLocked(key.workspace, user.ID, m.invitations[key].Role) {
+			return ErrLastWorkspaceOperator
+		}
+	}
+	for _, key := range keys {
 		invitation := m.invitations[key]
 		delete(m.invitations, key)
-		m.memberships[memoryScopedKey{workspace: key.workspace, id: user.ID}] = workspaceBinding{Role: invitation.Role, CreatedAt: time.Now().UTC()}
 		actorID := UserActorID(invitation.InvitedBy)
 		payload := map[string]any{
 			"workspace_id": key.workspace, "user_id": user.ID, "email": user.Email, "role": invitation.Role,
@@ -427,11 +436,14 @@ func (m *volatileMemory) redeemInvitationsLocked(_ context.Context, user identit
 			actorID = UserActorID(user.ID)
 			payload["invited_by"] = invitation.InvitedBy
 		}
-		m.recordEventLocked(Actor{ID: actorID, Role: core.ActorUser}, key.workspace, core.Event{
+		actor := Actor{ID: actorID, Role: core.ActorUser}
+		m.setMemberRoleLocked(key.workspace, user.ID, invitation.Role, func(event core.Event) { m.recordEventLocked(actor, key.workspace, event) })
+		m.recordEventLocked(actor, key.workspace, core.Event{
 			Kind: "workspace.membership_granted", ActorID: actorID, ActorRole: core.ActorUser, At: time.Now().UTC(),
 			Payload: core.JSONPayload(payload),
 		})
 	}
+	return nil
 }
 
 func (m *volatileMemory) personalTokenEventLocked(ctx context.Context, credential identityCredential, kind string) {
@@ -801,7 +813,8 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 	if err != nil {
 		return core.DashboardSession{}, core.IdentityUser{}, err
 	}
-	if link.UserID == "" {
+	named := link.UserID != ""
+	if !named {
 		user, err := m.provisionUserLocked(ctx, link.Email, link.Email, true)
 		if err != nil {
 			return core.DashboardSession{}, core.IdentityUser{}, err
@@ -811,6 +824,13 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 	user, ok := m.users[link.UserID]
 	if !ok || user.Status != "active" {
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+	}
+	if named {
+		// An account that was off at the grant still has invitations, and
+		// this link is the act that accepts them.
+		if err := m.redeemInvitationsLocked(user, true); err != nil {
+			return core.DashboardSession{}, core.IdentityUser{}, err
+		}
 	}
 	link.RedeemedAt = timePtr(now)
 	m.signInLinks[link.ID] = link
@@ -1354,25 +1374,40 @@ func (m *volatileMemory) GrantWorkspaceRole(ctx context.Context, email, workspac
 	if invitation {
 		m.invitations[memoryScopedKey{workspace: workspaceID, id: email}] = workspaceInvitation{Role: role, InvitedBy: credential.OwnerUserID, CreatedAt: now}
 	} else {
-		key := memoryScopedKey{workspace: workspaceID, id: user.ID}
-		previous, bound := m.memberships[key]
-		if bound && previous.Role == core.WorkspaceRoleOperator && role != core.WorkspaceRoleOperator && m.operatorCount(workspaceID) <= 1 {
+		if m.lowersLastOperatorLocked(workspaceID, user.ID, role) {
 			return core.MembershipGrant{}, ErrLastWorkspaceOperator
 		}
-		binding := workspaceBinding{Role: role, CreatedAt: now}
-		if bound {
-			binding.CreatedAt = previous.CreatedAt
-		}
-		m.memberships[key] = binding
-		if bound && core.RoleAllows(previous.Role, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
-			m.clearMemberAssignmentsLocked(ctx, workspaceID, user.ID)
-		}
+		m.setMemberRoleLocked(workspaceID, user.ID, role, func(event core.Event) { m.appendEventLocked(ctx, event) })
 		delete(m.invitations, memoryScopedKey{workspace: workspaceID, id: email})
 	}
 	m.workspaceEventLocked(ctx, workspaceID, core.Event{Kind: "workspace.membership_granted", Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspaceID, "email": email, "role": role, "invitation": invitation, "granted_by": credential.OwnerUserID,
 	})})
 	return core.MembershipGrant{Email: email, Role: role, Invitation: invitation}, nil
+}
+
+// lowersLastOperatorLocked reports whether the role would leave the workspace
+// with no operator role.
+func (m *volatileMemory) lowersLastOperatorLocked(workspaceID, userID string, role core.WorkspaceRole) bool {
+	previous := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
+	return previous.Role == core.WorkspaceRoleOperator && role != core.WorkspaceRoleOperator && m.operatorCount(workspaceID) <= 1
+}
+
+// setMemberRoleLocked gives the account the role in place of any role it has,
+// and clears the assignments of a member who can no longer claim work. The
+// caller has refused a change that lowersLastOperatorLocked reports. record
+// writes each event under the caller's actor.
+func (m *volatileMemory) setMemberRoleLocked(workspaceID, userID string, role core.WorkspaceRole, record func(core.Event)) {
+	key := memoryScopedKey{workspace: workspaceID, id: userID}
+	previous, bound := m.memberships[key]
+	binding := workspaceBinding{Role: role, CreatedAt: time.Now().UTC()}
+	if bound {
+		binding.CreatedAt = previous.CreatedAt
+	}
+	m.memberships[key] = binding
+	if bound && core.RoleAllows(previous.Role, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
+		m.clearMemberAssignmentsLocked(workspaceID, userID, record)
+	}
 }
 
 // RevokeWorkspaceInvitation implements MembershipStore.
@@ -1435,14 +1470,14 @@ func (m *volatileMemory) RevokeWorkspaceRole(ctx context.Context, userID, worksp
 		return ErrLastWorkspaceOperator
 	}
 	delete(m.memberships, key)
-	m.clearMemberAssignmentsLocked(ctx, workspaceID, userID)
+	m.clearMemberAssignmentsLocked(workspaceID, userID, func(event core.Event) { m.appendEventLocked(ctx, event) })
 	m.workspaceEventLocked(ctx, workspaceID, core.Event{Kind: "workspace.membership_revoked", Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspaceID, "user_id": userID,
 	})})
 	return nil
 }
 
-func (m *volatileMemory) clearMemberAssignmentsLocked(ctx context.Context, workspaceID, userID string) {
+func (m *volatileMemory) clearMemberAssignmentsLocked(workspaceID, userID string, record func(core.Event)) {
 	var ids []string
 	for id, task := range m.tasks {
 		if task.Workspace == workspaceID && task.Assignee != nil && task.Assignee.UserID == userID {
@@ -1454,7 +1489,7 @@ func (m *volatileMemory) clearMemberAssignmentsLocked(ctx context.Context, works
 		task := m.tasks[id]
 		task.Assignee = nil
 		m.tasks[id] = task
-		m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: "task.assignee.cleared", Payload: core.JSONPayload(map[string]any{
+		record(core.Event{TaskID: id, Kind: "task.assignee.cleared", Payload: core.JSONPayload(map[string]any{
 			"assignee_user_id": "", "revoked_user_id": userID,
 		})})
 	}

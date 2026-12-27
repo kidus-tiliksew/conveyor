@@ -39,6 +39,12 @@ func (s *Server) redeemSignInLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, user, err := s.InvitationSessions.RedeemSignInLink(r.Context(), request.Token)
+	if errors.Is(err, store.ErrLastWorkspaceOperator) {
+		// The link still works once another operator exists, so the answer names
+		// that step and does not call the link invalid.
+		writeMembershipError(w, r, err)
+		return
+	}
 	if err != nil {
 		// Only an unusable link is refused. A failure of the store left the link
 		// as it was, so the answer must not tell the person to ask for another.

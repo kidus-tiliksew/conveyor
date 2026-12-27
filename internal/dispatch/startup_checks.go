@@ -75,7 +75,7 @@ func (c *StartupChecks) driftPasses() []startupPass {
 			if !ok {
 				return 0, nil
 			}
-			return 0, deliveries.ReconcileVerificationDeliveries(store.WithActor(ctx, store.SystemActor("verification-publication")))
+			return 0, c.Dispatcher.reconcileVerificationDeliveries(store.WithActor(ctx, store.SystemActor("verification-publication")), deliveries)
 		}},
 	}
 }

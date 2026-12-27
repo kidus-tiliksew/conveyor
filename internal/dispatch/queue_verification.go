@@ -72,7 +72,9 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 		write = github.WriteVerificationPullRequest
 	}
 	var deliveryErr error
-	err = b.RunVerificationDelivery(ctx, a, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+	collected, notifyStops := w.dispatcher.collectSummaryStops(ctx)
+	err = b.RunVerificationDelivery(collected, a, func(d *core.VerificationDelivery, stored func(string, core.VerificationDelivery) error) error {
+		save := saveThenNotify(stored, notifyStops)
 		if d.State == "published" || d.State == "failed" || d.State == "superseded" {
 			return nil
 		}
@@ -216,7 +218,9 @@ func (w *verificationPublicationWorker) Discarded(ctx context.Context, job queue
 		return nil
 	}
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("verification-publication")), job.WorkspaceID)
-	err := b.RunVerificationDelivery(ctx, a, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+	collected, notifyStops := w.dispatcher.collectSummaryStops(ctx)
+	err := b.RunVerificationDelivery(collected, a, func(d *core.VerificationDelivery, stored func(string, core.VerificationDelivery) error) error {
+		save := saveThenNotify(stored, notifyStops)
 		if d.State != "pending" && d.State != "retrying" {
 			return nil
 		}
@@ -235,5 +239,68 @@ func (w *verificationPublicationWorker) Discarded(ctx context.Context, job queue
 		// the discarded job no longer speaks for it.
 		return nil
 	}
+	return err
+}
+
+// collectSummaryStops returns a context that collects the task events a store
+// call commits, and a function that routes the delivery failures among them. A
+// store writes the events with the context the call itself got, so the caller
+// passes this context to that call and keeps its own for everything else. The
+// function reads each event once, however often it runs.
+//
+// The affected tasks are known only after the write, so each task's watch
+// starts then and is given the committed events again, under their own IDs. The
+// watch notifies only when one of them opened the stop that is live now: a
+// failure with a planned retry, a rolled-back try, an earlier stop and another
+// write's stop notify nobody.
+func (d *Dispatcher) collectSummaryStops(ctx context.Context) (context.Context, func()) {
+	collected, collector := store.WithOccurrenceCollector(ctx)
+	read := 0
+	return collected, func() {
+		events := collector.Events()
+		failures := map[string][]store.CommittedTaskEvent{}
+		var tasks []string
+		for _, event := range events[read:] {
+			if event.Kind != store.VerificationDeliveryFailedEvent {
+				continue
+			}
+			if len(failures[event.TaskID]) == 0 {
+				tasks = append(tasks, event.TaskID)
+			}
+			failures[event.TaskID] = append(failures[event.TaskID], event)
+		}
+		read = len(events)
+		for _, taskID := range tasks {
+			watched, done := d.watchTasks(ctx, taskID)
+			for _, event := range failures[taskID] {
+				store.NoteCommittedTaskEvent(watched, core.Event{ID: event.ID, TaskID: event.TaskID, Kind: event.Kind, JobID: event.JobID, ActorID: event.ActorID, ActorRole: event.Role})
+			}
+			done(nil)
+		}
+	}
+}
+
+// saveThenNotify routes the stops of a failed round right after its save
+// committed. The delivery job reports an error of its own for the same round
+// later, and that error undoes nothing.
+func saveThenNotify(save func(string, core.VerificationDelivery) error, notifyStops func()) func(string, core.VerificationDelivery) error {
+	return func(command string, next core.VerificationDelivery) error {
+		if err := save(command, next); err != nil {
+			return err
+		}
+		if command == "fail" {
+			notifyStops()
+		}
+		return nil
+	}
+}
+
+// reconcileVerificationDeliveries runs the store's delivery pass and routes the
+// stops it committed. The pass commits each pull request alone, so it can stop
+// one summary and still return an error for another.
+func (d *Dispatcher) reconcileVerificationDeliveries(ctx context.Context, deliveries store.VerificationDeliveryStore) error {
+	collected, notifyStops := d.collectSummaryStops(ctx)
+	err := deliveries.ReconcileVerificationDeliveries(collected)
+	notifyStops()
 	return err
 }

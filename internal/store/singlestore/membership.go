@@ -241,26 +241,8 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 				return translateBackendConflict(err)
 			}
 		} else {
-			var previous core.WorkspaceRole
-			e := tx.QueryRowContext(ctx, "SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?", workspaceID, uid).Scan(&previous)
-			if e != nil && !errors.Is(e, sql.ErrNoRows) {
-				return translateBackendConflict(e)
-			}
-			if previous == core.WorkspaceRoleOperator && role != previous {
-				if err := guardLastOperator(ctx, tx, workspaceID); err != nil {
-					return translateBackendConflict(err)
-				}
-			}
-			if _, err := activityExec(ctx, tx, workspaceID, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", workspaceID, uid, role); err != nil {
+			if err := setMemberRole(ctx, tx, claim, uid, role); err != nil {
 				return translateBackendConflict(err)
-			}
-			if err := claim.recordRole(ctx, tx, uid, role); err != nil {
-				return translateBackendConflict(err)
-			}
-			if core.RoleAllows(previous, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
-				if err := clearMemberAssignments(ctx, tx, workspaceID, uid); err != nil {
-					return translateBackendConflict(err)
-				}
 			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM workspace_membership_invitations WHERE workspace_id=? AND email=?", workspaceID, email); err != nil {
 				return translateBackendConflict(err)
@@ -271,6 +253,33 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 		return translateBackendConflict(err)
 	})
 	return r, translateBackendConflict(err)
+}
+
+// setMemberRole gives the account the role in place of any role it has. It
+// refuses to lower the last operator, and it clears the assignments of a member
+// who can no longer claim work. The caller's claim shows the last role change
+// of the workspace, so the count of operators includes it.
+func setMemberRole(ctx context.Context, tx *sql.Tx, claim workspaceAccessClaim, uid string, role core.WorkspaceRole) error {
+	ws := claim.workspace
+	var previous core.WorkspaceRole
+	if err := tx.QueryRowContext(ctx, "SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?", ws, uid).Scan(&previous); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return translateBackendConflict(err)
+	}
+	if previous == core.WorkspaceRoleOperator && role != previous {
+		if err := guardLastOperator(ctx, tx, ws); err != nil {
+			return translateBackendConflict(err)
+		}
+	}
+	if _, err := activityExec(ctx, tx, ws, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", ws, uid, role); err != nil {
+		return translateBackendConflict(err)
+	}
+	if err := claim.recordRole(ctx, tx, uid, role); err != nil {
+		return translateBackendConflict(err)
+	}
+	if core.RoleAllows(previous, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
+		return clearMemberAssignments(ctx, tx, ws, uid)
+	}
+	return nil
 }
 func guardLastOperator(ctx context.Context, tx *sql.Tx, ws string) error {
 	var count int

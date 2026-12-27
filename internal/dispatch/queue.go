@@ -214,7 +214,7 @@ func (w *orderClockWorker) pass(ctx context.Context, job queue.Job) error {
 	// again (component-verification-publication).
 	if deliveries, ok := st.(store.VerificationDeliveryStore); ok {
 		deliveryCtx := store.WithActor(ctx, store.SystemActor("verification-publication"))
-		if deliveryErr := deliveries.ReconcileVerificationDeliveries(deliveryCtx); deliveryErr != nil {
+		if deliveryErr := w.dispatcher.reconcileVerificationDeliveries(deliveryCtx, deliveries); deliveryErr != nil {
 			log.Printf("verification delivery recovery in workspace %s: %v", job.WorkspaceID, deliveryErr)
 			errs = append(errs, fmt.Errorf("verification delivery recovery: %w", deliveryErr))
 		}

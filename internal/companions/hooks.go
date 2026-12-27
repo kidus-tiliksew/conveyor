@@ -14,9 +14,10 @@ import (
 // one to the installed Companion watch at the commit points the approved
 // plan lists, and at no other command.
 const (
-	// PointGate is Plane.Perform, Plane.Cancel, and
-	// Plane.MergeAtGateWithApproval: a committed move that closes an open
-	// gate records gate.resolved.
+	// PointGate is every command that can close a person's gate:
+	// Plane.Perform, Plane.Cancel, Plane.MergeAtGateWithApproval,
+	// Plane.RequestChanges, and ExecutePlanApproval. A committed move that
+	// closes an open gate records gate.resolved.
 	PointGate = "gate"
 	// PointClock is Plane.TickOrderClock: an order that the committed clock
 	// write made claimable records work_order.claimable.
