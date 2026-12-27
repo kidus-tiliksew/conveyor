@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -755,4 +757,324 @@ func TestConveyordStartupLogDropsTaggedConfigValue(t *testing.T) {
 			}
 		}
 	})
+}
+
+// serviceCall is one command that a serviceRecorder saw, with the service
+// definition that was on disk when the command ran.
+type serviceCall struct {
+	command, definition string
+}
+
+// serviceRecorder is a fake service manager. It records each command and
+// answers with the reply for its verb, or with success.
+type serviceRecorder struct {
+	unit    string
+	calls   []serviceCall
+	replies map[string]serviceReply
+}
+
+type serviceReply struct {
+	output string
+	err    error
+}
+
+func (r *serviceRecorder) run(_ context.Context, name string, args ...string) (string, error) {
+	definition, err := os.ReadFile(r.unit)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	r.calls = append(r.calls, serviceCall{command: name + " " + strings.Join(args, " "), definition: string(definition)})
+	for _, arg := range args {
+		if reply, ok := r.replies[arg]; ok {
+			return reply.output, reply.err
+		}
+	}
+	return "", nil
+}
+
+func (r *serviceRecorder) commands() []string {
+	commands := make([]string, 0, len(r.calls))
+	for _, call := range r.calls {
+		commands = append(commands, call.command)
+	}
+	return commands
+}
+
+// recordedService resolves a service for goos under root and gives its platform
+// a recorder. Services with the same root share one definition file.
+func recordedService(t *testing.T, goos, root, configPath string) (daemonServicePlatform, daemonServicePaths, *serviceRecorder) {
+	t.Helper()
+	envFile := filepath.Join(root, "service.env")
+	writeOwnerFile(t, envFile, "CONVEYOR_DATABASE_URL=test\n")
+	platform := daemonServicePlatform{GOOS: goos, Home: root, ConfigDir: filepath.Join(root, "config"), StateDir: filepath.Join(root, "state"), Executable: "/opt/conveyor/conveyord", UID: 1000}
+	paths, err := resolveDaemonServiceWithEnvironment(platform, configPath, envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &serviceRecorder{unit: paths.Unit, replies: map[string]serviceReply{}}
+	platform.Run = recorder.run
+	return platform, paths, recorder
+}
+
+// exitError returns the error of a real process that ended with code.
+func exitError(t *testing.T, code int) error {
+	t.Helper()
+	err := exec.Command("sh", "-c", "exit "+strconv.Itoa(code)).Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != code {
+		t.Fatalf("exit %d gave %v", code, err)
+	}
+	return err
+}
+
+func readDefinition(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A second install must make the running server take the new program, so each
+// install ends with a command that restarts it after the new definition is on
+// disk and loaded.
+func TestDaemonServiceSecondInstallRestartsTheServer(t *testing.T) {
+	for _, tc := range []struct {
+		goos string
+		want []string
+	}{
+		{goos: "linux", want: []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable conveyord.service",
+			"systemctl --user restart conveyord.service",
+		}},
+		{goos: "darwin", want: []string{
+			"launchctl bootout gui/1000/com.conveyor.daemon",
+			"launchctl bootstrap gui/1000 UNIT",
+			"launchctl kickstart -k gui/1000/com.conveyor.daemon",
+		}},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			root := t.TempDir()
+			for _, executable := range []string{"/opt/conveyor/first", "/opt/conveyor/second"} {
+				platform, paths, recorder := recordedService(t, tc.goos, root, "/srv/conveyor.yaml")
+				platform.Executable = executable
+				paths, err := resolveDaemonServiceWithEnvironment(platform, paths.Config, paths.EnvFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = installDaemonService(t.Context(), platform, paths); err != nil {
+					t.Fatalf("install %s: %v", executable, err)
+				}
+				want := slices.Clone(tc.want)
+				for i := range want {
+					want[i] = strings.ReplaceAll(want[i], "UNIT", paths.Unit)
+				}
+				if got := recorder.commands(); !slices.Equal(got, want) {
+					t.Fatalf("install %s ran\n%s\nwant\n%s", executable, strings.Join(got, "\n"), strings.Join(want, "\n"))
+				}
+				for _, call := range recorder.calls {
+					if !strings.Contains(call.definition, executable) {
+						t.Fatalf("%q ran before the definition named %s", call.command, executable)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A server that does not restart still runs the old program, so install must
+// not report success.
+func TestDaemonServiceInstallReportsAFailedRestart(t *testing.T) {
+	platform, paths, recorder := recordedService(t, "linux", t.TempDir(), "/srv/conveyor.yaml")
+	failure := exitError(t, 1)
+	recorder.replies["restart"] = serviceReply{output: "Job for conveyord.service failed.", err: failure}
+	err := installDaemonService(t.Context(), platform, paths)
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "systemctl restart") || !strings.Contains(err.Error(), "Job for conveyord.service failed.") {
+		t.Fatalf("install error=%v", err)
+	}
+}
+
+// stopVerb names the word that marks the stop command of each platform.
+var stopVerb = map[string]string{"linux": "disable", "darwin": "bootout"}
+
+// A failed stop leaves the server running. The definition must stay, so that a
+// later uninstall still sees the service and stops it.
+func TestDaemonServiceUninstallKeepsTheDefinitionAfterAFailedStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos, output string
+		code               int
+	}{
+		{name: "linux stop job", goos: "linux", code: 1, output: "Job for conveyord.service canceled."},
+		{name: "linux no manager", goos: "linux", code: 1, output: "Failed to connect to bus: No medium found"},
+		{name: "linux missing unit file", goos: "linux", code: 1, output: "Failed to disable unit: Unit file conveyord.service does not exist."},
+		{name: "linux not-loaded code with other text", goos: "linux", code: 5, output: "Failed to stop conveyord.service: Access denied"},
+		{name: "linux not-loaded code for another unit", goos: "linux", code: 5, output: "Failed to stop other.service: Unit other.service not loaded."},
+		{name: "linux not-loaded text with other code", goos: "linux", code: 1, output: "Failed to stop conveyord.service: Unit conveyord.service not loaded."},
+		{name: "mac in progress", goos: "darwin", code: 36, output: "Boot-out failed: 36: Operation now in progress"},
+		{name: "mac code 3 with other text", goos: "darwin", code: 3, output: "Boot-out failed: 3: other"},
+		{name: "mac code 113 with other text", goos: "darwin", code: 113, output: "Boot-out failed: 113: other"},
+		{name: "mac not-loaded text with other code", goos: "darwin", code: 5, output: "Boot-out failed: 3: No such process"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform, paths, recorder := recordedService(t, tc.goos, t.TempDir(), "/srv/conveyor.yaml")
+			if err := installDaemonService(t.Context(), platform, paths); err != nil {
+				t.Fatal(err)
+			}
+			installed := readDefinition(t, paths.Unit)
+			failure := exitError(t, tc.code)
+			recorder.replies[stopVerb[tc.goos]] = serviceReply{output: tc.output, err: failure}
+			for _, attempt := range []string{"first", "second"} {
+				recorder.calls = nil
+				removed, err := uninstallDaemonService(t.Context(), platform, paths)
+				if removed || !errors.Is(err, failure) || !strings.Contains(err.Error(), tc.output) {
+					t.Fatalf("%s uninstall removed=%t err=%v", attempt, removed, err)
+				}
+				if len(recorder.calls) != 1 || !strings.Contains(recorder.calls[0].command, stopVerb[tc.goos]) {
+					t.Fatalf("%s uninstall ran %q, want only the stop command", attempt, recorder.commands())
+				}
+				if got := readDefinition(t, paths.Unit); got != installed {
+					t.Fatalf("%s uninstall changed the definition:\n%s", attempt, got)
+				}
+			}
+			delete(recorder.replies, stopVerb[tc.goos])
+			if removed, err := uninstallDaemonService(t.Context(), platform, paths); err != nil || !removed {
+				t.Fatalf("uninstall after a good stop removed=%t err=%v", removed, err)
+			}
+			if _, err := os.Stat(paths.Unit); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("definition after a good stop: %v", err)
+			}
+		})
+	}
+}
+
+// A service that is not loaded has no running server, so uninstall can finish.
+func TestDaemonServiceUninstallAcceptsAServiceThatIsNotLoaded(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos, output string
+		code               int
+	}{
+		{name: "linux", goos: "linux", code: 5, output: "Failed to stop conveyord.service: Unit conveyord.service not loaded."},
+		{name: "linux after the disable step", goos: "linux", code: 5, output: "Removed \"default.target.wants/conveyord.service\".\nFailed to stop conveyord.service: Unit conveyord.service not loaded."},
+		{name: "mac code 3", goos: "darwin", code: 3, output: "Boot-out failed: 3: No such process"},
+		{name: "mac code 113", goos: "darwin", code: 113, output: `Could not find service "com.conveyor.daemon" in domain for user gui: 1000`},
+		{name: "mac code 113 by its error name", goos: "darwin", code: 113, output: "Boot-out failed: 113: Could not find specified service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform, paths, recorder := recordedService(t, tc.goos, t.TempDir(), "/srv/conveyor.yaml")
+			if err := installDaemonService(t.Context(), platform, paths); err != nil {
+				t.Fatal(err)
+			}
+			recorder.calls = nil
+			recorder.replies[stopVerb[tc.goos]] = serviceReply{output: tc.output, err: exitError(t, tc.code)}
+			removed, err := uninstallDaemonService(t.Context(), platform, paths)
+			if err != nil || !removed {
+				t.Fatalf("uninstall removed=%t err=%v", removed, err)
+			}
+			if len(recorder.calls) == 0 || !strings.Contains(recorder.calls[0].command, stopVerb[tc.goos]) {
+				t.Fatalf("uninstall ran %q, want the stop command first", recorder.commands())
+			}
+			if _, err = os.Stat(paths.Unit); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("definition after uninstall: %v", err)
+			}
+		})
+	}
+}
+
+// daemonServiceActs are the three verbs that decide whose service a definition
+// is, each with the start of its refusal.
+var daemonServiceActs = []struct {
+	name, refusal string
+	run           func(context.Context, daemonServicePlatform, daemonServicePaths) error
+}{
+	{name: "install", refusal: "refusing to overwrite", run: installDaemonService},
+	{name: "status", refusal: "service definition at", run: func(ctx context.Context, platform daemonServicePlatform, paths daemonServicePaths) error {
+		status, err := inspectDaemonService(ctx, platform, paths)
+		if err == nil && !status.Installed {
+			return errors.New("status reports no service")
+		}
+		return err
+	}},
+	{name: "uninstall", refusal: "refusing to remove", run: func(ctx context.Context, platform daemonServicePlatform, paths daemonServicePaths) error {
+		removed, err := uninstallDaemonService(ctx, platform, paths)
+		if err == nil && !removed {
+			return errors.New("uninstall removed no service")
+		}
+		return err
+	}},
+}
+
+// One config path can begin with another. Each verb must leave the other
+// setup's service alone in both directions, and must still act for its owner.
+func TestDaemonServiceNeverTouchesASetupWithASharedPathPrefix(t *testing.T) {
+	const short, long = "/srv/conveyor.yaml", "/srv/conveyor.yaml.staging"
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, pair := range [][2]string{{short, long}, {long, short}} {
+			for _, act := range daemonServiceActs {
+				t.Run(goos+" "+act.name+" "+filepath.Base(pair[0])+" over "+filepath.Base(pair[1]), func(t *testing.T) {
+					root := t.TempDir()
+					ownerPlatform, ownerPaths, ownerRecorder := recordedService(t, goos, root, pair[1])
+					if err := installDaemonService(t.Context(), ownerPlatform, ownerPaths); err != nil {
+						t.Fatal(err)
+					}
+					installed := readDefinition(t, ownerPaths.Unit)
+
+					platform, paths, recorder := recordedService(t, goos, root, pair[0])
+					if paths.Unit != ownerPaths.Unit {
+						t.Fatalf("setups use %s and %s, want one file", paths.Unit, ownerPaths.Unit)
+					}
+					if err := act.run(t.Context(), platform, paths); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
+						t.Fatalf("other setup error=%v, want %q", err, act.refusal)
+					}
+					if len(recorder.calls) != 0 {
+						t.Fatalf("other setup ran %q", recorder.commands())
+					}
+					if got := readDefinition(t, ownerPaths.Unit); got != installed {
+						t.Fatalf("other setup changed the definition:\n%s", got)
+					}
+
+					ownerRecorder.calls = nil
+					if err := act.run(t.Context(), ownerPlatform, ownerPaths); err != nil {
+						t.Fatalf("owner error=%v", err)
+					}
+					if len(ownerRecorder.calls) == 0 {
+						t.Fatal("owner ran no command")
+					}
+				})
+			}
+		}
+	}
+}
+
+// Releases before the env field wrote a definition whose marker ends with the
+// config path. Its owner must keep it, and a shorter path must not take it.
+func TestDaemonServiceRecognizesADefinitionWithoutTheEnvField(t *testing.T) {
+	const config = "/srv/conveyor.yaml.staging"
+	for goos, definition := range map[string]string{
+		"linux":  "# conveyord-service-v1 config=" + config + "\n[Unit]\nDescription=Conveyor control-plane daemon\n",
+		"darwin": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- conveyord-service-v1 config=" + config + " -->\n<plist version=\"1.0\"></plist>\n",
+	} {
+		for _, act := range daemonServiceActs {
+			t.Run(goos+" "+act.name, func(t *testing.T) {
+				root := t.TempDir()
+				platform, paths, recorder := recordedService(t, goos, root, "/srv/conveyor.yaml")
+				writeOwnerFile(t, paths.Unit, definition)
+				if err := act.run(t.Context(), platform, paths); err == nil || !strings.HasPrefix(err.Error(), act.refusal) {
+					t.Fatalf("shorter path error=%v, want %q", err, act.refusal)
+				}
+				if got := readDefinition(t, paths.Unit); got != definition || len(recorder.calls) != 0 {
+					t.Fatalf("shorter path ran %q and left:\n%s", recorder.commands(), got)
+				}
+
+				platform, paths, recorder = recordedService(t, goos, root, config)
+				if err := act.run(t.Context(), platform, paths); err != nil {
+					t.Fatalf("owner error=%v", err)
+				}
+				if len(recorder.calls) == 0 {
+					t.Fatal("owner ran no command")
+				}
+			})
+		}
+	}
 }
