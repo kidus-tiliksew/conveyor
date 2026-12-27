@@ -187,9 +187,12 @@ func kitBoundContainers(actions []verification.VerificationPermission) []kitBoun
 	return out
 }
 
+// kitBoundedOutput keeps at most limit bytes of a child's output. The buffer is
+// a named field and not embedded: an embedded buffer also lends its ReadFrom,
+// which the process code prefers over Write, so the output would pass the limit.
 type kitBoundedOutput struct {
-	mu sync.Mutex
-	bytes.Buffer
+	mu        sync.Mutex
+	buffer    bytes.Buffer
 	limit     int
 	truncated bool
 }
@@ -198,13 +201,27 @@ func (b *kitBoundedOutput) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := len(p)
-	remaining := b.limit - b.Len()
+	remaining := b.limit - b.buffer.Len()
 	if len(p) > remaining {
 		p = p[:remaining]
 		b.truncated = true
 	}
-	_, _ = b.Buffer.Write(p)
+	_, _ = b.buffer.Write(p)
 	return n, nil
+}
+
+// String returns the kept output.
+func (b *kitBoundedOutput) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+// Bytes returns a copy of the kept output, so a later write cannot change it.
+func (b *kitBoundedOutput) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buffer.Bytes())
 }
 
 func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, attemptRoot, runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, env []string) error {
@@ -245,6 +262,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	}
 	launchCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	// A failure before the child starts can be the end of launchCtx itself, so
+	// the blocked outcome goes out on the finish context. After a claim loss
+	// that context has ended and nothing is reported.
+	blocked := func(diagnostic string, causes ...error) error {
+		reportCtx, reportCancel := v.finishContext(ctx)
+		defer reportCancel()
+		return v.prelaunchBlocked(reportCtx, dir, runID, diagnostic, causes...)
+	}
 	// Relayed evidence keeps uploading after the exercise deadline so a timed
 	// out attempt still retains its evidence; the execution deadline and the
 	// runner's own context bound it.
@@ -375,7 +400,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		return receipt, nil
 	})
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, "operation relay channel could not start", err)
+		return blocked("operation relay channel could not start", err)
 	}
 	defer channel.Close()
 	// A command line that holds a secret can never run, so the refusal comes
@@ -384,14 +409,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	for _, arg := range e.Argv {
 		clean, _ := v.redactor.Redact(arg)
 		if clean != arg {
-			return v.prelaunchBlocked(launchCtx, dir, runID, "exercise command line holds a secret")
+			return blocked("exercise command line holds a secret")
 		}
 	}
 	if v.ui != nil {
 		for _, arg := range v.ui.Argv {
 			clean, _ := v.redactor.Redact(arg)
 			if clean != arg {
-				return v.prelaunchBlocked(launchCtx, dir, runID, "kit UI command line holds a secret")
+				return blocked("kit UI command line holds a secret")
 			}
 		}
 	}
@@ -399,7 +424,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	// A child that exits without signalling must still leave durable uncertainty.
 	for _, op := range e.Operations {
 		if err := v.liveFresh(launchCtx); err != nil {
-			return v.prelaunchBlocked(launchCtx, dir, runID, "verification authority could not be confirmed before operation preparation", err)
+			return blocked("verification authority could not be confirmed before operation preparation", err)
 		}
 		parts := []any{v.task.ID, core.VerificationOperationSubject(subject), op.ID, op.TargetBinding, vc.Revisions}
 		// An operation on a bound container belongs to one attempt, so its
@@ -416,7 +441,9 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			if errors.As(err, &refusal) && refusal.code != "" {
 				diagnostic += ": " + refusal.code
 			}
-			reported, blocked := v.reportPrelaunchBlocked(launchCtx, dir, runID, diagnostic, err)
+			reportCtx, reportCancel := v.finishContext(ctx)
+			reported, blockedErr := v.reportPrelaunchBlocked(reportCtx, dir, runID, diagnostic, err)
+			reportCancel()
 			if reported {
 				_, _ = fmt.Fprintf(v.output, "Attempt %s started and is blocked. Submit submit_verification with outcome: \"operator_action_required\". The server will record attempt_blocked.\n", runID)
 				if refusal != nil {
@@ -427,7 +454,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 				}
 				_, _ = fmt.Fprintln(v.output, "Follow the refusal recovery steps, then recover this verify order.")
 			}
-			return blocked
+			return blockedErr
 		}
 		operations[op.ID] = receipt.ID
 		if receipt.State == "registered" || receipt.State == "dispatching" {
@@ -454,24 +481,24 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	}
 	env, err = kitMergeEnvironment(toolchain.environment(dir), env, runnerKeys)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, "child environment keys collide")
+		return blocked("child environment keys collide")
 	}
 	environment.Attributes["child_environment_keys"] = kitEnvironmentKeys(env)
 	stdout, stderr := &kitBoundedOutput{limit: 1 << 20}, &kitBoundedOutput{limit: 1 << 20}
 	tool, err := toolchain.lookPath(e.Argv[0], cwd)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable is unavailable")
+		return blocked("exercise executable is unavailable")
 	}
 	before, err := kitToolDigest(tool)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable digest could not be prepared")
+		return blocked("exercise executable digest could not be prepared")
 	}
 	if tools != nil {
 		if tools.entrypoint == nil || tools.entrypoint.path != tool || tools.entrypoint.digest != before {
-			return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable changed after preflight")
+			return blocked("exercise executable changed after preflight")
 		}
 		if tools.recheck(toolchain, cwd, v.uiRoot) != nil {
-			return v.prelaunchBlocked(launchCtx, dir, runID, "resolved tool or configured toolchain location changed after preflight")
+			return blocked("resolved tool or configured toolchain location changed after preflight")
 		}
 	}
 	environment.Attributes["tool_sha256_before"] = before
@@ -483,10 +510,10 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	command.Stdout = stdout
 	command.Stderr = stderr
 	if err := v.liveFresh(launchCtx); err != nil {
-		return err
+		return blocked("verification authority could not be confirmed before the start", err)
 	}
 	if err := launchCtx.Err(); err != nil {
-		return err
+		return blocked("exercise was cancelled or timed out before the start", err)
 	}
 	started := time.Now().UTC()
 	if err = command.Start(); err != nil {
