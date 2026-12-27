@@ -190,8 +190,62 @@ func resolveDaemonServiceWithEnvironment(platform daemonServicePlatform, configP
 	return paths, nil
 }
 
+// launchAgentHead is the text that stands before the owner record in every
+// launch agent definition.
+const launchAgentHead = `<?xml version="1.0" encoding="UTF-8"?>` + "\n<!-- "
+
+// isOwnedDaemonService reports whether the setup with configPath wrote the
+// definition. The owner record holds its path without quotes, so some other
+// path can always look like it, and the record alone proves nothing. It must
+// stand at its real place and hold the whole path, and the service must start
+// with exactly that path. The recorded path ends at the env field, or, in a
+// definition from before that field existed, at the end of the comment or of its
+// line. Any doubt means that the service is not owned.
 func isOwnedDaemonService(definition, configPath string) bool {
-	return strings.Contains(definition, daemonServiceOwner+" config="+xmlCommentEscape(configPath))
+	startsWith := systemdUnitStartsWith
+	record, found := strings.CutPrefix(definition, "# ")
+	if !found {
+		startsWith = launchAgentStartsWith
+		if record, found = strings.CutPrefix(definition, launchAgentHead); !found {
+			return false
+		}
+	}
+	owner := daemonServiceOwner + " config=" + xmlCommentEscape(configPath)
+	return slices.ContainsFunc([]string{" env=", " -->", "\n"}, func(end string) bool {
+		return strings.HasPrefix(record, owner+end)
+	}) && startsWith(definition, configPath)
+}
+
+// systemdUnitStartsWith reports whether the unit's only start command is one
+// program with configPath as its only -config argument. Other lines hold raw
+// paths, and a line break in one of them can bring a start command of its own.
+// A unit with a second such line is therefore refused. The first builds quoted
+// an argument as a Go string, so both quoted forms count.
+func systemdUnitStartsWith(definition, configPath string) bool {
+	parts := strings.Split(definition, "\nExecStart=")
+	if len(parts) != 2 {
+		return false
+	}
+	program, err := strconv.QuotedPrefix(parts[1])
+	if err != nil {
+		return false
+	}
+	arguments := strings.TrimPrefix(parts[1], program)
+	return strings.HasPrefix(arguments, " -config "+serviceunit.QuoteArg(configPath)+"\n") ||
+		strings.HasPrefix(arguments, " -config "+strconv.Quote(configPath)+"\n")
+}
+
+// launchAgentStartsWith reports whether the launch agent's only argument list is
+// one program with configPath as its only -config argument. The first build
+// wrote its record without escaping, so a path there can bring a list of its
+// own. A definition with a second list is therefore refused.
+func launchAgentStartsWith(definition, configPath string) bool {
+	parts := strings.Split(definition, "<key>ProgramArguments</key><array><string>")
+	if len(parts) != 2 {
+		return false
+	}
+	_, arguments, _ := strings.Cut(parts[1], "</string>")
+	return strings.HasPrefix(arguments, "<string>-config</string><string>"+html.EscapeString(configPath)+"</string></array>")
 }
 
 func xmlCommentEscape(value string) string {
@@ -247,8 +301,13 @@ func installDaemonService(ctx context.Context, platform daemonServicePlatform, p
 	if output, err := platform.Run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %w: %s", err, output)
 	}
-	if output, err := platform.Run(ctx, "systemctl", "--user", "enable", "--now", paths.Name); err != nil {
+	if output, err := platform.Run(ctx, "systemctl", "--user", "enable", paths.Name); err != nil {
 		return fmt.Errorf("systemctl enable: %w: %s", err, output)
+	}
+	// Starting a unit that already runs does nothing, so only a restart makes a
+	// running server take the new definition. It also starts a stopped unit.
+	if output, err := platform.Run(ctx, "systemctl", "--user", "restart", paths.Name); err != nil {
+		return fmt.Errorf("systemctl restart: %w: %s", err, output)
 	}
 	return nil
 }
@@ -282,10 +341,8 @@ func uninstallDaemonService(ctx context.Context, platform daemonServicePlatform,
 	if !isOwnedDaemonService(string(data), paths.Config) {
 		return false, fmt.Errorf("refusing to remove non-Conveyor service definition %s", paths.Unit)
 	}
-	if platform.GOOS == "darwin" {
-		_, _ = platform.Run(ctx, "launchctl", "bootout", "gui/"+strconv.Itoa(platform.UID)+"/"+paths.Name)
-	} else {
-		_, _ = platform.Run(ctx, "systemctl", "--user", "disable", "--now", paths.Name)
+	if err = stopDaemonService(ctx, platform, paths); err != nil {
+		return false, fmt.Errorf("the conveyord service did not stop, and its definition stays at %s: %w", paths.Unit, err)
 	}
 	if err = os.Remove(paths.Unit); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
@@ -296,6 +353,52 @@ func uninstallDaemonService(ctx context.Context, platform daemonServicePlatform,
 		}
 	}
 	return true, nil
+}
+
+// stopDaemonService stops the service and keeps it from starting again. The
+// definition is the only record that the service exists, so a caller removes it
+// only after this function returns no error.
+func stopDaemonService(ctx context.Context, platform daemonServicePlatform, paths daemonServicePaths) error {
+	if platform.GOOS == "darwin" {
+		output, err := platform.Run(ctx, "launchctl", "bootout", "gui/"+strconv.Itoa(platform.UID)+"/"+paths.Name)
+		if err != nil && !launchctlReportsNotLoaded(err, output) {
+			return fmt.Errorf("launchctl bootout: %w: %s", err, output)
+		}
+		return nil
+	}
+	output, err := platform.Run(ctx, "systemctl", "--user", "disable", "--now", paths.Name)
+	if err != nil && !systemctlReportsNotLoaded(err, output, paths.Name) {
+		return fmt.Errorf("systemctl disable: %w: %s", err, output)
+	}
+	return nil
+}
+
+// launchctlReportsNotLoaded accepts only the known answers for a launch agent
+// that is not loaded. Any other failure can leave the server running, so the
+// exit code and the text must both match.
+func launchctlReportsNotLoaded(err error, output string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	switch exit.ExitCode() {
+	case 3:
+		return strings.Contains(output, "No such process")
+	case 113:
+		return strings.Contains(output, "Could not find service") || strings.Contains(output, "Could not find specified service")
+	}
+	return false
+}
+
+// systemctlReportsNotLoaded accepts only the answer that the stop step gives
+// for a unit that is not loaded. A missing unit file is a different answer: it
+// comes before the stop step and does not show that the server stopped.
+func systemctlReportsNotLoaded(err error, output, name string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 5 {
+		return false
+	}
+	return slices.Contains(strings.Split(output, "\n"), "Failed to stop "+name+": Unit "+name+" not loaded.")
 }
 
 func inspectDaemonService(ctx context.Context, platform daemonServicePlatform, paths daemonServicePaths) (daemonServiceStatus, error) {
