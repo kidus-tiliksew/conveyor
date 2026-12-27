@@ -112,11 +112,13 @@ func (d *earlierPendingDraft) pending() []int {
 	return numbers
 }
 
+// expectRecord lets the test go on, so a drop after it also shows what a wrong
+// record leaves waiting.
 func (d *earlierPendingDraft) expectRecord(version int, earlier ...int) {
 	d.t.Helper()
 	record := planPushRecord(d.t, d.root, d.id)
 	if record.Phase != PlanPushPosted || record.Version != version || !slices.Equal(record.PendingVersions, earlier) {
-		d.t.Fatalf("record = %+v, want posted v%d with earlier pending versions %v", record, version, earlier)
+		d.t.Errorf("record = %+v, want posted v%d with earlier pending versions %v", record, version, earlier)
 	}
 }
 
