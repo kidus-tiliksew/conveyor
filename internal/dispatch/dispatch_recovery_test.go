@@ -42,6 +42,48 @@ type recoveryFaults struct {
 	readsBefore  int
 	approvals    int
 	policyWrites int
+	// Each hook runs once, right after the call it names, to let another act
+	// in between two steps of the act under test.
+	afterPlanRead func()
+	afterApproval func()
+	// gateView names a task whose next dispatcher read still shows it at its
+	// gate, as a read just before the other act would.
+	gateView string
+}
+
+func (s *recoveryFaults) GetTask(ctx context.Context, id string) (core.Task, error) {
+	task, err := s.mergeIdentityStore.GetTask(ctx, id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil && s.gateView == id {
+		s.gateView, task.State, task.GateKind = "", core.TaskAwaiting, core.GateKindPlanApproval
+	}
+	return task, err
+}
+
+func (s *recoveryFaults) runOnce(hook *func()) {
+	s.mu.Lock()
+	run := *hook
+	*hook = nil
+	s.mu.Unlock()
+	if run != nil {
+		run()
+	}
+}
+
+func (s *recoveryFaults) GetLatestSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error) {
+	spec, ok, err := s.mergeIdentityStore.GetLatestSpecVersion(ctx, taskID)
+	if recoveryCaller() == "pendingSpecGate" {
+		s.runOnce(&s.afterPlanRead)
+	}
+	return spec, ok, err
+}
+
+func (s *recoveryFaults) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if err := s.fail("create children"); err != nil {
+		return nil, false, err
+	}
+	return s.mergeIdentityStore.MaterializeApprovedSpecVersionAtGate(ctx, taskID, version)
 }
 
 func (s *recoveryFaults) arm(method, caller string) {
@@ -136,7 +178,9 @@ func (s *recoveryFaults) ApproveSpecVersion(ctx context.Context, taskID string, 
 	s.mu.Lock()
 	s.approvals++
 	s.mu.Unlock()
-	return s.mergeIdentityStore.ApproveSpecVersion(ctx, taskID, version)
+	err := s.mergeIdentityStore.ApproveSpecVersion(ctx, taskID, version)
+	s.runOnce(&s.afterApproval)
+	return err
 }
 
 func (s *recoveryFaults) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
@@ -335,6 +379,136 @@ func TestPlanResume(t *testing.T) {
 		f.requireLegacyApproved(t, legacy.ID)
 		if events := recoveryCount(t, f.store, f.ctx, legacy.ID, "spec.version_approved"); events != 1 || faults.approvals != 1 {
 			t.Fatalf("older plan: approval events=%d writes=%d, want the first approval only", events, faults.approvals)
+		}
+		if created := recoveryCount(t, f.store, f.ctx, legacy.ID, "blueprint.materialized"); created != 1 {
+			t.Fatalf("older plan: child creations=%d, want the first one only", created)
+		}
+	})
+	// An automatic approval can commit and then fail before it creates the
+	// child tasks. The person's approve creates them before implementation.
+	t.Run("children", func(t *testing.T) {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("test")), "demo")
+		base := store.NewMemoryWithConfig(&config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", Base: "main"}}})
+		faults := &recoveryFaults{mergeIdentityStore: mergeIdentityStore{base}}
+		id := "plan-resume-children"
+		recoveryOK(t, base.CreateTask(ctx, core.Task{ID: id, Workspace: "demo", Repo: "app", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskQueued, PlanState: core.PlanNeeded, NextStage: core.StageSpec,
+			SetupContract: config.PolicyContract{Risk: optInLowAutoApprovePolicy()}, CreatedAt: time.Now().UTC()}))
+		spec, err := base.CreateSpecVersion(ctx, core.SpecVersion{TaskID: id, Content: "# Older plan", LegacyGate: true,
+			Decomposition: json.RawMessage(`[{"id":"SUB-1","repo":"app","summary":"First child"},{"id":"SUB-2","repo":"app","summary":"Second child"}]`)})
+		recoveryOK(t, err)
+		d := newAutoApproveTestDispatcher(faults)
+		recoveryOK(t, d.transitionPlan(ctx, id, core.TaskGateSpec, "", core.StageImplement, &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}))
+		risk, err := taskops.ExecuteWorkOrder(ctx, base, id, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			order, _, err := base.CreateRiskOrderCommand(ctx, lease, store.RiskOrderCreateRequest{TaskID: id, Subject: core.RiskOrderSubject{PlanVersion: spec.Version}})
+			return order, err
+		})
+		recoveryOK(t, err)
+		completePlanRiskOrder(t, base, ctx, id, risk.ID, riskpolicy.TierLow)
+
+		faults.arm("create children", "maybeAutoApprovePlanAtGate")
+		if err := d.dispatchSnapshot(ctx, recoveryTask(t, base, ctx, id), false); !errors.Is(err, errRecoveryRead) {
+			t.Fatalf("automatic approval err=%v, want the failed creation", err)
+		}
+		faults.requireFailedOnce(t)
+		waiting := recoveryTask(t, base, ctx, id)
+		if approved, _, err := base.GetLatestSpecVersion(ctx, id); err != nil || !approved.Approved || len(waiting.Children) != 0 || waiting.GateKind != core.GateKindPlanApproval {
+			t.Fatalf("after the automatic approval approved=%t children=%d gate=%s err=%v", approved.Approved, len(waiting.Children), waiting.GateKind, err)
+		}
+
+		// A person's approve that meets the same failure changes nothing.
+		person := store.WithActor(ctx, gateOperator)
+		before := recoveryRecord(t, base, ctx, id)
+		faults.arm("create children", "approvePlanAtGate")
+		err = approve(person, d, waiting)
+		var committed *InterventionCommittedError
+		if !errors.Is(err, errRecoveryRead) || errors.As(err, &committed) || recoveryRecord(t, base, ctx, id) != before {
+			t.Fatalf("person's approve err=%v, want the children created before the task leaves its gate", err)
+		}
+		faults.requireFailedOnce(t)
+
+		d.durableQueue = false
+		recoveryOK(t, approve(person, d, waiting))
+		current := recoveryTask(t, base, ctx, id)
+		if len(current.Children) != 2 || current.State != core.TaskQueued || current.NextStage != core.StageImplement || current.PlanState != core.PlanCompleted {
+			t.Fatalf("after the person's approve children=%d task=%s next %s plan %s", len(current.Children), current.State, current.NextStage, current.PlanState)
+		}
+		if queued := (&cratePlanDispatch{d: d}).queued(); len(queued) != 3 {
+			t.Fatalf("queued=%v, want the task and its two children", queued)
+		}
+		for kind, want := range map[string]int{"spec.version_approved": 1, "plan.auto_approved": 1, "blueprint.materialized": 1} {
+			if got := recoveryCount(t, base, ctx, id, kind); got != want {
+				t.Fatalf("%s events=%d, want %d", kind, got, want)
+			}
+		}
+	})
+	// A late approve of version 1 meets version 2 at the gate. It decides
+	// nothing about version 2.
+	t.Run("version", func(t *testing.T) {
+		ctx, faults, waiting, first, d := interruptedPlanApproval(t, "plan-resume-version", "")
+		var before string
+		faults.afterPlanRead = func() {
+			recoveryOK(t, d.transitionPlan(ctx, waiting.ID, core.TaskInterventionRedirect, core.StageSpec, "", &taskops.PlanStateMove{To: core.PlanNeeded, Cause: core.PlanCausePlanRedirected}))
+			_, err := taskops.New(faults.Store).Perform(ctx, waiting.ID, taskops.Command{Kind: core.TaskDispatchStart})
+			recoveryOK(t, err)
+			job := core.Job{ID: waiting.ID + "-spec-2", TaskID: waiting.ID, Stage: core.StageSpec, State: core.JobPending}
+			recoveryOK(t, faults.CreateJob(ctx, job))
+			_, err = d.ApplyExternalPlan(ctx, recoveryTask(t, faults.Store, ctx, waiting.ID), job, pipeline.StructuredPlan{Markdown: planReviewSeatsMarkdown, Decomposition: []pipeline.DecompositionItem{}}, "codex", "gpt")
+			recoveryOK(t, err)
+			before = recoveryRecord(t, faults.Store, ctx, waiting.ID)
+		}
+		d.durableQueue = false
+		err := approve(ctx, d, waiting)
+		if before == "" {
+			t.Fatal("the newer plan did not arrive between the two steps")
+		}
+		var committed *InterventionCommittedError
+		if !errors.Is(err, store.ErrRefusal) || errors.As(err, &committed) {
+			t.Fatalf("late approve err=%v, want a refusal that reports no commit", err)
+		}
+		if recoveryRecord(t, faults.Store, ctx, waiting.ID) != before {
+			t.Fatal("the late approve changed the task that waits with a newer plan")
+		}
+		drain := &cratePlanDispatch{d: d}
+		if _, queued, err := faults.GetGitHubLifecycle(ctx, waiting.ID); err != nil || queued {
+			t.Fatalf("issue follow-up after a refused approve queued=%t err=%v", queued, err)
+		}
+		drain.queued()
+		// The control: an approve that read version 2 completes it.
+		recoveryOK(t, approve(ctx, d, recoveryTask(t, faults.Store, ctx, waiting.ID)))
+		second, _, err := faults.GetLatestSpecVersion(ctx, waiting.ID)
+		current := recoveryTask(t, faults.Store, ctx, waiting.ID)
+		if err != nil || second.Version != first.Version+1 || !second.Approved || current.NextStage != core.StageImplement || len(drain.queued()) != 1 {
+			t.Fatalf("version %d approved=%t next %s err=%v", second.Version, second.Approved, current.NextStage, err)
+		}
+	})
+	// This call writes the approval, and another act then leaves the gate
+	// first. The move does nothing, but the approval still counts as committed.
+	t.Run("committed", func(t *testing.T) {
+		ctx := store.WithActor(forgeReconcileCtx(), gateOperator)
+		base := store.NewMemory()
+		faults := &recoveryFaults{mergeIdentityStore: mergeIdentityStore{base}}
+		task, job := newPlanReviewSeatsTask(t, store.WithWorkspace(ctx, "demo"), base, "plan-resume-committed", true, 1)
+		ctx = store.WithWorkspace(ctx, "demo")
+		d := New(faults, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "api"}}}, nil)
+		d.DisableMemoryQueueForTest()
+		_, err := d.ApplyExternalPlan(ctx, task, job, pipeline.StructuredPlan{Markdown: planReviewSeatsMarkdown, Decomposition: []pipeline.DecompositionItem{}}, "codex", "gpt")
+		recoveryOK(t, err)
+		var before string
+		faults.afterApproval = func() {
+			_, err := taskops.New(base).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskInterventionApproveSpec, NextStage: core.StageImplement, ProjectStages: true, ApprovedPlanVersion: 1})
+			recoveryOK(t, err)
+			before = recoveryRecord(t, base, ctx, task.ID)
+			// The other act already queued the task, so the transition check
+			// that comes before the store's own must still see the gate.
+			faults.gateView = task.ID
+		}
+		err = approve(ctx, d, recoveryTask(t, base, ctx, task.ID))
+		var committed *InterventionCommittedError
+		if !errors.As(err, &committed) || !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("err=%v, want a refusal after this call's own approval", err)
+		}
+		if before == "" || recoveryRecord(t, base, ctx, task.ID) != before {
+			t.Fatal("the empty move changed the task")
 		}
 	})
 	t.Run("redirect", func(t *testing.T) {
