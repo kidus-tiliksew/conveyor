@@ -33,7 +33,7 @@ func (f *firstParentForge) pullLookups() []string {
 	return commits
 }
 
-const recordedFailedCheck = `{"check_runs":[{"id":9,"name":"ci","html_url":"https://example/9","conclusion":"failure","run_attempt":1}]}`
+const recordedFailedCheck = `[{"check_runs":[{"id":9,"name":"ci","html_url":"https://example/9","status":"completed","conclusion":"failure","run_attempt":1}]}]`
 
 // Only the exact record of a finished merge replaces the pull request lookup.
 // Its checks are then read and its failure observed. A merge that is still in
@@ -102,7 +102,7 @@ func sideHistory() *firstParentForge {
 		},
 		head:   `{"sha":"landed","parents":[{"sha":"outside"},{"sha":"side-b"}]}`,
 		pulls:  map[string]string{"outside": merged, "other-a": merged},
-		checks: map[string]string{"landed": `{"check_runs":[]}`},
+		checks: map[string]string{"landed": `[{"check_runs":[]}]`},
 	}
 }
 
@@ -271,7 +271,7 @@ func TestRecordedReadError(t *testing.T) {
 		t.Fatalf("lookups=%v audits=%v after a failed record read", lookups, audits)
 	}
 	failing = false
-	forge.checks["outside"] = `{"check_runs":[]}`
+	forge.checks["outside"] = `[{"check_runs":[]}]`
 	if _, err = source.Observations(t.Context(), ReadFrom{}); err != nil {
 		t.Fatal(fmt.Errorf("the readable record: %w", err))
 	}

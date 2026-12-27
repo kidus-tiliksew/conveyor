@@ -5,7 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +63,7 @@ func TestGitHubSourceClassifiesLineageFailuresAndOutsideChanges(t *testing.T) {
 			case strings.Contains(path, "known-sha/pulls"):
 				return []byte(`[{"number":1,"html_url":"https://example/pr/1","merged_at":"2026-07-28T09:00:00Z","head":{"ref":"conveyor/task-known","sha":"known-head"}}]`), nil
 			case strings.Contains(path, "known-sha/check-runs"):
-				return []byte(`{"check_runs":[{"id":77,"name":"unit","html_url":"https://example/check/77","conclusion":"failure","run_attempt":2},{"id":78,"html_url":"https://example/check/78","conclusion":"success","run_attempt":1}]}`), nil
+				return []byte(`[{"check_runs":[{"id":77,"name":"unit","html_url":"https://example/check/77","status":"completed","conclusion":"failure","run_attempt":2},{"id":78,"html_url":"https://example/check/78","status":"completed","conclusion":"success","run_attempt":1}]}]`), nil
 			case strings.Contains(path, "pr-sha/pulls"), strings.Contains(path, "pr-sha-2/pulls"):
 				return []byte(`[{"number":2,"html_url":"https://example/pr/2","merged_at":"2026-07-28T09:00:00Z","head":{"ref":"external","sha":"external-head"}}]`), nil
 			case strings.Contains(path, "/pulls/3"):
@@ -112,7 +116,7 @@ func TestGitHubSourceClassifiesLineageFailuresAndOutsideChanges(t *testing.T) {
 func TestGitHubSourceSuppressesNonActionableCheckConclusions(t *testing.T) {
 	for _, conclusion := range []string{"cancelled", "skipped", "neutral", "stale", "action_required", "success"} {
 		t.Run(conclusion, func(t *testing.T) {
-			source := lineagedCheckSource(fmt.Sprintf(`{"check_runs":[{"id":77,"name":"ci","html_url":"https://example/check/77","conclusion":%q,"run_attempt":1}]}`, conclusion))
+			source := lineagedCheckSource(fmt.Sprintf(`[{"check_runs":[{"id":77,"name":"ci","html_url":"https://example/check/77","status":"completed","conclusion":%q,"run_attempt":1}]}]`, conclusion))
 			observations, err := windowObservations(context.Background(), source, time.Now().Add(-time.Hour))
 			if err != nil {
 				t.Fatal(err)
@@ -131,11 +135,11 @@ func TestGitHubSourceSuppressesNonActionableCheckConclusions(t *testing.T) {
 }
 
 func TestGitHubSourceAggregatesFailedChecksPerCommitAttempt(t *testing.T) {
-	source := lineagedCheckSource(`{"check_runs":[
-{"id":22,"name":"integration","html_url":"https://example/check/22","conclusion":"timed_out","run_attempt":0},
-{"id":11,"name":"unit","html_url":"https://example/check/11","conclusion":"failure","run_attempt":1},
-{"id":33,"name":"retry","html_url":"https://example/check/33","conclusion":"failure","run_attempt":2}
-]}`)
+	source := lineagedCheckSource(`[{"check_runs":[
+{"id":22,"name":"integration","html_url":"https://example/check/22","status":"completed","conclusion":"timed_out","run_attempt":0},
+{"id":11,"name":"unit","html_url":"https://example/check/11","status":"completed","conclusion":"failure","run_attempt":1},
+{"id":33,"name":"retry","html_url":"https://example/check/33","status":"completed","conclusion":"failure","run_attempt":2}
+]}]`)
 
 	first, err := windowObservations(context.Background(), source, time.Now().Add(-time.Hour))
 	if err != nil {
@@ -165,7 +169,7 @@ func TestGitHubSourceAggregatesFailedChecksPerCommitAttempt(t *testing.T) {
 }
 
 func TestGitHubSourceEmitsRecoveryForGreenLineagedMerge(t *testing.T) {
-	source := lineagedCheckSource(`{"check_runs":[{"id":77,"name":"ci","html_url":"https://example/check/77","conclusion":"success","run_attempt":1}]}`)
+	source := lineagedCheckSource(`[{"check_runs":[{"id":77,"name":"ci","html_url":"https://example/check/77","status":"completed","conclusion":"success","run_attempt":1}]}]`)
 	observations, err := windowObservations(context.Background(), source, time.Now().Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -542,7 +546,7 @@ func TestGitHubSourceReconcilesApprovedMergeAndKeepsUnapprovedOccurrence(t *test
 				case strings.Contains(request, "/pulls"):
 					return []byte(`[{"number":12,"html_url":"https://github.com/org/repo/pull/12","merged_at":"2026-09-10T12:00:00Z","merge_commit_sha":" landed ","head":{"ref":"conveyor/task-task","sha":"reviewed-head"}}]`), nil
 				case strings.Contains(request, "/check-runs"):
-					return []byte(`{"check_runs":[]}`), nil
+					return []byte(`[{"check_runs":[]}]`), nil
 				case strings.Contains(request, "compare/main-before...landed"):
 					compares++
 					return []byte(`{"files":[{"filename":"internal/monitor/types.go"}]}`), nil
@@ -836,5 +840,119 @@ func TestDecideMergeStatePrefersRecordedAndExpiresInFlight(t *testing.T) {
 	state, task = DecideMergeState("", "fly", future, committed.Add(-time.Second), committed, bound)
 	if state != MergeInFlight || task != "fly" {
 		t.Fatalf("fresh request with future commit state=%v task=%s", state, task)
+	}
+}
+
+// checkAnswers makes source read its check runs from run and leaves every other
+// answer as it is.
+func checkAnswers(source GitHubSource, run CommandRunner) GitHubSource {
+	other := source.Run
+	source.Run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if strings.HasSuffix(args[3], "/check-runs") {
+			return run(ctx, args...)
+		}
+		return other(ctx, args...)
+	}
+	return source
+}
+
+// The server keeps to its own page size of 30, so the 35 checks take two pages
+// whatever size the read asks for. The failed check is the last one.
+func TestGitHubSourceFindsTheFailedCheckOnTheSecondPage(t *testing.T) {
+	const total, pageSize = 35, 30
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.RequestURI())
+		page := 1
+		if asked := r.URL.Query().Get("page"); asked != "" {
+			page, _ = strconv.Atoi(asked)
+		}
+		runs := []map[string]any{}
+		for id := (page-1)*pageSize + 1; id <= min(page*pageSize, total); id++ {
+			conclusion := "success"
+			if id == total {
+				conclusion = "failure"
+			}
+			runs = append(runs, map[string]any{"id": id, "name": fmt.Sprintf("job-%d", id), "html_url": fmt.Sprintf("https://example/check/%d", id), "status": "completed", "conclusion": conclusion})
+		}
+		if page*pageSize < total {
+			w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?per_page=100&page=%d>; rel="next"`, r.Host, r.URL.Path, page+1))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": total, "check_runs": runs})
+	}))
+	defer server.Close()
+	source := checkAnswers(lineagedCheckSource(""), githubtrigger.NewAppClient(server.Client(), server.URL).Runner("token", "workspace demo"))
+
+	observations, err := windowObservations(t.Context(), source, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(observations) != 1 || observations[0].OccurrenceID != "commit:known-sha:attempt:1" || observations[0].CheckRunID != "35" || observations[0].RecoveryObserved {
+		t.Fatalf("observations=%+v, want the failed check 35 alone", observations)
+	}
+	want := []string{
+		"/repos/acme/conveyor/commits/known-sha/check-runs?per_page=100",
+		"/repos/acme/conveyor/commits/known-sha/check-runs?per_page=100&page=2",
+	}
+	if !slices.Equal(requests, want) {
+		t.Fatalf("requests=%q want=%q", requests, want)
+	}
+}
+
+func TestGitHubSourceRefusesACheckAnswerWithoutCheckRuns(t *testing.T) {
+	passed := `{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}`
+	for answer, refused := range map[string]bool{
+		`[` + passed + `]`:                           false,
+		`[` + passed + `,{"message":"unavailable"}]`: true,
+		`[{"total_count":0}]`:                        true,
+		`[null]`:                                     true,
+		`[]`:                                         true,
+		passed:                                       true,
+	} {
+		observations, err := windowObservations(t.Context(), lineagedCheckSource(answer), time.Now().Add(-time.Hour))
+		if !refused {
+			if err != nil || len(observations) != 1 {
+				t.Errorf("answer %s: observations=%+v err=%v", answer, observations, err)
+			}
+			continue
+		}
+		if githubtrigger.ErrorCategory(err) != githubtrigger.ForgeResponse || len(observations) != 0 {
+			t.Errorf("answer %s: observations=%+v err=%v, want an unreadable response", answer, observations, err)
+		}
+	}
+}
+
+func TestGitHubSourceRecoveryWaitsForEveryCheck(t *testing.T) {
+	const (
+		passed  = `{"id":1,"name":"unit","html_url":"https://example/check/1","status":"completed","conclusion":"success"}`
+		failed  = `{"id":3,"name":"lint","html_url":"https://example/check/3","status":"completed","conclusion":"failure"}`
+		running = `{"id":2,"name":"integration","html_url":"https://example/check/2","status":%q,"conclusion":null}`
+	)
+	for _, status := range []string{"queued", "in_progress"} {
+		answer, reads := "", 0
+		source := checkAnswers(lineagedCheckSource(""), func(context.Context, ...string) ([]byte, error) {
+			reads++
+			return []byte(`[{"check_runs":[` + answer + `]}]`), nil
+		})
+		for i, step := range []struct {
+			name, answer string
+			want         []string
+		}{
+			{"one passed and one running", passed + "," + fmt.Sprintf(running, status), nil},
+			{"both passed", passed + "," + strings.ReplaceAll(passed, `"id":1`, `"id":2`), []string{"post_merge_failure:recovery:commit:known-sha"}},
+			{"one failed and one running", passed + "," + failed + "," + fmt.Sprintf(running, status), []string{"post_merge_failure:commit:known-sha:attempt:1"}},
+		} {
+			answer = step.answer
+			observations, err := windowObservations(t.Context(), source, time.Now().Add(-time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := observedOccurrences(observations); !slices.Equal(got, step.want) {
+				t.Errorf("%s, %s: observations=%v want=%v", status, step.name, got, step.want)
+			}
+			if reads != i+1 {
+				t.Fatalf("%s, %s: check reads=%d want=%d", status, step.name, reads, i+1)
+			}
+		}
 	}
 }
