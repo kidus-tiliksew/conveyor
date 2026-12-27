@@ -79,13 +79,13 @@ func (d *earlierPendingDraft) dismiss(version int) {
 }
 
 // pushByAnother adds a pending version that this draft did not push.
-func (d *earlierPendingDraft) pushByAnother() {
+func (d *earlierPendingDraft) pushByAnother(word string) {
 	d.t.Helper()
 	d.f.mu.Lock()
 	defer d.f.mu.Unlock()
 	if d.layer == PlanLayerRequirements {
 		requirement := d.f.requirements[d.id]
-		version, err := d.f.newRequirementVersion(d.id, len(requirement.versions)+1, d.text("foreign"))
+		version, err := d.f.newRequirementVersion(d.id, len(requirement.versions)+1, d.text(word))
 		if err != nil {
 			d.t.Fatal(err)
 		}
@@ -93,7 +93,7 @@ func (d *earlierPendingDraft) pushByAnother() {
 		return
 	}
 	design := d.f.designs[d.id]
-	design.versions = append(design.versions, core.SystemDesignVersion{DocumentID: d.id, Version: len(design.versions) + 1, Content: core.NormalizeSystemDesignContent(d.text("foreign")), Workspace: "demo"})
+	design.versions = append(design.versions, core.SystemDesignVersion{DocumentID: d.id, Version: len(design.versions) + 1, Content: core.NormalizeSystemDesignContent(d.text(word)), Workspace: "demo"})
 }
 
 // pending lists the factory's versions that still wait for a decision.
@@ -159,18 +159,35 @@ func (d *earlierPendingDraft) refusePost(word string, earlier ...int) {
 }
 
 // expectLost expects the push of a changed text to stop at the version that can
-// be the lost post, and to change nothing. Drop stops too.
+// be the lost post.
 func (d *earlierPendingDraft) expectLost(word string, lost int) {
+	d.t.Helper()
+	d.expectStop(word, []string{fmt.Sprintf("pending %s v%d can be that push", d.id, lost), "restore the earlier text", "let its owner"})
+	if !slices.Contains(d.pending(), lost) {
+		d.t.Fatalf("v%d does not wait any more", lost)
+	}
+}
+
+// expectAmbiguous expects the push to stop because these versions all have its
+// text.
+func (d *earlierPendingDraft) expectAmbiguous(word, versions string) {
+	d.t.Helper()
+	d.expectStop(word, []string{d.id + " " + versions + " all have its text", "must be confirmed or dismissed by its owner"})
+}
+
+// expectStop expects the push to be refused and to change nothing, and drop to
+// stop at the unfinished push without a dismissal.
+func (d *earlierPendingDraft) expectStop(word string, message []string) {
 	d.t.Helper()
 	d.write(word)
 	state, waiting := string(readPlanStateBytes(d.t, d.root)), d.pending()
-	expectPlanRefusal(d.t, d.f, d.root, d.layer, d.id+": AC-3.13:", fmt.Sprintf("pending %s v%d can be that push", d.id, lost), "restore the earlier text", "let its owner")
+	expectPlanRefusal(d.t, d.f, d.root, d.layer, d.id+": AC-3.13:", message...)
 	report := &earlierPendingReport{d: d}
 	err := runPlanDrop(d.t.Context(), d.root, []string{d.id}, newPlanConfirmAPI(), report, time.Now)
 	if err == nil || !strings.Contains(err.Error(), "recorded intent") || report.reports != 0 || len(d.f.dismissCalls) != 0 {
 		d.t.Fatalf("drop beside the lost post = %v, dismissals %v, output %q; want a stop at the unfinished push", err, d.f.dismissCalls, report.text.String())
 	}
-	if string(readPlanStateBytes(d.t, d.root)) != state || !slices.Equal(d.pending(), waiting) || !slices.Contains(waiting, lost) {
+	if string(readPlanStateBytes(d.t, d.root)) != state || !slices.Equal(d.pending(), waiting) || len(waiting) == 0 {
 		d.t.Fatalf("the refused push or drop changed the state, or the waiting versions %v", waiting)
 	}
 }
@@ -247,7 +264,7 @@ func TestPlanPushKeepsEarlierPendingVersions(t *testing.T) {
 		t.Run("revision beside a version of another person", func(t *testing.T) {
 			d := newEarlierPendingDraft(t, kind, false)
 			d.push("second", 2)
-			d.pushByAnother()
+			d.pushByAnother("foreign")
 			d.push("fourth", 4)
 			d.dismiss(4)
 			d.push("fifth", 5)
@@ -427,7 +444,7 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 		t.Run("older version of another person", func(t *testing.T) {
 			d := newEarlierPendingDraft(t, kind, false)
 			d.push("second", 2)
-			d.pushByAnother()
+			d.pushByAnother("foreign")
 			d.push("fourth", 4)
 			d.dismiss(4)
 			d.refusePost("refused", 2)
@@ -443,33 +460,35 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 			{"failed read", "500", http.StatusInternalServerError, "read failed"},
 			{"incomplete version list", "holds no version v2", http.StatusOK, []any{}},
 		} {
-			t.Run(failure.name, func(t *testing.T) {
-				d := newEarlierPendingDraft(t, kind, true)
-				d.push("first", 1)
-				d.push("second", 2)
-				d.dismiss(2)
-				d.loseAnswer("lost")
-				d.write("changed")
-				state, posts := string(readPlanStateBytes(t, d.root)), d.f.postCount()
-				front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+d.id+"/versions") {
-						planFakeJSON(w, failure.status, failure.answer)
-						return
+			for _, word := range []string{"changed", "lost"} {
+				t.Run(failure.name+" with the text "+word, func(t *testing.T) {
+					d := newEarlierPendingDraft(t, kind, true)
+					d.push("first", 1)
+					d.push("second", 2)
+					d.dismiss(2)
+					d.loseAnswer("lost")
+					d.write(word)
+					state, posts := string(readPlanStateBytes(t, d.root)), d.f.postCount()
+					front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+d.id+"/versions") {
+							planFakeJSON(w, failure.status, failure.answer)
+							return
+						}
+						d.f.server.Config.Handler.ServeHTTP(w, r)
+					}))
+					t.Cleanup(front.Close)
+					t.Setenv("CONVEYOR_ADDR", front.URL)
+					out, err := pushPlan(t, d.root, d.layer)
+					if err == nil || !strings.Contains(err.Error(), failure.want) || !strings.Contains(err.Error(), "nothing posted") {
+						t.Fatalf("push = %v, want an error with %q and nothing posted\n%s", err, failure.want, out)
 					}
-					d.f.server.Config.Handler.ServeHTTP(w, r)
-				}))
-				t.Cleanup(front.Close)
-				t.Setenv("CONVEYOR_ADDR", front.URL)
-				out, err := pushPlan(t, d.root, d.layer)
-				if err == nil || !strings.Contains(err.Error(), failure.want) || !strings.Contains(err.Error(), "nothing posted") {
-					t.Fatalf("push = %v, want an error with %q and nothing posted\n%s", err, failure.want, out)
-				}
-				if d.f.postCount() != posts || string(readPlanStateBytes(t, d.root)) != state {
-					t.Fatal("the failed push posted or changed the state")
-				}
-				t.Setenv("CONVEYOR_ADDR", d.f.server.URL)
-				d.expectLost("changed", 3)
-			})
+					if d.f.postCount() != posts || string(readPlanStateBytes(t, d.root)) != state {
+						t.Fatal("the failed push posted or changed the state")
+					}
+					t.Setenv("CONVEYOR_ADDR", d.f.server.URL)
+					d.expectLost("changed", 3)
+				})
+			}
 		}
 		t.Run("lost version dismissed", func(t *testing.T) {
 			d := newEarlierPendingDraft(t, kind, false)
@@ -491,7 +510,7 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 			d.push("third", 3)
 			d.dismiss(3)
 			d.refusePost("refused", 2)
-			d.pushByAnother()
+			d.pushByAnother("foreign")
 			d.expectLost("changed", 4)
 			d.expectLost("foreign", 4)
 			d.push("refused", 5)
@@ -499,6 +518,109 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 			d.drop([]int{4}, 2, 5)
 		})
 	})
+}
+
+// The factory does not say who pushed a version. When the lost post and a
+// version of another person have the same text, the push claims neither.
+func TestPlanPushAfterDismissalEqualTexts(t *testing.T) {
+	// Every case starts with v1 waiting and v2 dismissed.
+	for _, tc := range []struct {
+		name    string
+		text    string
+		arrange func(d *earlierPendingDraft)
+		// ambiguous lists the versions of the refusal. Without it, the push
+		// recovers this version, and the drop makes these dismissals.
+		ambiguous string
+		recovered int
+		dismissed []int
+	}{
+		{name: "one version", text: "lost", recovered: 3, dismissed: []int{1, 3},
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("lost") }},
+		{name: "one version beside another text", text: "lost", recovered: 3, dismissed: []int{1, 3},
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("lost"); d.pushByAnother("foreign") }},
+		{name: "two that wait", text: "lost", ambiguous: "v3 (pending), v4 (pending)",
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("lost"); d.pushByAnother("lost") }},
+		{name: "older closed and newer waiting", text: "lost", ambiguous: "v3 (closed), v4 (pending)",
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("lost"); d.pushByAnother("lost"); d.dismiss(3) }},
+		{name: "older waiting and newer closed", text: "lost", ambiguous: "v3 (pending), v4 (closed)",
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("lost"); d.pushByAnother("lost"); d.dismiss(4) }},
+		{name: "all closed", text: "lost", recovered: 4, dismissed: []int{1},
+			arrange: func(d *earlierPendingDraft) {
+				d.loseAnswer("lost")
+				d.pushByAnother("lost")
+				d.dismiss(3)
+				d.dismiss(4)
+			}},
+		{name: "listed version and no lost one", text: "first", recovered: 1, dismissed: []int{1},
+			arrange: func(d *earlierPendingDraft) { d.refusePost("first", 1) }},
+		{name: "listed version and a lost one", text: "first", recovered: 3, dismissed: []int{1, 3},
+			arrange: func(d *earlierPendingDraft) { d.loseAnswer("first") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachEarlierPendingKind(t, func(t *testing.T, kind PlanItemKind) {
+				d := newEarlierPendingDraft(t, kind, true)
+				d.push("first", 1)
+				d.push("second", 2)
+				d.dismiss(2)
+				tc.arrange(d)
+				if tc.ambiguous != "" {
+					d.expectAmbiguous(tc.text, tc.ambiguous)
+					return
+				}
+				d.recover(tc.text, tc.recovered)
+				d.expectRecord(tc.recovered, 1)
+				var left []int
+				for _, version := range d.pending() {
+					if !slices.Contains(tc.dismissed, version) {
+						left = append(left, version)
+					}
+				}
+				d.drop(left, tc.dismissed...)
+			})
+		})
+	}
+
+	// The refusal stays until no version with the text waits. This draft never
+	// dismisses v4 of another person.
+	t.Run("two that wait are settled", func(t *testing.T) {
+		eachEarlierPendingKind(t, func(t *testing.T, kind PlanItemKind) {
+			d := newEarlierPendingDraft(t, kind, true)
+			d.push("first", 1)
+			d.push("second", 2)
+			d.dismiss(2)
+			d.loseAnswer("lost")
+			d.expectLost("changed", 3)
+			d.pushByAnother("lost")
+			d.expectAmbiguous("lost", "v3 (pending), v4 (pending)")
+			if waiting := d.pending(); !slices.Equal(waiting, []int{1, 3, 4}) {
+				t.Fatalf("waiting versions after the refusal = %v, want 1, 3 and 4", waiting)
+			}
+			d.dismiss(3)
+			d.expectAmbiguous("lost", "v3 (closed), v4 (pending)")
+			d.dismiss(4)
+			d.recover("lost", 4)
+			d.expectRecord(4, 1)
+			d.drop(nil, 1)
+		})
+	})
+
+	// v3 of another person is older than the dismissed v4, so it is not the
+	// lost post, and the push of its text posts a new version.
+	for _, refused := range []string{"foreign", "refused"} {
+		t.Run("older version of another person after a refused "+refused+" text", func(t *testing.T) {
+			eachEarlierPendingKind(t, func(t *testing.T, kind PlanItemKind) {
+				d := newEarlierPendingDraft(t, kind, false)
+				d.push("second", 2)
+				d.pushByAnother("foreign")
+				d.push("fourth", 4)
+				d.dismiss(4)
+				d.refusePost(refused, 2)
+				d.push("foreign", 5)
+				d.expectRecord(5, 2)
+				d.drop([]int{3}, 2, 5)
+			})
+		})
+	}
 }
 
 // A draft that was never dismissed posts the changed text after a lost answer,
@@ -521,7 +643,7 @@ func TestPlanPushWithoutDismissalPostsAfterLostAnswer(t *testing.T) {
 		t.Run("beside a dismissed version of another person", func(t *testing.T) {
 			d := newEarlierPendingDraft(t, kind, false)
 			d.push("second", 2)
-			d.pushByAnother()
+			d.pushByAnother("foreign")
 			d.dismiss(3)
 			d.loseAnswer("lost")
 			d.push("changed", 5)

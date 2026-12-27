@@ -312,6 +312,9 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		case recovery.Unclaimed > 0:
 			entry.Action = planActionRefused
 			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer and the item changed since, so pending %s v%d can be that push; restore the earlier text and push again to recover it, or, when v%d is not from this draft, let its owner confirm or dismiss it first", item.ID, recovery.Unclaimed, recovery.Unclaimed)
+		case len(recovery.Ambiguous) > 0:
+			entry.Action = planActionRefused
+			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer, and %s %s all have its text, so the push does not know which one is from this draft; each one that is pending must be confirmed or dismissed by its owner before you push again", item.ID, strings.Join(recovery.Ambiguous, ", "))
 		case recovery.Adopted > 0:
 			entry.Action, entry.Adopted = planActionAdopt, recovery.Adopted
 		case recovery.Held:

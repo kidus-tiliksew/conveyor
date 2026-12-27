@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -197,6 +198,9 @@ type planDocumentRecovery struct {
 	// Unclaimed is a pending version that can be the lost post of an item
 	// that changed since; zero means there is none.
 	Unclaimed int
+	// Ambiguous names every version that can be the lost post when the text
+	// fits more than one and at least one of them still waits.
+	Ambiguous []string
 }
 
 // recoverDocument resolves a requirement or System Design intent record by
@@ -206,7 +210,9 @@ type planDocumentRecovery struct {
 // item's current digest. When it differs from the digest of a post that
 // followed a dismissal, the text no longer identifies that post. A pending
 // version newer than every version the record names is then reported, because
-// it can be the lost post or a version of another person.
+// it can be the lost post or a version of another person. The same text does
+// not identify the post either when two such versions hold it, because no
+// version names its author.
 func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
 		number  int
@@ -249,32 +255,61 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed})
 		}
 	}
-	if record.Version > 0 && record.Digest != digest {
-		// An equal text proves nothing here: it can be an earlier post of
-		// this draft or the text of another person.
+	want := planNormalizeContent(item.Kind, content)
+	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
+	// foreign reports a waiting version that is older than one the record
+	// names and is not named itself. It is not the lost post, so another
+	// person's text must not lead to its adoption.
+	foreign := func(version) bool { return false }
+	if record.Version > 0 {
+		named := append([]int{record.Version}, record.PendingVersions...)
+		newest := slices.Max(named)
 		held := map[int]bool{}
 		for _, candidate := range versions {
 			held[candidate.number] = true
 		}
-		newest := current
-		for _, named := range append([]int{record.Version}, record.PendingVersions...) {
+		for _, number := range named {
 			// A list without a version that the record names is incomplete,
 			// so it can also lack the lost post.
-			if !held[named] {
-				return planDocumentRecovery{}, fmt.Errorf("%s: the server holds no version v%d of %s %s", item.ID, named, planDocumentNoun(item.Kind), item.ID)
+			if !held[number] {
+				return planDocumentRecovery{}, fmt.Errorf("%s: the server holds no version v%d of %s %s", item.ID, number, planDocumentNoun(item.Kind), item.ID)
 			}
-			newest = max(newest, named)
 		}
+		var equal []string
+		equalWaits := false
 		for _, candidate := range versions {
-			if !candidate.closed && candidate.number > newest {
-				return planDocumentRecovery{Unclaimed: candidate.number}, nil
+			if candidate.number <= newest {
+				continue
 			}
+			if record.Digest != digest {
+				// An equal text proves nothing here: it can be the text of
+				// another person.
+				if waits(candidate) {
+					return planDocumentRecovery{Unclaimed: candidate.number}, nil
+				}
+				continue
+			}
+			if planNormalizeContent(item.Kind, candidate.content) != want {
+				continue
+			}
+			// A closed version counts, because it can be the lost post while
+			// the waiting one belongs to another person.
+			state := "closed"
+			if waits(candidate) {
+				state, equalWaits = "pending", true
+			}
+			equal = append(equal, fmt.Sprintf("v%d (%s)", candidate.number, state))
+		}
+		if len(equal) > 1 && equalWaits {
+			return planDocumentRecovery{Ambiguous: equal}, nil
+		}
+		foreign = func(candidate version) bool {
+			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)
 		}
 	}
-	want := planNormalizeContent(item.Kind, content)
 	adopted := 0
 	for _, candidate := range versions {
-		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion {
+		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion || foreign(candidate) {
 			continue
 		}
 		if candidate.number > adopted && planNormalizeContent(item.Kind, candidate.content) == want {
