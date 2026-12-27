@@ -232,7 +232,8 @@ func TestPasswordLimitSurvivesInventedAddresses(t *testing.T) {
 // TestPasswordLimiterMakesRoom fills the table and adds one key more.
 func TestPasswordLimiterMakesRoom(t *testing.T) {
 	start := time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)
-	full := func(count int) (*passwordAttemptLimiter, *time.Time) {
+	full := func(t *testing.T, count int) (*passwordAttemptLimiter, *time.Time) {
+		t.Helper()
 		limiter, now := newPasswordAttemptLimiter(), start
 		limiter.now = func() time.Time { return now }
 		for index := range passwordLimiterMaxKeys {
@@ -254,7 +255,7 @@ func TestPasswordLimiterMakesRoom(t *testing.T) {
 	}
 
 	t.Run("UsedUp", func(t *testing.T) {
-		limiter, now := full(passwordAttemptBudget)
+		limiter, now := full(t, passwordAttemptBudget)
 		before := maps.Clone(limiter.windows)
 		if limiter.allow("new") {
 			t.Fatal("a table of used-up windows took a new key")
@@ -268,7 +269,7 @@ func TestPasswordLimiterMakesRoom(t *testing.T) {
 		}
 	})
 	t.Run("Finished", func(t *testing.T) {
-		limiter, now := full(1)
+		limiter, now := full(t, 1)
 		// The first window is used up by late tries, and still ends on time.
 		*now = start.Add(passwordAttemptWindow - time.Second)
 		for range passwordAttemptBudget - 1 {
@@ -285,7 +286,7 @@ func TestPasswordLimiterMakesRoom(t *testing.T) {
 		}
 	})
 	t.Run("Oldest", func(t *testing.T) {
-		limiter, _ := full(1)
+		limiter, _ := full(t, 1)
 		for range passwordAttemptBudget - 1 {
 			limiter.allow("held-0")
 		}
