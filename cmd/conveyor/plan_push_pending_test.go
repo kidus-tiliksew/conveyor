@@ -441,13 +441,13 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 			answer     any
 		}{
 			{"failed read", "500", http.StatusInternalServerError, "read failed"},
-			{"incomplete version list", "holds no version v3", http.StatusOK, []any{}},
+			{"incomplete version list", "holds no version v2", http.StatusOK, []any{}},
 		} {
 			t.Run(failure.name, func(t *testing.T) {
-				d := newEarlierPendingDraft(t, kind, false)
+				d := newEarlierPendingDraft(t, kind, true)
+				d.push("first", 1)
 				d.push("second", 2)
-				d.push("third", 3)
-				d.dismiss(3)
+				d.dismiss(2)
 				d.loseAnswer("lost")
 				d.write("changed")
 				state, posts := string(readPlanStateBytes(t, d.root)), d.f.postCount()
@@ -468,7 +468,7 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 					t.Fatal("the failed push posted or changed the state")
 				}
 				t.Setenv("CONVEYOR_ADDR", d.f.server.URL)
-				d.expectLost("changed", 4)
+				d.expectLost("changed", 3)
 			})
 		}
 		t.Run("lost version dismissed", func(t *testing.T) {
