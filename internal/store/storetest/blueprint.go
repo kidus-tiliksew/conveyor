@@ -167,6 +167,42 @@ func RunBlueprintConformance(t *testing.T, factory BlueprintFactory) {
 		assertTaskCount(t, ctx, st, 1)
 	})
 
+	// The settings were saved without a base branch by an earlier release, and
+	// nobody saved them again. A restart corrects the settings text only, so the
+	// approval still finds the empty base of the repository.
+	t.Run("stored blank base", func(t *testing.T) {
+		repos := []config.Repo{
+			{Name: "primary", URL: "https://example.test/primary"},
+			{Name: "spaces", URL: "https://example.test/spaces", Base: "  "},
+			{Name: "stated", URL: "https://example.test/stated", Base: "release"},
+		}
+		fixture := factory(t, repos)
+		st, ctx := fixture.Store, fixture.Context
+		parent := blueprintParent(fixture.Workspace)
+		if err := st.CreateTask(ctx, parent); err != nil {
+			t.Fatal(err)
+		}
+		spec := createBlueprintSpec(t, ctx, st, parent.ID, []blueprintItem{
+			{ID: "SUB-1", Repo: "primary", Summary: "No base"},
+			{ID: "SUB-2", Repo: "spaces", Summary: "Blank base"},
+			{ID: "SUB-3", Repo: "stated", Summary: "Stated base"},
+		})
+		if seeded, err := st.(store.Backend).BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: fixture.Workspace, Repos: repos}); err != nil || seeded {
+			t.Fatalf("restart: seeded=%t err=%v", seeded, err)
+		}
+		bySub := tasksByOrigin(approveBlueprint(t, ctx, st, parent.ID, spec.Version))
+		for _, want := range []struct{ sub, repo, base string }{{"SUB-1", "primary", "main"}, {"SUB-2", "spaces", "main"}, {"SUB-3", "stated", "release"}} {
+			assertMaterializedChild(t, bySub[want.sub], parent, spec.Version, want.repo, want.base)
+			stored, err := st.GetTask(ctx, bySub[want.sub].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.BaseBranch != want.base {
+				t.Fatalf("stored child of %s has base %q, want %q", want.repo, stored.BaseBranch, want.base)
+			}
+		}
+	})
+
 	t.Run("ordinary approval materializes", func(t *testing.T) {
 		fixture := factory(t, []config.Repo{{Name: "primary", URL: "https://example.test/primary", Base: "main"}})
 		st, ctx := fixture.Store, fixture.Context

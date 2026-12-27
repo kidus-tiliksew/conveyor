@@ -167,6 +167,51 @@ func RunPlanningBundleConformance(t *testing.T, factory PlanningBundleFactory) {
 	}
 
 	assertConfirmThenApproveBundle(t, st, ctx)
+	assertBundleTaskBases(t, st, ctx)
+}
+
+// assertBundleTaskBases proves that approval gives a task main when its bundle
+// member states no base branch or a blank one, and keeps a stated base.
+func assertBundleTaskBases(t *testing.T, st store.Store, ctx context.Context) {
+	t.Helper()
+	requirement, pending, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Bundle bases"}, core.RequirementVersion{
+		Content: "# Bundle bases", Origin: core.RequirementOriginOperator,
+		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Give each task a base branch."}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := st.CreatePlanningSession(ctx, core.PlanningSession{ID: "session-" + core.NewTaskID(), Goal: core.PlanningGoalBundle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"unset": "main", "blank": "main", "stated": "release"}
+	bundle, err := st.CreatePlanningBundle(ctx, core.PlanningBundle{ID: "bundle-" + core.NewTaskID(), SessionID: session.ID, Title: "Bundle bases", Documents: []core.PlanningBundleDocument{
+		{Kind: core.PlanningBundleRequirement, ID: requirement.ID, Version: pending.Version},
+	}, Tasks: []core.PlanningBundleTask{
+		{MemberID: "unset", Title: "Unset", Body: "Body", Repo: "conveyor"},
+		{MemberID: "blank", Title: "Blank", Body: "Body", Repo: "conveyor", BaseBranch: "  "},
+		{MemberID: "stated", Title: "Stated", Body: "Body", Repo: "conveyor", BaseBranch: "release"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := st.ApprovePlanningBundle(ctx, bundle.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(approved.Tasks) != len(want) {
+		t.Fatalf("approved %d tasks, want %d", len(approved.Tasks), len(want))
+	}
+	for _, member := range approved.Tasks {
+		task, err := st.GetTask(ctx, member.CreatedTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.BaseBranch != want[member.MemberID] {
+			t.Fatalf("bundle task %s has base %q, want %q", member.MemberID, task.BaseBranch, want[member.MemberID])
+		}
+	}
 }
 
 func assertConfirmThenApproveBundle(t *testing.T, st store.Store, ctx context.Context) {

@@ -2766,7 +2766,7 @@ func (s *Service) bundleTool(ctx context.Context, session core.PlanningSession, 
 			if !exists {
 				return toolExecution{}, fmt.Errorf("bundle task %s names unknown repo %s", bundle.Tasks[i].MemberID, bundle.Tasks[i].Repo)
 			}
-			if bundle.Tasks[i].BaseBranch == "" {
+			if strings.TrimSpace(bundle.Tasks[i].BaseBranch) == "" {
 				bundle.Tasks[i].BaseBranch = repo.Base
 			}
 			bundle.Tasks[i].SetupName, bundle.Tasks[i].SetupContract = "default", policy
