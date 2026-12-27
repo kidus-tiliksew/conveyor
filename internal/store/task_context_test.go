@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -272,5 +274,88 @@ func TestTaskDesignProvenanceFoldsAttachmentHistory(t *testing.T) {
 	}
 	if len(got.Skipped) != 1 || got.Skipped[0].ID != "skipped-keep" || got.Skipped[0].Reason != "no" || got.Skipped[0].WorkOrderID != "wo-1" {
 		t.Fatalf("skipped=%+v", got.Skipped)
+	}
+}
+
+// failingContextStore fails the read of one attached document.
+type failingContextStore struct {
+	Store
+	id   string
+	err  error
+	hits int
+}
+
+func (s *failingContextStore) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
+	if id == s.id && s.err != nil {
+		s.hits++
+		return core.Requirement{}, s.err
+	}
+	return s.Store.GetRequirement(ctx, id)
+}
+
+func (s *failingContextStore) GetSystemDesign(ctx context.Context, id string) (core.SystemDesign, error) {
+	if id == s.id && s.err != nil {
+		s.hits++
+		return core.SystemDesign{}, s.err
+	}
+	return s.Store.GetSystemDesign(ctx, id)
+}
+
+// TestTaskContextReturnsFailedDocumentReads fails the read of an attached
+// requirement and of an attached design. The context and the governance that a
+// claim pins return the error. Only a document that does not exist is left out.
+func TestTaskContextReturnsFailedDocumentReads(t *testing.T) {
+	ctx := WithWorkspace(WithActor(t.Context(), SystemActor()), "demo")
+	st := NewMemory()
+	_, requirement, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-read", Title: "Read"}, core.RequirementVersion{
+		Content: "# Read", Origin: core.RequirementOriginOperator,
+		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Keep the document."}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, "req-read", requirement.Version); err != nil {
+		t.Fatal(err)
+	}
+	_, design, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-read", Title: "Read", Category: "Architecture"}, core.SystemDesignVersion{
+		Content: "# Read\n\n```conveyor:governs\n- repo: other\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, "design-read", design.Version); err != nil {
+		t.Fatal(err)
+	}
+	task := core.Task{ID: "failed-context", Workspace: "demo", Repo: "conveyor", State: core.TaskRunning, CreatedAt: time.Now().UTC()}
+	if err = st.CreateTaskWithDependenciesAndContext(ctx, task, nil, TaskContextInput{RequirementIDs: []string{"req-read"}, DesignIDs: []string{"design-read"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id                    string
+		requirements, designs int
+	}{{"req-read", 0, 1}, {"design-read", 1, 0}} {
+		t.Run(tc.id, func(t *testing.T) {
+			failing := &failingContextStore{Store: st, id: tc.id}
+			for _, failure := range []error{fmt.Errorf("PostgreSQL %w", ErrBackendOperation), context.Canceled, context.DeadlineExceeded} {
+				failing.err, failing.hits = failure, 0
+				got, err := TaskContextForTask(ctx, failing, task.ID)
+				if failing.hits != 1 || !errors.Is(err, failure) || got.Requirements != nil || got.Designs != nil {
+					t.Fatalf("after %d failed reads context=%+v err=%v, want only %v", failing.hits, got, err, failure)
+				}
+				if _, err = GovernanceForTask(ctx, failing, task.ID, task.Repo); failing.hits != 2 || !errors.Is(err, failure) {
+					t.Fatalf("after %d failed reads governance err=%v, want %v", failing.hits, err, failure)
+				}
+			}
+			failing.err, failing.hits = fmt.Errorf("%w: %s", ErrNotFound, tc.id), 0
+			got, err := TaskContextForTask(ctx, failing, task.ID)
+			if failing.hits != 1 || err != nil || len(got.Requirements) != tc.requirements || len(got.Designs) != tc.designs {
+				t.Fatalf("after %d missing reads context=%+v err=%v", failing.hits, got, err)
+			}
+			failing.err = nil
+			got, err = TaskContextForTask(ctx, failing, task.ID)
+			if err != nil || len(got.Requirements) != 1 || len(got.Designs) != 1 {
+				t.Fatalf("restored context=%+v err=%v", got, err)
+			}
+		})
 	}
 }

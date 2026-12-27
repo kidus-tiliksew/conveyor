@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -513,9 +514,31 @@ func kitParentSecrets() []string {
 		if !ok || value == "" || strings.HasPrefix(upper, "CONVEYOR_KIT_SECRET_") {
 			continue
 		}
-		if strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "API_KEY") || strings.Contains(upper, "PRIVATE_KEY") {
+		if kitParentSecret(upper, value) {
 			secrets = append(secrets, value)
 		}
 	}
 	return secrets
+}
+
+// kitTokenCountName matches the plural word TOKENS in an upper-case variable
+// name, and kitTokenCount a whole number. Together they mark a setting such as
+// MAX_THINKING_TOKENS=31999, which counts tokens and holds none.
+var (
+	kitTokenCountName = regexp.MustCompile(`TOKENS(?:_|$)`)
+	kitTokenCount     = regexp.MustCompile(`^[0-9]+$`)
+)
+
+// kitParentSecret reports whether an environment variable, named in upper case,
+// holds a secret. A token count is not one: hiding it would refuse valid input
+// and blank out that number in all evidence. A name that also matches through
+// another secret word, and any value that is not a whole number, stays a secret.
+func kitParentSecret(upper, value string) bool {
+	if strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "API_KEY") || strings.Contains(upper, "PRIVATE_KEY") {
+		return true
+	}
+	if kitTokenCount.MatchString(value) {
+		upper = kitTokenCountName.ReplaceAllString(upper, "_")
+	}
+	return strings.Contains(upper, "TOKEN")
 }
