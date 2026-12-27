@@ -94,14 +94,13 @@ type githubPull struct {
 	} `json:"head"`
 }
 
-type githubCheckRuns struct {
-	CheckRuns []struct {
-		ID         int64  `json:"id"`
-		Name       string `json:"name"`
-		HTMLURL    string `json:"html_url"`
-		Conclusion string `json:"conclusion"`
-		RunAttempt int    `json:"run_attempt"`
-	} `json:"check_runs"`
+type githubCheckRun struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	HTMLURL    string `json:"html_url"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	RunAttempt int    `json:"run_attempt"`
 }
 
 type failedCheckRun struct {
@@ -496,8 +495,9 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 				return Read{}, checkErr
 			}
 			byAttempt := make(map[int][]failedCheckRun)
-			green := false
-			for _, check := range checks.CheckRuns {
+			green, running := false, false
+			for _, check := range checks {
+				running = running || check.Status != "completed"
 				if check.Conclusion != "failure" && check.Conclusion != "timed_out" {
 					green = green || check.Conclusion == "success"
 					if s.OnSuppressed != nil {
@@ -551,7 +551,9 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 					Context: failedContext,
 				})
 			}
-			if len(byAttempt) == 0 && green {
+			// A check that still runs can fail, so a recovery waits for every
+			// check. A failure above needs no such wait.
+			if len(byAttempt) == 0 && green && !running {
 				appendObservation(Observation{
 					WorkspaceID: s.WorkspaceID, Repository: s.Repository,
 					Kind: PostMergeFailure, OccurrenceID: "recovery:commit:" + commit.SHA,
@@ -1247,16 +1249,32 @@ func (s GitHubSource) pulls(ctx context.Context, sha string) ([]githubPull, erro
 	return pulls, nil
 }
 
-func (s GitHubSource) checks(ctx context.Context, sha string) (githubCheckRuns, error) {
+// checks returns every check run of the commit. A failed check can be on any
+// page, so all pages are read, and a page that cannot be read fails the pass.
+func (s GitHubSource) checks(ctx context.Context, sha string) ([]githubCheckRun, error) {
 	raw, err := s.Run(ctx, "api", "--method", "GET",
 		"repos/"+s.GitHubSlug+"/commits/"+sha+"/check-runs",
-		"-H", "Accept: application/vnd.github+json")
+		"-H", "Accept: application/vnd.github+json",
+		"-f", "per_page=100", "--paginate", "--slurp")
 	if err != nil {
-		return githubCheckRuns{}, githubtrigger.CategorizeError(err)
+		return nil, githubtrigger.CategorizeError(err)
 	}
-	var checks githubCheckRuns
-	if err = json.Unmarshal(raw, &checks); err != nil {
-		return githubCheckRuns{}, &githubtrigger.Error{Category: githubtrigger.ForgeResponse, Err: fmt.Errorf("parse monitor check runs: %w", err)}
+	var pages []struct {
+		CheckRuns *[]githubCheckRun `json:"check_runs"`
+	}
+	if err = json.Unmarshal(raw, &pages); err != nil {
+		return nil, &githubtrigger.Error{Category: githubtrigger.ForgeResponse, Err: fmt.Errorf("parse monitor check runs: %w", err)}
+	}
+	if len(pages) == 0 {
+		return nil, &githubtrigger.Error{Category: githubtrigger.ForgeResponse, Err: errors.New("parse monitor check runs: no page")}
+	}
+	var checks []githubCheckRun
+	for _, page := range pages {
+		// A page without the array does not say that the commit has no checks.
+		if page.CheckRuns == nil {
+			return nil, &githubtrigger.Error{Category: githubtrigger.ForgeResponse, Err: errors.New("parse monitor check runs: a page has no check_runs array")}
+		}
+		checks = append(checks, *page.CheckRuns...)
 	}
 	return checks, nil
 }

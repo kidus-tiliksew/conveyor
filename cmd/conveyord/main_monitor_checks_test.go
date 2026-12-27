@@ -276,7 +276,7 @@ func newPostMergeFixture(t *testing.T) *postMergeFixture {
 		}
 	}
 	f := &postMergeFixture{t: t, ctx: ctx, st: st, cfg: cfg}
-	f.checks.Store(`{"check_runs":[{"id":7,"name":"ci","conclusion":""}]}`)
+	f.checks.Store(`[{"check_runs":[{"id":7,"name":"ci","status":"in_progress","conclusion":null}]}]`)
 	pull := fmt.Sprintf(`{"number":41,"html_url":"https://github.com/acme/app/pull/41","merged_at":%q,"merged_by":{"login":"operator"},"merge_commit_sha":"landed","head":{"ref":"conveyor/task-merged","sha":"merged-head"}}`, time.Now().UTC().Format(time.RFC3339))
 	landedCommit := fmt.Sprintf(`{"sha":"landed","html_url":"https://github.com/acme/app/commit/landed","parents":[{"sha":"before"},{"sha":"merged-head"}],"commit":{"message":"Merge pull request #41","committer":{"date":%q}}}`, time.Now().UTC().Format(time.RFC3339))
 	branchCommit := fmt.Sprintf(`{"sha":"merged-head","html_url":"https://github.com/acme/app/commit/merged-head","parents":[{"sha":"before"}],"commit":{"message":"work","committer":{"date":%q}}}`, time.Now().UTC().Format(time.RFC3339))
@@ -298,7 +298,7 @@ func newPostMergeFixture(t *testing.T) *postMergeFixture {
 			return []byte(commits), nil
 		case strings.Contains(request, "/commits/merged-head/check-runs"):
 			t.Error("read the branch commit's check runs")
-			return []byte(`{"check_runs":[]}`), nil
+			return []byte(`[{"check_runs":[]}]`), nil
 		case strings.Contains(request, "/check-runs"):
 			return []byte(f.checks.Load().(string)), nil
 		case strings.Contains(request, "/pulls/41"):
@@ -366,7 +366,7 @@ func (f *postMergeFixture) postMergeObservations() int {
 }
 
 const (
-	failedRunRecord = `{"check_runs":[{"id":7,"name":"ci","html_url":"https://github.com/acme/app/runs/7","conclusion":"failure","run_attempt":1}]}`
+	failedRunRecord = `[{"check_runs":[{"id":7,"name":"ci","html_url":"https://github.com/acme/app/runs/7","status":"completed","conclusion":"failure","run_attempt":1}]}]`
 	basePushBody    = `{"ref":"refs/heads/main","after":"landed","deleted":false,"repository":{"full_name":"acme/app"}}`
 	baseCheckRun    = `{"action":"completed","check_run":{"id":7,"head_sha":"landed","status":"completed","conclusion":"failure","check_suite":{"head_branch":"main"},"pull_requests":[]},"repository":{"full_name":"acme/app"}}`
 )
