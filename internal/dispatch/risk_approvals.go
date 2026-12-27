@@ -229,7 +229,8 @@ func (d *Dispatcher) recordApprovalLocked(ctx context.Context, current core.Task
 		return evaluation, err
 	}
 	if state != "MERGEABLE" {
-		return evaluation, &ErrGateMergeNotReady{State: state, Cause: d.gateUnknownCause(ctx, current, pr, state)}
+		cause, causeErr := d.gateUnknownCause(ctx, current, pr, state)
+		return evaluation, &ErrGateMergeNotReady{State: state, Cause: cause, causeErr: causeErr}
 	}
 	if evaluation.ReviewRound < 1 || evaluation.Head == "" || evaluation.Head != pr.HeadSHA {
 		return evaluation, &ErrGateMergeNotReady{State: "STALE"}

@@ -61,9 +61,15 @@ func (e *reviewedHeadReadError) Unwrap() error { return e.err }
 // syncReviewPolicyStatusUnlessUnread is syncReviewPolicyStatusAfter for an act
 // that ended with err and holds the task side-effect lock. An act that could
 // not read the reviewed commit changed nothing, so it queues no status either.
+// The same holds for a refusal whose explanation could not be read. A refusal
+// that was read in full still evaluates the status.
 func (d *Dispatcher) syncReviewPolicyStatusUnlessUnread(ctx context.Context, task core.Task, err error) {
 	var unread *reviewedHeadReadError
 	if errors.As(err, &unread) {
+		return
+	}
+	var notReady *ErrGateMergeNotReady
+	if errors.As(err, &notReady) && notReady.causeErr != nil {
 		return
 	}
 	d.syncReviewPolicyStatusAfter(ctx, task, true)

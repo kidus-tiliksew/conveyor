@@ -944,14 +944,39 @@ func TestHeadRead(t *testing.T) {
 		assertRecoveredOutside(t, f.faults.Store, f.ctx, f.id)
 	})
 	t.Run("cause", func(t *testing.T) {
-		f := newHeadReadFixture(t, "head-cause", false)
-		f.forge.pr.HeadSHA = ""
-		requireFailedCause(t, f.faults, f.ctx, f.id, "reviewed head", f.mergeAtGate)
-		requireUnknownCause(t, f.mergeAtGate(t), GateUnknownHeadMissing)
-		if f.forge.merges != 0 {
-			t.Fatalf("merges=%d", f.forge.merges)
+		// The rated commit of an enforcing task has no status row yet, so a
+		// status that the refused act queues shows as a new row.
+		unready := func(t *testing.T, id string) *headReadFixture {
+			t.Helper()
+			f := newHeadReadFixture(t, id, true)
+			f.forge.pr.HeadSHA = ""
+			if rows := recoveryPolicyRows(t, f); rows != 0 {
+				t.Fatalf("policy status rows before the act=%d", rows)
+			}
+			return f
 		}
+		requireStatus := func(t *testing.T, f *headReadFixture) {
+			t.Helper()
+			requireUnknownCause(t, f.mergeAtGate(t), GateUnknownHeadMissing)
+			if rows := recoveryPolicyRows(t, f); f.faults.policyWrites != 1 || rows != 1 || f.forge.merges != 0 {
+				t.Fatalf("after a refusal that was read in full policy writes=%d rows=%d merges=%d, want one status", f.faults.policyWrites, rows, f.forge.merges)
+			}
+		}
+		for _, read := range []string{"reviewed head", "orders"} {
+			f := unready(t, "head-cause")
+			requireFailedCause(t, f.faults, f.ctx, f.id, read, f.mergeAtGate)
+			requireStatus(t, f)
+		}
+		// The control is the same refusal with no failed read.
+		requireStatus(t, unready(t, "head-cause-control"))
 	})
+}
+
+func recoveryPolicyRows(t *testing.T, f *headReadFixture) int {
+	t.Helper()
+	rows, err := f.faults.ListReviewPolicyStatuses(f.ctx, f.id)
+	recoveryOK(t, err)
+	return len(rows)
 }
 
 func requireUnknownCause(t *testing.T, err error, want GateUnknownCause) {
@@ -963,10 +988,11 @@ func requireUnknownCause(t *testing.T, err error, want GateUnknownCause) {
 }
 
 // requireFailedCause fails the read that only explains a refusal. The refusal
-// stands without a cause, nothing is recorded, and the log names the failure.
+// stands without a cause, no policy status is queued, nothing is recorded, and
+// the log names the failure.
 func requireFailedCause(t *testing.T, faults *recoveryFaults, ctx context.Context, id, method string, act func(*testing.T) error) {
 	t.Helper()
-	before := recoveryRecord(t, faults.Store, ctx, id)
+	before, writes := recoveryRecord(t, faults.Store, ctx, id), faults.policyWrites
 	var logged bytes.Buffer
 	previous := log.Writer()
 	log.SetOutput(&logged)
@@ -975,6 +1001,9 @@ func requireFailedCause(t *testing.T, faults *recoveryFaults, ctx context.Contex
 	log.SetOutput(previous)
 	requireUnknownCause(t, err, "")
 	faults.requireFailedOnce(t)
+	if faults.policyWrites != writes {
+		t.Fatalf("policy writes after the failed explanation=%d, want none", faults.policyWrites-writes)
+	}
 	if recoveryRecord(t, faults.Store, ctx, id) != before {
 		t.Fatal("a refused act changed the task")
 	}
@@ -1010,12 +1039,21 @@ func TestApprovalCause(t *testing.T) {
 			return err
 		}
 		before := recoveryRecord(t, st, ctx, task.ID)
-		requireUnknownCause(t, record(t), tc.want)
+		// A refusal that was read in full evaluates the policy status, on the
+		// first try and on the retry.
+		requireRead := func(want int) {
+			t.Helper()
+			requireUnknownCause(t, record(t), tc.want)
+			if faults.policyWrites != want {
+				t.Fatalf("%s: policy writes=%d, want %d", tc.name, faults.policyWrites, want)
+			}
+		}
+		requireRead(1)
 		if recoveryRecord(t, st, ctx, task.ID) != before {
 			t.Fatalf("%s: a refused approval changed the task", tc.name)
 		}
 		requireFailedCause(t, faults, ctx, task.ID, "orders", record)
-		requireUnknownCause(t, record(t), tc.want)
+		requireRead(2)
 	}
 	// The same act at a ready head records the approval.
 	ctx, st, task, d, _ := riskGateFixture(t, "approval-cause-ready", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})

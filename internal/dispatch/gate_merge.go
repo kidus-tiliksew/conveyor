@@ -34,6 +34,9 @@ type ErrGateMergeNotReady struct {
 	State   string
 	Refresh GateRefreshOutcome
 	Cause   GateUnknownCause
+	// causeErr is the failed read that left Cause empty. It never reaches the
+	// caller's answer; it only keeps the act from queueing a policy status.
+	causeErr error
 }
 
 func (e *ErrGateMergeNotReady) Error() string {
@@ -172,28 +175,29 @@ func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core
 // own conditions: an open conflict fix, or a reviewed or pull request head
 // that Conveyor does not know. It returns empty for any other state and for
 // the forge's own unknown answer. A failed read names no cause: the refusal
-// stands without one, and the log keeps the failure.
-func (d *Dispatcher) gateUnknownCause(ctx context.Context, task core.Task, pr github.PullRequest, state string) GateUnknownCause {
+// stands without one, the log keeps the failure, and the returned error lets
+// the act leave the policy status alone.
+func (d *Dispatcher) gateUnknownCause(ctx context.Context, task core.Task, pr github.PullRequest, state string) (GateUnknownCause, error) {
 	if state != "UNKNOWN" {
-		return ""
+		return "", nil
 	}
 	_, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict")
 	if err != nil {
 		log.Printf("gate readiness cause for %s: read the open conflict fix: %s", task.ID, store.DriverLogMessage(err.Error()))
-		return ""
+		return "", err
 	}
 	if active {
-		return GateUnknownFixPending
+		return GateUnknownFixPending, nil
 	}
 	reviewed, err := d.gateReviewedHead(ctx, task)
 	if err != nil {
 		log.Printf("gate readiness cause for %s: %s", task.ID, store.DriverLogMessage(err.Error()))
-		return ""
+		return "", err
 	}
 	if reviewed == "" || pr.HeadSHA == "" {
-		return GateUnknownHeadMissing
+		return GateUnknownHeadMissing, nil
 	}
-	return ""
+	return "", nil
 }
 
 func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor core.Actor) (core.Task, error) {
@@ -239,7 +243,8 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		return core.Task{}, err
 	}
 	if state != "MERGEABLE" {
-		return core.Task{}, &ErrGateMergeNotReady{State: state, Cause: d.gateUnknownCause(ctx, current, pr, state)}
+		cause, causeErr := d.gateUnknownCause(ctx, current, pr, state)
+		return core.Task{}, &ErrGateMergeNotReady{State: state, Cause: cause, causeErr: causeErr}
 	}
 	// An enforcing task counts approvals after the readiness peek: a merge
 	// short of the required number records the person's approval and lands
