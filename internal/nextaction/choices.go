@@ -725,12 +725,16 @@ func refuseChoiceText(in Input, spec ChoiceSpec, order *core.WorkOrder) string {
 		}
 		return ""
 	case "retry_round":
-		if !in.Markers.ReviewRecovery && !in.Markers.ForgeFailure {
-			return "review-round retry is refused without a recovery marker"
+		// The route retries only a round that ended with a reviewer timeout,
+		// so another failure, such as a failed merge, does not admit it.
+		if !in.Markers.ReviewRecovery {
+			return noReviewRoundText
 		}
 		return ""
 	case "recover_round":
-		if !in.Markers.InterruptedReview && !in.Markers.ReviewRecovery {
+		// The route recovers only an interrupted round. A round that timed out
+		// is over, and only a retry answers it.
+		if !in.Markers.InterruptedReview {
 			return "review-round recover is refused without an interrupted round"
 		}
 		return ""

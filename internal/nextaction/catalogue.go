@@ -130,6 +130,15 @@ var invalidOutputStages = []struct{ variant, stage, word string }{
 	{InvalidOutputUnnamedStage, "", "A stage"},
 }
 
+// forgeFailureNoRound selects the forge-failure entry of a task that has no
+// review round to retry or recover. A card with no choice left would otherwise
+// not say why.
+const forgeFailureNoRound = "no_review_round"
+
+// noReviewRoundText is why a review round cannot be retried. The withheld
+// choice and the card's summary state the same sentence.
+const noReviewRoundText = "There is no review round to retry."
+
 // GateVariant is the catalogue variant a gate's recorded source and the
 // task's recovery stage select, or empty for the gate's base entry. A
 // review_bounce_limit gate keeps its base entry exactly when
@@ -288,6 +297,9 @@ func init() {
 		return "Rerun " + v.Checks + " on GitHub, merge the approved head anyway, request changes, or close?"
 	}
 	catalogueTable[catalogueKey{KindCheckHold, "", "", "", ""}] = failedHold
+	noRound := catalogueTable[catalogueKey{KindForgeFailure, "", "", "", ""}]
+	noRound.Summary = text("A forge write failed. " + noReviewRoundText)
+	catalogueTable[catalogueKey{KindForgeFailure, "", "", "", forgeFailureNoRound}] = noRound
 	stoppedDelivery := catalogueTable[catalogueKey{KindForgeFailure, "", "", "", ""}]
 	stoppedDelivery.Label = "Verification summary stopped"
 	stoppedDelivery.Summary = func(v Vars) string {

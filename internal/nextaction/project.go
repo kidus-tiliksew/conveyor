@@ -323,6 +323,9 @@ func forgeFailureBuild(in Input) built {
 	row := built{actor: ActorOperator, kind: KindForgeFailure}
 	if in.Markers.StoppedVerificationDelivery != nil {
 		row.judgment, row.reason, row.variant = true, StoppedDelivery, StoppedDelivery
+	} else if !reviewRecovery(in) {
+		// Both round choices are withheld then, so the summary says why.
+		row.variant = forgeFailureNoRound
 	}
 	return row
 }

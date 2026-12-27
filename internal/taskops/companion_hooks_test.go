@@ -1,10 +1,10 @@
 package taskops_test
 
-// The command plane's Companion wakeup seam (component-companions invariants
-// 7 and 8; approved plan, emission points table). Only Perform, Cancel, and
-// MergeAtGateWithApproval start the watch at point gate, and only
-// TickOrderClock at point clock. MergeAtGate delegates once. Every other
-// command starts no Companion watch.
+// The command plane's Companion wakeup seam. The commands that can close a
+// person's gate start the watch at point gate: Perform, Cancel,
+// MergeAtGateWithApproval, RequestChanges, and ExecutePlanApproval. MergeAtGate
+// delegates once. TickOrderClock starts it at point clock, and SetAssignee at
+// point assignment. A claim and an accepted review decision start none.
 
 import (
 	"context"
@@ -35,9 +35,8 @@ func installCompanionRecorder(t *testing.T) *[]*companionWatchCall {
 	return &calls
 }
 
-// TestCompanionWatchPoints enumerates every Plane command in one table and
-// requires the listed point, the write's own result, and no watch at any
-// unlisted command.
+// TestCompanionWatchPoints lists the commands that start a Companion watch, and
+// two that start none, and requires the listed point and the write's own result.
 func TestCompanionWatchPoints(t *testing.T) {
 	for _, fail := range []error{nil, errors.New("write refused")} {
 		backend := &hookBackend{fail: fail}
@@ -59,6 +58,16 @@ func TestCompanionWatchPoints(t *testing.T) {
 			}, taskops.CompanionPointGate},
 			{"MergeAtGateWithApproval", func() error {
 				_, err := plane.MergeAtGateWithApproval(ctx, core.Intervention{TaskID: "t1"}, "head", core.Event{TaskID: "t1"}, nil)
+				return err
+			}, taskops.CompanionPointGate},
+			{"RequestChanges", func() error {
+				_, err := plane.RequestChanges(ctx, taskops.RequestChanges{TaskID: "t1"})
+				return err
+			}, taskops.CompanionPointGate},
+			{"ExecutePlanApproval", func() error {
+				_, err := taskops.ExecutePlanApproval(ctx, backend, "t1", func(ctx context.Context, _ taskops.TaskLease) (core.Task, error) {
+					return backend.ApplyTaskCommand(ctx, taskops.TaskLease{}, "t1", taskops.Command{})
+				})
 				return err
 			}, taskops.CompanionPointGate},
 			{"TickOrderClock", func() error { _, err := plane.TickOrderClock(ctx, time.Now()); return err }, taskops.CompanionPointClock},
