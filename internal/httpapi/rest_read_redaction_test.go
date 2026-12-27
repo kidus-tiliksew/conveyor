@@ -653,21 +653,61 @@ func (s countingReadSecretSource) ListGitHubAppKeysForRedaction(context.Context)
 }
 
 // TestTaskReadsBuildOneRedactorPerRequest keeps the cost of a long history to
-// one read of the stored secrets.
+// one read of the stored secrets. The task has a closing report, whose text the
+// bounded page renders in a step of its own.
 func TestTaskReadsBuildOneRedactorPerRequest(t *testing.T) {
 	t.Parallel()
-	const id = "raw-once"
+	const id, orderID = "raw-once", "raw-once-order"
 	reads := &atomic.Int64{}
-	_, _, server := rawRowFixture(t, id, countingReadSecretSource{reads: reads})
-	for _, path := range []string{"/activity", "/activity?view=bounded", "/history"} {
+	ctx, st, server := rawRowFixture(t, id, countingReadSecretSource{reads: reads})
+	if err := st.CreateJob(ctx, core.Job{ID: orderID, TaskID: id, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: orderID, TaskID: id, JobID: orderID, Stage: core.StageImplement, State: core.WorkOrderQueued, Progress: "order raw " + rawRowToken}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(message string) {
+		if err := st.AppendEvent(ctx, core.Event{TaskID: id, JobID: orderID, Kind: progressReportedEventKind, Payload: core.JSONPayload(map[string]any{"work_order_id": orderID, "message": message})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed, err := storetest.For(st).ClaimWorkOrder(ctx, orderID, core.WorkOrderClaim{SessionID: "raw-once-session", ClientToken: "test-token", ClaimantID: "worker", Lease: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report("closing raw " + rawRowToken + " and " + rawRowAppKey)
+	claimed.State = core.WorkOrderSubmitted
+	if err := storetest.For(st).UpdateWorkOrder(ctx, claimed, core.WorkOrderCmdSubmitForReview); err != nil {
+		t.Fatal(err)
+	}
+	report("A report after the submission.")
+	events, err := st.ListEvents(ctx, id)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events=%d err=%v", len(events), err)
+	}
+	var recorded int64
+	for _, event := range events {
+		if event.Kind == "dispatch.failed" {
+			recorded = event.ID
+		}
+	}
+	for _, tc := range []struct{ path, want string }{
+		{"/activity", shownRawEvent},
+		{"/activity?view=bounded", `"text":"closing raw [REDACTED:pattern] and [REDACTED:exact]"`},
+		{"/history", shownRawEvent},
+		{fmt.Sprintf("/audit/event/%d", recorded), shownRawHuman},
+		{"/audit/work-order/" + orderID, "order raw [REDACTED:pattern]"},
+	} {
 		reads.Store(0)
 		response := httptest.NewRecorder()
-		authenticatedMemoryHandler(server).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tasks/"+id+path, nil))
-		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "[REDACTED:pattern]") {
-			t.Fatalf("%s status=%d without a redaction mark", path, response.Code)
+		authenticatedMemoryHandler(server).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tasks/"+id+tc.path, nil))
+		text := response.Body.String()
+		requireNoRawRowSecret(t, tc.path, text)
+		if response.Code != http.StatusOK || !strings.Contains(text, tc.want) {
+			t.Fatalf("%s status=%d lacks %q", tc.path, response.Code, tc.want)
 		}
 		if got := reads.Load(); got != 1 {
-			t.Errorf("%s read the stored secrets %d times, want 1", path, got)
+			t.Errorf("%s read the stored secrets %d times, want 1", tc.path, got)
 		}
 	}
 }
