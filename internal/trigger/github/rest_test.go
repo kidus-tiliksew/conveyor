@@ -750,3 +750,25 @@ func TestPullRequestMergeableStateIsSeparate(t *testing.T) {
 		}
 	}
 }
+
+// GitHub's issue list also holds pull requests. A labelled one is no issue.
+func TestRESTRunnerReadyIssuesLeaveOutPullRequests(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = io.WriteString(w, `[{"number":8,"title":"change","body":"diff","html_url":"https://github.test/pull/8","pull_request":{"url":"https://api.github.test/pulls/8"}},{"number":9,"title":"work","body":"text","html_url":"https://github.test/issues/9"}]`)
+	}))
+	defer server.Close()
+	run := newRESTRunner(server.Client(), server.URL, "token", "workspace demo forge token")
+	raw, err := run(t.Context(), "issue", "list", "--repo", "acme/app", "--label", ReadyLabel, "--state", "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issues []Issue
+	if err = json.Unmarshal(raw, &issues); err != nil {
+		t.Fatal(err)
+	}
+	if want := []Issue{{Number: 9, Title: "work", Body: "text", URL: "https://github.test/issues/9"}}; requests != 1 || !reflect.DeepEqual(issues, want) {
+		t.Fatalf("issues = %+v, requests = %d, want the issue alone", issues, requests)
+	}
+}
