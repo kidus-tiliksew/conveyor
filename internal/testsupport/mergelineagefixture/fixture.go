@@ -231,7 +231,7 @@ func (s scenario) source(t *testing.T, mergedHead string, checks *int) monitor.G
 				return []byte("[" + pull + "]"), nil
 			case strings.Contains(request, "/check-runs"):
 				*checks++
-				return []byte(`{"check_runs":[{"id":1,"name":"ci","conclusion":"success","run_attempt":1}]}`), nil
+				return []byte(`[{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success","run_attempt":1}]}]`), nil
 			case strings.Contains(request, "compare/main-before..."+landed):
 				return []byte(`{"files":[{"filename":"internal/app/main.go"}]}`), nil
 			default:
