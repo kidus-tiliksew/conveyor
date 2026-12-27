@@ -24,8 +24,11 @@ const passwordSignInRefusal = "invalid email or password"
 
 type passwordAttemptWindowState struct {
 	started time.Time
-	last    time.Time
 	count   int
+}
+
+func (w passwordAttemptWindowState) finished(now time.Time) bool {
+	return now.Sub(w.started) >= passwordAttemptWindow
 }
 
 // passwordAttemptLimiter is deliberately process-local: it adds the bounded
@@ -42,41 +45,69 @@ func newPasswordAttemptLimiter() *passwordAttemptLimiter {
 	return &passwordAttemptLimiter{windows: make(map[string]passwordAttemptWindowState), now: time.Now}
 }
 
+// allow counts one attempt against each key in order. Callers name the source
+// before the account: after a refusal, a later key counts only in a window that
+// it already has, so a source that is over its limit cannot add invented
+// addresses to the table.
 func (l *passwordAttemptLimiter) allow(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now().UTC()
-	if len(l.windows) >= passwordLimiterMaxKeys {
-		for key, state := range l.windows {
-			if now.Sub(state.last) >= passwordAttemptWindow {
-				delete(l.windows, key)
-			}
-		}
-	}
-	if len(l.windows) >= passwordLimiterMaxKeys {
-		var oldestKey string
-		var oldest time.Time
-		for key, state := range l.windows {
-			if oldestKey == "" || state.last.Before(oldest) {
-				oldestKey, oldest = key, state.last
-			}
-		}
-		delete(l.windows, oldestKey)
-	}
 	allowed := true
 	for _, key := range keys {
-		state := l.windows[key]
-		if state.started.IsZero() || now.Sub(state.started) >= passwordAttemptWindow {
-			state = passwordAttemptWindowState{started: now}
-		}
-		state.last = now
-		state.count++
-		l.windows[key] = state
-		if state.count > passwordAttemptBudget {
-			allowed = false
+		if allowed {
+			allowed = l.countLocked(key, now)
+		} else if state, known := l.windows[key]; known && !state.finished(now) {
+			state.count++
+			l.windows[key] = state
 		}
 	}
 	return allowed
+}
+
+func (l *passwordAttemptLimiter) countLocked(key string, now time.Time) bool {
+	state, known := l.windows[key]
+	if !known && !l.makeRoomLocked(now) {
+		return false
+	}
+	if !known || state.finished(now) {
+		state = passwordAttemptWindowState{started: now}
+	}
+	state.count++
+	l.windows[key] = state
+	return state.count <= passwordAttemptBudget
+}
+
+// makeRoomLocked reports whether the table can take one more key. A window that
+// is used up stays until it ends, because its removal would give the person who
+// used it up new tries. A table that holds only such windows takes no new key.
+func (l *passwordAttemptLimiter) makeRoomLocked(now time.Time) bool {
+	if len(l.windows) < passwordLimiterMaxKeys {
+		return true
+	}
+	for key, state := range l.windows {
+		if state.finished(now) {
+			delete(l.windows, key)
+		}
+	}
+	if len(l.windows) < passwordLimiterMaxKeys {
+		return true
+	}
+	var oldestKey string
+	var oldest time.Time
+	for key, state := range l.windows {
+		if state.count >= passwordAttemptBudget {
+			continue
+		}
+		if oldestKey == "" || state.started.Before(oldest) {
+			oldestKey, oldest = key, state.started
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	delete(l.windows, oldestKey)
+	return true
 }
 
 func passwordAccountLimitKey(email string) string {
@@ -119,7 +150,7 @@ func (s *Server) signInWithPassword(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, "credentials", errors.New("email and password are required"))
 		return
 	}
-	if !s.passwordAttempts().allow(passwordAccountLimitKey(request.Email), s.passwordSourceLimitKey(r)) {
+	if !s.passwordAttempts().allow(s.passwordSourceLimitKey(r), passwordAccountLimitKey(request.Email)) {
 		http.Error(w, passwordSignInRefusal, http.StatusTooManyRequests)
 		return
 	}

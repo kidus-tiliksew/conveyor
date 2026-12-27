@@ -172,7 +172,9 @@ func (s *Server) provisionIdentityUser(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, "display_name", errors.New("is required"))
 		return
 	}
-	if _, err := s.IdentityProvisioner.ProvisionIdentityUser(r.Context(), request.Email, request.DisplayName); err != nil && err.Error() != provisionedAccountDeactivatedError {
+	// An account whose invitation would lower a last operator is left as it was,
+	// like a deactivated one, and the one answer tells nothing about either.
+	if _, err := s.IdentityProvisioner.ProvisionIdentityUser(r.Context(), request.Email, request.DisplayName); err != nil && err.Error() != provisionedAccountDeactivatedError && !errors.Is(err, store.ErrLastWorkspaceOperator) {
 		writeStoreFailure(w, r, err)
 		return
 	}
