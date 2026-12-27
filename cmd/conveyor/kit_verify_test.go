@@ -84,6 +84,9 @@ type kitExecutionFixture struct {
 	contextCalls int
 	contextFails bool
 	onContext    func(int)
+	// contextUnavailableAt, when positive, answers that one context read with a
+	// server failure.
+	contextUnavailableAt int
 	// rpcs lists every MCP call by tool name in arrival order, and
 	// refuseRenewAfter, when positive, refuses every renewal after that many,
 	// so a test can prove the fixed-point checks (kit_verify_fixed_point_test.go).
@@ -218,6 +221,10 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			f.contextCalls++
 			if f.onContext != nil {
 				f.onContext(f.contextCalls)
+			}
+			if f.contextCalls == f.contextUnavailableAt {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
 			failed = f.contextFails || f.loseClaim
 			result = f.snapshot
@@ -823,6 +830,262 @@ func TestKitRunnerRejectsParentCredentialInOrdinaryInput(t *testing.T) {
 	}
 	if _, _, _, _, err := kitInputValues(e, map[string]json.RawMessage{"message": json.RawMessage(`"ordinary message"`)}, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The checkout is the context's repository when both addresses name one
+// repository, however each is spelled, and no refusal shows a credential that
+// an address carries.
+func TestKitCheckoutRepositoryAddressForms(t *testing.T) {
+	const credential = "ghp_addressCredentialFixture"
+	for _, tc := range []struct{ name, origin, expected, want string }{
+		{"same text", "https://github.com/owner/repo", "https://github.com/owner/repo", ""},
+		{"case", "https://GitHub.com/Owner/Repo", "https://github.com/owner/repo", ""},
+		{"case in the context", "https://github.com/owner/repo.git", "https://github.com/Owner/Repo", ""},
+		{"user information", "https://someone:" + credential + "@github.com/owner/repo.git", "https://github.com/owner/repo", ""},
+		{"trailing slash", "https://github.com/owner/repo/", "https://github.com/owner/repo", ""},
+		{"secure shell", "git@github.com:Owner/repo.git", "https://github.com/owner/repo", ""},
+		{"secure shell address", "ssh://git@github.com:22/owner/repo.git/", "https://github.com/owner/repo", ""},
+		{"other repository", "https://github.com/owner/other", "https://github.com/owner/repo", "the checkout's origin is github.com/owner/other, the context names github.com/owner/repo"},
+		{"other host", "https://example.test/owner/repo", "https://github.com/owner/repo", "the checkout's origin is example.test/owner/repo, the context names github.com/owner/repo"},
+		{"other repository with user information", "https://someone:" + credential + "@github.com/owner/other", "https://github.com/owner/repo", "the checkout's origin is github.com/owner/other, the context names github.com/owner/repo"},
+		{"origin that cannot be parsed", "https://someone:" + credential + "@github.com:port/owner/repo", "https://github.com/owner/repo", "the checkout's origin address is not a repository address"},
+		{"origin with a broken escape", "https://someone:" + credential + "%zz@github.com/owner/repo", "https://github.com/owner/repo", "the checkout's origin address is not a repository address"},
+		{"origin without a scheme", "someone:" + credential + "@github.com/owner/repo", "https://github.com/owner/repo", "the checkout's origin address is not a repository address"},
+		{"context that cannot be parsed", "https://github.com/owner/repo", "https://someone:" + credential + "@github.com:port/owner/repo", "the verification context's repository address is not one"},
+		{"credential inside the path", "https://github.com/https://someone:" + credential + "@github.com/owner/repo", "https://github.com/owner/repo", "the checkout's origin is an address that is not shown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKitExecutionFixture(t, verification.Exercise{ID: "check"})
+			if _, err := localKitGit(t.Context(), f.v.root, "remote", "set-url", "origin", tc.origin); err != nil {
+				t.Fatal(err)
+			}
+			f.v.snapshot.Contexts[0].Revisions[0].RemoteIdentity = tc.expected
+			err := f.v.checkCheckout(t.Context())
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("the same repository was refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal %v, want it to state %q", err, tc.want)
+			}
+			for _, private := range []string{credential, "someone"} {
+				if strings.Contains(err.Error(), private) {
+					t.Fatal("the refusal shows user information from the address")
+				}
+			}
+		})
+	}
+}
+
+// A real child writes through the process code's own copy, which would pass
+// the limit if the output type offered it another way in than Write.
+func TestKitBoundedOutputLimitsRealChild(t *testing.T) {
+	const limit, printed = 1 << 20, 3 << 20
+	print := func(size int) string {
+		return fmt.Sprintf(`head -c %d /dev/zero | tr '\0' x | tee /dev/stderr`, size)
+	}
+	for _, size := range []int{limit, printed} {
+		stdout, stderr := &kitBoundedOutput{limit: limit}, &kitBoundedOutput{limit: limit}
+		command := exec.CommandContext(t.Context(), "sh", "-c", print(size))
+		command.Stdout, command.Stderr = stdout, stderr
+		if err := command.Run(); err != nil {
+			t.Fatal(err)
+		}
+		for name, output := range map[string]*kitBoundedOutput{"stdout": stdout, "stderr": stderr} {
+			if kept := output.String(); len(kept) != limit || strings.Trim(kept, "x") != "" || !bytes.Equal(output.Bytes(), []byte(kept)) {
+				t.Fatalf("%s kept %d bytes of %d, want the first %d", name, len(kept), size, limit)
+			}
+			if output.truncated != (size > limit) {
+				t.Fatalf("%s truncated is %v after %d bytes", name, output.truncated, size)
+			}
+		}
+	}
+
+	e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", print(printed)}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}}
+	f := newKitExecutionFixture(t, e)
+	root := t.TempDir()
+	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
+	if err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, environment, nil); err != nil || f.outcome != "succeeded" {
+		t.Fatalf("outcome %q after long output: %v", f.outcome, err)
+	}
+	var report core.ExecutionReportPayload
+	if err := json.Unmarshal(f.snapshot.Evidence[0].Envelope.Payload, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.StdoutTruncated == nil || !*report.StdoutTruncated || report.StderrTruncated == nil || !*report.StderrTruncated {
+		t.Fatalf("the execution report does not state that both outputs were cut: %+v", report)
+	}
+	kept, err := os.ReadFile(filepath.Join(root, "run", "output.json"))
+	if err != nil || strings.Count(string(kept), "[output exceeded capture limit]") != 2 || len(kept) > 1024 {
+		t.Fatalf("retained output of %d bytes lacks its two cut markers: %v", len(kept), err)
+	}
+}
+
+// kitAfterResponse runs after with the count of finished responses, each time
+// the runner closes a response that it has read.
+type kitAfterResponse struct {
+	closed atomic.Int64
+	after  func(int64)
+}
+
+type kitAfterResponseBody struct {
+	io.ReadCloser
+	owner *kitAfterResponse
+}
+
+func (k *kitAfterResponse) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil {
+		response.Body = kitAfterResponseBody{response.Body, k}
+	}
+	return response, err
+}
+
+func (b kitAfterResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.owner.after(b.owner.closed.Add(1))
+	return err
+}
+
+// A started attempt that fails in the last checks before its child ends as
+// blocked, also when the failure is the end of the run's own time or context.
+// A lost claim still reports nothing.
+func TestKitRunnerFailureJustBeforeStartIsReported(t *testing.T) {
+	const authority = "verification authority could not be confirmed before the start"
+	const ended = "exercise was cancelled or timed out before the start"
+	for _, tc := range []struct {
+		name string
+		// arrange prepares the failure; cancel ends the run's context.
+		arrange     func(t *testing.T, f *kitExecutionFixture, e *verification.Exercise, cancel context.CancelCauseFunc)
+		outcome     string
+		explanation string
+	}{
+		{"nothing fails", func(*testing.T, *kitExecutionFixture, *verification.Exercise, context.CancelCauseFunc) {}, "succeeded", ""},
+		{"one context read fails", func(_ *testing.T, f *kitExecutionFixture, _ *verification.Exercise, _ context.CancelCauseFunc) {
+			f.contextUnavailableAt = 1
+		}, "blocked", authority},
+		{"the exercise's time is over", func(_ *testing.T, _ *kitExecutionFixture, e *verification.Exercise, _ context.CancelCauseFunc) {
+			e.TimeoutSeconds = 0
+		}, "blocked", authority},
+		{"the exercise's time is over before an operation", func(_ *testing.T, _ *kitExecutionFixture, e *verification.Exercise, _ context.CancelCauseFunc) {
+			e.TimeoutSeconds = 0
+			e.Operations = []verification.Operation{{ID: "create", TargetBinding: "fixture"}}
+		}, "blocked", "verification authority could not be confirmed before operation preparation"},
+		{"the run is cancelled during an operation's registration", func(_ *testing.T, f *kitExecutionFixture, e *verification.Exercise, cancel context.CancelCauseFunc) {
+			e.Operations = []verification.Operation{{ID: "create", TargetBinding: "fixture"}}
+			// The renewal and the context read finish; the registration does not.
+			kitCancelAfterResponse(t, 2, func() { cancel(context.Canceled) })
+		}, "blocked", "declared operation create could not be prepared"},
+		{"the run is cancelled during the check", func(_ *testing.T, f *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
+			f.onContext = func(call int) {
+				if call == 1 {
+					cancel(context.Canceled)
+				}
+			}
+		}, "blocked", authority},
+		{"the run is cancelled after the check", func(t *testing.T, _ *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
+			// The check is a renewal and then a context read.
+			kitCancelAfterResponse(t, 2, func() { cancel(context.Canceled) })
+		}, "blocked", ended},
+		{"the check finds the claim lost", func(_ *testing.T, f *kitExecutionFixture, _ *verification.Exercise, _ context.CancelCauseFunc) {
+			f.onContext = func(call int) { f.contextFails = call == 1 }
+		}, "", ""},
+		{"a sibling finds the claim lost after the check", func(t *testing.T, f *kitExecutionFixture, _ *verification.Exercise, cancel context.CancelCauseFunc) {
+			kitCancelAfterResponse(t, 2, func() { cancel(errKitClaimLost) })
+		}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "child-ran")
+			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", `: > "$1"`, "sh", marker}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
+			f := newKitExecutionFixture(t, e)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			tc.arrange(t, f, &e, cancel)
+			root := t.TempDir()
+			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
+			err := f.v.launch(ctx, e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, environment, nil)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.outcome != tc.outcome || f.explanation != tc.explanation {
+				t.Fatalf("outcome %q (%s), want %q (%s): %v, calls %v", f.outcome, f.explanation, tc.outcome, tc.explanation, err, f.rpcs)
+			}
+			_, statErr := os.Stat(marker)
+			if ran := statErr == nil; ran != (tc.outcome == "succeeded") {
+				t.Fatalf("child ran is %v with outcome %q", ran, f.outcome)
+			}
+			if (err == nil) != (tc.outcome == "succeeded") {
+				t.Fatalf("outcome %q returned %v", f.outcome, err)
+			}
+			if tc.outcome == "blocked" {
+				requireRenewThenRereadBefore(t, f.rpcs, "report_verification_outcome", 0)
+				if f.uploads != 0 {
+					t.Fatalf("an attempt without a child uploaded %d reports", f.uploads)
+				}
+			}
+			if tc.outcome == "" && (!slices.Equal(f.rpcs, []string{"renew_work_order", "get_verification_context"}) || !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "outcome not reported")) {
+				t.Fatalf("a lost claim made calls %v and returned %v", f.rpcs, err)
+			}
+		})
+	}
+}
+
+// kitCancelAfterResponse runs cancel when the runner has read response n in
+// full, so the call that read it succeeds and the next step sees the end.
+func kitCancelAfterResponse(t *testing.T, n int64, cancel func()) {
+	t.Helper()
+	previous := http.DefaultClient.Transport
+	t.Cleanup(func() { http.DefaultClient.Transport = previous })
+	http.DefaultClient.Transport = &kitAfterResponse{after: func(closed int64) {
+		if closed == n {
+			cancel()
+		}
+	}}
+}
+
+// A variable that counts tokens is a setting. Every other secret name, and a
+// count name with any other value, stays a secret.
+func TestKitParentSecretsLeaveTokenCountsAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		secret      bool
+	}{
+		{"MAX_THINKING_TOKENS", "3199901", false},
+		{"max_output_tokens", "3199902", false},
+		{"TOKENS_PER_MINUTE", "3199903", false},
+		{"GITHUB_TOKEN", "github-token-fixture", true},
+		{"NUMERIC_TOKEN", "3199904", true},
+		{"API_TOKENS", "abc", true},
+		{"SIGNED_TOKENS", "-3199905", true},
+		{"MIXED_TOKENS", "3199906x", true},
+		{"LINES_TOKENS", "3199907\n", true},
+		{"DB_PASSWORD", "12345", true},
+		{"PASSWORD_TOKENS", "3199908", true},
+		{"SECRET_TOKENS", "3199909", true},
+		{"TOKENSECRET", "3199910", true},
+		{"API_KEY_TOKENS", "3199911", true},
+		{"PRIVATE_KEY_TOKENS", "3199912", true},
+		{"TOKEN_FOR_TOKENS", "3199913", true},
+		{"TOKENSTORE", "3199914", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.name, tc.value)
+			if got := slices.Contains(kitParentSecrets(), tc.value); got != tc.secret {
+				t.Fatalf("held as a secret is %v, want %v", got, tc.secret)
+			}
+			text := "before " + tc.value + " after"
+			clean, _ := kitBaseRedactor(kitRPC{client: &client{}}).Redact(text)
+			if hidden := clean != text; hidden != tc.secret {
+				t.Fatalf("hidden in evidence is %v, want %v", hidden, tc.secret)
+			}
+			e := verification.Exercise{Inputs: []verification.Input{{Name: "limit", Type: "string"}}}
+			_, _, _, _, err := kitInputValues(e, map[string]json.RawMessage{"limit": core.JSONPayload(tc.value)}, nil)
+			if refused := err != nil; refused != tc.secret {
+				t.Fatalf("refused as an input is %v, want %v: %v", refused, tc.secret, err)
+			}
+		})
 	}
 }
 
