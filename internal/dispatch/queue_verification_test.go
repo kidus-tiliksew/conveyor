@@ -21,6 +21,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
@@ -40,6 +41,9 @@ type publicationWorkerFixture struct {
 	// onSave runs after each accepted save, outside the section.
 	onSave func(command string)
 	rule   *store.VerificationDeliveryRule
+	// ledger, when set, stores the task event of each save as the stores do:
+	// with the context the run got, under an ID of its own.
+	ledger store.Backend
 }
 
 func (b *publicationWorkerFixture) current() core.VerificationDelivery {
@@ -72,7 +76,7 @@ func (b *publicationWorkerFixture) RunVerificationDelivery(ctx context.Context, 
 			if command == "check" {
 				return nil
 			}
-			updated, _, err := store.SaveVerificationDelivery(seen, command, next, func() (store.VerificationDeliveryRule, error) {
+			updated, event, err := store.SaveVerificationDelivery(seen, command, next, func() (store.VerificationDeliveryRule, error) {
 				if b.rule != nil {
 					return *b.rule, nil
 				}
@@ -80,6 +84,11 @@ func (b *publicationWorkerFixture) RunVerificationDelivery(ctx context.Context, 
 			}, store.VerificationDeliveryNow(ctx))
 			if err != nil {
 				return err
+			}
+			if b.ledger != nil && event != nil {
+				if err := b.ledger.AppendEvent(ctx, *event); err != nil {
+					return err
+				}
 			}
 			b.delivery, seen, view = updated, updated, updated
 			return nil
@@ -650,4 +659,220 @@ func TestVerificationAppAccess(t *testing.T) {
 	if row := seed.Delivery(t, 7001); row.State != "published" || row.ErrorClass != "" || row.AppPermission || row.ErrorMessage != "" || reads != 2 || writes != 1 {
 		t.Fatalf("with access: %+v reads=%d writes=%d", row, reads, writes)
 	}
+}
+
+// stopLedger is a real store with running tasks, and the router that reads it
+// and records every email it would send.
+type stopLedger struct {
+	store.Backend
+	ctx  context.Context
+	jobs *jobRecorder
+}
+
+func newStopLedger(t *testing.T, workspace string, tasks ...string) (*stopLedger, *notifications.Router) {
+	t.Helper()
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	l := &stopLedger{Backend: st, ctx: store.WithWorkspace(store.WithActor(context.Background(), store.SystemActor()), workspace), jobs: &jobRecorder{}}
+	for _, id := range tasks {
+		l.running(t, st, id)
+	}
+	router := notificationService(st, &notifyStore{}, l.jobs)
+	router.Store = anyWorkspaceRouting{&notifyStore{}}
+	return l, router
+}
+
+// anyWorkspaceRouting has the one operator of notifyStore in every workspace,
+// because the delivery worker's fixture works in one of its own.
+type anyWorkspaceRouting struct{ *notifyStore }
+
+func (r anyWorkspaceRouting) ListNotificationRecipients(ctx context.Context, _ string) ([]store.NotificationRecipient, error) {
+	return r.notifyStore.ListNotificationRecipients(ctx, "test")
+}
+
+func (l *stopLedger) running(t *testing.T, st store.Store, id string) {
+	t.Helper()
+	workspace, _ := store.WorkspaceFromContext(l.ctx)
+	if err := st.CreateTask(l.ctx, core.Task{ID: id, Workspace: workspace, Repo: "app", Title: "Title " + id, State: core.TaskRunning, NextStage: core.StageVerify, PolicyVersion: 1, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// failures returns the task's stored summary failures, oldest first.
+func (l *stopLedger) failures(t *testing.T, task string) []core.Event {
+	t.Helper()
+	events, err := l.ListEvents(l.ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []core.Event
+	for _, event := range events {
+		if event.Kind == store.VerificationDeliveryFailedEvent {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// requireStopEmails requires exactly one email for each of the stops, in order.
+func (l *stopLedger) requireStopEmails(t *testing.T, label, task string, stops ...core.Event) {
+	t.Helper()
+	jobs := l.jobs.forTask(task)
+	if len(jobs) != len(stops) {
+		t.Fatalf("%s: %d emails for %s, want %d", label, len(jobs), task, len(stops))
+	}
+	for i, stop := range stops {
+		if want := fmt.Sprintf(":task:%s:forge_failure:event-%d:op", task, stop.ID); jobs[i].kind != (queue.EmailSendArgs{}).Kind() || !strings.HasSuffix(jobs[i].key, want) {
+			t.Fatalf("%s: email %d is %s %s, want %s", label, i, jobs[i].kind, jobs[i].key, want)
+		}
+	}
+}
+
+// committingPass is a delivery pass over two pull requests. Its first run
+// commits the stop of one task's summary and a failure with a planned round of
+// another task, and finds the second pull request locked. Its next run finds
+// nothing left to do.
+type committingPass struct {
+	stops, waits string
+	runs         int
+	append       func(context.Context, core.Event) error
+}
+
+func (p *committingPass) run(ctx context.Context) error {
+	p.runs++
+	if p.runs > 1 {
+		return nil
+	}
+	for _, row := range []struct {
+		task string
+		more map[string]any
+	}{{p.waits, map[string]any{"next_attempt_at": time.Now().Add(time.Hour)}}, {p.stops, nil}} {
+		payload := map[string]any{"pr_key": "org/repo#" + row.task, "generation": 1, "error_class": "forge"}
+		for key, value := range row.more {
+			payload[key] = value
+		}
+		if err := p.append(ctx, core.Event{TaskID: row.task, Kind: store.VerificationDeliveryFailedEvent, Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
+	}
+	return store.ErrVerificationDeliveryBusy
+}
+
+// clockPassStore runs committingPass as its delivery pass.
+type clockPassStore struct {
+	*stopLedger
+	pass *committingPass
+}
+
+func (s *clockPassStore) ReconcileVerificationDeliveries(ctx context.Context) error {
+	return s.pass.run(ctx)
+}
+
+// The delivery job commits a stop and then reports its own error, and the stop
+// still sends one notice. A round with another one planned sends none, and a
+// stop after a retry is a new one.
+func TestSummaryStopNotice(t *testing.T) {
+	w := newSummaryWorker(t)
+	w.fail = true
+	ledger, router := newStopLedger(t, "demo", "task")
+	w.fixture.ledger = ledger.Backend
+	w.dispatcher.Notifications = router
+	round := func(automatic int) error {
+		t.Helper()
+		w.fixture.rule = &store.VerificationDeliveryRule{Policy: config.RecoveryPolicy{AutomaticRecoveries: automatic, Window: time.Hour}, TaskState: core.TaskRunning}
+		for attempt := 1; attempt <= 4; attempt++ {
+			if err := w.try(t, attempt); err == nil {
+				t.Fatalf("attempt %d reported success", attempt)
+			}
+		}
+		return w.try(t, 5)
+	}
+	// retry starts a new round a minute after the last one ended.
+	retry := func() {
+		t.Helper()
+		w.now = w.now.Add(time.Minute)
+		if err := ledger.AppendEvent(ledger.ctx, core.Event{TaskID: "task", At: w.now, Kind: store.VerificationDeliveryRetryEvent, Payload: core.JSONPayload(map[string]any{"pr_key": store.VerificationDeliveryKey("org/repo", 42), "generation": 1})}); err != nil {
+			t.Fatal(err)
+		}
+		w.now = w.now.Add(time.Minute)
+		w.fixture.replace(func(d *core.VerificationDelivery) { d.State, d.CycleAttempts, d.NextAttemptAt = "pending", 0, nil })
+	}
+
+	if err := round(2); err == nil || w.fixture.current().NextAttemptAt == nil {
+		t.Fatalf("the first round returned %v and left %+v, want a planned round", err, w.fixture.current())
+	}
+	if failed := ledger.failures(t, "task"); len(failed) != 1 {
+		t.Fatalf("stored failures after the first round: %d, want 1", len(failed))
+	}
+	ledger.requireStopEmails(t, "a round with another one planned", "task")
+
+	retry()
+	err := round(0)
+	failed := ledger.failures(t, "task")
+	if err == nil || err.Error() != "verification publication forge" || w.fixture.current().State != "failed" || w.fixture.current().NextAttemptAt != nil || len(failed) != 2 {
+		t.Fatalf("the last round returned %v and left %+v with %d failures, want a stop", err, w.fixture.current(), len(failed))
+	}
+	ledger.requireStopEmails(t, "the stop", "task", failed[1])
+	if err := w.try(t, 5); err != nil {
+		t.Fatalf("a job after the stop: %v", err)
+	}
+	ledger.requireStopEmails(t, "a job after the stop", "task", failed[1])
+
+	retry()
+	ledger.requireStopEmails(t, "the retry", "task", failed[1])
+	if err := round(0); err == nil {
+		t.Fatal("the round after the retry reported success")
+	}
+	failed = ledger.failures(t, "task")
+	if len(failed) != 3 {
+		t.Fatalf("stored failures after the retry: %d, want 3", len(failed))
+	}
+	ledger.requireStopEmails(t, "a later stop", "task", failed[1], failed[2])
+}
+
+// A delivery job that the queue gave up stops its summary, and that stop sends
+// one notice. A second discard of the same job changes and sends nothing.
+func TestDiscardStopNotice(t *testing.T) {
+	ledger, router := newStopLedger(t, "demo", "task")
+	b := &publicationWorkerFixture{ledger: ledger.Backend, delivery: core.VerificationDelivery{WorkspaceID: "demo", Repository: "org/repo", TaskID: "task", ContextID: "context", SourcePublicationID: "source", ID: "delivery", Generation: 1, State: "pending", PullRequestNumber: 42}}
+	worker := &verificationPublicationWorker{dispatcher: &Dispatcher{Store: b, Notifications: router}}
+	raw, err := json.Marshal(queue.VerificationPublicationArgs{WorkspaceID: "demo", Repository: "org/repo", PullRequestNumber: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := queue.Job{WorkspaceID: "demo", ID: "opaque-stream", Args: raw, Attempt: 5, MaxAttempts: 5}
+	for _, label := range []string{"the discard", "a second discard"} {
+		if err := worker.Discarded(t.Context(), job, "exhausted"); err != nil {
+			t.Fatal(err)
+		}
+		failed := ledger.failures(t, "task")
+		if len(failed) != 1 || b.current().State != "failed" {
+			t.Fatalf("%s left %d stored failures and %+v, want one stop", label, len(failed), b.current())
+		}
+		ledger.requireStopEmails(t, label, "task", failed[0])
+	}
+}
+
+// The order clock's delivery pass can stop one summary and find another pull
+// request locked. The clock returns the busy error, so the queue runs it again,
+// and the committed stop has sent its one notice.
+func TestClockStopNotice(t *testing.T) {
+	ledger, router := newStopLedger(t, "test", "stops", "waits")
+	st := &clockPassStore{stopLedger: ledger, pass: &committingPass{stops: "stops", waits: "waits", append: ledger.AppendEvent}}
+	d := New(st, &config.Config{Workspace: "test"}, nil)
+	d.Notifications = router
+	clock := &orderClockWorker{dispatcher: d}
+	if err := clock.Work(t.Context(), testJob(queue.OrderClockArgs{WorkspaceID: "test"}, 1, 1, 5)); !errors.Is(err, store.ErrVerificationDeliveryBusy) {
+		t.Fatalf("the clock returned %v, want the busy error", err)
+	}
+	stops, waits := ledger.failures(t, "stops"), ledger.failures(t, "waits")
+	if len(stops) != 1 || len(waits) != 1 {
+		t.Fatalf("the pass stored %d and %d failures, want one each", len(stops), len(waits))
+	}
+	ledger.requireStopEmails(t, "the first pass", "stops", stops[0])
+	ledger.requireStopEmails(t, "a failure with a planned round", "waits")
+	if err := clock.Work(t.Context(), testJob(queue.OrderClockArgs{WorkspaceID: "test"}, 1, 2, 5)); err != nil || st.pass.runs != 2 {
+		t.Fatalf("the clock's second run: err=%v passes=%d", err, st.pass.runs)
+	}
+	ledger.requireStopEmails(t, "the second pass", "stops", stops[0])
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -720,6 +721,11 @@ func (f *forgeSurface) failed(event core.Event) *forgeSurface {
 // never stands for another, and an answer to one surface leaves another
 // surface's run open.
 //
+// A stopped verification summary is one more surface for each pull request, open
+// from the failure that planned no further attempt until a retry, a publication
+// or a newer summary of that pull request. An open stop is selected before every
+// other failure, because only its own retry answers it.
+//
 // A selected conflict surface is a merge-conflict event, not a publication or
 // merge failure. Its identity, "conflict-event-<id>", is no task event
 // identity, so the hook sends nothing for it, as before (hook map,
@@ -730,6 +736,8 @@ func forgeFailureOccurrence(events []core.Event, _ OccurrenceScope) string {
 	reviews := map[string]*forgeSurface{}
 	mergeHead, submittedHead := "", ""
 	submitted := map[string]bool{}
+	stops := map[string]*forgeSurface{}
+	generations := map[string]int{}
 	for _, event := range events {
 		var payload struct {
 			ReviewWorkOrderID  string `json:"review_work_order_id"`
@@ -774,6 +782,27 @@ func forgeFailureOccurrence(events []core.Event, _ OccurrenceScope) string {
 					mergeHead = submittedHead
 				}
 			}
+		case store.VerificationDeliveryPlannedEvent, store.VerificationDeliveryFailedEvent, store.VerificationDeliveryRetryEvent, store.VerificationDeliveryPublishedEvent:
+			// The same fields as LatestForgeFailure's, for the same reason.
+			var delivery struct {
+				PRKey           string `json:"pr_key"`
+				Generation      int    `json:"generation"`
+				ErrorClass      string `json:"error_class"`
+				AppPermission   bool   `json:"app_permission"`
+				WorkspaceID     string `json:"workspace_id"`
+				Repository      string `json:"repository"`
+				AutomaticRounds int    `json:"automatic_rounds"`
+				NextAttemptAt   string `json:"next_attempt_at"`
+			}
+			if json.Unmarshal(event.Payload, &delivery) != nil || delivery.PRKey == "" || delivery.Generation < generations[delivery.PRKey] {
+				continue
+			}
+			generations[delivery.PRKey] = delivery.Generation
+			if event.Kind == store.VerificationDeliveryFailedEvent && delivery.NextAttemptAt == "" {
+				stops[delivery.PRKey] = stops[delivery.PRKey].failed(event)
+			} else {
+				delete(stops, delivery.PRKey)
+			}
 		case "merge.confirmed", "merge.reconciled":
 			merge, mergeHead = nil, ""
 		case "merge.conflict_fix_dispatched":
@@ -805,6 +834,12 @@ func forgeFailureOccurrence(events []core.Event, _ OccurrenceScope) string {
 		if candidate != nil && (latest == nil || candidate.at.After(latest.at)) {
 			latest = candidate
 		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(stops)) {
+		consider(stops[key])
+	}
+	if latest != nil {
+		return eventOccurrence(latest.opened)
 	}
 	consider(issue)
 	// LatestForgeFailure reads review surfaces in map order, so two review

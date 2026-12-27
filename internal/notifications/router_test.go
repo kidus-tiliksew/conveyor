@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -256,6 +257,30 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 	exhausted := func(id int64) core.Event {
 		return at(event(id, "merge.conflict_dispatch_exhausted", "", map[string]any{"approved_head": "a", "new_head": "b"}))
 	}
+	summary := func(id int64, kind, pr string, generation int, more map[string]any) core.Event {
+		payload := map[string]any{"pr_key": pr, "generation": generation, "error_class": "forge"}
+		for key, value := range more {
+			payload[key] = value
+		}
+		return at(event(id, kind, "", payload))
+	}
+	stopped := func(id int64, pr string, generation int) core.Event {
+		return summary(id, store.VerificationDeliveryFailedEvent, pr, generation, nil)
+	}
+	scheduled := func(id int64, pr string, generation int) core.Event {
+		return summary(id, store.VerificationDeliveryFailedEvent, pr, generation, map[string]any{"next_attempt_at": base.Add(time.Hour)})
+	}
+	retried := func(id int64, pr string, generation int) core.Event {
+		return summary(id, store.VerificationDeliveryRetryEvent, pr, generation, nil)
+	}
+	published := func(id int64, pr string, generation int) core.Event {
+		return summary(id, store.VerificationDeliveryPublishedEvent, pr, generation, nil)
+	}
+	planned := func(id int64, pr string, generation int) core.Event {
+		return summary(id, store.VerificationDeliveryPlannedEvent, pr, generation, nil)
+	}
+	const summarySurface = "Verification summary"
+	sameTime := func(e core.Event) core.Event { e.At = base; return e }
 	cases := []struct {
 		label   string
 		events  []core.Event
@@ -275,6 +300,23 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 		{"a selected conflict is no publication or merge failure", []core.Event{mergeFailed(1, "h1"), exhausted(2)}, "conflict-event-2", "Merge conflict dispatch"},
 		{"a cleared conflict leaves the merge failure", []core.Event{mergeFailed(1, "h1"), exhausted(2), at(event(3, "merge.conflict_cleared", "", map[string]any{}))}, "event-1", "GitHub merge"},
 		{"a state change leaves the failure open", []core.Event{issueFailed(1), at(transition(2, core.TaskAwaiting, core.TaskGateSpec))}, "event-1", "GitHub issue publication"},
+		{"a stopped summary comes before a newer review failure", []core.Event{stopped(1, "pr-1", 1), reviewFailed(2, "r1")}, "event-1", summarySurface},
+		{"a stopped summary comes before a newer merge failure and conflict", []core.Event{stopped(1, "pr-1", 1), mergeFailed(2, "h1"), exhausted(3)}, "event-1", summarySurface},
+		{"a summary failure with a planned round is no stop", []core.Event{scheduled(1, "pr-1", 1)}, "", ""},
+		{"the same failure without a planned round is a stop", []core.Event{scheduled(1, "pr-1", 1), stopped(2, "pr-1", 1)}, "event-2", summarySurface},
+		{"a planned round ends the stop before it", []core.Event{stopped(1, "pr-1", 1), scheduled(2, "pr-1", 1)}, "", ""},
+		{"a late retry of a replaced summary leaves the newer stop", []core.Event{stopped(1, "pr-1", 1), planned(2, "pr-1", 2), stopped(3, "pr-1", 2), retried(4, "pr-1", 1)}, "event-3", summarySurface},
+		{"a late stop of a replaced summary opens nothing", []core.Event{planned(1, "pr-1", 2), stopped(2, "pr-1", 1)}, "", ""},
+		{"a retry ends the stop", []core.Event{stopped(1, "pr-1", 1), retried(2, "pr-1", 1)}, "", ""},
+		{"a stop after the retry is a new stop", []core.Event{stopped(1, "pr-1", 1), retried(2, "pr-1", 1), stopped(3, "pr-1", 1)}, "event-3", summarySurface},
+		{"a published summary ends the stop and uncovers the older failure", []core.Event{issueFailed(1), stopped(2, "pr-1", 1), published(3, "pr-1", 1)}, "event-1", "GitHub issue publication"},
+		{"a newer summary ends the stop, and its own stop is a new one", []core.Event{stopped(1, "pr-1", 1), planned(2, "pr-1", 2), stopped(3, "pr-1", 2)}, "event-3", summarySurface},
+		{"a newer summary alone leaves no stop", []core.Event{stopped(1, "pr-1", 1), planned(2, "pr-1", 2)}, "", ""},
+		{"two stopped pull requests: the newest one's", []core.Event{stopped(1, "pr-2", 1), stopped(2, "pr-1", 1)}, "event-2", summarySurface},
+		{"a retry of one pull request leaves the other's stop", []core.Event{stopped(1, "pr-2", 1), stopped(2, "pr-1", 1), retried(3, "pr-1", 1)}, "event-1", summarySurface},
+		{"two stops at one instant: the first key's", []core.Event{sameTime(stopped(1, "pr-2", 1)), sameTime(stopped(2, "pr-1", 1))}, "event-2", summarySurface},
+		{"an event without a pull request ends nothing", []core.Event{stopped(1, "pr-1", 1), retried(2, "", 1)}, "event-1", summarySurface},
+		{"an unreadable event ends nothing", []core.Event{stopped(1, "pr-1", 1), summary(2, store.VerificationDeliveryRetryEvent, "pr-1", 1, map[string]any{"generation": "one"})}, "event-1", summarySurface},
 	}
 	for _, c := range cases {
 		if got := LiveOccurrence("forge_failure", OccurrenceScope{}, c.events); got != c.want {
@@ -283,6 +325,15 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 		selected := store.LatestForgeFailure(c.events)
 		if (selected == nil) != (c.surface == "") || (selected != nil && selected.Surface != c.surface) {
 			t.Errorf("%s: the store fold selected another surface", c.label)
+			continue
+		}
+		// A summary's stop is dated by the event that this fold names, so the
+		// two folds chose the same pull request.
+		if c.surface == summarySurface {
+			opened := slices.IndexFunc(c.events, func(e core.Event) bool { return eventOccurrence(e.ID) == c.want })
+			if opened < 0 || !selected.At.Equal(c.events[opened].At) || !strings.Contains(string(c.events[opened].Payload), `"`+selected.VerificationDelivery.PRKey+`"`) {
+				t.Errorf("%s: the store fold selected another stop: %+v", c.label, selected.VerificationDelivery)
+			}
 		}
 	}
 }
@@ -1311,5 +1362,175 @@ func TestAfterForumPostAccessLossBeforeSend(t *testing.T) {
 				t.Errorf("%s: the digest sent the forum entry", loss.label)
 			}
 		}
+	}
+}
+
+// summaryStopFixture is one task on a real store, read by the router as in
+// production. write appends one task event under a watch, or without one, and
+// ends every active job first, so a repeated notice would show as a new job.
+type summaryStopFixture struct {
+	t       *testing.T
+	ctx     context.Context
+	st      store.Store
+	service *Router
+	q       *fakeQueue
+	task    string
+}
+
+func newSummaryStopFixture(t *testing.T) *summaryStopFixture {
+	t.Helper()
+	service, q, _ := newWatchFixture(t)
+	f := &summaryStopFixture{t: t, ctx: store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "ws"), st: store.NewMemory(), service: service, q: q, task: "summary"}
+	if err := f.st.CreateTask(f.ctx, core.Task{ID: f.task, Workspace: "ws", Repo: "app", Title: "Summary title", State: core.TaskRunning, PolicyVersion: 1, CreatedAt: testNow}); err != nil {
+		t.Fatal(err)
+	}
+	service.Tasks = StoreTaskStates(f.st, nil)
+	return f
+}
+
+func (f *summaryStopFixture) write(watched bool, kind string, payload map[string]any) core.Event {
+	f.t.Helper()
+	f.q.complete()
+	ctx, done := f.ctx, func(error) {}
+	if watched {
+		ctx, done = f.service.WatchTasks(f.ctx, f.task)
+	}
+	err := f.st.AppendEvent(ctx, core.Event{TaskID: f.task, Kind: kind, Payload: core.JSONPayload(payload)})
+	done(err)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	events := f.events()
+	if last := events[len(events)-1]; last.Kind == kind {
+		return last
+	}
+	f.t.Fatalf("the store kept no %s event", kind)
+	return core.Event{}
+}
+
+func (f *summaryStopFixture) events() []core.Event {
+	f.t.Helper()
+	events, err := f.st.ListEvents(f.ctx, f.task)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return events
+}
+
+func (f *summaryStopFixture) emails() []string {
+	out := []string{}
+	for _, job := range f.q.ofKind("email_send") {
+		out = append(out, job.key)
+	}
+	return out
+}
+
+// requireEmails requires exactly one email for each of the stops, in order.
+func (f *summaryStopFixture) requireEmails(label string, stops ...core.Event) {
+	f.t.Helper()
+	want := []string{}
+	for _, stop := range stops {
+		want = append(want, fmt.Sprintf("notif:ws:task:%s:forge_failure:event-%d:op", f.task, stop.ID))
+	}
+	if got := f.emails(); !slices.Equal(got, want) {
+		f.t.Fatalf("%s: emails %v, want %v", label, got, want)
+	}
+}
+
+func summaryPayload(more map[string]any) map[string]any {
+	payload := map[string]any{"pr_key": "org/repo#42", "generation": 1, "error_class": "forge"}
+	for key, value := range more {
+		payload[key] = value
+	}
+	return payload
+}
+
+// One stopped summary sends one notice, and only the write that stopped it
+// sends it. A failure with a planned round, a write beside an open stop and the
+// retry send none, and a later stop is a new one. A stop that was there before
+// anything watched the task, as after an upgrade, sends none either.
+func TestStopNoticeIdentity(t *testing.T) {
+	f := newSummaryStopFixture(t)
+	f.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(map[string]any{"next_attempt_at": testNow.Add(time.Hour)}))
+	f.requireEmails("a failure with a planned round")
+	f.write(true, store.VerificationDeliveryRetryEvent, summaryPayload(nil))
+	first := f.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(nil))
+	f.requireEmails("the stop", first)
+	f.write(true, "task.note", map[string]any{"text": "unrelated"})
+	f.requireEmails("an unrelated write beside the stop", first)
+
+	// Reading the open stop again changes nothing and sends nothing.
+	before := f.events()
+	for range 2 {
+		state, err := f.service.Tasks(f.ctx, f.task, testNow)
+		if err != nil || state.Reason != "forge_failure" || state.Occurrence != eventOccurrence(first.ID) {
+			t.Fatalf("read of the open stop: reason=%s occurrence=%s err=%v", state.Reason, state.Occurrence, err)
+		}
+	}
+	if after := f.events(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("a read changed the events from %+v to %+v", before, after)
+	}
+	f.requireEmails("two reads of the stop", first)
+
+	f.write(true, store.VerificationDeliveryRetryEvent, summaryPayload(nil))
+	f.requireEmails("the retry", first)
+	second := f.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(nil))
+	if second.ID == first.ID {
+		t.Fatal("the second stop has the first one's event")
+	}
+	f.requireEmails("a later stop", first, second)
+
+	upgraded := newSummaryStopFixture(t)
+	old := upgraded.write(false, store.VerificationDeliveryFailedEvent, summaryPayload(nil))
+	upgraded.write(true, "task.note", map[string]any{"text": "unrelated"})
+	state, err := upgraded.service.Tasks(upgraded.ctx, upgraded.task, testNow)
+	if err != nil || state.Occurrence != eventOccurrence(old.ID) {
+		t.Fatalf("the earlier stop is not the live one: occurrence=%s err=%v", state.Occurrence, err)
+	}
+	upgraded.requireEmails("a stop from before the upgrade")
+	upgraded.write(true, store.VerificationDeliveryRetryEvent, summaryPayload(nil))
+	upgraded.requireEmails("the retry of a stop from before the upgrade", upgraded.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(nil)))
+}
+
+// A stopped summary is a failure, so each person hears of it as their failures
+// setting says. Everyone's approvals setting says the opposite here, so a stop
+// routed as an approval would reach the wrong people.
+func TestStopNoticeSettings(t *testing.T) {
+	f := newSummaryStopFixture(t)
+	st := f.service.Store.(*fakeStore)
+	person := func(id, failures, approvals string) {
+		st.member("ws", id, id+"@example.test", core.WorkspaceRoleOperator)
+		modes := allModes(ModeOff)
+		modes[CategoryFailures], modes[CategoryApprovals] = failures, approvals
+		st.prefs[id] = savedPrefs(modes, ScopeAll, nil)
+	}
+	modes := allModes(ModeOff)
+	modes[CategoryFailures] = ModeImmediate
+	st.prefs["op"] = savedPrefs(modes, ScopeAll, nil)
+	person("digest", ModeDigest, ModeOff)
+	person("off", ModeOff, ModeImmediate)
+	person("excluded", ModeImmediate, ModeDigest)
+	st.subscribe("ws", f.task, "excluded", store.TaskSubscriptionUnsubscribed)
+
+	stop := f.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(nil))
+	f.requireEmails("the immediate reader alone", stop)
+	key := fmt.Sprintf("task:%s:forge_failure:event-%d", f.task, stop.ID)
+	if len(st.entries) != 1 || st.entries[0].UserID != "digest" || st.entries[0].Category != CategoryFailures || !strings.Contains(st.entries[0].SourceEventKey, key) {
+		t.Fatalf("digest entries %+v, want one failure of the digest reader for %s", st.entries, key)
+	}
+	if jobs := f.q.ofKind("notification_digest"); len(jobs) != 1 || !strings.Contains(jobs[0].key, "digest") {
+		t.Fatalf("digest jobs %+v, want the digest reader's", jobs)
+	}
+
+	// The person who left the task hears of the next stop after coming back.
+	st.subscribe("ws", f.task, "excluded", store.TaskSubscriptionSubscribed)
+	f.write(true, store.VerificationDeliveryRetryEvent, summaryPayload(nil))
+	again := f.write(true, store.VerificationDeliveryFailedEvent, summaryPayload(nil))
+	emails := f.emails()
+	if want := fmt.Sprintf("notif:ws:task:%s:forge_failure:event-%d:excluded", f.task, again.ID); len(emails) != 3 || !slices.Contains(emails, want) {
+		t.Fatalf("emails after coming back %v, want %s and the immediate reader's", emails, want)
+	}
+	if len(st.entries) != 2 {
+		t.Fatalf("digest entries after the second stop: %+v", st.entries)
 	}
 }

@@ -28,7 +28,8 @@ func TestSummaryChoice(t *testing.T) {
 	recoverRound := Choice{ID: "recover_round", Label: "Recover round", Effect: "Recovers the interrupted review round.", Method: "POST", Path: "/v1/tasks/t-1/review-round/recover", Capability: string(core.CapabilityRecoverWork)}
 	allowed := func(choice Choice) Choice { choice.Allowed = true; return choice }
 	noRecover := []Refusal{{Choice: "recover_round", Text: "review-round recover is refused without an interrupted round"}}
-	noRetry := []Refusal{{Choice: "retry_round", Text: "review-round retry is refused without a recovery marker"}}
+	noRetry := []Refusal{{Choice: "retry_round", Text: "There is no review round to retry."}}
+	neither := []Refusal{noRetry[0], noRecover[0]}
 
 	stop := func(rounds int, choice Choice) NextAction {
 		delivery, tried := summaryStop(rounds), "Conveyor started no extra round."
@@ -41,8 +42,14 @@ func TestSummaryChoice(t *testing.T) {
 			IfIgnored: "The summary stays off the pull request until a person retries it or new evidence replaces it. Nothing else waits for it.",
 			Choices:   []Choice{choice}, Details: Details{ReasonCode: StoppedDelivery, VerificationDelivery: delivery}}
 	}
+	// A forge failure offers a round choice only for the round its route takes,
+	// and with no round left its summary says so.
 	plain := func(refusals []Refusal, choices ...Choice) NextAction {
-		return NextAction{Kind: KindForgeFailure, Actor: ActorOperator, Label: "Forge failure", Summary: "A forge write failed.", IfIgnored: "The forge failure stays until it is retried.", Choices: choices, Details: Details{Refusals: refusals}}
+		summary := "A forge write failed."
+		if len(choices) == 0 {
+			summary, choices = "A forge write failed. There is no review round to retry.", []Choice{}
+		}
+		return NextAction{Kind: KindForgeFailure, Actor: ActorOperator, Label: "Forge failure", Summary: summary, IfIgnored: "The forge failure stays until it is retried.", Choices: choices, Details: Details{Refusals: refusals}}
 	}
 	recovery := func(refusals []Refusal, choices ...Choice) NextAction {
 		return NextAction{Kind: KindReviewRecovery, Actor: ActorOperator, Label: "Review recovery", Summary: "A review round needs recovery.", IfIgnored: "The review stays interrupted.", Choices: choices, Details: Details{Refusals: refusals}}
@@ -93,13 +100,23 @@ func TestSummaryChoice(t *testing.T) {
 	}
 	rows = append(rows, row{name: "stopped summary/no extra round", in: running(nil, Markers{ForgeFailure: true, StoppedVerificationDelivery: summaryStop(0)}), want: stop(0, retrySummary)})
 
+	// left states what a task with these marks shows: retry for a round that
+	// timed out, recover for an interrupted one, and why for the other.
+	left := func(state func([]Refusal, ...Choice) NextAction, review, interrupted bool, retry, recover Choice) NextAction {
+		switch {
+		case review && interrupted:
+			return state(nil, retry, recover)
+		case review:
+			return state(noRecover, retry)
+		case interrupted:
+			return state(noRetry, recover)
+		}
+		return state(neither)
+	}
+
 	// Without capabilities the same round choices are offered, none allowed.
 	for _, mark := range recoveryMarks {
-		want := plain(nil, retryRound, recoverRound)
-		if !mark.review && !mark.interrupted {
-			want = plain(noRecover, retryRound)
-		}
-		rows = append(rows, row{name: "another forge failure/no capability/" + mark.name, in: running(nil, Markers{ForgeFailure: true, ReviewRecovery: mark.review, InterruptedReview: mark.interrupted}), want: want})
+		rows = append(rows, row{name: "another forge failure/no capability/" + mark.name, in: running(nil, Markers{ForgeFailure: true, ReviewRecovery: mark.review, InterruptedReview: mark.interrupted}), want: left(plain, mark.review, mark.interrupted, retryRound, recoverRound)})
 	}
 
 	// The projection reads one marker for every forge write that failed, so the
@@ -108,31 +125,22 @@ func TestSummaryChoice(t *testing.T) {
 	clearStop := func(markers *Markers) { markers.StoppedVerificationDelivery = nil }
 	for _, source := range []string{"issue publication", "review publication", "merge"} {
 		for _, mark := range recoveryMarks {
-			left := plain(nil, allowed(retryRound), allowed(recoverRound))
-			if !mark.review && !mark.interrupted {
-				left = plain(noRecover, allowed(retryRound))
-			}
 			rows = append(rows, row{name: source + " failed behind a stop/" + mark.name,
 				in:   running(both(), Markers{ForgeFailure: true, StoppedVerificationDelivery: summaryStop(1), ReviewRecovery: mark.review, InterruptedReview: mark.interrupted}),
-				want: stop(1, allowed(retrySummary)), clear: clearStop, afterStop: left})
+				want: stop(1, allowed(retrySummary)), clear: clearStop, afterStop: left(plain, mark.review, mark.interrupted, allowed(retryRound), allowed(recoverRound))})
 		}
 	}
 
 	// With no other forge failure behind the stop, both forge marks clear.
 	clearForge := func(markers *Markers) { markers.ForgeFailure, markers.StoppedVerificationDelivery = false, nil }
 	for _, mark := range recoveryMarks {
-		var left NextAction
-		switch {
-		case mark.review:
-			left = recovery(nil, allowed(retryRound), allowed(recoverRound))
-		case mark.interrupted:
-			left = recovery(noRetry, allowed(recoverRound))
-		default:
-			left = NextAction{Kind: KindWorking, Actor: ActorFactory, Label: "Working", Summary: "An agent is working on this task.", IfIgnored: "The attempt continues.", Choices: []Choice{}}
+		after := left(recovery, mark.review, mark.interrupted, allowed(retryRound), allowed(recoverRound))
+		if !mark.review && !mark.interrupted {
+			after = NextAction{Kind: KindWorking, Actor: ActorFactory, Label: "Working", Summary: "An agent is working on this task.", IfIgnored: "The attempt continues.", Choices: []Choice{}}
 		}
 		rows = append(rows, row{name: "stop alone/" + mark.name,
 			in:   running(both(), Markers{ForgeFailure: true, StoppedVerificationDelivery: summaryStop(1), ReviewRecovery: mark.review, InterruptedReview: mark.interrupted}),
-			want: stop(1, allowed(retrySummary)), clear: clearForge, afterStop: left})
+			want: stop(1, allowed(retrySummary)), clear: clearForge, afterStop: after})
 	}
 
 	// Every clock of the verify order holds a time, and the outcome still shows

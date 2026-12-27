@@ -212,9 +212,13 @@ func (p *Plane) RequestChanges(ctx context.Context, request RequestChanges) (cor
 	if !ok {
 		return core.Task{}, fmt.Errorf("taskops backend does not support request changes")
 	}
+	// The request closes the gate below the bounce limit. At the limit the gate
+	// stays open, and the hook reads that from the committed transition.
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, request.TaskID)
 	ctx, done := watch(ctx, request.TaskID)
 	task, err := backend.RequestChangesCommand(ctx, TaskLease{taskID: request.TaskID, command: RequestChangesCommand, seal: &leaseSeal{}}, request)
 	done(err)
+	companionDone(err)
 	return task, err
 }
 
@@ -669,14 +673,13 @@ func InstallWatch(watch Watch) {
 func noWatch(error) {}
 
 // CompanionWatch is the post-commit Companion wakeup seam of the command
-// plane (component-companions invariants 7 and 8; req-companion-connections
-// AC-4.1). The plane calls it only at its listed commit points: point
-// "gate" for Perform, Cancel, and MergeAtGateWithApproval, point "clock"
-// for each task TickOrderClock writes, and point "assignment" for
-// SetAssignee (component-companions invariant 10). It returns the context for
-// the write and a function the plane calls with the write's result after
-// the write returns, outside the backend's transaction. It never changes the
-// write or its result.
+// plane. The plane calls it only at its listed commit points: point "gate" for
+// the commands that can close a person's gate (Perform, Cancel,
+// MergeAtGateWithApproval, RequestChanges, and ExecutePlanApproval), point
+// "clock" for each task TickOrderClock writes, and point "assignment" for
+// SetAssignee. It returns the context for the write and a function the plane
+// calls with the write's result after the write returns, outside the backend's
+// transaction. It never changes the write or its result.
 type CompanionWatch func(ctx context.Context, point, taskID string) (context.Context, func(error))
 
 // Companion watch points.

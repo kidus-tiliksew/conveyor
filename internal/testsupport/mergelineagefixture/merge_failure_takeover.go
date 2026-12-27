@@ -461,27 +461,59 @@ func runReconciledTakeover(t *testing.T, st store.Store) {
 	x.requireAction(t, nextaction.ActorNone, nextaction.KindTerminal, "")
 }
 
-// requireRetryRoundRefused records the reported choice mismatch without
-// changing it (task 261114-38bea5 plan step 6): the forge failure row offers
-// Retry round as an allowed act, and the work-order service that
-// POST /v1/tasks/{id}/review-round/retry calls refuses it, because a failed
-// merge leaves no timed-out review round to retry (req-operator-next-action
-// AC-1.4; component-next-action).
+// noRoundReason is why a failed merge offers no review round to retry. The
+// withheld choice and the card's summary both say it.
+const noRoundReason = "There is no review round to retry."
+
+// requireRetryRoundRefused requires that a failed merge offers no round choice
+// and says why, and that the work-order service behind the retry route really
+// refuses the retry. A task whose review round timed out is the control: there
+// the same read offers the retry.
 func (x *takeover) requireRetryRoundRefused(t *testing.T, action nextaction.NextAction) {
 	t.Helper()
-	offered := false
-	for _, choice := range action.Choices {
-		if choice.ID == "retry_round" {
-			offered = choice.Allowed
+	if len(action.Choices) != 0 {
+		t.Fatalf("failed merge choices = %+v, want none: no route would take one", action.Choices)
+	}
+	reason := ""
+	for _, refusal := range action.Details.Refusals {
+		if refusal.Choice == "retry_round" {
+			reason = refusal.Text
 		}
 	}
-	if !offered {
-		t.Fatalf("forge failure choices = %+v, want the reported allowed retry_round", action.Choices)
+	if reason != noRoundReason || !strings.HasSuffix(action.Summary, noRoundReason) {
+		t.Fatalf("failed merge says %q and withholds the retry for %q, want both to say %q", action.Summary, reason, noRoundReason)
 	}
 	service := &workorder.Service{Store: x.st, Dispatcher: x.d}
-	_, err := service.RetryReviewRound(x.operatorCtx, x.task.ID, "takeover-retry", "the merge failed")
-	if !errors.Is(err, store.ErrReviewRetryConflict) {
+	if _, err := service.RetryReviewRound(x.operatorCtx, x.task.ID, "takeover-retry", "the merge failed"); !errors.Is(err, store.ErrReviewRetryConflict) {
 		t.Fatalf("retry round err = %v, want %v", err, store.ErrReviewRetryConflict)
 	}
-	t.Logf("retry_round offered as allowed; the route refuses it: %v", err)
+
+	timedOut := x.task
+	timedOut.ID = "takeover-" + core.NewTaskID()
+	timedOut.Branch, timedOut.State, timedOut.NextStage = "conveyor/"+timedOut.ID, core.TaskRunning, core.StageReview
+	if err := x.st.CreateTask(x.ctx, timedOut); err != nil {
+		t.Fatal(err)
+	}
+	seat := core.Job{ID: timedOut.ID + "-review-1-seat-1", TaskID: timedOut.ID, Stage: core.StageReview, State: core.JobFailed, StartedAt: time.Now().UTC()}
+	if err := x.st.CreateJob(x.ctx, seat); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(x.st).CreateWorkOrder(x.ctx, core.WorkOrder{
+		ID: seat.ID, TaskID: timedOut.ID, JobID: seat.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1,
+		QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().Add(time.Hour).UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	order := x.order(t, seat.ID)
+	order.State = core.WorkOrderTimedOut
+	if err := storetest.UpdateWorkOrder(x.ctx, x.st, order, core.WorkOrderCmdTimeout); err != nil {
+		t.Fatal(err)
+	}
+	control, err := store.ReadNextAction(x.ctx, x.st, timedOut.ID, store.NextActionOptions{Capabilities: map[core.Capability]bool{core.CapabilityOperateGates: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(control.Choices) != 1 || control.Choices[0].ID != "retry_round" || !control.Choices[0].Allowed {
+		t.Fatalf("timed-out round choices = %+v refusals %+v, want the retry alone", control.Choices, control.Details.Refusals)
+	}
 }

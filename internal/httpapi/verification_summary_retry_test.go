@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -299,41 +301,99 @@ func TestSummaryStatus(t *testing.T) {
 
 // A task can have a stopped summary and another forge failure. The stop comes
 // first and offers only its retry, though the other failure is newer. The retry
-// uncovers the other failure with its own choices and texts.
+// uncovers the other failure, which has no review round to retry and says so.
+// The stop sends its notice, and the notice leaves the Inbox's decision as it
+// was.
 func TestSummaryBesideAnotherFailure(t *testing.T) {
-	h := newSummaryHTTP(t, 7001)
+	harness := newCompanionHarness(t)
+	collected, collector := store.WithOccurrenceCollector(harness.ctx)
+	h := &summaryHTTP{companionHarness: harness, seed: storetest.NewSummarySeed(t, harness.st, collected, 7001)}
 	fail := func() {
 		t.Helper()
 		if err := h.st.AppendEvent(h.ctx, core.Event{TaskID: h.seed.TaskID, Kind: "review.publication_failed", Payload: core.JSONPayload(map[string]any{"review_work_order_id": "r-1", "forge_error_category": "transport", "last_error": "comment refused"})}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	read := func() (string, []string, bool) {
+	type answer struct {
+		Kind    string `json:"kind"`
+		Summary string `json:"summary"`
+		Choices []struct {
+			ID string `json:"id"`
+		} `json:"choices"`
+		Details struct {
+			Refusals             []map[string]string `json:"refusals"`
+			VerificationDelivery map[string]any      `json:"verification_delivery"`
+		} `json:"details"`
+	}
+	read := func() answer {
 		t.Helper()
-		body := h.want(http.StatusOK, h.maintainer(), http.MethodGet, "/v1/tasks/"+h.seed.TaskID+"/next-action?workspace_id=alpha", "")
-		var ids []string
-		choices, _ := body["choices"].([]any)
-		for _, item := range choices {
-			choice, _ := item.(map[string]any)
-			ids = append(ids, choice["id"].(string))
+		response := h.do(h.maintainer(), http.MethodGet, "/v1/tasks/"+h.seed.TaskID+"/next-action?workspace_id=alpha", "")
+		var body answer
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || body.Choices == nil {
+			t.Fatalf("next action status=%d body=%s: %v", response.Code, response.Body, err)
 		}
-		details, _ := body["details"].(map[string]any)
-		return body["kind"].(string) + ": " + body["summary"].(string), ids, details["verification_delivery"] != nil
+		return body
 	}
-	const other = "forge_failure: A forge write failed."
+	requireOther := func(label string) {
+		t.Helper()
+		body := read()
+		refusals := []map[string]string{
+			{"choice": "retry_round", "text": "There is no review round to retry."},
+			{"choice": "recover_round", "text": "review-round recover is refused without an interrupted round"},
+		}
+		if body.Kind != "forge_failure" || body.Summary != "A forge write failed. There is no review round to retry." || len(body.Choices) != 0 || body.Details.VerificationDelivery != nil || !reflect.DeepEqual(body.Details.Refusals, refusals) {
+			t.Fatalf("%s: %+v", label, body)
+		}
+	}
+	// stopped is the task's whole Inbox item among the decisions.
+	stopped := func() map[string]any {
+		t.Helper()
+		page := h.want(http.StatusOK, h.maintainer(), http.MethodGet, "/v1/next-actions?workspace_id=alpha&band=decisions", "")
+		items, _ := page["items"].([]any)
+		for _, row := range items {
+			item, _ := row.(map[string]any)
+			if task, _ := item["task"].(map[string]any); task["id"] == h.seed.TaskID {
+				return item
+			}
+		}
+		t.Fatalf("no decision band item for the stopped summary: %v", items)
+		return nil
+	}
+
 	fail()
-	if text, ids, stopped := read(); text != other || !reflect.DeepEqual(ids, []string{"retry_round"}) || stopped {
-		t.Fatalf("before the stop: %q %v stopped=%t", text, ids, stopped)
-	}
+	requireOther("before the stop")
 	h.seed.Stop(t, 7001, "forge", true)
 	fail()
-	if text, ids, stopped := read(); text == other || !strings.HasPrefix(text, "forge_failure: ") || !reflect.DeepEqual(ids, []string{"retry_delivery"}) || !stopped {
-		t.Fatalf("with both: %q %v stopped=%t", text, ids, stopped)
+	if body := read(); body.Kind != "forge_failure" || !strings.HasPrefix(body.Summary, "The verification summary did not reach the pull request.") || len(body.Choices) != 1 || body.Choices[0].ID != "retry_delivery" || body.Details.VerificationDelivery == nil {
+		t.Fatalf("with both: %+v", body)
 	}
+
+	var stop store.CommittedTaskEvent
+	for _, event := range collector.Events() {
+		if event.Kind == store.VerificationDeliveryFailedEvent {
+			stop = event
+		}
+	}
+	if stop.ID == 0 || stop.TaskID != h.seed.TaskID {
+		t.Fatalf("the seed committed %+v, want the stop", collector.Events())
+	}
+	if err := h.st.EnsureTaskSubscription(h.ctx, "alpha", h.seed.TaskID, h.users[core.WorkspaceRoleOperator], true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	notifier, recorder := hookNotifier(h.st)
+	before := stopped()
+	watched, done := notifier.WatchTasks(h.ctx, h.seed.TaskID)
+	store.NoteCommittedTaskEvent(watched, core.Event{ID: stop.ID, TaskID: stop.TaskID, Kind: stop.Kind, JobID: stop.JobID, ActorID: stop.ActorID, ActorRole: stop.Role})
+	done(nil)
+	if want := fmt.Sprintf(":task:%s:forge_failure:event-%d:%s", h.seed.TaskID, stop.ID, h.users[core.WorkspaceRoleOperator]); recorder.count() != 1 || recorder.ofKind("email_send") != 1 || !strings.HasSuffix(recorder.jobs[0].key, want) {
+		t.Fatalf("jobs %+v, want one email for %s", recorder.jobs, want)
+	}
+	if after := stopped(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the notice changed the Inbox item from %v to %v", before, after)
+	}
+
 	h.want(http.StatusOK, h.maintainer(), http.MethodPost, h.path(h.seed.TaskID), `{"request_id":"beside-1"}`)
-	if text, ids, stopped := read(); text != other || !reflect.DeepEqual(ids, []string{"retry_round"}) || stopped {
-		t.Fatalf("after the retry: %q %v stopped=%t", text, ids, stopped)
-	}
+	requireOther("after the retry")
 }
 
 // No MCP tool retries a summary. The list is read through the real endpoint and
