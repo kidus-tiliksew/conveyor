@@ -705,7 +705,19 @@ func (c *restClient) issue(ctx context.Context, args ...string) ([]byte, error) 
 			if json.Unmarshal(raw, &page) != nil {
 				return nil, forgeResponseError("parse GitHub issue listing")
 			}
-			issues = append(issues, page...)
+			for _, row := range page {
+				// GitHub lists pull requests as issues and marks them with this
+				// member. A labelled pull request is no work to file.
+				var kind struct {
+					PullRequest json.RawMessage `json:"pull_request"`
+				}
+				if json.Unmarshal(row, &kind) != nil {
+					return nil, forgeResponseError("parse GitHub issue listing")
+				}
+				if len(kind.PullRequest) == 0 {
+					issues = append(issues, row)
+				}
+			}
 			endpoint = nextLink(headers.Get("Link"))
 		}
 		raw, err := json.Marshal(issues)

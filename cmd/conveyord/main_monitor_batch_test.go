@@ -39,7 +39,7 @@ const (
 	passedBaseSuite = `{"action":"completed","check_suite":{"head_sha":"landed","head_branch":"main","status":"completed","conclusion":"success","pull_requests":[]},"repository":{"full_name":"acme/app"}}`
 	failedBaseSuite = `{"action":"completed","check_suite":{"head_sha":"landed","head_branch":"main","status":"completed","conclusion":"timed_out","pull_requests":[]},"repository":{"full_name":"acme/app"}}`
 	baseStatus      = `{"sha":"landed","state":"success","context":"ci","branches":[{"name":"main"}],"repository":{"full_name":"acme/app"}}`
-	passedRunRecord = `{"check_runs":[{"id":8,"name":"ci","html_url":"https://github.com/acme/app/runs/8","conclusion":"success","run_attempt":2}]}`
+	passedRunRecord = `[{"check_runs":[{"id":8,"name":"ci","html_url":"https://github.com/acme/app/runs/8","status":"completed","conclusion":"success","run_attempt":2}]}]`
 )
 
 // reportWatch orders the steps of shared check reads: the clock moves only when
