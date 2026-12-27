@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,10 +19,12 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/testsupport/untrustedtest"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 const testPlanningPrompt = "test planning role"
@@ -2850,4 +2854,134 @@ func TestBundleMembersTakeTheWorkspaceDefaultPlanState(t *testing.T) {
 			t.Fatalf("member %s: err=%v, want malformed arguments", field, err)
 		}
 	}
+}
+
+// TestCreateSessionMarksOnlyRefusals: a refused input and a failed settings,
+// credential or repository read are refusals with their own text. A database
+// failure or an interrupted read inside one of those reads is not.
+func TestCreateSessionMarksOnlyRefusals(t *testing.T) {
+	const remedy = "connect the repository again"
+	ordinary := errors.New(remedy)
+	forge := github.AppRepositoryPermission("demo", "planning/primary")
+	refusedDial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	type outcome struct {
+		err     error
+		refused bool
+	}
+	faults := map[string]outcome{
+		"ordinary":  {ordinary, true},
+		"forge":     {forge, true},
+		"database":  {store.ErrBackendOperation, false},
+		"retryable": {store.ErrRetryable, false},
+		"canceled":  {context.Canceled, false},
+		"timed out": {context.DeadlineExceeded, false},
+	}
+	for _, step := range []string{"settings", "credential", "pin"} {
+		cases := maps.Clone(faults)
+		// Only GitHub is behind the pin, so its network failure keeps its answer.
+		cases["network"] = outcome{refusedDial, step == "pin"}
+		for name, want := range cases {
+			t.Run(step+"/"+name, func(t *testing.T) {
+				reached := ""
+				fail := func(at string) error {
+					reached = at
+					if at == step {
+						return fmt.Errorf("%s: %w", at, want.err)
+					}
+					return nil
+				}
+				_, err := planningClassifier(fail).CreateSession(planningClassifierContext(t), CreateSessionInput{Goal: core.PlanningGoalBundle})
+				if reached != step || !errors.Is(err, want.err) || !strings.Contains(err.Error(), want.err.Error()) {
+					t.Fatalf("reached=%q err=%v, want %q to fail with %v", reached, err, step, want.err)
+				}
+				if got := errors.Is(err, store.ErrRefusal); got != want.refused {
+					t.Fatalf("err=%v refusal=%t, want %t", err, got, want.refused)
+				}
+			})
+		}
+	}
+	// GitHub's App client drops the cancellation from its error, so the request's
+	// own state decides.
+	t.Run("canceled request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(planningClassifierContext(t))
+		service := planningClassifier(func(at string) error {
+			if at != "pin" {
+				return nil
+			}
+			cancel()
+			return ordinary
+		})
+		if _, err := service.CreateSession(ctx, CreateSessionInput{Goal: core.PlanningGoalBundle}); !errors.Is(err, ordinary) || errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("err=%v, want the failure without a refusal", err)
+		}
+	})
+	source := func(change func(*core.RequirementDerivation)) *core.RequirementDerivation {
+		derivation := &core.RequirementDerivation{DocumentID: "ref-planning", Version: 1, SectionAnchor: "one", TargetID: "REQ-1"}
+		change(derivation)
+		return derivation
+	}
+	for name, row := range map[string]struct {
+		input CreateSessionInput
+		text  string
+	}{
+		"goal":             {CreateSessionInput{Goal: "epic"}, "epic"},
+		"blueprint":        {CreateSessionInput{Goal: core.PlanningGoalBlueprint}, "blueprint planning is historical"},
+		"promotion goal":   {CreateSessionInput{Goal: core.PlanningGoalBundle, Promotion: source(func(*core.RequirementDerivation) {})}, "promotion requires a requirement goal"},
+		"promotion fields": {CreateSessionInput{Goal: core.PlanningGoalRequirement, Promotion: source(func(d *core.RequirementDerivation) { d.DocumentID = "" })}, "derived_from requires document_id"},
+		"promotion target": {CreateSessionInput{Goal: core.PlanningGoalRequirement, Promotion: source(func(d *core.RequirementDerivation) { d.TargetID = "one" })}, "is invalid; want REQ-n"},
+		"promotion anchor": {CreateSessionInput{Goal: core.PlanningGoalRequirement, Promotion: source(func(d *core.RequirementDerivation) { d.SectionAnchor = "two" })}, "has no section anchor #two"},
+		"model":            {CreateSessionInput{Goal: core.PlanningGoalBundle, ModelOverride: "other"}, `planning model "other" is not allowlisted`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, ctx := planningClassifier(func(string) error { return nil }), planningClassifierContext(t)
+			if _, _, err := service.Store.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: "ref-planning", Name: "Guide"}, core.ReferenceDocumentVersion{Filename: "guide.md", ContentType: "text/markdown", Content: "# One"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.CreateSession(ctx, row.input); !errors.Is(err, store.ErrRefusal) || !strings.Contains(err.Error(), row.text) {
+				t.Fatalf("err=%v, want a refusal with %q", err, row.text)
+			}
+		})
+	}
+	t.Run("missing derivation target", func(t *testing.T) {
+		service, ctx := planningClassifier(func(string) error { return nil }), planningClassifierContext(t)
+		if _, _, err := service.Store.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: "ref-planning", Name: "Guide"}, core.ReferenceDocumentVersion{Filename: "guide.md", ContentType: "text/markdown", Content: "# One"}); err != nil {
+			t.Fatal(err)
+		}
+		statements := []core.RequirementStatement{{ID: "REQ-2", Statement: "Another."}}
+		if err := service.ValidateRequirementDerivation(ctx, source(func(*core.RequirementDerivation) {}), statements); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("err=%v, want a refusal", err)
+		}
+		statements[0].ID = "REQ-1"
+		if err := service.ValidateRequirementDerivation(ctx, source(func(*core.RequirementDerivation) {}), statements); err != nil {
+			t.Fatalf("control: %v", err)
+		}
+	})
+	if _, err := planningClassifier(func(string) error { return nil }).CreateSession(planningClassifierContext(t), CreateSessionInput{Goal: core.PlanningGoalBundle}); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+func planningClassifierContext(t *testing.T) context.Context {
+	t.Helper()
+	return store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+}
+
+// planningClassifier is a service whose three reads before the session write
+// report to fail.
+func planningClassifier(fail func(string) error) *Service {
+	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "primary", URL: "https://github.com/planning/primary", Base: "main"}}, PlanningModels: []string{"planner"},
+		ExecutionSettings: &config.ContextualExecutionSettings{ControlPlane: config.ControlPlaneSettings{Planning: config.PlanningSettings{Model: "planner"}}}}
+	return &Service{Store: store.NewMemory(), Git: gitx.NewManager(classifierAPI{fail: fail}, 0),
+		ConfigProvider:    func(context.Context) (*config.Config, error) { return cfg, fail("settings") },
+		CredentialContext: func(ctx context.Context, _ string) (context.Context, error) { return ctx, fail("credential") }}
+}
+
+// classifierAPI answers only the commit read that pins a repository.
+type classifierAPI struct {
+	gitx.SnapshotAPI
+	fail func(string) error
+}
+
+func (api classifierAPI) ResolveCommit(context.Context, string, string) (string, error) {
+	return strings.Repeat("a", 40), api.fail("pin")
 }

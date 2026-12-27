@@ -31,6 +31,9 @@ type lockConnector struct {
 	lockKeys     []string
 	answer       func(query string) [][]driver.Value
 	queryFailure error
+	// failWith, when set, fails every statement that holds failOn.
+	failOn   string
+	failWith error
 }
 
 func TestVerificationWorkspaceLocked(t *testing.T) {
@@ -57,6 +60,9 @@ func (c *lockConnector) record(query string, args []driver.NamedValue) ([][]driv
 		err := c.queryFailure
 		c.queryFailure = nil
 		return nil, err
+	}
+	if c.failWith != nil && strings.Contains(query, c.failOn) {
+		return nil, c.failWith
 	}
 	switch {
 	case strings.HasPrefix(query, "INSERT IGNORE INTO conveyor_locks"):
