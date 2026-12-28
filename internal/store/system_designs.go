@@ -625,6 +625,24 @@ func (m *memory) ConfirmDecision(ctx context.Context, id string) (core.Decision,
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Decision{}, err
 	}
+	m.mu.RLock()
+	replaced := m.decisions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: id}].Supersedes
+	m.mu.RUnlock()
+	if replaced == "" {
+		return m.confirmDecision(ctx, id)
+	}
+	var decision core.Decision
+	err := m.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(replaced), func(ctx context.Context) (err error) {
+		decision, err = m.confirmDecision(ctx, id)
+		return err
+	})
+	return decision, err
+}
+
+func (m *memory) confirmDecision(ctx context.Context, id string) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	workspace := workspaceOrDefault(ctx, "")

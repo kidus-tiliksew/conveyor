@@ -25,8 +25,9 @@ func (r *decisionRows) LockDecision(id string) (core.Decision, error) {
 	return scanDecision(r.tx.QueryRow(r.ctx, decisionSelect+` WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(r.ctx), id), id)
 }
 
-func (r *decisionRows) locked(where string, args ...any) ([]core.Decision, error) {
-	rows, err := r.tx.Query(r.ctx, decisionSelect+` WHERE workspace_id=$1 AND author_kind='factory' AND `+where+` ORDER BY substring(id from 5)::integer FOR UPDATE`, append([]any{workspace(r.ctx)}, args...)...)
+// factory reads the matching factory decisions. lock is empty or a locking clause.
+func (r *decisionRows) factory(lock, where string, args ...any) ([]core.Decision, error) {
+	rows, err := r.tx.Query(r.ctx, decisionSelect+` WHERE workspace_id=$1 AND author_kind='factory' AND `+where+` ORDER BY substring(id from 5)::integer`+lock, append([]any{workspace(r.ctx)}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -34,11 +35,11 @@ func (r *decisionRows) locked(where string, args ...any) ([]core.Decision, error
 }
 
 func (r *decisionRows) TaskPending(taskID string) ([]core.Decision, error) {
-	return r.locked(`origin_task_id=$2 AND lifecycle='pending'`, taskID)
+	return r.factory(` FOR UPDATE`, `origin_task_id=$2 AND lifecycle='pending'`, taskID)
 }
 
 func (r *decisionRows) Recorded(decision core.Decision) ([]core.Decision, error) {
-	return r.locked(`origin=$2 AND statement=$3 AND coalesce(origin_session_id,'')=$4 AND coalesce(origin_task_id,'')=$5`,
+	return r.factory("", `origin=$2 AND statement=$3 AND coalesce(origin_session_id,'')=$4 AND coalesce(origin_task_id,'')=$5`,
 		string(decision.Origin), decision.Statement, decision.OriginSessionID, decision.OriginTaskID)
 }
 
@@ -59,12 +60,10 @@ func (r *decisionRows) CheckRequirement(id string) error {
 	return store.ValidateContextDocument("requirement", id, version, archivedAt != nil)
 }
 
+func (r *decisionRows) NextDecisionID() (string, error) { return nextDecisionIDTx(r.ctx, r.tx) }
+
 func (r *decisionRows) InsertDecision(decision core.Decision) (core.Decision, error) {
-	id, err := nextDecisionIDTx(r.ctx, r.tx)
-	if err != nil {
-		return decision, err
-	}
-	decision.ID, decision.Workspace = id, workspace(r.ctx)
+	decision.Workspace = workspace(r.ctx)
 	return decision, insertDecisionTx(r.ctx, r.tx, decision)
 }
 
@@ -121,9 +120,23 @@ func (s *Store) decisionTx(ctx context.Context, act func(*decisionRows) (core.De
 
 func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AdoptDecision")
-	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
-		return store.AdoptDecision(ctx, rows, id)
+	var decision core.Decision
+	err := s.WithTaskSideEffectLock(ctx, store.DecisionReplaceLockKey(id), func(ctx context.Context) (err error) {
+		decision, err = s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
+			return store.AdoptDecision(ctx, rows, id)
+		})
+		return err
 	})
+	return decision, err
+}
+
+func (s *Store) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskPendingDecisions")
+	rows, err := s.boundary.Query(ctx, decisionSelect+` WHERE workspace_id=$1 AND author_kind='factory' AND origin_task_id=$2 AND lifecycle='pending' ORDER BY substring(id from 5)::integer`, workspace(ctx), taskID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (core.Decision, error) { return scanDecision(row, "") })
 }
 
 func (s *Store) RecordTaskDecision(ctx context.Context, request store.TaskDecisionRequest) (core.Decision, error) {
@@ -170,8 +183,13 @@ func (s *Store) settleTaskDecisionsTx(ctx context.Context, tx pgx.Tx, q *db.Quer
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM decisions WHERE workspace_id=$1 AND origin_task_id=$2 AND lifecycle='pending' AND author_kind='factory')`, workspace(ctx), taskID).Scan(&waiting); err != nil || !waiting {
 		return err
 	}
-	if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
-		return err
+	// Only a replacement opens supersession records, so only a merge needs this
+	// lock. A start-over holds document rows by now, and an archive takes this
+	// lock before those rows.
+	if state == core.TaskMerged {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return store.SettleTaskDecisions(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, taskID, state, reviewed)
 }

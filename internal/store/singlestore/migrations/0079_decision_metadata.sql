@@ -8,7 +8,7 @@
 --
 -- Every row stored before this file, and every row that an older server still
 -- inserts, takes the defaults: a standard decision that a person wrote and owns.
--- An empty summary reads as the statement. SingleStore DDL commits implicitly
+-- An empty summary reads as a short line of the statement. SingleStore DDL commits implicitly
 -- and has no ADD COLUMN IF NOT EXISTS, so migrate.go adds each column and the
 -- index behind an information_schema check. An interrupted startup runs it again.
 SELECT 1;

@@ -604,6 +604,10 @@ type DocumentStore interface {
 	// or implementation claim that the request names. It takes effect only when
 	// the task merges.
 	RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error)
+	// ListTaskPendingDecisions returns the factory decisions that wait for the
+	// task to merge or close, in numeric order and without their supersession
+	// records. A merge reads it, so it selects no other decision.
+	ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error)
 	// ActivateInitialDecision stores a factory choice and puts it into effect.
 	// It is for the server's Build start alone and no route reaches it.
 	ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error)

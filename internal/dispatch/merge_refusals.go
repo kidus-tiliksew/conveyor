@@ -435,8 +435,13 @@ func (d *Dispatcher) refuseUnsettledDecisions(ctx context.Context, taskID string
 	if err == nil || errors.Is(err, store.ErrBackendOperation) || !store.IsTaskDecisionRefusal(err) {
 		return err
 	}
-	return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "A decision that this task recorded needs a person before the merge.", mergeUnchangedMerge,
-		core.OperatorStep("Adopt the decision to keep it, or dismiss it. Then merge again.", ""))
+	// Adoption answers a missing authority only. It does not free a predecessor
+	// that a person owns or that something else already replaced.
+	step := "Dismiss the decision, then merge again. Adopting it does not clear this refusal."
+	if errors.Is(err, store.ErrDecisionAuthority) {
+		step = "Adopt the decision to keep it, or dismiss it. Then merge again."
+	}
+	return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "A decision that this task recorded needs a person before the merge.", mergeUnchangedMerge, core.OperatorStep(step, ""))
 }
 
 // conflictFixDispatchedRefusal is the refusal of a merge whose pull request

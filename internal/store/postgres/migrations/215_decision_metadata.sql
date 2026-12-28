@@ -3,7 +3,7 @@
 --
 -- Every row stored before this file, and every row that an older server still
 -- inserts, takes the defaults: a standard decision that a person wrote and owns.
--- An empty summary reads as the statement. No stored text, status, actor, time,
+-- An empty summary reads as a short line of the statement. No stored text, status, actor, time,
 -- origin or replacement changes.
 ALTER TABLE decisions
   ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'standard',

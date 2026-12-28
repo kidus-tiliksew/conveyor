@@ -1923,6 +1923,7 @@ func (m *memory) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskL
 		return core.Task{}, err
 	}
 	approvedHead = strings.TrimSpace(approvedHead)
+	ctx = withStableDecisionPolicy(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	task, ok := m.tasks[intervention.TaskID]

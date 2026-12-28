@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
@@ -25,8 +26,10 @@ func (r *decisionRows) LockDecision(id string) (core.Decision, error) {
 	return scanDecision(documentRow(r.ctx, r.tx, decisionSelect+` WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(r.ctx), id), id)
 }
 
-func (r *decisionRows) locked(where string, args ...any) ([]core.Decision, error) {
-	rows, err := documentRows(r.ctx, r.tx, decisionSelect+` WHERE workspace_id=? AND author_kind='factory' AND `+where+` ORDER BY CAST(SUBSTRING(id,5) AS SIGNED) FOR UPDATE`, append([]any{documentWorkspace(r.ctx)}, args...)...)
+// factoryDecisions reads the matching factory decisions. lock is empty or a
+// locking clause.
+func factoryDecisions(ctx context.Context, db s2log.Executor, lock, where string, args ...any) ([]core.Decision, error) {
+	rows, err := documentRows(ctx, db, decisionSelect+` WHERE workspace_id=? AND author_kind='factory' AND `+where+` ORDER BY CAST(SUBSTRING(id,5) AS SIGNED)`+lock, append([]any{documentWorkspace(ctx)}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -42,14 +45,16 @@ func (r *decisionRows) locked(where string, args ...any) ([]core.Decision, error
 	return out, rows.Err()
 }
 
-// TaskPending narrows by the indexed part of the task ID and then compares all
-// of it.
+// taskPendingDecisionSQL narrows by the indexed part of the task ID and then
+// compares all of it.
+const taskPendingDecisionSQL = `origin_task_key=LEFT(?,191) AND lifecycle='pending' AND origin_task_id=?`
+
 func (r *decisionRows) TaskPending(taskID string) ([]core.Decision, error) {
-	return r.locked(`origin_task_key=LEFT(?,191) AND lifecycle='pending' AND origin_task_id=?`, taskID, taskID)
+	return factoryDecisions(r.ctx, r.tx, ` FOR UPDATE`, taskPendingDecisionSQL, taskID, taskID)
 }
 
 func (r *decisionRows) Recorded(decision core.Decision) ([]core.Decision, error) {
-	return r.locked(`origin=? AND statement=? AND COALESCE(origin_session_id,'')=? AND COALESCE(origin_task_id,'')=?`,
+	return factoryDecisions(r.ctx, r.tx, "", `origin=? AND statement=? AND COALESCE(origin_session_id,'')=? AND COALESCE(origin_task_id,'')=?`,
 		string(decision.Origin), decision.Statement, decision.OriginSessionID, decision.OriginTaskID)
 }
 
@@ -66,12 +71,10 @@ func (r *decisionRows) CheckRequirement(id string) error {
 	return store.ValidateContextDocument("requirement", id, int(current.Int64), archivedAt != nil)
 }
 
+func (r *decisionRows) NextDecisionID() (string, error) { return nextDecisionIDTx(r.ctx, r.tx) }
+
 func (r *decisionRows) InsertDecision(decision core.Decision) (core.Decision, error) {
-	id, err := nextDecisionIDTx(r.ctx, r.tx)
-	if err != nil {
-		return decision, err
-	}
-	decision.ID, decision.Workspace = id, documentWorkspace(r.ctx)
+	decision.Workspace = documentWorkspace(r.ctx)
 	return decision, insertDecisionTx(r.ctx, r.tx, decision)
 }
 
@@ -132,12 +135,48 @@ func (s *Store) decisionAct(ctx context.Context, tx func(func(*sql.Tx) error) er
 
 func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AdoptDecision")
-	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
-		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-			return core.Decision{}, err
-		}
-		return store.AdoptDecision(ctx, rows, id)
+	var decision core.Decision
+	err := s.WithTaskSideEffectLock(ctx, store.DecisionReplaceLockKey(id), func(ctx context.Context) (err error) {
+		decision, err = s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
+			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
+				return core.Decision{}, err
+			}
+			return store.AdoptDecision(ctx, rows, id)
+		})
+		return err
 	})
+	return decision, err
+}
+
+func (s *Store) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskPendingDecisions")
+	return factoryDecisions(ctx, s.db, "", taskPendingDecisionSQL, taskID, taskID)
+}
+
+// taskDecisionClaim names the claim row that holds the last decision recorded
+// for a task. The task-operation lock alone does not prove that this decision is
+// visible, because its row is on another partition. The claim row carries its
+// ID across, so a task without one needs no document lock at its end.
+func taskDecisionClaim(ctx context.Context, taskID string) string {
+	return "task-decisions:" + documentWorkspace(ctx) + ":" + taskID
+}
+
+// claimTaskDecisions takes the task's claim and waits until the last recorded
+// decision is visible. It returns that decision's ID, or "" for none.
+func claimTaskDecisions(ctx context.Context, tx *sql.Tx, taskID string) (string, error) {
+	last, err := claimKey(ctx, tx, taskDecisionClaim(ctx, taskID))
+	if err != nil || last == "" {
+		return "", err
+	}
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		var count int
+		err := documentRow(ctx, tx, `SELECT COUNT(*) FROM decisions WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), last).Scan(&count)
+		return count == 1, err
+	})
+	if err == nil && !visible {
+		err = fmt.Errorf("%w: decision %s of task %s is not visible", store.ErrRetryable, last, taskID)
+	}
+	return last, err
 }
 
 func (s *Store) RecordTaskDecision(ctx context.Context, request store.TaskDecisionRequest) (core.Decision, error) {
@@ -154,10 +193,18 @@ func (s *Store) RecordTaskDecision(ctx context.Context, request store.TaskDecisi
 		if err != nil {
 			return core.Decision{}, err
 		}
+		last, err := claimTaskDecisions(ctx, rows.tx, request.TaskID)
+		if err != nil {
+			return core.Decision{}, err
+		}
 		if err = lockDecisionsTx(ctx, rows.tx); err != nil {
 			return core.Decision{}, err
 		}
-		return store.RecordTaskDecision(ctx, rows, request, decision, order)
+		recorded, err := store.RecordTaskDecision(ctx, rows, request, decision, order)
+		if err != nil || recorded.ID == last {
+			return recorded, err
+		}
+		return recorded, setClaim(ctx, rows.tx, taskDecisionClaim(ctx, request.TaskID), recorded.ID)
 	})
 }
 
@@ -188,16 +235,19 @@ func lockDecisionsTx(ctx context.Context, tx *sql.Tx) error {
 	return lockArchiveAndDecisionsTx(ctx, tx)
 }
 
-// settleTaskDecisionsTx ends the wait of the task's pending decisions. The
-// task-operation lock alone does not prove that a decision recorded just before
-// is visible, because its row is on another partition. The workspace row shares
-// the partition of the decisions, so this read takes it first.
+// settleTaskDecisionsTx ends the wait of the task's pending decisions. Only a
+// merge replaces a decision and opens supersession records, so only a merge
+// takes the document locks. A start-over holds document rows by now, and an
+// archive takes those locks before the rows.
 func settleTaskDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string, state core.TaskState, reviewed bool) error {
-	if err := lockDecisionsTx(ctx, tx); err != nil {
+	last, err := claimTaskDecisions(ctx, tx, taskID)
+	if err != nil || last == "" {
 		return err
 	}
-	if err := store.SettleTaskDecisions(ctx, &decisionRows{ctx: ctx, tx: tx}, taskID, state, reviewed); err != nil {
-		return fmt.Errorf("settle the decisions of task %s: %w", taskID, err)
+	if state == core.TaskMerged {
+		if err = lockDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 	}
-	return nil
+	return store.SettleTaskDecisions(ctx, &decisionRows{ctx: ctx, tx: tx}, taskID, state, reviewed)
 }

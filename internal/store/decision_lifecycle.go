@@ -48,6 +48,64 @@ func WithDecisionPolicySource(ctx context.Context, source DecisionPolicySource) 
 	return context.WithValue(ctx, decisionPolicyKey{}, source)
 }
 
+// withStableDecisionPolicy answers each repeated question of one command as it
+// was answered first. The in-memory store checks a merge before it writes and
+// settles after, and it has no rollback for an answer that changed between.
+func withStableDecisionPolicy(ctx context.Context) context.Context {
+	source, _ := ctx.Value(decisionPolicyKey{}).(DecisionPolicySource)
+	if source == nil {
+		return ctx
+	}
+	type answer struct {
+		policy core.DecisionPolicy
+		err    error
+	}
+	answers := map[string]answer{}
+	return WithDecisionPolicySource(ctx, func(ctx context.Context, taskID string, decision core.Decision) (core.DecisionPolicy, error) {
+		known, ok := answers[decision.ID]
+		if !ok {
+			known.policy, known.err = source(ctx, taskID, decision)
+			answers[decision.ID] = known
+		}
+		return known.policy, known.err
+	})
+}
+
+// DecisionReplaceLockKey names the lock that orders the acts on one decision
+// that a task's merge can replace. The merge holds it from its check until the
+// decision is replaced, and an adoption or another replacement waits for it.
+// Without it, a person could adopt the decision while the forge merges, and the
+// forge merge cannot be undone.
+func DecisionReplaceLockKey(decisionID string) string { return "decision-replace/" + decisionID }
+
+// WithTaskDecisionReplacements runs fn, a task's whole merge act, while it holds
+// the lock of each decision that the task replaces. The caller holds the task's
+// side-effect lock.
+func WithTaskDecisionReplacements(ctx context.Context, st interface {
+	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
+	WithTaskSideEffectLock(context.Context, string, func(context.Context) error) error
+}, taskID string, fn func(context.Context) error) error {
+	pending, err := st.ListTaskPendingDecisions(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	var replaced []string
+	for _, decision := range pending {
+		if decision.Supersedes != "" {
+			replaced = append(replaced, decision.Supersedes)
+		}
+	}
+	// One order for every caller keeps two merges from waiting for each other.
+	core.SortDecisionIDs(replaced)
+	for _, id := range slices.Backward(slices.Compact(replaced)) {
+		inner := fn
+		fn = func(ctx context.Context) error {
+			return st.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(id), inner)
+		}
+	}
+	return fn(ctx)
+}
+
 // factoryDecisionRefusal judges one factory decision. Without a source the
 // zero policy applies, and that policy permits nothing.
 func factoryDecisionRefusal(ctx context.Context, taskID string, decision core.Decision) error {
@@ -160,12 +218,14 @@ type DecisionRows interface {
 	// numeric order.
 	TaskPending(taskID string) ([]core.Decision, error)
 	// Recorded returns the factory decisions with the same origin and
-	// statement as decision.
+	// statement as decision. It locks none, because the caller holds the
+	// workspace's decision lock.
 	Recorded(decision core.Decision) ([]core.Decision, error)
 	// CheckRequirement refuses an ID that is not a live confirmed requirement
 	// of the workspace.
 	CheckRequirement(id string) error
-	// InsertDecision numbers and stores a proposed decision.
+	// NextDecisionID takes the workspace's next decision number.
+	NextDecisionID() (string, error)
 	InsertDecision(decision core.Decision) (core.Decision, error)
 	// SaveDecision stores the status, ownership and replacement fields.
 	SaveDecision(decision core.Decision) error
@@ -314,10 +374,15 @@ func ActivateInitialDecision(ctx context.Context, rows DecisionRows, decision co
 	return activateDecision(ctx, rows, decision, "build_started")
 }
 
+// insertFactoryDecision takes its locks in the order of a person's proposal: the
+// number, the replaced decision, then the requirements. Another order could
+// leave the two writers waiting for each other.
 func insertFactoryDecision(rows DecisionRows, decision core.Decision) (core.Decision, error) {
-	if err := CheckDecisionRequirements(rows, decision); err != nil {
+	id, err := rows.NextDecisionID()
+	if err != nil {
 		return core.Decision{}, err
 	}
+	decision.ID = id
 	if decision.Supersedes != "" {
 		prior, err := rows.LockDecision(decision.Supersedes)
 		if err != nil {
@@ -327,8 +392,11 @@ func insertFactoryDecision(rows DecisionRows, decision core.Decision) (core.Deci
 			return core.Decision{}, err
 		}
 	}
+	if err = CheckDecisionRequirements(rows, decision); err != nil {
+		return core.Decision{}, err
+	}
 	decision.CreatedAt = decisionNow()
-	decision, err := rows.InsertDecision(decision)
+	decision, err = rows.InsertDecision(decision)
 	if err != nil {
 		return core.Decision{}, err
 	}
@@ -433,27 +501,14 @@ func taskDecisionMergeRefusal(ctx context.Context, taskID string, pending []core
 // effect. The merge act calls it before it asks the forge, because the forge
 // merge cannot be undone when the task's own transition is refused later.
 func CheckTaskDecisionsMerge(ctx context.Context, st interface {
-	ListDecisions(context.Context) ([]core.Decision, error)
+	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
+	GetDecision(context.Context, string) (core.Decision, error)
 }, taskID string) error {
-	decisions, err := st.ListDecisions(ctx)
+	pending, err := st.ListTaskPendingDecisions(ctx, taskID)
 	if err != nil {
 		return err
 	}
-	byID := make(map[string]core.Decision, len(decisions))
-	var pending []core.Decision
-	for _, decision := range decisions {
-		byID[decision.ID] = decision
-		if decision.BoundToTask() && decision.OriginTaskID == taskID {
-			pending = append(pending, decision)
-		}
-	}
-	return taskDecisionMergeRefusal(ctx, taskID, pending, true, func(id string) (core.Decision, error) {
-		decision, ok := byID[id]
-		if !ok {
-			return decision, fmt.Errorf("%w: decision %s", ErrNotFound, id)
-		}
-		return decision, nil
-	})
+	return taskDecisionMergeRefusal(ctx, taskID, pending, true, func(id string) (core.Decision, error) { return st.GetDecision(ctx, id) })
 }
 
 // IsTaskDecisionRefusal reports a merge that waits for a person's act on one of

@@ -746,6 +746,7 @@ func (m *memory) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 	if !lease.ValidFor(id) {
 		return core.Task{}, fmt.Errorf("task lifecycle mutation requires a valid taskops lease")
 	}
+	ctx = withStableDecisionPolicy(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.applyTaskCommandLocked(ctx, id, command)

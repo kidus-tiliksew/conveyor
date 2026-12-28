@@ -61,8 +61,12 @@ func (r *memoryDecisionRows) CheckRequirement(id string) error {
 	return ValidateContextDocument("requirement", id, document.CurrentVersion, document.Archived)
 }
 
+func (r *memoryDecisionRows) NextDecisionID() (string, error) {
+	return r.m.nextDecisionIDLocked(r.workspace), nil
+}
+
 func (r *memoryDecisionRows) InsertDecision(decision core.Decision) (core.Decision, error) {
-	decision.ID, decision.Workspace = r.m.nextDecisionIDLocked(r.workspace), r.workspace
+	decision.Workspace = r.workspace
 	return decision, r.SaveDecision(decision)
 }
 
@@ -96,13 +100,23 @@ func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, e
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Decision{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	decision, err := AdoptDecision(ctx, m.decisionRowsLocked(ctx), id)
-	if err != nil {
-		return core.Decision{}, err
-	}
-	return m.decisionWithSupersessionSweepLocked(decision), nil
+	var decision core.Decision
+	err := m.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(id), func(ctx context.Context) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		adopted, err := AdoptDecision(ctx, m.decisionRowsLocked(ctx), id)
+		if err == nil {
+			decision = m.decisionWithSupersessionSweepLocked(adopted)
+		}
+		return err
+	})
+	return decision, err
+}
+
+func (m *memory) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.decisionRowsLocked(ctx).TaskPending(taskID)
 }
 
 func (m *memory) RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error) {

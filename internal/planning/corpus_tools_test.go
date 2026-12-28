@@ -134,7 +134,7 @@ func TestPlanningReadDecisionServesFullAuthorityText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", want.ID, err)
 		}
-		if got.Output != want {
+		if !reflect.DeepEqual(got.Output, want) {
 			t.Fatalf("read %s=%+v want %+v", want.ID, got.Output, want)
 		}
 	}

@@ -71,7 +71,7 @@ func (d Decision) Clone() Decision {
 
 // WithDefaults returns the decision as a live read serves it. A record from
 // before these fields is a standard choice that a person wrote and owns, and
-// its statement stands in for the missing summary. The stored record and any
+// one bounded line of its statement stands in for the missing summary. The stored record and any
 // pinned snapshot stay as they were written.
 func (d Decision) WithDefaults() Decision {
 	d = d.Clone()
@@ -79,7 +79,7 @@ func (d Decision) WithDefaults() Decision {
 		d.Kind = DecisionStandard
 	}
 	if strings.TrimSpace(d.Summary) == "" {
-		d.Summary = d.Statement
+		d.Summary = DecisionSummary(d.Statement)
 	}
 	if d.AuthorKind == "" {
 		d.AuthorKind = DecisionHuman

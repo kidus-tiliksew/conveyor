@@ -51,6 +51,8 @@ func runDecisionLifecycle(t *testing.T, x Fixture) {
 		{"MergeRefusals", (*decisionWorld).mergeRefusals},
 		{"Initial", (*decisionWorld).initial},
 		{"AdoptionRace", (*decisionWorld).adoptionRace},
+		{"AdoptionWaitsForMerge", (*decisionWorld).adoptionWaitsForMerge},
+		{"ChangingPolicy", (*decisionWorld).changingPolicy},
 	} {
 		t.Run(run.name, func(t *testing.T) { run.run(w, t) })
 	}
@@ -552,6 +554,64 @@ func (w *decisionWorld) initial(t *testing.T) {
 	requireDecisionError(t, err, store.ErrDecisionInvalid)
 	_, err = w.st.ActivateInitialDecision(store.WithActor(w.allowed, store.Actor{}), core.Decision{Statement: "S.", Context: "C.", AlternativesRejected: "A.", Summary: "S.", RequirementIDs: []string{w.requirement}, Origin: core.DecisionOriginPlanning, OriginSessionID: "p"})
 	requireDecisionError(t, err, store.ErrMissingActor)
+}
+
+// adoptionWaitsForMerge holds a task's merge act open, as a forge call does, and
+// starts the two acts that could take the replaced decision away. Neither
+// finishes until the merge has settled, and neither then succeeds.
+func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
+	prior := w.initialDecision(t, "Replaced by an open merge.")
+	decision := w.decision("Replacement of the open merge.")
+	decision.Supersedes = prior.ID
+	taskID, recorded := w.record(t, decision)
+	human := w.decision("A person's replacement.")
+	human.Origin, human.Supersedes = core.DecisionOriginOperator, prior.ID
+	proposed, err := w.st.ProposeDecision(w.person, human)
+	requireOK(t, err)
+	w.approve(t, taskID)
+	adopted, confirmed := make(chan error, 1), make(chan error, 1)
+	requireOK(t, w.st.WithTaskSideEffectLock(w.allowed, taskID, func(ctx context.Context) error {
+		return store.WithTaskDecisionReplacements(ctx, w.st, taskID, func(ctx context.Context) error {
+			if err := store.CheckTaskDecisionsMerge(ctx, w.st, taskID); err != nil {
+				return err
+			}
+			go func() { _, err := w.st.AdoptDecision(w.person, prior.ID); adopted <- err }()
+			go func() { _, err := w.st.ConfirmDecision(w.person, proposed.ID); confirmed <- err }()
+			select {
+			case err := <-adopted:
+				t.Errorf("the adoption did not wait for the merge: %v", err)
+			case err := <-confirmed:
+				t.Errorf("the confirmation did not wait for the merge: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			return w.perform(ctx, taskID, core.TaskMergeConfirm)
+		})
+	}))
+	requireDecisionError(t, <-adopted, store.ErrDecisionAdoption)
+	requireDecisionError(t, <-confirmed, store.ErrDecisionSupersessionConflict)
+	if got := w.read(t, prior.ID); got.SupersededBy != recorded.ID || !w.read(t, recorded.ID).IsActive() {
+		t.Fatalf("the merge did not settle: %+v", got)
+	}
+}
+
+// changingPolicy asks a source that permits only its first answer. A command
+// either merges the task with its decision or changes nothing.
+func (w *decisionWorld) changingPolicy(t *testing.T) {
+	taskID, recorded := w.record(t, w.decision("Judged once."))
+	w.approve(t, taskID)
+	asked := 0
+	ctx := store.WithDecisionPolicySource(w.ctx, func(context.Context, string, core.Decision) (core.DecisionPolicy, error) {
+		if asked++; asked > 1 {
+			return core.DecisionPolicy{}, errors.New("the policy changed")
+		}
+		return core.DecisionPolicy{Modes: core.DecisionModes{Task: core.DecisionModeAuto}, SafetyAssessed: true}, nil
+	})
+	err := w.perform(ctx, taskID, core.TaskMergeConfirm)
+	task, readErr := w.st.GetTask(w.ctx, taskID)
+	requireOK(t, readErr)
+	if merged, active := task.State == core.TaskMerged, w.read(t, recorded.ID).IsActive(); merged != active || merged != (err == nil) {
+		t.Fatalf("merged=%t active=%t err=%v", merged, active, err)
+	}
 }
 
 // adoptionRace runs an adoption beside the merge of a task that replaces the

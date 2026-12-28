@@ -2098,6 +2098,6 @@ type decisionListStore struct {
 	decisions []core.Decision
 }
 
-func (s decisionListStore) ListDecisions(context.Context) ([]core.Decision, error) {
+func (s decisionListStore) ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error) {
 	return s.decisions, nil
 }

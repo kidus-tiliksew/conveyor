@@ -1397,7 +1397,9 @@ type mergeAct struct {
 // (component-work-orders).
 func (d *Dispatcher) MergeApprovedTask(ctx context.Context, task core.Task, actor core.Actor) error {
 	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
-		err := d.mergeApprovedTaskLocked(lockedCtx, task, mergeAct{operator: &actor}, readByAct)
+		err := store.WithTaskDecisionReplacements(lockedCtx, d.Store, task.ID, func(ctx context.Context) error {
+			return d.mergeApprovedTaskLocked(ctx, task, mergeAct{operator: &actor}, readByAct)
+		})
 		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
 		return err
 	})
@@ -1433,7 +1435,9 @@ func (d *Dispatcher) readAndMerge(ctx context.Context, task core.Task, act merge
 		return err
 	}
 	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
-		err := d.mergeApprovedTaskLocked(lockedCtx, task, act, reader)
+		err := store.WithTaskDecisionReplacements(lockedCtx, d.Store, task.ID, func(ctx context.Context) error {
+			return d.mergeApprovedTaskLocked(ctx, task, act, reader)
+		})
 		// A merge that is not the task's own says nothing about the task, so
 		// the read leaves the policy status alone too.
 		var unrecorded *unrecordedMergeReadError

@@ -152,8 +152,8 @@ repository and its path globs. A proposal that uses any of these fields must
 give a summary and at least one requirement or path. The requirements must be
 confirmed, and the repositories must be in the workspace. An architecture
 decision also requires `target_state`, `transition_rules`, and `rollback_plan`.
-A proposal without these fields stays valid as a standard decision, and its
-statement serves as its summary.
+A proposal without these fields stays valid as a standard decision, and one
+short line of its statement serves as its summary.
 
 Every decision shows who wrote it (`author_kind`) and who owns it now
 (`owner_kind`), each `human` or `factory`. A person who can confirm documents

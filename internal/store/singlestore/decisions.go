@@ -87,6 +87,23 @@ func decisionSupersessionConflict(err error, decision core.Decision) error {
 
 func (s *Store) ConfirmDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ConfirmDecision")
+	var replaced string
+	err := documentRow(ctx, s.db, `SELECT COALESCE(supersedes,'') FROM decisions WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id).Scan(&replaced)
+	if err != nil {
+		return core.Decision{}, notFound(err, "decision %s", id)
+	}
+	if replaced == "" {
+		return s.confirmDecision(ctx, id)
+	}
+	var decision core.Decision
+	err = s.WithTaskSideEffectLock(ctx, store.DecisionReplaceLockKey(replaced), func(ctx context.Context) (err error) {
+		decision, err = s.confirmDecision(ctx, id)
+		return err
+	})
+	return decision, err
+}
+
+func (s *Store) confirmDecision(ctx context.Context, id string) (core.Decision, error) {
 	var decision core.Decision
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
 		err := lockArchiveAndDecisionsTx(ctx, tx)
