@@ -161,7 +161,10 @@ func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core
 	var out core.Task
 	err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
-		out, lockedErr = d.mergeAtGateLocked(lockedCtx, task.ID, actor)
+		lockedErr = store.WithTaskDecisionReplacements(lockedCtx, d.Store, task.ID, func(ctx context.Context) (err error) {
+			out, err = d.mergeAtGateLocked(ctx, task.ID, actor)
+			return err
+		})
 		// The act may record an approval, a merge, or neither; the policy
 		// status follows what the head has now (req-risk-based-review
 		// AC-10.1).
@@ -260,6 +263,9 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		if errors.As(err, &recorded) {
 			return core.Task{}, &MergeAttemptRecordedError{Err: err}
 		}
+		return core.Task{}, err
+	}
+	if err = d.refuseUnsettledDecisions(ctx, current); err != nil {
 		return core.Task{}, err
 	}
 	head := pr.HeadSHA

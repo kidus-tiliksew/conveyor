@@ -180,6 +180,9 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 					return err
 				}
 			}
+			if err := settleTaskDecisionsTx(ctx, tx, old.ID, core.TaskClosed, false); err != nil {
+				return err
+			}
 			// Every automatic subscription attempt of the start over, the
 			// person's participation in the original task included, finishes
 			// or logs its failure inside this transaction, before the

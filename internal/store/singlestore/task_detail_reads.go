@@ -79,7 +79,7 @@ func (s *Store) ListCitedDecisions(ctx context.Context, ids []string) (map[strin
 		return nil, err
 	}
 	marks := taskMapMarks(len(ids))
-	if err = readCitedDecisions(ctx, s.db, ws, "", out, `(d.id IN (`+marks+`) OR (d.status='proposed' AND d.supersedes IN (`+marks+`)))`, append(taskMapArgs(ids), taskMapArgs(ids)...)...); err != nil {
+	if err = readCitedDecisions(ctx, s.db, ws, "", out, `(d.id IN (`+marks+`) OR (d.status='proposed' AND d.author_kind='human' AND d.supersedes IN (`+marks+`)))`, append(taskMapArgs(ids), taskMapArgs(ids)...)...); err != nil {
 		return nil, err
 	}
 	if err = followCitedDecisions(ctx, s.db, ws, "", out, ids); err != nil {

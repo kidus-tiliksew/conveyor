@@ -597,6 +597,25 @@ type DocumentStore interface {
 	ProposeDecision(ctx context.Context, decision core.Decision) (core.Decision, error)
 	ConfirmDecision(ctx context.Context, id string) (core.Decision, error)
 	DismissDecision(ctx context.Context, id string) (core.Decision, error)
+	// AdoptDecision records the calling person as the owner of a factory
+	// decision. It keeps the author and never changes the decision's effect.
+	AdoptDecision(ctx context.Context, id string) (core.Decision, error)
+	// RecordTaskDecision stores a pending factory decision under the live plan
+	// or implementation claim that the request names. It takes effect only when
+	// the task merges.
+	RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error)
+	// ListTaskPendingDecisions returns the factory decisions that wait for the
+	// task to merge or close, in numeric order and without their supersession
+	// records. A merge reads it, so it selects no other decision.
+	ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error)
+	// WithDecisionReplaceLocks runs fn while it holds the replacement lock of
+	// each decision, taken in the given order. The caller holds taskID's
+	// side-effect lock. The number of decisions never changes how many
+	// connections the call holds.
+	WithDecisionReplaceLocks(ctx context.Context, taskID string, decisionIDs []string, fn func(context.Context) error) error
+	// ActivateInitialDecision stores a factory choice and puts it into effect.
+	// It is for the server's Build start alone and no route reaches it.
+	ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error)
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	ListDecisions(ctx context.Context) ([]core.Decision, error)
 	// ListDecisionPage also loads the supersession records of the page's

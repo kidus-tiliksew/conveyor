@@ -746,6 +746,7 @@ func (m *memory) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 	if !lease.ValidFor(id) {
 		return core.Task{}, fmt.Errorf("task lifecycle mutation requires a valid taskops lease")
 	}
+	ctx = withStableDecisionPolicy(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.applyTaskCommandLocked(ctx, id, command)
@@ -814,6 +815,10 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 			return core.Task{}, bypassErr
 		}
 		bypass = &event
+	}
+	reviewed := ReviewedMerge(task.State, task.GateKind, command.Kind)
+	if err := m.taskDecisionMergeRefusalLocked(ctx, task, state, reviewed); err != nil {
+		return core.Task{}, err
 	}
 	if command.PlanVersion != nil {
 		// The submitted plan version commits with its plan-state move and its
@@ -891,6 +896,11 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 	if command.Kind == core.TaskRecover && m.closeBlueprintParentLocked(ctx, task.ID) {
 		task = m.tasks[task.ID]
 	}
+	if core.TaskTerminal(state) {
+		if err := SettleTaskDecisions(ctx, m.decisionRowsLocked(ctx), id, state, reviewed); err != nil {
+			return core.Task{}, err
+		}
+	}
 	return task, nil
 }
 
@@ -926,5 +936,7 @@ func (m *memory) closeBlueprintParentLocked(ctx context.Context, parentID string
 	m.appendEventLocked(ctx, core.Event{TaskID: parent.ID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": from, "to": closed, "command": core.TaskBlueprintClose})})
 	m.appendEventLocked(ctx, core.Event{TaskID: parent.ID, Kind: "blueprint.closed", Payload: core.JSONPayload(map[string]any{"children": childCount, "terminal_states": []core.TaskState{core.TaskMerged, core.TaskClosed}})})
 	m.recordDependencyOutcomeLocked(ctx, parent.ID, closed, time.Now().UTC())
+	// A lapse writes only to memory here, so it cannot fail.
+	_ = SettleTaskDecisions(ctx, m.decisionRowsLocked(ctx), parent.ID, closed, false)
 	return true
 }

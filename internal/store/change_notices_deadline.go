@@ -97,7 +97,8 @@ type deadlineFields struct {
 //   - a review or GitHub issue publication failure, a workspace
 //     configuration update, a requirement, System Design, or decision
 //     confirmation, and a decision dismissal raise the event time, so the
-//     alarm fires at once. A dismissal can remove the last proposal that held
+//     alarm fires at once. A factory decision's activation or lapse counts as
+//     its confirmation or dismissal. A dismissal can remove the last proposal that held
 //     an answered stop (component-durable-queue rule 7);
 //   - a merge.check_pending event raises the deadline its payload records
 //     (req-quiet-idle-runtime AC-2.4), a failed read's included;
@@ -115,7 +116,7 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 	switch kind {
 	case "review.publication_failed", "github_issue.publication_failed",
 		"config.updated", "requirement.version_confirmed", "system_design.version_confirmed",
-		"decision.confirmed", "decision.dismissed":
+		"decision.confirmed", "decision.dismissed", DecisionActivatedEvent, DecisionLapsedEvent:
 		return notice(at)
 	case "verification." + VerificationStageChunk:
 		// A staged chunk's upload expires VerificationUploadLifetime after its

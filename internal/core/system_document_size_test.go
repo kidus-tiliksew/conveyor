@@ -217,6 +217,8 @@ func TestArchitectureDecisionSizeWarnings(t *testing.T) {
 		want    []string
 	}{
 		{"words at limit", sizeArchitecture(sizeProse(400), sizeProse(394)), nil},
+		{"sections in fields at limit", SizeContent{Decision: Decision{Kind: DecisionArchitecture, Statement: sizeProse(500), TargetState: sizeProse(100), TransitionRules: sizeProse(100), RollbackPlan: sizeProse(100)}}, nil},
+		{"sections in fields over", SizeContent{Decision: Decision{Kind: DecisionArchitecture, Statement: sizeProse(500), TargetState: sizeProse(100), TransitionRules: sizeProse(100), RollbackPlan: sizeProse(101)}}, over(801)},
 		{"words over", sizeArchitecture(sizeProse(400), sizeProse(395)), over(801)},
 		{"alternatives count", alternatives, over(801)},
 		{"rules at limit", sizeArchitecture(sizeNumbered(5), sizeNumbered(9)), nil},

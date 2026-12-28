@@ -104,7 +104,7 @@ func (m *memory) pendingDocumentProposalsLocked(workspace string, documents map[
 		}
 	}
 	for key, decision := range m.decisions {
-		if documents != nil || key.workspace != workspace || decision.Status != core.DecisionProposed {
+		if documents != nil || key.workspace != workspace || decision.Status != core.DecisionProposed || decision.BoundToTask() {
 			continue
 		}
 		originType, originID := "operator", ""

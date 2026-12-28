@@ -1,0 +1,14 @@
+-- A decision records its kind, a plain summary, the requirements and code paths
+-- that it governs, who wrote it, who owns it now, and whether it is in effect.
+-- decisions gets kind, author_kind and owner_kind (VARCHAR(32)), summary,
+-- target_state, transition_rules and rollback_plan (LONGTEXT), requirement_ids
+-- and governs (LONGTEXT holding a JSON array), adopted_by (LONGTEXT) and
+-- adopted_at (DATETIME(6)). The computed column lifecycle follows status, and
+-- the computed column origin_task_key is the indexable part of origin_task_id.
+--
+-- Every row stored before this file, and every row that an older server still
+-- inserts, takes the defaults: a standard decision that a person wrote and owns.
+-- An empty summary reads as a short line of the statement. SingleStore DDL commits implicitly
+-- and has no ADD COLUMN IF NOT EXISTS, so migrate.go adds each column and the
+-- index behind an information_schema check. An interrupted startup runs it again.
+SELECT 1;

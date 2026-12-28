@@ -146,6 +146,33 @@ predecessor. Superseded decisions stay visible and stay in review context,
 labeled as superseded, so a reviewer can tell a stale citation from an
 unknown one.
 
+A decision also states its `kind`, `standard` or `architecture`, a plain
+`summary`, and what it governs: `requirement_ids`, and `governs` with a
+repository and its path globs. A proposal that uses any of these fields must
+give a summary and at least one requirement or path. The requirements must be
+confirmed, and the repositories must be in the workspace. An architecture
+decision also requires `target_state`, `transition_rules`, and `rollback_plan`,
+or text under a heading in its `context` for each one that is missing.
+A proposal without these fields stays valid as a standard decision, and one
+short line of its statement serves as its summary.
+
+Every decision shows who wrote it (`author_kind`) and who owns it now
+(`owner_kind`), each `human` or `factory`. A person who can confirm documents
+adopts a factory decision with `POST /v1/decisions/{id}/adopt`. The decision
+then belongs to people, and its factory authorship stays on the record. The
+factory cannot replace a decision that a person owns.
+
+The `lifecycle` follows from the status. A `proposed` decision is `pending`, a
+`confirmed` one is `active`, and a `dismissed` or `superseded` one is `lapsed`.
+Only an active decision is authority. A decision that the factory records for a
+task stays pending through review. It becomes active when the task merges and
+lapses when the task closes without a merge. Nobody can confirm it earlier. A
+merge waits when the mode does not permit such a decision, and adopting or
+dismissing it ends that wait. A merge also waits when a person owns the decision
+to be replaced, or when something else already replaced it. Then only dismissing
+the task's decision ends the wait, and a person can propose the replacement. No released setting lets the factory record decisions
+yet, so every decision is written by a person today.
+
 The server mints DEC-n IDs from a per-workspace sequence; like requirement
 IDs, they are never recycled.
 

@@ -382,6 +382,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == decisionMetadataMigrationVersion {
+			if err := s.migrateDecisionMetadata(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -678,6 +683,41 @@ func (s *Store) migrateWebhookDeliveryConnection(ctx context.Context) error {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE github_webhook_deliveries d JOIN workspace_github_apps a ON a.workspace_id=d.workspace_id SET d.verified_connected_at=a.connected_at WHERE d.verified_connected_at IS NULL AND d.received_at>=a.connected_at`)
+	return err
+}
+
+// decisionMetadataMigrationVersion adds the decision columns of migration
+// 0079_decision_metadata.sql.
+const decisionMetadataMigrationVersion = 79
+
+var decisionMetadataColumns = []nullableColumn{
+	{"decisions", "kind", "VARCHAR(32) NOT NULL DEFAULT 'standard'"},
+	{"decisions", "summary", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"decisions", "requirement_ids", "LONGTEXT NOT NULL DEFAULT '[]'"},
+	{"decisions", "governs", "LONGTEXT NOT NULL DEFAULT '[]'"},
+	{"decisions", "target_state", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"decisions", "transition_rules", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"decisions", "rollback_plan", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"decisions", "author_kind", "VARCHAR(32) NOT NULL DEFAULT 'human'"},
+	{"decisions", "owner_kind", "VARCHAR(32) NOT NULL DEFAULT 'human'"},
+	{"decisions", "adopted_by", "LONGTEXT NULL"},
+	{"decisions", "adopted_at", "DATETIME(6) NULL"},
+	{"decisions", "lifecycle", "AS (CASE status WHEN 'proposed' THEN 'pending' WHEN 'confirmed' THEN 'active' ELSE 'lapsed' END) PERSISTED VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
+	{"decisions", "origin_task_key", "AS (LEFT(COALESCE(origin_task_id,''),191)) PERSISTED VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
+}
+
+// migrateDecisionMetadata adds the columns and then the index that the end of a
+// task uses to find its pending decisions. Each step looks first, so an
+// interrupted startup continues where it stopped.
+func (s *Store) migrateDecisionMetadata(ctx context.Context) error {
+	if err := s.addNullableColumns(ctx, decisionMetadataColumns...); err != nil {
+		return err
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='decisions' AND index_name='decisions_origin_task_lifecycle_idx'`).Scan(&exists); err != nil || exists != 0 {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE decisions ADD INDEX decisions_origin_task_lifecycle_idx (workspace_id,origin_task_key,lifecycle)`)
 	return err
 }
 

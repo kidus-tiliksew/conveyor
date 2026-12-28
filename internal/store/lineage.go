@@ -315,11 +315,11 @@ func projectLineageEvent(workspace string, event core.Event) LineageEventProject
 		if taskID := text("origin_task_id"); taskID != "" {
 			return emit(link(core.LineageDecision, id, core.LineageTask, taskID, "proposed_by"))
 		}
-	case "decision.confirmed":
+	case "decision.confirmed", DecisionActivatedEvent:
 		if predecessor := text("supersedes"); predecessor != "" {
 			return emit(link(core.LineageDecision, text("decision_id"), core.LineageDecision, predecessor, "supersedes"))
 		}
-	case "decision.dismissed":
+	case "decision.dismissed", DecisionAdoptedEvent, DecisionLapsedEvent:
 		return result
 	case "spec.version_created":
 		if version := number("version"); version > 0 {

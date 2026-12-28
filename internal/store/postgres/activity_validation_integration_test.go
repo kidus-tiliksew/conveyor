@@ -281,7 +281,13 @@ func TestActivityRevisionCoveredWritesIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			step("insert", true, `INSERT INTO `+tc.table+` SELECT (jsonb_populate_record(NULL::`+tc.table+`, to_jsonb(s) || $2::jsonb)).* FROM `+tc.table+` s WHERE `+tc.source+` LIMIT 1`, ws, string(overrides))
+			// The database computes a generated column, so the copy names the rest.
+			var columns string
+			if err := st.pool.QueryRow(ctx, `SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum) FROM pg_attribute
+				WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped AND attgenerated=''`, tc.table).Scan(&columns); err != nil {
+				t.Fatal(err)
+			}
+			step("insert", true, `INSERT INTO `+tc.table+`(`+columns+`) SELECT `+columns+` FROM (SELECT (jsonb_populate_record(NULL::`+tc.table+`, to_jsonb(s) || $2::jsonb)).* FROM `+tc.table+` s WHERE `+tc.source+` LIMIT 1) copied`, ws, string(overrides))
 			if n := f.exec(`SELECT 1 FROM `+tc.table+` WHERE `+tc.key, ws); n != 1 {
 				t.Fatalf("the copy matched %d rows", n)
 			}

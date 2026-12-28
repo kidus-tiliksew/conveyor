@@ -1872,7 +1872,10 @@ func (s *Store) CancelTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 		if err := lockParentTaskOperationTx(ctx, tx, workspace(ctx), intervention.TaskID); err != nil {
 			return err
 		}
-		return s.cancelTaskTx(ctx, tx, q, intervention)
+		if err := s.cancelTaskTx(ctx, tx, q, intervention); err != nil {
+			return err
+		}
+		return s.settleTaskDecisionsTx(ctx, tx, q, intervention.TaskID, core.TaskClosed, false)
 	})
 	if err != nil {
 		return core.Task{}, err

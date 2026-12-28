@@ -9,12 +9,14 @@ package dispatch
 // shape: a store failure stays a store failure (DEC-105(1)).
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	github "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
@@ -58,6 +60,7 @@ const (
 	MergeChecksPendingCode        = "merge_checks_pending"
 	MergeChecksUnreadCode         = "merge_checks_unread"
 	MergeChecksReadHoldCode       = "merge_checks_read_hold"
+	MergeDecisionPendingCode      = "merge_decision_pending"
 	ApprovalNotRecordedCode       = "approval_not_recorded"
 	mergeUnchangedMerge           = "Conveyor did not merge the pull request."
 	mergeUnchangedApproval        = "Conveyor did not record your approval."
@@ -422,6 +425,23 @@ func headChangedRefreshRefusal(cause error) error {
 // approved at the pull request's current head.
 func approvalChangedRefusal(cause error, taskID string) error {
 	return core.NewRefusal(cause, MergeApprovalChangedCode, "The task is no longer approved at the current head of the pull request.", mergeUnchangedMerge, mergeStatusStep(taskID))
+}
+
+// refuseUnsettledDecisions refuses a merge while one of the task's own decisions
+// cannot take effect. The forge merge cannot be undone, so both merge paths ask
+// this before they send anything to the forge.
+func (d *Dispatcher) refuseUnsettledDecisions(ctx context.Context, task core.Task) error {
+	err := store.CheckTaskDecisionsMerge(ctx, d.Store, task)
+	if err == nil || errors.Is(err, store.ErrBackendOperation) || !store.IsTaskDecisionRefusal(err) {
+		return err
+	}
+	// Adoption answers a missing authority only. It does not free a predecessor
+	// that a person owns or that something else already replaced.
+	step := "Dismiss the decision, then merge again. Adopting it does not clear this refusal."
+	if errors.Is(err, store.ErrDecisionAuthority) {
+		step = "Adopt the decision to keep it, or dismiss it. Then merge again."
+	}
+	return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "A decision that this task recorded needs a person before the merge.", mergeUnchangedMerge, core.OperatorStep(step, ""))
 }
 
 // conflictFixDispatchedRefusal is the refusal of a merge whose pull request

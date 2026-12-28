@@ -236,7 +236,7 @@ func (e Executor) Execute(ctx context.Context, name, argumentsJSON string) (any,
 			if decision.Status != core.DecisionConfirmed && decision.Status != core.DecisionSuperseded {
 				continue
 			}
-			items = append(items, DecisionSummary{ID: decision.ID, Status: decision.Status, Summary: summarize(decision.Statement)})
+			items = append(items, DecisionSummary{ID: decision.ID, Status: decision.Status, Summary: summarize(decision.WithDefaults().Summary)})
 		}
 		return items, nil
 	default:

@@ -212,6 +212,7 @@ var fa2ddeReached = []struct {
 		POST /v1/system-designs/{id}/restore
 		POST /v1/decisions/{id}/confirm
 		POST /v1/decisions/{id}/dismiss
+		POST /v1/decisions/{id}/adopt
 		POST /v1/decisions/{id}/sweep/{tier}/{document_id}/dismiss
 		POST /v1/planning-bundles/{id}/approve
 		POST /v1/planning-bundles/{id}/reject`},

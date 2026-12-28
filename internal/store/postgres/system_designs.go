@@ -1023,16 +1023,20 @@ func (s *Store) RecordSystemDesignConsulted(ctx context.Context, documentID stri
 
 func (s *Store) ProposeDecision(ctx context.Context, decision core.Decision) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ProposeDecision")
-	if err := core.ValidateDecision(decision); err != nil {
+	decision, err := store.PrepareProposedDecision(decision)
+	if err != nil {
 		return decision, err
 	}
-	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+	if err = store.CheckDecisionRepositories(ctx, s, decision); err != nil {
+		return decision, err
+	}
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if decision.ID == "" {
-			var high int
-			if err := tx.QueryRow(ctx, `INSERT INTO decision_sequences(workspace_id,high_water_mark) VALUES($1,1) ON CONFLICT(workspace_id) DO UPDATE SET high_water_mark=decision_sequences.high_water_mark+1 RETURNING high_water_mark`, workspace(ctx)).Scan(&high); err != nil {
+			id, err := nextDecisionIDTx(ctx, tx)
+			if err != nil {
 				return err
 			}
-			decision.ID = "DEC-" + strconv.Itoa(high)
+			decision.ID = id
 		} else {
 			n, _ := strconv.Atoi(strings.TrimPrefix(decision.ID, "DEC-"))
 			if _, err := tx.Exec(ctx, `INSERT INTO decision_sequences(workspace_id,high_water_mark) VALUES($1,$2) ON CONFLICT(workspace_id) DO UPDATE SET high_water_mark=greatest(decision_sequences.high_water_mark,excluded.high_water_mark)`, workspace(ctx), n); err != nil {
@@ -1048,12 +1052,14 @@ func (s *Store) ProposeDecision(ctx context.Context, decision core.Decision) (co
 				return fmt.Errorf("%w: decision %s can supersede only a confirmed decision", store.ErrDecisionSupersessionConflict, decision.ID)
 			}
 		}
-		decision.Workspace, decision.Status, decision.CreatedAt = workspace(ctx), core.DecisionProposed, time.Now().UTC()
-		decision.ConfirmedBy, decision.ConfirmedAt, decision.DismissedBy, decision.DismissedAt, decision.SupersededBy = "", time.Time{}, "", time.Time{}, ""
-		if _, err := tx.Exec(ctx, `INSERT INTO decisions(workspace_id,id,statement,context,alternatives_rejected,status,origin,origin_session_id,origin_task_id,supersedes,created_at) VALUES($1,$2,$3,$4,$5,'proposed',$6,$7,$8,$9,$10)`, workspace(ctx), decision.ID, decision.Statement, decision.Context, decision.AlternativesRejected, string(decision.Origin), nullString(decision.OriginSessionID), nullString(decision.OriginTaskID), nullString(decision.Supersedes), decision.CreatedAt); err != nil {
+		if err := store.CheckDecisionRequirements(&decisionRows{s: s, ctx: ctx, tx: tx, q: q}, decision); err != nil {
 			return err
 		}
-		return insertWorkspaceEvent(ctx, q, core.Event{Kind: "decision.proposed", Payload: core.JSONPayload(map[string]any{"workspace_id": workspace(ctx), "decision_id": decision.ID, "origin": decision.Origin, "origin_session_id": decision.OriginSessionID, "origin_task_id": decision.OriginTaskID, "supersedes": decision.Supersedes})})
+		decision.Workspace, decision.CreatedAt = workspace(ctx), time.Now().UTC()
+		if err := insertDecisionTx(ctx, tx, decision); err != nil {
+			return err
+		}
+		return insertWorkspaceEvent(ctx, q, core.Event{Kind: "decision.proposed", Payload: core.JSONPayload(store.DecisionProposedPayload(workspace(ctx), decision))})
 	})
 	if err != nil {
 		switch {
@@ -1063,14 +1069,23 @@ func (s *Store) ProposeDecision(ctx context.Context, decision core.Decision) (co
 			return decision, fmt.Errorf("%w: %s", store.ErrDecisionSupersessionConflict, decision.Supersedes)
 		}
 	}
-	return decision, err
+	return decision.WithDefaults(), err
 }
 
 func (s *Store) ConfirmDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ConfirmDecision")
 	var decision core.Decision
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		err := lockArchiveAndDecisionsTx(ctx, tx)
+		// What a decision replaces never changes, so this read needs no lock.
+		var replaced string
+		err := tx.QueryRow(ctx, `SELECT coalesce(supersedes,'') FROM decisions WHERE workspace_id=$1 AND id=$2`, workspace(ctx), id).Scan(&replaced)
+		if err != nil {
+			return notFound(err, "decision %s", id)
+		}
+		if err = lockDecisionReplacementTx(ctx, tx, replaced); err != nil {
+			return err
+		}
+		err = lockArchiveAndDecisionsTx(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -1083,6 +1098,9 @@ func (s *Store) ConfirmDecision(ctx context.Context, id string) (core.Decision, 
 		}
 		if decision.Status != core.DecisionProposed {
 			return fmt.Errorf("%w: decision %s is %s and cannot be confirmed", store.ErrDecisionSupersessionConflict, id, decision.Status)
+		}
+		if err = store.DecisionConfirmRefusal(decision); err != nil {
+			return err
 		}
 		actor, now := store.ActorFromContext(ctx), time.Now().UTC()
 		if decision.Supersedes != "" {
@@ -1148,15 +1166,23 @@ func (s *Store) DismissDecision(ctx context.Context, id string) (core.Decision, 
 	return decision, err
 }
 
-const decisionSelect = `SELECT workspace_id,id,statement,context,alternatives_rejected,status,origin,coalesce(origin_session_id,''),coalesce(origin_task_id,''),coalesce(supersedes,''),coalesce(confirmed_by,''),confirmed_at,coalesce(dismissed_by,''),dismissed_at,coalesce(superseded_by,''),created_at FROM decisions`
+const decisionSelect = `SELECT workspace_id,id,statement,context,alternatives_rejected,status,origin,coalesce(origin_session_id,''),coalesce(origin_task_id,''),coalesce(supersedes,''),coalesce(confirmed_by,''),confirmed_at,coalesce(dismissed_by,''),dismissed_at,coalesce(superseded_by,''),created_at,kind,summary,requirement_ids,governs,target_state,transition_rules,rollback_plan,author_kind,owner_kind,coalesce(adopted_by,''),adopted_at FROM decisions`
 
 func scanDecision(row pgx.Row, id string) (core.Decision, error) {
 	var item core.Decision
 	var status, origin string
-	var confirmedAt, dismissedAt *time.Time
-	err := row.Scan(&item.Workspace, &item.ID, &item.Statement, &item.Context, &item.AlternativesRejected, &status, &origin, &item.OriginSessionID, &item.OriginTaskID, &item.Supersedes, &item.ConfirmedBy, &confirmedAt, &item.DismissedBy, &dismissedAt, &item.SupersededBy, &item.CreatedAt)
+	var confirmedAt, dismissedAt, adoptedAt *time.Time
+	var requirementIDs, governs []byte
+	err := row.Scan(&item.Workspace, &item.ID, &item.Statement, &item.Context, &item.AlternativesRejected, &status, &origin, &item.OriginSessionID, &item.OriginTaskID, &item.Supersedes, &item.ConfirmedBy, &confirmedAt, &item.DismissedBy, &dismissedAt, &item.SupersededBy, &item.CreatedAt,
+		&item.Kind, &item.Summary, &requirementIDs, &governs, &item.TargetState, &item.TransitionRules, &item.RollbackPlan, &item.AuthorKind, &item.OwnerKind, &item.AdoptedBy, &adoptedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return item, fmt.Errorf("%w: decision %s", store.ErrNotFound, id)
+	}
+	if err != nil {
+		return item, err
+	}
+	if err = store.DecodeDecisionLinks(&item, requirementIDs, governs); err != nil {
+		return item, err
 	}
 	item.Status, item.Origin = core.DecisionStatus(status), core.DecisionOrigin(origin)
 	if confirmedAt != nil {
@@ -1165,7 +1191,10 @@ func scanDecision(row pgx.Row, id string) (core.Decision, error) {
 	if dismissedAt != nil {
 		item.DismissedAt = *dismissedAt
 	}
-	return item, err
+	if adoptedAt != nil {
+		item.AdoptedAt = *adoptedAt
+	}
+	return item.WithDefaults(), nil
 }
 func (s *Store) GetDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetDecision")

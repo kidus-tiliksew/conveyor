@@ -35,7 +35,7 @@ const pendingDocumentProposals = `
 				CASE WHEN d.origin_task_id IS NOT NULL THEN 'task' WHEN d.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type,
 				coalesce(d.origin_task_id,d.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,d.created_at AS proposed_at
 			FROM decisions d
-			WHERE d.workspace_id=$1 AND d.status='proposed'
+			WHERE d.workspace_id=$1 AND d.status='proposed' AND d.author_kind='human'
 `
 
 // pendingProposalsSelect is the workspace queue's pending-proposal selection:

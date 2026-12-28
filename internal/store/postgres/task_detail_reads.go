@@ -65,7 +65,7 @@ const citedDecisionsSQL = `WITH RECURSIVE chain(workspace_id,id,superseded_by,de
 	JOIN decisions d ON d.workspace_id=c.workspace_id AND d.id=c.superseded_by WHERE c.depth<$3
 )
 SELECT d.id,d.statement,d.status,d.origin,coalesce(d.origin_session_id,''),coalesce(d.origin_task_id,''),coalesce(d.supersedes,''),coalesce(d.superseded_by,''),d.created_at
-FROM chain c JOIN decisions d ON d.workspace_id=c.workspace_id AND (d.id=c.id OR (c.depth=0 AND d.status='proposed' AND d.supersedes=c.id))`
+FROM chain c JOIN decisions d ON d.workspace_id=c.workspace_id AND (d.id=c.id OR (c.depth=0 AND d.status='proposed' AND d.author_kind='human' AND d.supersedes=c.id))`
 
 type decisionQuerier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)

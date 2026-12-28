@@ -1926,6 +1926,12 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				result.State = core.TaskClosed
 			}
 		}
+		// Decisions are documents, so they come after every task lock.
+		if core.TaskTerminal(state) {
+			if err := settleTaskDecisionsTx(ctx, tx, id, state, store.ReviewedMerge(before.State, before.GateKind, command.Kind)); err != nil {
+				return err
+			}
+		}
 		if result.State == core.TaskQueued {
 			_, err := s.enqueueTaskTx(ctx, tx, id, before.Workspace)
 			return err
@@ -2001,7 +2007,7 @@ func (s *Store) closeBlueprintParentClaimedTx(ctx context.Context, tx *sql.Tx, p
 	if err = s.recordDependencyOutcomeTx(ctx, tx, parentID, closed, time.Now().UTC()); err != nil {
 		return false, err
 	}
-	return true, nil
+	return true, settleTaskDecisionsTx(ctx, tx, parentID, closed, false)
 }
 
 func deleteProposedTaskContextTx(ctx context.Context, tx *sql.Tx, id string) error {
@@ -2077,7 +2083,12 @@ func (s *Store) CancelTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 		return core.Task{}, fmt.Errorf("cancel intervention requires a reason")
 	}
 	i = normalizeIntervention(ctx, i)
-	err := s.taskTx(ctx, i.TaskID, func(tx *sql.Tx) error { return s.cancelTaskTx(ctx, tx, i, false) })
+	err := s.taskTx(ctx, i.TaskID, func(tx *sql.Tx) error {
+		if err := s.cancelTaskTx(ctx, tx, i, false); err != nil {
+			return err
+		}
+		return settleTaskDecisionsTx(ctx, tx, i.TaskID, core.TaskClosed, false)
+	})
 	if err != nil {
 		return core.Task{}, err
 	}

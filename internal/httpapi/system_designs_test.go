@@ -793,3 +793,121 @@ func TestCorpusWindowDesigns(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) { requireCorpusWindow(t, route) })
 	}
 }
+
+// TestDecisionScopeAndAdoptionHTTP covers what the decision routes accept from a
+// caller, who may adopt, and what the agent reads then show.
+func TestDecisionScopeAndAdoptionHTTP(t *testing.T) {
+	server, ctx := newMCPReadFixture(t)
+	st := server.Store
+	membership := server.Memberships.(*membershipFixture)
+	membership.roles["reader"]["demo"], membership.roles["other"]["demo"] = core.WorkspaceRoleOperator, core.WorkspaceRoleViewer
+	requirement, version, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-scope", Title: "Scope"}, core.RequirementVersion{Content: "# Scope", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Scope."}}, Origin: core.RequirementOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, version.Version); err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Handler()
+	post := func(token, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, path+"?workspace_id=demo", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	const text = `"statement":"Use one queue.","context":"C.","alternatives_rejected":"A."`
+	const scope = `,"summary":"One queue for all work.","requirement_ids":["req-scope"]`
+	for name, body := range map[string]string{
+		"forged author":       scope + `,"author_kind":"factory"`,
+		"forged owner":        scope + `,"owner_kind":"factory"`,
+		"forged adoption":     scope + `,"adopted_by":"user:x"`,
+		"forged time":         scope + `,"adopted_at":"2026-01-01T00:00:00Z"`,
+		"forged lifecycle":    scope + `,"lifecycle":"active"`,
+		"forged task":         scope + `,"origin_task_id":"task-1"`,
+		"forged origin":       scope + `,"origin":"implementation_deliberation"`,
+		"blank summary":       `,"summary":""`,
+		"unknown kind":        scope + `,"kind":"major"`,
+		"unknown requirement": `,"summary":"S.","requirement_ids":["req-elsewhere"]`,
+	} {
+		if got := post("reader", "/v1/decisions", "{"+text+body+"}"); got.Code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d body=%s", name, got.Code, got.Body)
+		}
+	}
+	if all, _ := st.ListDecisions(ctx); len(all) != 0 {
+		t.Fatalf("refused proposals stored %+v", all)
+	}
+	var human core.Decision
+	if got := post("reader", "/v1/decisions", "{"+text+scope+`,"governs":[{"repository":"conveyor","paths":["internal/queue/**"]}]}`); got.Code != http.StatusCreated || json.Unmarshal(got.Body.Bytes(), &human) != nil ||
+		human.AuthorKind != core.DecisionHuman || human.Lifecycle != core.DecisionPending || human.Summary != "One queue for all work." || len(human.Governs) != 1 {
+		t.Fatalf("scoped proposal status=%d body=%s", got.Code, got.Body)
+	}
+	if got := post("reader", "/v1/decisions", "{"+text+"}"); got.Code != http.StatusCreated || !strings.Contains(got.Body.String(), `"kind":"standard"`) {
+		t.Fatalf("older client status=%d body=%s", got.Code, got.Body)
+	}
+
+	allowed := store.WithDecisionPolicySource(ctx, func(context.Context, string, core.Decision) (core.DecisionPolicy, error) {
+		return core.DecisionPolicy{Modes: core.DecisionModes{Workspace: core.DecisionModeAuto}, SafetyAssessed: true}, nil
+	})
+	factory, err := st.ActivateInitialDecision(allowed, core.Decision{Statement: "Factory choice.", Context: "C.", AlternativesRejected: "A.", Summary: "Chosen at the start.",
+		Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"cmd/**"}}}, Origin: core.DecisionOriginPlanning, OriginSessionID: "private-session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopt := "/v1/decisions/" + factory.ID + "/adopt"
+	if got := post("other", adopt, ""); got.Code == http.StatusOK {
+		t.Fatalf("a viewer adopted: %s", got.Body)
+	}
+	if got, _ := st.GetDecision(ctx, factory.ID); got.OwnerKind != core.DecisionFactory {
+		t.Fatalf("a refused adoption changed %+v", got)
+	}
+	if got := post("reader", "/v1/decisions/DEC-404/adopt", ""); got.Code != http.StatusNotFound {
+		t.Fatalf("missing decision status=%d", got.Code)
+	}
+	if got := post("reader", "/v1/decisions/"+human.ID+"/adopt", ""); got.Code != http.StatusConflict {
+		t.Fatalf("human decision status=%d body=%s", got.Code, got.Body)
+	}
+	for range 2 {
+		var adopted core.Decision
+		if got := post("reader", adopt, ""); got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &adopted) != nil ||
+			adopted.AuthorKind != core.DecisionFactory || adopted.OwnerKind != core.DecisionHuman || adopted.AdoptedBy != "user:reader" {
+			t.Fatalf("adoption status=%d body=%s", got.Code, got.Body)
+		}
+	}
+
+	list := func(args map[string]any) []string {
+		args["workspace_id"] = "demo"
+		page := mustRead(t, server, "list_decisions", args)
+		ids := []string{}
+		for i := range page.Items {
+			item := readItem(t, page, i)
+			ids = append(ids, item["id"].(string))
+			if item["active_authority"] != (item["lifecycle"] == "active") {
+				t.Fatalf("authority and lifecycle disagree: %v", item)
+			}
+		}
+		return ids
+	}
+	for name, test := range map[string]struct {
+		args map[string]any
+		want []string
+	}{
+		"active only":       {map[string]any{}, []string{factory.ID}},
+		"by summary":        {map[string]any{"query": "AT THE START"}, []string{factory.ID}},
+		"by path":           {map[string]any{"query": "cmd/"}, []string{factory.ID}},
+		"by requirement":    {map[string]any{"query": "req-scope", "include_history": true}, []string{human.ID}},
+		"pending is hidden": {map[string]any{"query": "req-scope"}, []string{}},
+	} {
+		if got := list(test.args); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%s: decisions=%v want %v", name, got, test.want)
+		}
+	}
+	page := mustRead(t, server, "get_decision", map[string]any{"workspace_id": "demo", "decision_id": factory.ID})
+	decision := readItem(t, page, 0)["decision"].(map[string]any)
+	if decision["author_kind"] != "factory" || decision["owner_kind"] != "human" || decision["adopted_by"] != "user:reader" || decision["lifecycle"] != "active" || decision["summary"] != "Chosen at the start." {
+		t.Fatalf("agent read=%v", decision)
+	}
+	if encoded, _ := json.Marshal(page.Items); strings.Contains(string(encoded), "private-session") {
+		t.Fatalf("the agent read names the session: %s", encoded)
+	}
+}

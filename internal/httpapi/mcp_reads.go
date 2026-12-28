@@ -83,8 +83,8 @@ func mcpReadDefinitions() []mcpReadDefinition {
 		{"get_document", "Read current or explicit immutable document version. Explicit version can be proposed or historical; archive inclusion never makes it active authority. outline=true returns every heading with its section_id and size_bytes and no body text. section_id returns that section's text and the version it came from; a section over the output limit arrives in pages through next_byte_offset and byte_offset, and every later page names the returned version. Section IDs are valid only within one version. A whole-document read over the output limit is refused and names these modes. A session holding a work order passes work_order_id and session_id of its own live claim on every call, and a System Design body or section read under that claim records one consultation. A complete whole-document result retains no snapshot and has no next_offset; restart the read for a fresh observation instead of paging.", map[string]any{"kind": enum("requirement", "system_design", "reference"), "document_id": str(), "version": version, "include_archived": boolean, "outline": boolean, "section_id": str(), "byte_offset": map[string]any{"type": "integer", "minimum": 0, "maximum": math.MaxInt32}, "section_offset": map[string]any{"type": "integer", "minimum": 0, "maximum": math.MaxInt32}, "work_order_id": str(), "session_id": str()}, []string{"kind", "document_id"}},
 		{"search_documents", "Search document text for a literal, case-insensitive query, one match per line. Each match carries document_id, kind, version, section_id, heading, line, section_size_bytes, and authority labels. Searches confirmed current requirement and design versions and current informative references unless version names another; document_ids and kind limit the search and intersect. Archived documents need include_archived. A response that cannot hold every match sets truncated with advice on narrowing; search has no continuation. A session holding a work order passes work_order_id and session_id of its own live claim on every call.", map[string]any{"query": str(), "document_ids": map[string]any{"type": "array", "items": str(), "minItems": 1, "maxItems": mcpDocumentSearchMaxIDs}, "kind": enum("requirement", "system_design", "reference"), "version": version, "include_archived": boolean, "work_order_id": str(), "session_id": str()}, []string{"query"}},
 		{"list_document_events", "Read recorded document history, including archive/restore events, with chronological ID tie-breaks. Archived documents require explicit inclusion.", map[string]any{"kind": enum("requirement", "system_design", "reference"), "document_id": str(), "include_archived": boolean, "event_kind": str()}, []string{"kind", "document_id"}},
-		{"list_decisions", "Discover confirmed decisions; include_history explicitly includes superseded decisions, which are not active authority.", map[string]any{"include_history": boolean, "query": str()}, nil},
-		{"get_decision", "Read a decision by stable DEC identifier. Superseded records require include_history=true; pending decisions are not confirmed authority. The complete single-item result retains no snapshot and has no next_offset; restart the read for a fresh observation instead of paging.", map[string]any{"decision_id": str(), "include_history": boolean}, []string{"decision_id"}},
+		{"list_decisions", "Discover active decisions with their summary, kind, author, owner, lifecycle, and the requirements and code paths they govern. query matches the ID, statement, summary, requirement IDs, repositories, and paths. include_history adds pending, lapsed, dismissed, and superseded decisions, which are not active authority.", map[string]any{"include_history": boolean, "query": str()}, nil},
+		{"get_decision", "Read a decision by stable DEC identifier, with its summary, kind, author, owner, adoption, lifecycle, and the requirements and code paths it governs. Superseded, pending, and lapsed records require include_history=true and are not active authority. The complete single-item result retains no snapshot and has no next_offset; restart the read for a fresh observation instead of paging.", map[string]any{"decision_id": str(), "include_history": boolean}, []string{"decision_id"}},
 		{"list_crates", listCratesDescription, map[string]any{"state": enum("open", "closed", "all")}, nil},
 		{"get_crate", getCrateDescription, map[string]any{"crate_id": str()}, []string{"crate_id"}},
 		{"list_environments", listEnvironmentsDescription, nil, nil},
@@ -675,26 +675,62 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 			return nil, e
 		}
 		sort.Slice(values, func(i, j int) bool { return values[i].ID < values[j].ID })
+		query := strings.ToLower(readString(a, "query"))
 		for _, v := range values {
-			if v.Status != core.DecisionConfirmed && !(readBool(a, "include_history") && v.Status == core.DecisionSuperseded) {
+			if !v.IsActive() && !readBool(a, "include_history") {
 				continue
 			}
-			if !readMatches(a, v.ID+" "+v.Statement) {
+			if !v.MatchesQuery(query) {
 				continue
 			}
-			result = append(result, map[string]any{"id": v.ID, "statement": v.Statement, "status": v.Status, "superseded_by": v.SupersededBy, "active_authority": v.Status == core.DecisionConfirmed})
+			item := mcpDecisionScope(v)
+			item["id"], item["statement"], item["status"], item["superseded_by"] = v.ID, v.Statement, v.Status, v.SupersededBy
+			item["active_authority"] = v.IsActive()
+			result = append(result, item)
 		}
 	case "get_decision":
 		v, e := s.Store.GetDecision(ctx, readString(a, "decision_id"))
 		if e != nil {
 			return nil, mcpReadFailure(e)
 		}
-		if v.Status != core.DecisionConfirmed && !readBool(a, "include_history") {
+		if !v.IsActive() && !readBool(a, "include_history") {
 			return nil, fmt.Errorf("noncurrent decision requires include_history")
 		}
-		result = append(result, map[string]any{"decision": map[string]any{"id": v.ID, "statement": v.Statement, "context": v.Context, "alternatives_rejected": v.AlternativesRejected, "status": v.Status, "origin": v.Origin, "origin_task_id": v.OriginTaskID, "created_at": v.CreatedAt, "confirmed_by": v.ConfirmedBy, "confirmed_at": v.ConfirmedAt, "supersedes": v.Supersedes, "superseded_by": v.SupersededBy}, "active_authority": v.Status == core.DecisionConfirmed})
+		decision := mcpDecisionScope(v)
+		for key, value := range map[string]any{
+			"id": v.ID, "statement": v.Statement, "context": v.Context, "alternatives_rejected": v.AlternativesRejected,
+			"status": v.Status, "origin": v.Origin, "origin_task_id": v.OriginTaskID, "created_at": v.CreatedAt,
+			"confirmed_by": v.ConfirmedBy, "confirmed_at": v.ConfirmedAt, "supersedes": v.Supersedes, "superseded_by": v.SupersededBy,
+		} {
+			decision[key] = value
+		}
+		if v.Kind == core.DecisionArchitecture {
+			decision["target_state"], decision["transition_rules"], decision["rollback_plan"] = v.TargetState, v.TransitionRules, v.RollbackPlan
+		}
+		if !v.AdoptedAt.IsZero() {
+			decision["adopted_by"], decision["adopted_at"] = v.AdoptedBy, v.AdoptedAt
+		}
+		result = append(result, map[string]any{"decision": decision, "active_authority": v.IsActive()})
 	}
 	return result, nil
+}
+
+// mcpDecisionScope holds what every decision read states: what the decision
+// means, what it covers, who wrote and owns it, and whether it is in effect.
+// The session that a decision came from stays out.
+func mcpDecisionScope(v core.Decision) map[string]any {
+	v = v.WithDefaults()
+	requirements, governs := v.RequirementIDs, v.Governs
+	if requirements == nil {
+		requirements = []string{}
+	}
+	if governs == nil {
+		governs = []core.GovernedScope{}
+	}
+	return map[string]any{
+		"kind": v.Kind, "summary": v.Summary, "requirement_ids": requirements, "governs": governs,
+		"author_kind": v.AuthorKind, "owner_kind": v.OwnerKind, "adopted": v.AuthorKind != v.OwnerKind, "lifecycle": v.Lifecycle,
+	}
 }
 
 // mcpTaskUsage totals a task's usage by source. It reads the task's orders at

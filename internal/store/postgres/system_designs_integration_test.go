@@ -241,7 +241,8 @@ func (q *corpusWindowQuerier) Query(ctx context.Context, sql string, args ...any
 		case "reference_document_versions":
 			return []any{n, id, text, text, 0, text, at}
 		case "decisions":
-			return []any{"demo", id, text, text, text, text, text, text, text, text, text, none, text, none, text, at}
+			return []any{"demo", id, text, text, text, text, text, text, text, text, text, none, text, none, text, at,
+				"standard", text, []byte(`[]`), []byte(`[]`), text, text, text, "human", "human", text, none}
 		case "decision_supersession_sweeps":
 			return []any{"row-1", "row-0", "requirement", id, "open", text, at, text, none}
 		}
@@ -684,7 +685,7 @@ const planningHistoryArms = `SELECT v.document_id AS proposal_id,d.title,'system
 	`UNION ALL SELECT v.requirement_id,r.title,'requirement' AS tier,v.version, CASE WHEN v.origin_task_id <> '' THEN 'task' WHEN v.origin_session_id <> '' THEN 'session' WHEN v.origin_drift_id <> '' THEN 'drift' ELSE v.origin END AS origin_type, coalesce(nullif(v.origin_task_id,''),nullif(v.origin_session_id,''),nullif(v.origin_drift_id,''),'') AS origin_id,'' AS target_kind,'' AS justification,v.created_at AS proposed_at ` +
 	`FROM requirement_versions v JOIN requirements r ON r.workspace_id=v.workspace_id AND r.id=v.requirement_id WHERE v.workspace_id=$1 AND r.archived_at IS NULL AND NOT v.confirmed AND NOT v.retired AND v.version > coalesce(r.current_version,0) ` +
 	`UNION ALL SELECT d.id,d.statement,'decision' AS tier,NULL::integer AS version, CASE WHEN d.origin_task_id IS NOT NULL THEN 'task' WHEN d.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type, coalesce(d.origin_task_id,d.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,d.created_at AS proposed_at ` +
-	`FROM decisions d WHERE d.workspace_id=$1 AND d.status='proposed'`
+	`FROM decisions d WHERE d.workspace_id=$1 AND d.status='proposed' AND d.author_kind='human'`
 
 var planningHistoryPage = store.PageQuery{Limit: 2, Offset: 1}
 

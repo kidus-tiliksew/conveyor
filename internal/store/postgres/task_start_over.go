@@ -184,6 +184,9 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 					return err
 				}
 			}
+			if err := s.settleTaskDecisionsTx(ctx, tx, q, old.ID, core.TaskClosed, false); err != nil {
+				return err
+			}
 			// The start over's automatic subscriptions commit with the successor
 			// and its dispatch intent, so no worker can route an occurrence of
 			// the successor before they are visible (component-operator-
