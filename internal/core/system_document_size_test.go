@@ -231,10 +231,18 @@ func TestArchitectureDecisionSizeWarnings(t *testing.T) {
 		{"mermaid later in the info counts", sizeArchitecture(sizeProse(794), "```text mermaid\nword\n```"), over(801)},
 		{"a longer first word is not mermaid", sizeArchitecture(sizeProse(794), "```mermaidish\nword\n```"), over(801)},
 
+		{"headings after a fence in a list", sizeArchitecture(sizeProse(794), "- ```text\n  word\n  ```"), over(801)},
+		{"headings that end an open fence in a list", sizeArchitecture(sizeProse(794), "- ```text\n  word"), over(801)},
+		{"diagram in a list does not count", sizeArchitecture(sizeProse(794), "- ```mermaid\n"+strings.Repeat("  a node --> another node\n", 300)+"  ```"), nil},
+		{"prose after a diagram in a list counts", sizeArchitecture(sizeProse(794), "- ```mermaid\n  a --> b\n  ```\n  Caption."), over(801)},
+		{"a rule that opens with a fence counts", sizeArchitecture(sizeNumbered(5)+"\n6. ```text\n   word\n   ```", ""), []string{"This architecture decision has 6 rules (guideline: 5). " + sizeAdvice}},
+
 		// Without every real heading in the context, the decision is standard.
 		{"standard decision counts diagram source", SizeContent{Decision: Decision{Statement: sizeProse(500), Context: "```mermaid\nword\n```"}}, standard(501)},
 		{"two headings", SizeContent{Decision: Decision{Statement: sizeProse(497), Context: "## Target state\n\n## Rollback plan"}}, standard(501)},
 		{"fenced headings", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "```markdown\n" + sections + "```"}}, standard(501)},
+		{"fenced headings in a list", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "- ```\n  ## Target state\n  ## Transition rules\n  ## Rollback plan\n  ```"}}, standard(501)},
+		{"fenced headings in a numbered nested list", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "1. - ~~~\n     ## Target state\n\n     ## Transition rules\n     ## Rollback plan\n     ~~~"}}, standard(501)},
 		{"quoted headings", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "> ## Target state\n>\n> ## Transition rules\n>\n> ## Rollback plan"}}, standard(501)},
 		{"names in prose", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "Target state, Transition rules, Rollback plan."}}, standard(501)},
 		{"headings in the statement", SizeContent{Decision: Decision{Statement: sections + "\n" + sizeProse(495)}}, standard(501)},

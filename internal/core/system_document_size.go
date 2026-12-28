@@ -53,6 +53,7 @@ type SizeContent struct {
 
 var (
 	sizeFenceOpen    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	sizeListFence    = regexp.MustCompile("^(\\s*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \\t]{1,4})+)((?:`{3,}|~{3,}).*)$")
 	sizeHeadingOpen  = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*))?$`)
 	sizeClosingHash  = regexp.MustCompile(`(?:^|[ \t]+)#+[ \t]*$`)
 	sizeNumberedItem = regexp.MustCompile(`^\s*[0-9]{1,9}[.)](?:\s|$)`)
@@ -148,7 +149,7 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	case SizeKindDecision:
 		drop := sizeKeepFences
 		if counts.architecture = isArchitectureContext(content.Decision.Context); counts.architecture {
-			drop = sizeDropDiagrams
+			drop, measure.listFences = sizeDropDiagrams, true
 		}
 		counts.rules = measure.markdown(content.Decision.Statement, drop)
 		measure.markdown(content.Decision.Context, drop)
@@ -166,7 +167,7 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 // every architecture section. It uses the block reader, so a heading inside a
 // fence or a quotation is an example and does not count.
 func isArchitectureContext(context string) bool {
-	var scan sizeMeasure
+	scan := sizeMeasure{listFences: true}
 	scan.markdown(context, sizeDropFences)
 	for _, section := range architectureSections {
 		if !scan.headings[section] {
@@ -210,12 +211,19 @@ type sizeMeasure struct {
 	sectionItems map[string]int
 	// headings holds the text of every heading outside a fence.
 	headings map[string]bool
-	sentence int
+	// listFences also reads a fence that opens on a list item's own line, so
+	// that an example or a diagram in a list is not read as prose. Only
+	// architecture decisions use it; the other shapes keep their counts.
+	listFences bool
+	sentence   int
 }
 
 type sizeFence struct {
 	marker string
 	drop   bool
+	// indent is the width of the list marker before the fence. A line with
+	// less indentation leaves the list item and so ends the fence.
+	indent int
 }
 
 // markdown reads one counted text as Markdown blocks and returns the number
@@ -248,8 +256,29 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	var fence *sizeFence
 	inTable, delimiterRow := false, -1
 	numbered := 0
+	countItem := func(line string) {
+		if !sizeNumberedItem.MatchString(line) {
+			return
+		}
+		numbered++
+		seen := map[string]bool{}
+		for _, open := range sections {
+			if !seen[open.text] {
+				seen[open.text] = true
+				m.sectionItems[open.text]++
+			}
+		}
+	}
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for index, line := range lines {
+		if fence != nil && fence.indent > 0 && strings.TrimSpace(line) != "" {
+			if len(line)-len(strings.TrimLeft(line, " \t")) < fence.indent {
+				fence = nil
+				m.endSentence()
+			} else {
+				line = line[fence.indent:]
+			}
+		}
 		if fence != nil {
 			if sizeClosesFence(line, fence.marker) {
 				fence = nil
@@ -267,10 +296,19 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 			m.endSentence()
 			continue
 		}
-		if match := sizeFenceOpen.FindStringSubmatch(line); match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
+		opener, indent := line, 0
+		if m.listFences {
+			if match := sizeListFence.FindStringSubmatch(line); match != nil {
+				opener, indent = match[2], len(match[1])
+			}
+		}
+		if match := sizeFenceOpen.FindStringSubmatch(opener); match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
 			inTable = false
 			m.endSentence()
-			fence = &sizeFence{marker: match[1], drop: drop(strings.TrimSpace(match[2]))}
+			if indent > 0 {
+				countItem(line)
+			}
+			fence = &sizeFence{marker: match[1], drop: drop(strings.TrimSpace(match[2])), indent: indent}
 			continue
 		}
 		if match := sizeHeadingOpen.FindStringSubmatch(line); match != nil {
@@ -305,16 +343,7 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 		}
 		if sizeListItem.MatchString(line) {
 			m.endSentence()
-			if sizeNumberedItem.MatchString(line) {
-				numbered++
-				seen := map[string]bool{}
-				for _, open := range sections {
-					if !seen[open.text] {
-						seen[open.text] = true
-						m.sectionItems[open.text]++
-					}
-				}
-			}
+			countItem(line)
 		}
 		m.words += sizeWordCount(line)
 		m.text(line)
