@@ -366,7 +366,7 @@ func TestConveyorPlainEnglishSkillListsAndInstallsForEveryTool(t *testing.T) {
 	}
 }
 
-// personWordList is the word list for people of DEC-186(2), in its order and
+// personWordList is the word list for people, in its order and
 // groups. The profile gives each word one line of meaning.
 var personWordList = [][]string{
 	{"workspace", "repository", "task", "crate", "pull request", "agent", "Inbox"},
@@ -381,7 +381,8 @@ var personWordList = [][]string{
 // rules for text that a person reads, in the source, embedded, and installed
 // copies: the reader, the word list for people with one meaning each, meaning
 // before identifier, the names for people, choice first, the scope with task
-// descriptions in it, the repaired examples, and the decision form. The
+// descriptions in it and planning documents out of it, the repaired examples,
+// and the decision form. The
 // repository guidance states the same scope. An old exemption left beside the
 // new scope would tell an agent two opposite things, so each file must hold the
 // current text and none of the old. The test checks guidance text only, never
@@ -397,17 +398,12 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"15. **Choice first.** In a question, state the choice in terms of the product or the code. Then state what each answer causes. Name the gate only after that (AC-2.3).",
 			"Before: See AC-2.1. After: Explain each unfamiliar factory word in the same sentence (AC-2.1).",
 			"- The opening section of an execution plan, the summary of a pull request body, and the note that goes with a document proposal (req-readable-agent-text AC-2.5).",
-			"- Requirements, System Design documents, and decisions, as [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them) describes (DEC-186(8)).",
 			"- Task descriptions, which people read before the work starts (DEC-291(2)).",
 			"This text includes task descriptions, questions, gate offers, status lines, timeline text, dashboard text, and command messages.",
-			"The profile does not apply to reference documents (DEC-291(3)).",
+			"The profile does not apply to reference documents (DEC-291(3)). It also does not apply to requirements, System Design documents, and decisions.",
+			"(DEC-295(2)).",
 			"The profile never changes code, identifiers, commands, paths, quoted text, or official names (DEC-291(3)).",
 			"A profile finding is advice (DEC-291(4)).",
-			"- Open the statement of a decision with one sentence that says what is decided.",
-			"- Write a statement with more than one rule as a numbered list. Put one rule in each item.",
-			"- **Requirement.** After the title, say what people get and why.",
-			"- **Component and feature design.** Give both designs a title and one or two sentences about their purpose.",
-			"- Rewrite confirmed documents in batches after the checks and guidance ship. Until its batch, keep the current shape. Add no detail that fails the content test. In a reference document, list each removed rule and its new home: code, a test or nowhere. Find the sensitive areas in that repository's own `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions. File a task to add a test for each removed rule in those areas that has no test, even when its new home is nowhere (DEC-190).",
 			"| The reader: operator, user, human | you |",
 			"| Send work back: request changes, bounce, changes requested | ask for changes |",
 			"| Put stopped work back: redispatch, requeue, resume | recover |",
@@ -426,16 +422,14 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"Write text for a person to \"you\". Give each factory word outside the word list for people its meaning in the same sentence.",
 			"Put each identifier after its meaning in the same sentence.",
 			"In a question, state the product or code choice, then the effect of each answer, then the gate.",
-			"`conveyor` or `conveyord` messages, a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"`conveyor` or `conveyord` messages, a task description, the opening of an execution plan, a pull request summary, and a document proposal note. Requirements, System Design documents, and decisions follow the writing guide in the conveyor-plan skill instead.",
 			"Apply the profile, as advice, to a task description. People read it before the work starts.",
-			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, and a document proposal note.",
+			"Do not apply the profile to requirements, System Design documents, and decisions.",
 			"Never change code, identifiers, commands, paths, quoted text, or official names.",
 		},
 		"conveyor-plan/conveyor-planning.md": {
-			"State one choice in one sentence. Add at most 5 numbered rules. In `context`, explain why. Name the requirement it serves and any decision it replaces there. In `alternatives_rejected`, give each option and why you rejected it in one sentence (DEC-189; DEC-191).",
 			`{"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",`,
-			"After the title, say what people get and why.",
-			"Give both designs a title and one or two sentences about their purpose.",
 			"Use one rule per item. A task can cite a clause as DEC-n(k).",
 		},
 	}
@@ -447,15 +441,21 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"The operator can revise that design or the plan.",
 			"Task bodies.",
 			"DEC-126",
+			"DEC-186",
+			"DEC-191",
 			"DEC-213",
+			"## Documents for the person who confirms them",
+			"120 words",
 		},
 		"conveyor-plain-english/SKILL.md": {
 			"Task bodies",
 			"task bodies",
+			"new or changed requirements",
 		},
 		"conveyor-plan/conveyor-planning.md": {
 			"<the posture, one enforceable sentence>",
 			`"(1) … (2) …"`,
+			"## House style",
 		},
 	}
 	check := func(label, file string, content []byte) {
@@ -1243,39 +1243,98 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 	}
 }
 
-// The planning playbook and the planning role prompt teach the content test
-// and the three word limits, in their repository sources and in the copies
-// that the CLI and the server embed, so every workspace gets the same rules
-// (req-short-documents REQ-1, REQ-2, REQ-4; DEC-187; DEC-191). The test checks
-// guidance text only; a size finding stays advice (DEC-188; DEC-126(4)).
+// The writing guide teaches the content test, the length ceilings, required
+// criteria, and splitting over squeezing, in every copy that ships. The planning
+// role prompt takes in the guide when the server loads it. The other guides
+// point to the writing guide and keep none of the rules that it replaced: an agent that read an old limit beside a new one
+// would not know which to follow. The test reads guidance text only.
 func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 	t.Parallel()
-	read := func(label string, content []byte, err error) [2]string {
-		t.Helper()
-		if err != nil {
-			t.Fatalf("read %s: %v", label, err)
+	const (
+		guide    = "docs/writing-documents.md"
+		playbook = "docs/playbooks/conveyor-planning.md"
+		role     = "pack/roles/planning.md"
+	)
+	required := map[string][]string{
+		guide: {
+			"A document holds only what a person wants to be asked about before it changes.",
+			"250 words, 7 statements",
+			"600 words, 8 steps, 10 rules",
+			"200 words, 5 rules",
+			"The ceilings are advice, not targets, and no document is refused for its length.",
+			"A sentence over 35 words is probably a run-on",
+			"## Split, don't squeeze",
+			"Never answer a warning by dropping articles and verbs, or by packing a second idea into an acceptance criterion.",
+			"Contractions, \"-ing\" verbs, semicolons, and words like \"should\" and \"may\" are all fine when they read well.",
+			"Every requirement carries acceptance criteria for the behaviors that prove the capability. Someone outside the code must be able to check each one.",
+			"**A second capability hidden in a criterion.**",
+			"**Leftovers from the conversation.**",
+			"**A statement that is really a paragraph.**",
+			"**Robotic or squeezed prose.**",
+		},
+		playbook: {
+			"That writing guide owns the content test, the shape of each document, the length ceilings, the prose rules, and the examples (DEC-295(1)).",
+			"Size and wording alone never block work (DEC-188).",
+			"Every requirement carries externally verifiable acceptance criteria for the behaviors that prove its capability (DEC-297(1)).",
+		},
+		role: {
+			"Write every requirement, design and decision by the writing guide below. It is the one source for what a document holds, its shape, its length and its prose.",
+			"{{WRITING_GUIDE}}",
+		},
+		"docs/playbooks/conveyor-plain-english.md": nil,
+		"docs/document-corpus.md":                  {"[Writing requirements, designs, and decisions](writing-documents.md) is the one guide"},
+	}
+	for source, fragments := range required {
+		for _, copied := range guidanceCopies(t, source) {
+			for _, fragment := range fragments {
+				if !strings.Contains(copied.text, fragment) {
+					t.Errorf("%s lacks %q", copied.label, fragment)
+				}
+			}
+			for _, retired := range []string{
+				"criterion is rare",
+				"Add a criterion only to rule out a mistake",
+				"120 words",
+				"A sentence has at most 25 words",
+				"ref-260823-f4729f",
+				"DEC-162",
+				"DEC-186",
+				"DEC-187",
+				"DEC-191",
+			} {
+				if strings.Contains(copied.text, retired) {
+					t.Errorf("%s still carries %q", copied.label, retired)
+				}
+			}
 		}
-		return [2]string{label, strings.Join(strings.Fields(string(content)), " ")}
 	}
-	playbook, playbookErr := os.ReadFile(filepath.Join("..", "..", "docs", "playbooks", "conveyor-planning.md"))
-	role, roleErr := os.ReadFile(filepath.Join("..", "..", "pack", "roles", "planning.md"))
-	embeddedPlaybook, embeddedPlaybookErr := embeddedSkills.ReadFile("skills_assets/conveyor-plan/conveyor-planning.md")
-	embeddedRole, embeddedRoleErr := embeddedpack.RoleFiles.ReadFile("roles/planning.md")
-	sources := [][2]string{
-		read("planning playbook source", playbook, playbookErr),
-		read("planning role source", role, roleErr),
-		read("embedded planning playbook", embeddedPlaybook, embeddedPlaybookErr),
-		read("embedded planning role", embeddedRole, embeddedRoleErr),
+}
+
+// The planning guides link to the writing guide, and the installed copies must
+// open the guide that ships with them, not a path that only Conveyor's own
+// repository has.
+func TestInstalledPlanningGuidesLinkToShippedWritingGuide(t *testing.T) {
+	t.Parallel()
+	links := map[string]string{
+		"conveyor-plan/conveyor-planning.md":               "[writing-documents.md](writing-documents.md)",
+		"conveyor-plan/writing-documents.md":               "[planning playbook](conveyor-planning.md)",
+		"conveyor-plain-english/conveyor-plain-english.md": "[writing-documents.md](../conveyor-plan/writing-documents.md)",
 	}
-	for _, source := range sources {
-		for _, fragment := range []string{
-			"A requirement, a design and a decision hold only what a person would want to be asked about before it changes.",
-			"Requirement: 250 words.",
-			"Design: 600 words.",
-			"Decision: 120 words.",
-		} {
-			if !strings.Contains(source[1], fragment) {
-				t.Errorf("%s lacks %q", source[0], fragment)
+	for _, project := range []bool{false, true} {
+		base := t.TempDir()
+		destinations := skillDestinations(base, supportedSkillTools, project)
+		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
+			t.Fatal(err)
+		}
+		for _, destination := range destinations {
+			for file, link := range links {
+				content, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(file)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Count(content, []byte(link)) != 1 {
+					t.Errorf("%s (project=%t) %s does not link once to %s", destination.tool.name, project, file, link)
+				}
 			}
 		}
 	}
@@ -3255,35 +3314,49 @@ func TestWorkAndCoordinateSkillsShipRiskAgentRules(t *testing.T) {
 }
 
 // conveyorPlanDirectPushGuidance lists the conveyor-plan instructions for
-// direct push that every source and installed copy carries
-// (req-local-planning AC-4.2 to AC-4.4, AC-4.10; DEC-162(4);
-// component-cli-onboarding invariant 31). Each fragment is compared with
-// whitespace normalized.
+// direct push, and for the fresh-eyes review and the previews that come before
+// it, that every source and installed copy carries. Each fragment is compared
+// with whitespace normalized.
 var conveyorPlanDirectPushGuidance = map[string][]string{
 	"SKILL.md": {
 		"Once the design decisions are settled and `conveyor plan check` passes, push each ready layer directly.",
 		"Do not stop for a local approval or a `--dry-run` go-ahead.",
 		"Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs `conveyor plan approve`.",
-		"Record that approval only from the operator's own approval, at the digest the operator was shown (DEC-162(4)).",
+		"Record that approval only from the operator's own approval, at the digest the operator was shown (DEC-294(5)).",
 		"Offer confirm or dismiss as message text, never through a question tool that blocks the turn.",
+		"Before you push a draft, have a separate agent with a clean context review it for consistency, requirement-and-criterion hierarchy, conversational residue, and readability.",
+		"Before you push an item that creates a document (`mode: create`), show the operator its rendered prose, unless the operator explicitly asks you to push directly.",
 	},
 	"conveyor-planning.md": {
-		"`conveyor plan approve` confirms nothing. Push needs it only for a task item with an execution plan file (DEC-162(4)).",
+		"Before the first push of a draft, have a reader with a clean context review it (DEC-295(4)).",
+		"Give it none of your conversation, notes, or reasoning.",
+		"**Consistency.**",
+		"**Hierarchy.**",
+		"**Conversational residue.**",
+		"**Readability.**",
+		"It approves, confirms, and dismisses nothing",
+		"Before you push an item that creates a document (`mode: create`), show the operator its rendered prose (DEC-294(4)).",
+		"Skip the preview only when the operator explicitly asks you to push directly.",
+		"It needs no digest, records no approval, and never calls for `conveyor plan approve`.",
+		"It never locks the document ID or title slug for good (DEC-294(3)).",
+		"goes up as the next version beside it. Confirming the newer version closes the older one (DEC-294(2)).",
+		"`conveyor plan approve` confirms nothing. Push needs it only for a task item with an execution plan file (DEC-294(5)).",
 		"Requirements, decisions, System Design documents, and task items without a plan file need no local approval. Do not ask for one.",
 		"Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs `conveyor plan approve` before push.",
 		"Show the full text of the plan file, its task item, and the digest from `conveyor plan status`.",
 		"Never preselect, rank, or recommend a reply.",
-		"run `conveyor plan push <draft-dir> --layer <layer>`. Do not stop for a separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-162(4)).",
+		"run `conveyor plan push <draft-dir> --layer <layer>`. Do not stop for a separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-294(5)).",
 		"You can add `--dry-run` to see each request, but do not wait for a reply after it.",
 		"Offer confirm or dismiss for each pushed proposal as message text. Never offer it through a question tool that blocks the turn",
 		"A proposal confirmed or dismissed outside the conversation, such as in the operator inbox, is decided.",
-		"Push the next ready layer directly, unless an open design question or an unapproved plan file remains (AC-4.10; DEC-162(4)). Do not ask for a go-ahead.",
+		"Push the next ready layer directly, unless an open design question or an unapproved plan file remains (AC-4.10; DEC-294(5)). Do not ask for a go-ahead.",
 		"Push sends a revised item as a new proposal without a new `conveyor plan approve`.",
 	},
 }
 
 // conveyorPlanRetiredGuidance lists instructions of the retired general
-// approval and dry-run go-ahead pauses (DEC-83, superseded by DEC-162).
+// approval and dry-run go-ahead pauses, and of the permanent ID lock after a
+// dismissal.
 var conveyorPlanRetiredGuidance = []string{
 	"approves item by item",
 	"only permits a push",
@@ -3297,6 +3370,9 @@ var conveyorPlanRetiredGuidance = []string{
 	"approves it again, which pushes a new proposal",
 	"offer to push the next layer",
 	"DEC-83",
+	"DEC-162",
+	"it keeps its ID and title slug",
+	"is not pushed again until the operator decides that proposal",
 }
 
 // assertConveyorPlanDirectPush checks one copy of a conveyor-plan file.
@@ -3318,7 +3394,7 @@ func assertConveyorPlanDirectPush(t *testing.T, label, name string, content []by
 // The conveyor-plan skill pushes ready layers directly, asks for approval
 // only of task execution plan files, offers proposal decisions as message
 // text, and waits for outside decisions, in the source, embedded, and
-// installed copies (req-local-planning AC-4.2 to AC-4.4, AC-4.10; DEC-162).
+// installed copies.
 func TestConveyorPlanSkillShipsDirectPush(t *testing.T) {
 	t.Parallel()
 	sources := map[string]string{

@@ -27,7 +27,7 @@ anything uploaded as Markdown. They cannot be cited, on purpose. When a claim
 in an overview should become enforceable, an operator promotes it into a
 requirement, and Conveyor records a `derived_from` link back to the overview
 when that requirement is confirmed. Informative documents never restate
-acceptance criteria (DEC-109(3)).
+acceptance criteria (DEC-201(2)).
 
 ## Requirements
 
@@ -38,7 +38,7 @@ At proposal time, the first non-blank line must be a non-empty `# <title>` headi
 
 A requirement is a black-box contract and each requirement document covers
 one capability. It does not prescribe storage, services, queries, queues, or
-algorithms unless that mechanism is itself a public contract (DEC-109(1)).
+algorithms unless that mechanism is itself a public contract (DEC-201(1)).
 
 ````markdown
 # Sign-in recovery
@@ -52,7 +52,7 @@ Operators need to recover a lost sign-in without database surgery.
     as_a: operator
     i_want: to reissue a sign-in link from the host
     so_that: a locked-out teammate can get back in
-  acceptance_criteria:   # optional, IDs are AC-<parent>.<m>
+  acceptance_criteria:   # IDs are AC-<parent>.<m>
     - id: AC-1.1
       statement: When the email has no account or invitation, the system shall issue no token.
 ```
@@ -85,7 +85,7 @@ pinned authority when a task touches those paths, and it arms
 a merge judgment with no drift, and any other change to the governed paths
 records drift (`component-monitor-drift`).
 
-A document that owns no code, such as a feature design (DEC-101(5)), declares
+A document that owns no code, such as a feature design (DEC-194(3)), declares
 its repository with an empty path list:
 
 ````markdown
@@ -105,68 +105,31 @@ and the list must be written out: a repository entry with an absent or null
 
 ## The document standard
 
-Conveyor's planning playbooks and skills teach every factory one standard for
-requirements, System Design documents, and decisions (DEC-109(5)). Conveyor
-encodes neither design shape as a document kind or lifecycle state, and a
-category selects no behavior.
+[Writing requirements, designs, and decisions](writing-documents.md) is the one
+guide to what a document holds, its shape, its length ceilings, and its prose
+(DEC-295(1)). Conveyor's planning playbooks and skills teach every factory that
+standard (DEC-201). Conveyor encodes neither design shape as a document kind or
+lifecycle state, and a category selects no behavior.
 
-### The content test
-
-A requirement, a design and a decision hold only what a person would want to be
-asked about before it changes. Keep routes, fields, tables and limits in code.
-Keep edge cases in tests (DEC-187).
-
-### Limits
-
-Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence has
-at most 25 words. These limits are ceilings, not targets (DEC-191).
-
-### Links
-
-After the opening, put dependencies on one line:
-`Links: <requirements, decisions and designs>`. Use words elsewhere, not
-requirement, criterion or decision numbers (DEC-189).
-
-### Design shape
-
-Give both designs a title and one or two sentences about their purpose. Add the
-Links: line. Under How it works, number up to 8 steps that show how the parts
-fit. Under Rules, number up to 10 rules that apply across files. End with one
-governed paths block (DEC-191(2)).
-
-### Component designs
+### Categories and IDs
 
 A component design has the category `Component design` and an ID
-`component-<name>`. It describes one lasting capability or platform service: one
-that outlives any single feature, whose contract fits in one paragraph, and that
-owns code named by directory (DEC-101(2)).
+`component-<name>`. A feature design has the category `Feature design` and an ID
+`feature-<name>`, and it governs no path (DEC-194). The `conveyor` workspace's
+HTTP API, MCP protocol, and web dashboard documents count as platform components
+although they name specific features (DEC-201(5)).
 
-A domain component owns one capability from storage through its user-interface
-contract. A platform component sets rules other components follow and names no
-specific feature (DEC-101(3)). The `conveyor` workspace's HTTP API, MCP protocol,
-and web dashboard documents keep the platform label although they name specific
-features (DEC-109(6)).
-
-### Feature designs
-
-A feature design has the category `Feature design` and an ID `feature-<name>`.
-It plans one change that spans several tasks or components, names the component
-versions it changes, and governs no path. A one-task change has no feature
-design (DEC-101(5)).
-
-The last task of a feature design closes it. Its surfaces and invariants move
-into the components it changes, a new capability becomes a new component, and the
-feature design is archived naming its successors (DEC-101(6);
-req-document-archive REQ-1/AC-1.7). Operator-side planning authors those versions,
-because a task authors none (DEC-102(1), (2)).
+When a feature design closes, it is archived naming its successors
+(DEC-194(4)). Operator-side planning authors the component versions that take
+over its rules, because a task authors none (DEC-195(1)).
 
 ### Path ownership
 
 Every source, test, build, configuration, and mechanism-documentation path is
-governed by exactly one component design (DEC-101(7)). Historical evidence
+governed by exactly one component design (DEC-194(5)). Historical evidence
 (point-in-time measurements, incident reconciliations, retained screenshots) and
 narrative guides that restate no mechanism are governed by no document
-(DEC-101(8)).
+(DEC-194(5)).
 
 ## Decisions
 
@@ -189,12 +152,12 @@ IDs, they are never recycled.
 ## Precedence and confirmation order
 
 When confirmed documents disagree, read requirements first, decisions second,
-and System Design documents third (DEC-109(2)). Requirements hold the public
-contract, decisions constrain the chosen direction, and designs describe the
-mechanism within those constraints.
+and System Design documents third (`component-document-corpus` rule 1).
+Requirements hold the public contract, decisions constrain the chosen direction,
+and designs describe the mechanism within those constraints.
 
 Confirm requirements before the decisions that cite them, then confirm
-decisions before the designs that cite both (DEC-109(4)). A pending document has no
+decisions before the designs that cite both (DEC-201(3)). A pending document has no
 authority, so this order prevents a proposal from depending on an unconfirmed
 premise.
 
@@ -205,7 +168,7 @@ proposal confers no authority until an operator confirms it. This one rule is
 load-bearing enough that it shows up in several places:
 
 - A task never proposes. A session holding a work order implements confirmed
-  documents and authors no version (DEC-102); when its work would require
+  documents and authors no version (DEC-195); when its work would require
   changing one, it stops at an authority-conflict checkpoint and describes the
   conflict. Versions a task authored earlier keep that origin in history.
 - Planning sessions push proposals over REST: an operator-side agent session
@@ -276,9 +239,9 @@ proposals for an operator to confirm or dismiss.
 
 A work order carries the session's instructions, plan, done criteria, and served
 requirement statements with their REQ and AC IDs. It names the governing System
-Design documents and decisions without carrying their bodies (DEC-103(1)). A
+Design documents and decisions without carrying their bodies (DEC-196). A
 session finds and reads design text over MCP by search, outline, and section
-read, each of which accepts a version (DEC-103(3)). Review orders get a snapshot
+read, each of which accepts a version (DEC-196(1)). Review orders get a snapshot
 frozen at claim time, and reviewers must return structured assessments
 classifying their citations against exactly that authority. The layers are listed
 in [What a work order carries](tasks.md#what-a-work-order-carries).

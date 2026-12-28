@@ -1,0 +1,143 @@
+# Writing requirements, designs, and decisions
+
+Citation scope: the REQ, AC, DEC, and component IDs in this guidance, and its
+other requirement, design, and reference IDs, cite the Conveyor product's own
+design corpus, not the corpus of the factory you work in. Task work cites the
+working factory's own confirmed corpus, as the delivered contract directs.
+
+This is the one guide to writing a good document, for people and for agents. The
+[planning playbook](playbooks/conveyor-planning.md) covers the steps around it:
+drafting, checking, and pushing.
+
+Write each document for the person who confirms it. They should understand it in
+one reading, without the code or your conversation beside them.
+
+## What belongs in a document
+
+A document holds only what a person wants to be asked about before it changes.
+
+| Document | It says | Length ceiling |
+| --- | --- | --- |
+| Requirement | What users get and why, with criteria that prove it | 250 words, 7 statements |
+| System Design | How the parts fit, and the few rules that hold across files | 600 words, 8 steps, 10 rules |
+| Decision | One durable choice, why you made it, and what you rejected | 200 words, 5 rules |
+
+Internal routes, schema fields, tables, and tuning limits live in code. Edge
+cases live in tests. Write each rule in one document only.
+
+## Split, don't squeeze
+
+The ceilings are advice, not targets, and no document is refused for its length.
+A length warning asks whether the document does too much. Answer it in one of
+these ways:
+
+- Split a broad document into two, each with its own purpose.
+- Move implementation detail to code, and edge cases to tests.
+- Leave the text alone when it is clear and every part belongs.
+
+Never answer a warning by dropping articles and verbs, or by packing a second
+idea into an acceptance criterion. A sentence over 35 words is probably a
+run-on: make it two sentences, not a shorter puzzle.
+
+## Clear, natural English
+
+- Use everyday words and the active voice, and say who or what acts.
+- Contractions, "-ing" verbs, semicolons, and words like "should" and "may" are
+  all fine when they read well.
+- Give each list item one rule, and each thing one name throughout.
+- Say what something means before you give its identifier. Put the documents you
+  depend on in one `Links:` line after the opening, and use words elsewhere.
+- State facts you can check. Replace "robust" or "fast" with what happens.
+- Describe the result, not how you got there. Leave out the conversation, the
+  earlier draft, and ideas nobody will look for.
+
+These rules apply to new and changed text. Don't rewrite a confirmed document
+for style alone.
+
+## Requirements
+
+Cover one capability. Open with what people get and why, then write one plain
+sentence per statement. Say nothing about storage, queues, or algorithms unless
+people outside the system rely on them.
+
+Every requirement carries acceptance criteria for the behaviors that prove the
+capability. Someone outside the code must be able to check each one. Write
+"When _X_, the system shall _Y_", with one condition and one result:
+
+> When a search has more matches than one response holds, the response shall
+> say that it is truncated and how to continue.
+
+A statement names something people can do; its criteria show that it works. If a
+criterion adds a new ability, it is a statement of its own. Once a version is
+confirmed, never reuse its REQ or AC IDs, even after you delete them.
+
+## System Designs
+
+Open with one or two sentences of purpose and the `Links:` line. "How it works"
+numbers the steps that show how the parts fit. "Rules" numbers what must stay
+true across files, so that a review can cite one. End with one governed paths
+block that lists directories rather than single files. Leave out function
+descriptions, test lists, task IDs, and removed features.
+
+- A **component design** covers a part that lasts beyond any one feature: one
+  capability from storage to screen, or a platform service whose rules the other
+  parts follow. It owns its code, and each path has exactly one.
+- A **feature design** plans one change that spans several tasks or components.
+  It governs no code. Its last task moves the lasting rules into the components,
+  and then the design is archived. File that task with the others.
+
+## Decisions
+
+Open with one sentence that states the choice, then add numbered rules if you
+need them. The context explains why, and names the requirement served and any
+decision replaced. Give each rejected alternative with the reason it lost.
+
+## Which document do you need?
+
+| Change | Document |
+| --- | --- |
+| A fix that restores stated behavior, or a change that breaks no rule | None |
+| New behavior that users will see | A requirement first |
+| A choice that will bind future work | A decision |
+| A change to a component's rule or public surface | A new version of its design |
+| A change with many tasks in many components | A feature design |
+
+A task never changes the document it implements. Change and confirm the document
+first, then file the task.
+
+## Good and bad examples
+
+**A second capability hidden in a criterion.** Scheduling is not proof that
+export works.
+
+> Bad: REQ-1: People can export a report. AC-1.1: When a person sets a schedule,
+> the system shall email the report every week.
+>
+> Good: REQ-1: People can export a report. AC-1.1: When a person exports a
+> report, the system shall give them a file with every row they can see.
+> REQ-2: People can schedule a report. AC-2.1: When a scheduled time arrives,
+> the system shall email the report to the person who scheduled it.
+
+**Leftovers from the conversation.** The reader never saw the earlier idea.
+
+> Bad: As discussed, we are not using a pop-up after all. Exports now run in the
+> background instead of blocking the page like a naive design would.
+>
+> Good: Exports run in the background, so people can keep working.
+
+**A statement that is really a paragraph.** Nobody can cite or test it as one.
+
+> Bad: REQ-1: People can share a report. Links expire. The owner can revoke a
+> link, and viewers without an account see a read-only page.
+>
+> Good: REQ-1: People can share a report through a link. REQ-2: The owner of a
+> report controls how long its link works. Expiry, revocation, and the read-only
+> page become criteria under the statement they prove.
+
+**Robotic or squeezed prose.** Short sentences are not the goal. Clear ones are.
+
+> Bad: The operator does the start of the export. The system does the creation
+> of the file. Link: 7 d expiry, owner-only.
+>
+> Good: When you start an export, Conveyor builds the file and sends you a link.
+> Only you can open the link, and it stops working after seven days.
