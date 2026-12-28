@@ -58,11 +58,11 @@ func (c *planChecker) warn(itemID, rule, format string, args ...any) {
 	c.diagnostics = append(c.diagnostics, PlanDiagnostic{ItemID: itemID, Rule: rule, Reason: fmt.Sprintf(format, args...), Warning: true})
 }
 
-// planRuleSize names the size warnings (req-short-documents REQ-3; DEC-188(1)).
+// planRuleSize names the size warnings.
 const planRuleSize = "size"
 
-// warnSize adds one warning for each size limit the item passes. The
-// sentence is the shared measure's, unchanged; a size finding never fails
+// warnSize adds one warning for each size guideline the item passes. The
+// advice is the shared measure's, unchanged; a size finding never fails
 // the check.
 func (c *planChecker) warnSize(itemID, kind string, content core.SizeContent) {
 	for _, sentence := range core.DocumentSizeWarnings(kind, content) {
@@ -236,7 +236,7 @@ func (c *planChecker) checkRequirement(item PlanItem, hasTasks bool, taskCitatio
 			}
 		}
 		c.warnSize(item.ID, core.SizeKindRequirement, core.SizeContent{Markdown: document.Markdown, Statements: document.Statements})
-		c.checkShortDocRequirement(item, document.Markdown)
+		c.checkShortDocRequirement(item, document)
 	}
 	base, baseOK := c.checkRevisionBase(item)
 	if err != nil || !hasTasks || (item.Mode == PlanModeRevise && !baseOK) {
