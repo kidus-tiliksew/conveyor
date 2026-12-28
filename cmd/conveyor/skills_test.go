@@ -1258,9 +1258,15 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 	required := map[string][]string{
 		guide: {
 			"A document holds only what a person wants to be asked about before it changes.",
-			"250 words, 7 statements",
+			"with criteria that prove it | 600 words |",
+			"An older requirement that still holds several statements keeps a ceiling of 7 statements as well as its 600 words.",
 			"600 words, 8 steps, 10 rules",
-			"200 words, 5 rules",
+			"500 words, 5 rules",
+			"800 words, 5 rules",
+			"The 800 words of an architecture decision leave out diagram source.",
+			"Cover one capability with one user story: who wants an outcome, what they want, and why.",
+			"`## Target state`", "`## Transition rules`", "`## Rollback plan`",
+			"You can add a diagram in a code block marked `mermaid`.",
 			"The ceilings are advice, not targets, and no document is refused for its length.",
 			"A sentence over 35 words is probably a run-on",
 			"## Split, don't squeeze",
@@ -1275,6 +1281,8 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 		playbook: {
 			"That writing guide owns the content test, the shape of each document, the length ceilings, the prose rules, and the examples (DEC-295(1)).",
 			"Size and wording alone never block work (DEC-188).",
+			"Give a new requirement one statement that holds one `user_story`.",
+			"Use an architecture decision for a structural change that takes several tasks or is hard to reverse (DEC-303(3)).",
 			"Every requirement carries externally verifiable acceptance criteria for the behaviors that prove its capability (DEC-297(1)).",
 		},
 		role: {
@@ -1295,6 +1303,9 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 				"criterion is rare",
 				"Add a criterion only to rule out a mistake",
 				"120 words",
+				"250 words",
+				"200 words, 5 rules",
+				"Don't force user stories",
 				"A sentence has at most 25 words",
 				"ref-260823-f4729f",
 				"DEC-162",

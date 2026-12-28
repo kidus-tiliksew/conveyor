@@ -26,14 +26,15 @@ const (
 // descriptions have their own sentence length, so a change here leaves them
 // alone.
 const (
-	RequirementWordLimit      = 250
-	RequirementStatementLimit = 7
-	SystemDesignWordLimit     = 600
-	SystemDesignStepLimit     = 8
-	SystemDesignRuleLimit     = 10
-	DecisionWordLimit         = 200
-	DecisionRuleLimit         = 5
-	SentenceWordLimit         = 35
+	RequirementWordLimit          = 600
+	RequirementStatementLimit     = 7
+	SystemDesignWordLimit         = 600
+	SystemDesignStepLimit         = 8
+	SystemDesignRuleLimit         = 10
+	DecisionWordLimit             = 500
+	ArchitectureDecisionWordLimit = 800
+	DecisionRuleLimit             = 5
+	SentenceWordLimit             = 35
 )
 
 // SizeContent is the text a size measure reads. Only the fields of the given
@@ -62,8 +63,14 @@ var (
 
 const requirementsBlockInfo = "conveyor:requirements"
 
+// architectureSections are the headings that mark a decision's context as an
+// architecture decision. A decision stores no kind, so the measure reads its
+// shape from the text. The shape only picks which advice to show.
+var architectureSections = []string{"Target state", "Transition rules", "Rollback plan"}
+
 // sizeCounts is what the measure reads from one document.
 type sizeCounts struct {
+	architecture  bool
 	words         int
 	statements    int
 	steps         int
@@ -94,8 +101,12 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 		warnings = appendSizeWarning(warnings, "design", counts.steps, "steps", SystemDesignStepLimit)
 		warnings = appendSizeWarning(warnings, "design", counts.rules, "rules", SystemDesignRuleLimit)
 	case SizeKindDecision:
-		warnings = appendSizeWarning(warnings, "decision", counts.words, "words", DecisionWordLimit)
-		warnings = appendSizeWarning(warnings, "decision", counts.rules, "rules", DecisionRuleLimit)
+		name, wordLimit := "decision", DecisionWordLimit
+		if counts.architecture {
+			name, wordLimit = "architecture decision", ArchitectureDecisionWordLimit
+		}
+		warnings = appendSizeWarning(warnings, name, counts.words, "words", wordLimit)
+		warnings = appendSizeWarning(warnings, name, counts.rules, "rules", DecisionRuleLimit)
 	}
 	switch {
 	case counts.longSentences == 1:
@@ -107,10 +118,11 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 }
 
 // measureDocument reads every counted text of a document through the same
-// Markdown block reader. The one difference between kinds is fenced text: a
-// design drops it, and a requirement and a decision count it. A requirement
-// body always drops its conveyor:requirements block, whose statement text is
-// read from the decoded Statements instead.
+// Markdown block reader. The one difference between shapes is fenced text: a
+// design drops it, a requirement and a standard decision count it, and an
+// architecture decision drops only diagram source. A requirement body always
+// drops its conveyor:requirements block, whose statement text is read from the
+// decoded Statements instead.
 func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	measure := sizeMeasure{sentenceLimit: SentenceWordLimit}
 	var counts sizeCounts
@@ -134,9 +146,13 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 		counts.steps = measure.sectionItems["How it works"]
 		counts.rules = measure.sectionItems["Rules"]
 	case SizeKindDecision:
-		counts.rules = measure.markdown(content.Decision.Statement, sizeKeepFences)
-		measure.markdown(content.Decision.Context, sizeKeepFences)
-		measure.markdown(content.Decision.AlternativesRejected, sizeKeepFences)
+		drop := sizeKeepFences
+		if counts.architecture = isArchitectureContext(content.Decision.Context); counts.architecture {
+			drop = sizeDropDiagrams
+		}
+		counts.rules = measure.markdown(content.Decision.Statement, drop)
+		measure.markdown(content.Decision.Context, drop)
+		measure.markdown(content.Decision.AlternativesRejected, drop)
 	default:
 		return sizeCounts{}, false
 	}
@@ -144,6 +160,20 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	counts.longSentences = measure.longSentences
 	counts.longest = measure.longest
 	return counts, true
+}
+
+// isArchitectureContext reports whether a decision's context has a heading for
+// every architecture section. It uses the block reader, so a heading inside a
+// fence or a quotation is an example and does not count.
+func isArchitectureContext(context string) bool {
+	var scan sizeMeasure
+	scan.markdown(context, sizeDropFences)
+	for _, section := range architectureSections {
+		if !scan.headings[section] {
+			return false
+		}
+	}
+	return true
 }
 
 func appendSizeWarning(warnings []string, name string, count int, unit string, limit int) []string {
@@ -160,6 +190,13 @@ type sizeFencePolicy func(info string) bool
 func sizeDropFences(string) bool { return true }
 func sizeKeepFences(string) bool { return false }
 
+// sizeDropDiagrams drops a fence whose first info word is mermaid. Readers see
+// the drawing, not its source, so the source is not prose to shorten.
+func sizeDropDiagrams(info string) bool {
+	fields := strings.Fields(info)
+	return len(fields) > 0 && fields[0] == "mermaid"
+}
+
 // sizeMeasure accumulates word, sentence, and list counts over the counted
 // text of one document.
 type sizeMeasure struct {
@@ -171,7 +208,9 @@ type sizeMeasure struct {
 	// sectionItems counts numbered list items under each heading text, up
 	// to the next heading of the same or a higher level.
 	sectionItems map[string]int
-	sentence     int
+	// headings holds the text of every heading outside a fence.
+	headings map[string]bool
+	sentence int
 }
 
 type sizeFence struct {
@@ -199,6 +238,7 @@ type sizeFence struct {
 func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	if m.sectionItems == nil {
 		m.sectionItems = map[string]int{}
+		m.headings = map[string]bool{}
 	}
 	type section struct {
 		level int
@@ -242,6 +282,7 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 				sections = sections[:len(sections)-1]
 			}
 			sections = append(sections, section{level: level, text: heading})
+			m.headings[heading] = true
 			m.words += sizeWordCount(heading)
 			m.text(heading)
 			m.endSentence()

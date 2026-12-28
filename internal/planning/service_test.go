@@ -1803,6 +1803,38 @@ func TestPlanningDocumentToolsReturnSizeWarnings(t *testing.T) {
 	}
 }
 
+// The chat tool gives the same advice as the shared measure for an architecture
+// decision, and stores every section of one that passes the limit.
+func TestPlanningArchitectureDecisionSizeWarnings(t *testing.T) {
+	ctx, st, session := planningFixture(t, "session-261228-architecture")
+	service := &Service{Store: st, Model: "planner", Prompt: testPlanningPrompt}
+	sections := "\n\n## Target state\n\n```mermaid\n" + strings.Repeat("one --> two\n", 500) + "```\n\n## Transition rules\n\n## Rollback plan"
+	for _, test := range []struct {
+		words int
+		want  []string
+	}{
+		{793, nil},
+		{794, []string{"This architecture decision has 801 words (guideline: 800). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}},
+	} {
+		// The three headings hold six words and the other option holds one.
+		reasons := sizeTestProse(test.words) + sections
+		execution, err := service.executeTool(ctx, session, toolCall{Name: "propose_decision", ArgumentsJSON: jsonString(t, map[string]any{
+			"statement": "1.", "context": reasons, "alternatives_rejected": "None.",
+		})}, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := execution.Output.(map[string]any)
+		if got, _ := output["size_warnings"].([]string); !reflect.DeepEqual(got, test.want) {
+			t.Fatalf("%d words: size_warnings = %q, want %q", test.words, got, test.want)
+		}
+		decisions, err := st.ListDecisions(ctx)
+		if err != nil || !slices.ContainsFunc(decisions, func(decision core.Decision) bool { return decision.Context == reasons }) {
+			t.Fatalf("%d words: the stored context changed, err=%v", test.words, err)
+		}
+	}
+}
+
 // component-planning v14 (Turns): the result byte limit counts
 // size_warnings. A result that fits only without its warnings gets the
 // existing limit error unchanged; a result that fits with them keeps every

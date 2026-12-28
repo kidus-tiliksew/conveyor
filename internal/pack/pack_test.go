@@ -154,7 +154,7 @@ func TestPlanningRoleCarriesTheWritingGuide(t *testing.T) {
 		t.Error("planning role file does not place the writing guide once")
 	}
 	for _, copied := range []string{
-		"250 words", "600 words", "35 words", "Split, don't squeeze",
+		"500 words", "600 words", "800 words", "35 words", "Rollback plan", "Split, don't squeeze",
 		"asked about before it changes", "at most 7 statements",
 		"number up to", "modal verbs", "conversational residue", "`Links: <",
 	} {
