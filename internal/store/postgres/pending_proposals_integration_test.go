@@ -122,9 +122,11 @@ func TestDirectVersionDismissalClearsPendingProjectionAndKeepsHistoryIntegration
 	reproposed, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{
 		DocumentID: design.ID, Content: designContent, Origin: designVersion.Origin, OriginTaskID: designVersion.OriginTaskID,
 	})
-	var archived *store.SystemDesignArchivedError
-	if !errors.As(err, &archived) {
+	if err != nil || reproposed.Version != 2 || reproposed.Deduplicated {
 		t.Fatalf("design reproposal=%+v err=%v", reproposed, err)
+	}
+	if items, listErr := st.ListPendingProposals(ctx); listErr != nil || len(items) != 1 || items[0].ID != design.ID || items[0].Version != 2 {
+		t.Fatalf("pending after the reopening=%+v err=%v", items, listErr)
 	}
 }
 

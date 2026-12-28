@@ -430,8 +430,8 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		}
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
-		// dropped is not mistaken for identifier reuse. The
-		// numbers of dismissed versions count only after a first confirmation.
+		// dropped is not mistaken for identifier reuse. The numbers of dismissed
+		// versions count only after a first confirmation.
 		var latestVersion int
 		var issued []string
 		history, err := documentRows(ctx, tx, `SELECT version,statements_json,retired FROM requirement_versions WHERE workspace_id=? AND requirement_id=? ORDER BY version`, version.Workspace, version.RequirementID)
