@@ -113,6 +113,10 @@ func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, e
 	return decision, err
 }
 
+func (m *memory) WithDecisionReplaceLocks(ctx context.Context, _ string, decisionIDs []string, fn func(context.Context) error) error {
+	return NestDecisionReplaceLocks(ctx, m.WithTaskSideEffectLock, decisionIDs, fn)
+}
+
 func (m *memory) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -147,12 +151,15 @@ func (m *memory) ActivateInitialDecision(ctx context.Context, decision core.Deci
 	if err != nil {
 		return core.Decision{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if decision, err = ActivateInitialDecision(ctx, m.decisionRowsLocked(ctx), decision); err != nil {
-		return core.Decision{}, err
-	}
-	return m.decisionWithSupersessionSweepLocked(decision), nil
+	return ActivateUnderReplaceLock(ctx, m.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		active, err := ActivateInitialDecision(ctx, m.decisionRowsLocked(ctx), decision)
+		if err != nil {
+			return core.Decision{}, err
+		}
+		return m.decisionWithSupersessionSweepLocked(active), nil
+	})
 }
 
 // taskDecisionMergeRefusalLocked asks before the first write of a completing

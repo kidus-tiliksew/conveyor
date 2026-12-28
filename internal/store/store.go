@@ -608,6 +608,11 @@ type DocumentStore interface {
 	// task to merge or close, in numeric order and without their supersession
 	// records. A merge reads it, so it selects no other decision.
 	ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error)
+	// WithDecisionReplaceLocks runs fn while it holds the replacement lock of
+	// each decision, taken in the given order. The caller holds taskID's
+	// side-effect lock. The number of decisions never changes how many
+	// connections the call holds.
+	WithDecisionReplaceLocks(ctx context.Context, taskID string, decisionIDs []string, fn func(context.Context) error) error
 	// ActivateInitialDecision stores a factory choice and puts it into effect.
 	// It is for the server's Build start alone and no route reaches it.
 	ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error)

@@ -130,6 +130,12 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 	return decision, err
 }
 
+// WithDecisionReplaceLocks nests session locks, which all sit on the one
+// connection that holds the task's lock.
+func (s *Store) WithDecisionReplaceLocks(ctx context.Context, _ string, decisionIDs []string, fn func(context.Context) error) error {
+	return store.NestDecisionReplaceLocks(ctx, s.WithTaskSideEffectLock, decisionIDs, fn)
+}
+
 func (s *Store) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskPendingDecisions")
 	rows, err := s.boundary.Query(ctx, decisionSelect+` WHERE workspace_id=$1 AND author_kind='factory' AND origin_task_id=$2 AND lifecycle='pending' ORDER BY substring(id from 5)::integer`, workspace(ctx), taskID)
@@ -166,12 +172,14 @@ func (s *Store) ActivateInitialDecision(ctx context.Context, decision core.Decis
 	if err = store.CheckDecisionRepositories(ctx, s, decision); err != nil {
 		return core.Decision{}, err
 	}
-	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
-		// The lock also keeps two starts from recording the same choice twice.
-		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-			return core.Decision{}, err
-		}
-		return store.ActivateInitialDecision(ctx, rows, decision)
+	return store.ActivateUnderReplaceLock(ctx, s.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
+		return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
+			// The lock also keeps two starts from recording the same choice twice.
+			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
+				return core.Decision{}, err
+			}
+			return store.ActivateInitialDecision(ctx, rows, decision)
+		})
 	})
 }
 

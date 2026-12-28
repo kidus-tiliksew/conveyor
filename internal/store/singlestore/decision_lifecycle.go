@@ -148,6 +148,19 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 	return decision, err
 }
 
+// WithDecisionReplaceLocks takes every lock on the transaction that holds the
+// task's lock. A connection for each one could use up the pool, and the merge
+// would then wait for a connection that only it can free. The locks end with the
+// task's lock.
+func (s *Store) WithDecisionReplaceLocks(ctx context.Context, taskID string, decisionIDs []string, fn func(context.Context) error) error {
+	for _, id := range decisionIDs {
+		if err := s.lockOnTaskSession(ctx, documentWorkspace(ctx), taskID, store.DecisionReplaceLockKey(id)); err != nil {
+			return err
+		}
+	}
+	return fn(ctx)
+}
+
 func (s *Store) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskPendingDecisions")
 	return factoryDecisions(ctx, s.db, "", taskPendingDecisionSQL, taskID, taskID)
@@ -217,12 +230,14 @@ func (s *Store) ActivateInitialDecision(ctx context.Context, decision core.Decis
 	if err = store.CheckDecisionRepositories(ctx, s, decision); err != nil {
 		return core.Decision{}, err
 	}
-	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
-		// The lock also keeps two starts from recording the same choice twice.
-		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-			return core.Decision{}, err
-		}
-		return store.ActivateInitialDecision(ctx, rows, decision)
+	return store.ActivateUnderReplaceLock(ctx, s.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
+		return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
+			// The lock also keeps two starts from recording the same choice twice.
+			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
+				return core.Decision{}, err
+			}
+			return store.ActivateInitialDecision(ctx, rows, decision)
+		})
 	})
 }
 

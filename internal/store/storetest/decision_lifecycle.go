@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -52,6 +53,7 @@ func runDecisionLifecycle(t *testing.T, x Fixture) {
 		{"Initial", (*decisionWorld).initial},
 		{"AdoptionRace", (*decisionWorld).adoptionRace},
 		{"AdoptionWaitsForMerge", (*decisionWorld).adoptionWaitsForMerge},
+		{"ManyReplacements", (*decisionWorld).manyReplacements},
 		{"ChangingPolicy", (*decisionWorld).changingPolicy},
 	} {
 		t.Run(run.name, func(t *testing.T) { run.run(w, t) })
@@ -236,6 +238,9 @@ func (w *decisionWorld) refusedScope(t *testing.T) {
 		},
 		"no path":                   func(d *core.Decision) { d.Governs = []core.GovernedScope{{Repository: "conveyor", Paths: []string{}}} },
 		"architecture without plan": func(d *core.Decision) { d.Kind = core.DecisionArchitecture },
+		"empty architecture headings": func(d *core.Decision) {
+			d.Kind, d.Context = core.DecisionArchitecture, "## Target state\n\n## Transition rules\n\n## Rollback plan\n"
+		},
 		"plan on a standard choice": func(d *core.Decision) { d.TargetState = "Later." },
 	} {
 		decision := w.decision("Refused: " + name)
@@ -565,7 +570,7 @@ func (w *decisionWorld) initial(t *testing.T) {
 }
 
 // adoptionWaitsForMerge holds a task's merge act open, as a forge call does, and
-// starts the two acts that could take the replaced decision away. Neither
+// starts the three acts that could take the replaced decision away. Neither
 // finishes until the merge has settled, and neither then succeeds.
 func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 	prior := w.initialDecision(t, "Replaced by an open merge.")
@@ -576,8 +581,10 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 	human.Origin, human.Supersedes = core.DecisionOriginOperator, prior.ID
 	proposed, err := w.st.ProposeDecision(w.person, human)
 	requireOK(t, err)
+	build := w.decision("A Build's replacement.")
+	build.Origin, build.OriginSessionID, build.Supersedes = core.DecisionOriginPlanning, "planning-open-merge", prior.ID
 	w.approve(t, taskID)
-	adopted, confirmed := make(chan error, 1), make(chan error, 1)
+	adopted, confirmed, started := make(chan error, 1), make(chan error, 1), make(chan error, 1)
 	requireOK(t, w.st.WithTaskSideEffectLock(w.allowed, taskID, func(ctx context.Context) error {
 		return store.WithTaskDecisionReplacements(ctx, w.st, taskID, func(ctx context.Context) error {
 			if err := store.CheckTaskDecisionsMerge(ctx, w.st, taskID); err != nil {
@@ -585,11 +592,14 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 			}
 			go func() { _, err := w.st.AdoptDecision(w.person, prior.ID); adopted <- err }()
 			go func() { _, err := w.st.ConfirmDecision(w.person, proposed.ID); confirmed <- err }()
+			go func() { _, err := w.st.ActivateInitialDecision(w.allowed, build); started <- err }()
 			select {
 			case err := <-adopted:
 				t.Errorf("the adoption did not wait for the merge: %v", err)
 			case err := <-confirmed:
 				t.Errorf("the confirmation did not wait for the merge: %v", err)
+			case err := <-started:
+				t.Errorf("the initial choice did not wait for the merge: %v", err)
 			case <-time.After(300 * time.Millisecond):
 			}
 			return w.perform(ctx, taskID, core.TaskMergeConfirm)
@@ -597,8 +607,41 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 	}))
 	requireDecisionError(t, <-adopted, store.ErrDecisionAdoption)
 	requireDecisionError(t, <-confirmed, store.ErrDecisionSupersessionConflict)
+	requireDecisionError(t, <-started, store.ErrDecisionSupersessionConflict)
 	if got := w.read(t, prior.ID); got.SupersededBy != recorded.ID || !w.read(t, recorded.ID).IsActive() {
 		t.Fatalf("the merge did not settle: %+v", got)
+	}
+}
+
+// manyReplacements merges a task that replaces more decisions than a store has
+// connections. A lock that held a connection for each would never finish.
+func (w *decisionWorld) manyReplacements(t *testing.T) {
+	const count = 18
+	_, request := w.claim(t, core.StageImplement)
+	recorded := make([]core.Decision, count)
+	for i := range recorded {
+		prior := w.initialDecision(t, fmt.Sprintf("Replaced choice %d.", i))
+		request.Decision = w.decision(fmt.Sprintf("Replacing choice %d.", i))
+		request.Decision.Supersedes = prior.ID
+		var err error
+		recorded[i], err = w.st.RecordTaskDecision(w.allowed, request)
+		requireOK(t, err)
+	}
+	w.approve(t, request.TaskID)
+	ctx, cancel := context.WithTimeout(w.allowed, 45*time.Second)
+	defer cancel()
+	requireOK(t, w.st.WithTaskSideEffectLock(ctx, request.TaskID, func(ctx context.Context) error {
+		return store.WithTaskDecisionReplacements(ctx, w.st, request.TaskID, func(ctx context.Context) error {
+			if err := store.CheckTaskDecisionsMerge(ctx, w.st, request.TaskID); err != nil {
+				return err
+			}
+			return w.perform(ctx, request.TaskID, core.TaskMergeConfirm)
+		})
+	}))
+	for _, decision := range recorded {
+		if !w.read(t, decision.ID).IsActive() {
+			t.Fatalf("%s did not take effect", decision.ID)
+		}
 	}
 }
 

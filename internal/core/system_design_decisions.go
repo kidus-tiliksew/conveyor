@@ -123,10 +123,14 @@ func NormalizeDecision(d Decision) (Decision, error) {
 	}
 	d.TargetState, d.TransitionRules, d.RollbackPlan = strings.TrimSpace(d.TargetState), strings.TrimSpace(d.TransitionRules), strings.TrimSpace(d.RollbackPlan)
 	if d.Kind == DecisionArchitecture {
-		// The three sections stand in their own fields or, as the writing
-		// guidance shows them, under headings of the context.
-		if (d.TargetState == "" || d.TransitionRules == "" || d.RollbackPlan == "") && !isArchitectureContext(d.Context) {
-			return d, fmt.Errorf("an architecture decision requires target_state, transition_rules, and rollback_plan, or a context heading for each")
+		// Each section stands in its own field or, as the writing guidance
+		// shows it, as text under its heading in the context. A heading alone
+		// states nothing.
+		written := architectureContextSections(d.Context)
+		for index, field := range []struct{ name, text string }{{"target_state", d.TargetState}, {"transition_rules", d.TransitionRules}, {"rollback_plan", d.RollbackPlan}} {
+			if heading := architectureSections[index]; field.text == "" && !written[heading] {
+				return d, fmt.Errorf("an architecture decision requires %s, or text under a %q heading in its context", field.name, heading)
+			}
 		}
 	} else if d.TargetState != "" || d.TransitionRules != "" || d.RollbackPlan != "" {
 		return d, fmt.Errorf("only an architecture decision takes target_state, transition_rules, or rollback_plan")

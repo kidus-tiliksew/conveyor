@@ -166,6 +166,14 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	return counts, true
 }
 
+// architectureContextSections returns the architecture sections that a
+// decision's context fills: a real heading with text under it.
+func architectureContextSections(context string) map[string]bool {
+	scan := sizeMeasure{listFences: true}
+	scan.markdown(context, sizeDropFences)
+	return scan.filled
+}
+
 // isArchitectureContext reports whether a decision's context has a heading for
 // every architecture section. It uses the block reader, so a heading inside a
 // fence or a quotation is an example and does not count.
@@ -214,6 +222,9 @@ type sizeMeasure struct {
 	sectionItems map[string]int
 	// headings holds the text of every heading outside a fence.
 	headings map[string]bool
+	// filled holds the heading of every section with text of its own. A
+	// heading below it is no text, and a diagram is.
+	filled map[string]bool
 	// listFences also reads a fence that opens on a list item's own line, so
 	// that an example or a diagram in a list is not read as prose. Only
 	// architecture decisions use it; the other shapes keep their counts.
@@ -249,7 +260,7 @@ type sizeFence struct {
 func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	if m.sectionItems == nil {
 		m.sectionItems = map[string]int{}
-		m.headings = map[string]bool{}
+		m.headings, m.filled = map[string]bool{}, map[string]bool{}
 	}
 	type section struct {
 		level int
@@ -259,6 +270,14 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	var fence *sizeFence
 	inTable, delimiterRow := false, -1
 	numbered := 0
+	fill := func(line string) {
+		if strings.IndexFunc(line, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) < 0 {
+			return
+		}
+		for _, open := range sections {
+			m.filled[open.text] = true
+		}
+	}
 	countItem := func(line string) {
 		if !sizeNumberedItem.MatchString(line) {
 			return
@@ -288,6 +307,7 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 				m.endSentence()
 				continue
 			}
+			fill(line)
 			if !fence.drop {
 				m.words += sizeWordCount(line)
 				m.text(line)
@@ -336,6 +356,8 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 			inTable, delimiterRow = true, index+1
 			m.endSentence()
 		}
+		// A list marker without text after it says nothing.
+		fill(sizeListItem.ReplaceAllString(line, ""))
 		if inTable {
 			m.words += sizeWordCount(line)
 			continue

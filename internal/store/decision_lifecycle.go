@@ -73,9 +73,9 @@ func withStableDecisionPolicy(ctx context.Context) context.Context {
 
 // DecisionReplaceLockKey names the lock that orders the acts on one decision
 // that a task's merge can replace. The merge holds it from its check until the
-// decision is replaced, and an adoption or another replacement waits for it.
-// Without it, a person could adopt the decision while the forge merges, and the
-// forge merge cannot be undone.
+// decision is replaced, and an adoption or another replacement, an initial
+// choice of a Build included, waits for it. Without it, one of them could take
+// the decision away while the forge merges, and that merge cannot be undone.
 func DecisionReplaceLockKey(decisionID string) string { return "decision-replace/" + decisionID }
 
 // WithTaskDecisionReplacements runs fn, a task's whole merge act, while it holds
@@ -83,7 +83,7 @@ func DecisionReplaceLockKey(decisionID string) string { return "decision-replace
 // side-effect lock.
 func WithTaskDecisionReplacements(ctx context.Context, st interface {
 	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
-	WithTaskSideEffectLock(context.Context, string, func(context.Context) error) error
+	WithDecisionReplaceLocks(context.Context, string, []string, func(context.Context) error) error
 }, taskID string, fn func(context.Context) error) error {
 	pending, err := st.ListTaskPendingDecisions(ctx, taskID)
 	if err != nil {
@@ -95,15 +95,23 @@ func WithTaskDecisionReplacements(ctx context.Context, st interface {
 			replaced = append(replaced, decision.Supersedes)
 		}
 	}
+	if len(replaced) == 0 {
+		return fn(ctx)
+	}
 	// One order for every caller keeps two merges from waiting for each other.
 	core.SortDecisionIDs(replaced)
-	for _, id := range slices.Backward(slices.Compact(replaced)) {
-		inner := fn
-		fn = func(ctx context.Context) error {
-			return st.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(id), inner)
-		}
+	return st.WithDecisionReplaceLocks(ctx, taskID, slices.Compact(replaced), fn)
+}
+
+// NestDecisionReplaceLocks takes the lock of each decision in order with lock,
+// for a store whose nested locks share one session.
+func NestDecisionReplaceLocks(ctx context.Context, lock func(context.Context, string, func(context.Context) error) error, decisionIDs []string, fn func(context.Context) error) error {
+	if len(decisionIDs) == 0 {
+		return fn(ctx)
 	}
-	return fn(ctx)
+	return lock(ctx, DecisionReplaceLockKey(decisionIDs[0]), func(ctx context.Context) error {
+		return NestDecisionReplaceLocks(ctx, lock, decisionIDs[1:], fn)
+	})
 }
 
 // factoryDecisionRefusal judges one factory decision. Without a source the
@@ -347,6 +355,21 @@ func RecordTaskDecision(ctx context.Context, rows DecisionRows, request TaskDeci
 		}
 	}
 	return insertFactoryDecision(rows, decision)
+}
+
+// ActivateUnderReplaceLock runs activate, the whole transaction of an initial
+// choice, while it holds the lock of the decision that the choice replaces. It
+// takes the lock before the transaction, as an adoption does.
+func ActivateUnderReplaceLock(ctx context.Context, lock func(context.Context, string, func(context.Context) error) error, decision core.Decision, activate func(context.Context) (core.Decision, error)) (core.Decision, error) {
+	if decision.Supersedes == "" {
+		return activate(ctx)
+	}
+	var active core.Decision
+	err := lock(ctx, DecisionReplaceLockKey(decision.Supersedes), func(ctx context.Context) (err error) {
+		active, err = activate(ctx)
+		return err
+	})
+	return active, err
 }
 
 // ActivateInitialDecision stores a permitted initial choice and puts it into
