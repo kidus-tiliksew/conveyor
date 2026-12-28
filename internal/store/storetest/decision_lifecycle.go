@@ -66,10 +66,15 @@ func (w *decisionWorld) decision(statement string) core.Decision {
 
 func (w *decisionWorld) claim(t *testing.T, stage core.Stage) (core.WorkOrder, store.TaskDecisionRequest) {
 	t.Helper()
+	return w.claimFor(t, stage, time.Hour)
+}
+
+func (w *decisionWorld) claimFor(t *testing.T, stage core.Stage, lease time.Duration) (core.WorkOrder, store.TaskDecisionRequest) {
+	t.Helper()
 	order := newAggregateOrder(t, w.x, stage)
 	session := order.ID + "-session"
 	claimed, err := ClaimWorkOrder(w.ctx, w.st, order.ID, core.WorkOrderClaim{ClaimantID: "run:decider", OwnerUserID: "decider", SessionID: session,
-		ClientToken: session + "-" + core.NewTaskID(), Lease: time.Hour, ExecutionTimeout: 4 * time.Hour})
+		ClientToken: session + "-" + core.NewTaskID(), Lease: lease, ExecutionTimeout: 4 * time.Hour})
 	requireOK(t, err)
 	return claimed, store.TaskDecisionRequest{TaskID: claimed.TaskID, Claim: store.ClaimBinding{WorkOrderID: claimed.ID, SessionID: session, ClaimantID: "run:decider"}}
 }
@@ -297,6 +302,9 @@ func (w *decisionWorld) deniedClaims(t *testing.T) {
 	try("another task", mixed, store.ErrWorkOrderClaimUnauthorized)
 	_, verify := w.claim(t, core.StageVerify)
 	try("verify stage", verify, store.ErrWorkOrderClaimUnauthorized)
+	expired, late := w.claimFor(t, core.StageImplement, time.Millisecond)
+	time.Sleep(time.Until(expired.LeaseExpiresAt) + 10*time.Millisecond)
+	try("expired claim", late, store.ErrWorkOrderClaimLost)
 	queued := newAggregateOrder(t, w.x)
 	try("no claim", store.TaskDecisionRequest{TaskID: queued.TaskID, Claim: store.ClaimBinding{WorkOrderID: queued.ID, SessionID: "none", ClaimantID: "run:decider"}}, store.ErrWorkOrderClaimUnauthorized)
 	if after := total(t, w); after != before {
@@ -422,6 +430,10 @@ func (w *decisionWorld) adoption(t *testing.T) {
 	}
 	_, err := w.st.AdoptDecision(w.person, "DEC-99999")
 	requireDecisionError(t, err, store.ErrNotFound)
+	_, err = w.st.AdoptDecision(store.WithWorkspace(w.person, "decision-elsewhere"), decision.ID)
+	if err == nil || w.read(t, decision.ID).OwnerKind != core.DecisionFactory {
+		t.Fatalf("another workspace adopted the decision: %v", err)
+	}
 	adopted, err := w.st.AdoptDecision(w.person, decision.ID)
 	requireOK(t, err)
 	requireDecisionState(t, adopted, core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionHuman)
