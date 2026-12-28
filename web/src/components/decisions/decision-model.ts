@@ -196,6 +196,23 @@ export function statementClauses(statement: string): string[] | null {
   })
 }
 
+const listItemLine = /^\s*(?:[0-9]+[.)]|[-*+])\s/
+
+// The short text a heading or list row shows for a decision. A decision opens
+// with a summary and then lists its rules, and a title that runs the rules
+// together is unreadable. The summary is clause (1) of a clause-numbered
+// statement, or else the paragraph before the first blank line or list item.
+// A statement that opens with a list has no summary, so its whole text stays.
+export function decisionHeadline(statement: string): string {
+  const firstClause = statementClauses(statement)?.[0]
+  if (firstClause) return firstClause
+  const trimmed = statement.trim()
+  const lines = trimmed.split('\n')
+  const end = lines.findIndex((line) => !line.trim() || listItemLine.test(line))
+  if (end === 0) return trimmed
+  return (end < 0 ? lines : lines.slice(0, end)).map((line) => line.trim()).join(' ')
+}
+
 // One row per rejected alternative. The record holds prose that names each
 // alternative before a colon, so a row starts at each line and at each
 // sentence holding a colon; a sentence without one continues the row before

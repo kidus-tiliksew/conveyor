@@ -4,6 +4,7 @@ import { buildTimeline, type TimelineEntry } from '../../lib/activity'
 import type { ActivityItem, SpecVersion } from '../../lib/types'
 import { absoluteTime, relativeTime } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
+import { decisionHeadline } from '../decisions/decision-model'
 import { CheckpointProposalDiff } from '../task/checkpoint-proposal-diff'
 import { CheckStatusList } from '../task/next-action-checks'
 import { MergeGateReviewCard } from '../task/review-panel'
@@ -325,7 +326,7 @@ function CheckpointContext({ item }: { item: ActivityItem }) {
                   >
                     {proposal.id}
                   </Link>{' '}
-                  · {proposal.title}
+                  · {decisionHeadline(proposal.title)}
                   {proposal.confirm_withheld_reason && (
                     <p className="text-xs text-muted">{proposal.confirm_withheld_reason}</p>
                   )}
