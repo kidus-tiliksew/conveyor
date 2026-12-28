@@ -414,17 +414,18 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 	}
 	// Every REQ-n the document has ever issued, so reinstating a statement that
 	// an unconfirmed proposal dropped is not mistaken for identifier reuse. The
-	// numbers of dismissed versions count only after a first confirmation.
-	var issued []string
+	// numbers of dismissed versions stay free until a first confirmation.
+	var issued, dismissed []string
 	for _, previous := range existing {
-		if requirement.CurrentVersion == 0 && previous.Retired {
-			continue
-		}
 		for _, statement := range previous.Statements {
-			issued = append(issued, core.RequirementStatementIDs(statement)...)
+			if previous.Retired {
+				dismissed = append(dismissed, core.RequirementStatementIDs(statement)...)
+			} else {
+				issued = append(issued, core.RequirementStatementIDs(statement)...)
+			}
 		}
 	}
-	if err := core.ValidateRequirementProposal(requirement.CurrentVersion, requirement.StatementHighWaterMark, issued, version.Statements); err != nil {
+	if err := core.ValidateRequirementProposal(requirement.CurrentVersion, requirement.StatementHighWaterMark, issued, dismissed, version.Statements); err != nil {
 		return core.RequirementVersion{}, Refuse(err)
 	}
 	if requirement.DismissedDraft() {

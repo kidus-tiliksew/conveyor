@@ -60,8 +60,9 @@ type planPushEntry struct {
 	State planProposalState
 	// PendingVersions preserves prior pending versions across a pending v2 amendment.
 	PendingVersions []int
-	// Dismissed is the version whose dismissal led to this push; zero means
-	// that the draft had no dismissal before it.
+	// Dismissed is the newest dismissed version that this push follows, of this
+	// draft or of the document that the push reopens. Zero means that there is
+	// none.
 	Dismissed int
 }
 
@@ -232,6 +233,9 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 				continue
 			}
 			if err := p.checkDocument(ctx, entry.Item); err != nil {
+				return nil, err
+			}
+			if err := p.followDismissedDraft(ctx, entry); err != nil {
 				return nil, err
 			}
 		case PlanKindTask:

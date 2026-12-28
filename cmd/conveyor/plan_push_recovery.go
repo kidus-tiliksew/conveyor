@@ -147,6 +147,41 @@ func (p *planPusher) earlierPendingVersions(ctx context.Context, item PlanItem, 
 	return pending, nil
 }
 
+// followDismissedDraft records the newest version of a dismissed draft that a
+// create reopens, also when another draft pushed it. All its versions are
+// dismissed, so a later recovery knows that none of them is the lost post, even
+// when one holds the same text.
+func (p *planPusher) followDismissedDraft(ctx context.Context, entry *planPushEntry) error {
+	item := entry.Item
+	if item.Mode != PlanModeCreate {
+		return nil
+	}
+	if item.Kind == PlanKindRequirement {
+		if requirement, held := p.requirements[item.ID]; !held || !requirement.DismissedDraft() {
+			return nil
+		}
+		versions, err := p.api.requirementVersions(ctx, item.ID)
+		if err != nil {
+			return fmt.Errorf("read requirement %s versions: %w", item.ID, err)
+		}
+		for _, version := range versions {
+			entry.Dismissed = max(entry.Dismissed, version.Version)
+		}
+		return nil
+	}
+	if design, held := p.designs[item.ID]; !held || !design.DismissedDraft() {
+		return nil
+	}
+	versions, err := p.api.systemDesignVersions(ctx, item.ID)
+	if err != nil {
+		return fmt.Errorf("read system design %s versions: %w", item.ID, err)
+	}
+	for _, version := range versions {
+		entry.Dismissed = max(entry.Dismissed, version.Version)
+	}
+	return nil
+}
+
 // planNormalizeContent applies the factory's content normalization for the
 // kind: the requirement parser's edge trimming, or
 // conveyor:internal/core/system_design.go#NormalizeSystemDesignContent.
@@ -279,8 +314,10 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		foreign = func(candidate version) bool {
 			// The lost post followed the dismissal of record.Version, so a
 			// version dismissed up to there is an earlier post. A redraft can
-			// repeat its text, for example to change only the title.
-			if candidate.dismissed && candidate.number <= record.Version {
+			// repeat its text, for example to change only the title. An item
+			// that changed since the lost post needs a new proposal when that
+			// post was dismissed too.
+			if candidate.dismissed && (candidate.number <= record.Version || record.Digest != digest) {
 				return true
 			}
 			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)

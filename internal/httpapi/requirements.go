@@ -478,6 +478,7 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 		title := requirement.Title
 		// A proposal that reopens a dismissed draft can rename it.
 		if requirement.DismissedDraft() {
+			title, _ = core.ConfirmedDocumentTitle(requirement.Title, version.Content)
 			if reopened, getErr := s.Store.GetRequirement(r.Context(), id); getErr == nil {
 				title = reopened.Title
 			}

@@ -431,9 +431,9 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
 		// dropped is not mistaken for identifier reuse. The numbers of dismissed
-		// versions count only after a first confirmation.
+		// versions stay free until a first confirmation.
 		var latestVersion int
-		var issued []string
+		var issued, dismissed []string
 		history, err := documentRows(ctx, tx, `SELECT version,statements_json,retired FROM requirement_versions WHERE workspace_id=? AND requirement_id=? ORDER BY version`, version.Workspace, version.RequirementID)
 		if err != nil {
 			return err
@@ -441,24 +441,22 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		for history.Next() {
 			var n int
 			var raw []byte
-			var dismissed bool
-			if err = history.Scan(&n, &raw, &dismissed); err != nil {
+			var retired bool
+			if err = history.Scan(&n, &raw, &retired); err != nil {
 				history.Close()
 				return err
 			}
 			latestVersion = n
-			if currentVersion == 0 && dismissed {
-				continue
-			}
 			statements, e := unmarshalRequirementStatements(raw)
 			if e != nil {
 				history.Close()
 				return e
 			}
 			for _, st := range statements {
-				issued = append(issued, st.ID)
-				for _, ac := range st.AcceptanceCriteria {
-					issued = append(issued, ac.ID)
+				if retired {
+					dismissed = append(dismissed, core.RequirementStatementIDs(st)...)
+				} else {
+					issued = append(issued, core.RequirementStatementIDs(st)...)
 				}
 			}
 		}
@@ -494,7 +492,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			}
 			rows.Close()
 		}
-		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, version.Statements); err != nil {
+		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, dismissed, version.Statements); err != nil {
 			return store.Refuse(err)
 		}
 		version.Version = latestVersion + 1

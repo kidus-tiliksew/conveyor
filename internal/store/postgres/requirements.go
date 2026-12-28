@@ -454,21 +454,22 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
 		// dropped is not mistaken for identifier reuse. The numbers of dismissed
-		// versions count only after a first confirmation.
+		// versions stay free until a first confirmation.
 		var latestVersion int
-		var issued []string
+		var issued, dismissed []string
 		if err := tx.QueryRow(ctx,
 			`SELECT coalesce(max(rv.version), 0),
-			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL), '{}')
+			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL AND NOT rv.retired), '{}'),
+			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL AND rv.retired), '{}')
 			 FROM requirement_versions rv
 			 LEFT JOIN LATERAL jsonb_array_elements(rv.statements_json) statement ON true
 			 LEFT JOIN LATERAL (
 			   SELECT statement->>'id' AS id
 			   UNION ALL
 			   SELECT criterion->>'id' FROM jsonb_array_elements(coalesce(statement->'acceptance_criteria','[]'::jsonb)) criterion
-			 ) ids ON $3 OR NOT rv.retired
+			 ) ids ON true
 			 WHERE rv.workspace_id=$1 AND rv.requirement_id=$2`,
-			version.Workspace, version.RequirementID, currentVersion > 0).Scan(&latestVersion, &issued); err != nil {
+			version.Workspace, version.RequirementID).Scan(&latestVersion, &issued, &dismissed); err != nil {
 			return err
 		}
 		if version.Origin == core.RequirementOriginImplementation {
@@ -498,7 +499,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			}
 			rows.Close()
 		}
-		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, version.Statements); err != nil {
+		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, dismissed, version.Statements); err != nil {
 			return store.Refuse(err)
 		}
 		version.Version = latestVersion + 1

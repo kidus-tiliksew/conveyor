@@ -370,6 +370,27 @@ func runDismissedDraftReuse(t *testing.T, factory RequirementFactory) {
 		})
 	}
 
+	t.Run("dismissed statement numbers are free beside a pending version", func(t *testing.T) {
+		id := "req-" + core.NewTaskID()
+		numbered := func(statements ...core.RequirementStatement) core.RequirementVersion {
+			return core.RequirementVersion{RequirementID: id, Content: "# Beside " + id, Statements: statements, Origin: core.RequirementOriginOperator}
+		}
+		_, _, err := st.CreateRequirement(base, core.Requirement{ID: id, Title: "Beside " + id}, numbered(criterionStatement("REQ-1", "Dismissed.", "AC-1.1")))
+		requireOK(t, err)
+		_, err = st.ProposeRequirementVersion(base, numbered(criterionStatement("REQ-5", "Pending.", "AC-5.5")))
+		requireOK(t, err)
+		_, _, err = st.DismissRequirementVersion(base, id, 1)
+		requireOK(t, err)
+		third, err := st.ProposeRequirementVersion(base, numbered(criterionStatement("REQ-1", "Used again.", "AC-1.1")))
+		if err != nil || third.Version != 3 {
+			t.Fatalf("dismissed number beside a pending version: version=%d err=%v", third.Version, err)
+		}
+		// A pending version still bounds a number that no version used.
+		if _, err = st.ProposeRequirementVersion(base, numbered(requirementStatement("REQ-4", "Never used."))); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("unused number below a pending one: err=%v, want a refusal", err)
+		}
+	})
+
 	t.Run("dismissed statement numbers are free until a confirmation", func(t *testing.T) {
 		numbered := func(id string, statements ...core.RequirementStatement) core.RequirementVersion {
 			return core.RequirementVersion{RequirementID: id, Content: "# Numbers " + id, Statements: statements, Origin: core.RequirementOriginOperator}

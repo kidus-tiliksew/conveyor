@@ -1376,6 +1376,29 @@ func TestPlanPushChangedItems(t *testing.T) {
 		})
 	}
 
+	// A new draft can meet a document that an earlier draft pushed. Its text can
+	// equal the dismissed version, which must not pass for the lost post.
+	t.Run("new draft reopens a dismissed document with the same text", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		earlier := newPlanDraftDir(t)
+		text := "---\nmode: create\n---\n" + planRequirementText("New capability", "AC-1.1")
+		writePlanFile(t, earlier, "requirements/req-new.md", text)
+		mustPushPlan(t, earlier, PlanLayerRequirements)
+		f.dismissRequirement("req-new", 1)
+
+		root := newPlanDraftDir(t)
+		writePlanFile(t, root, "requirements/req-new.md", text)
+		f.refuse["/v1/requirements"] = planFakeRefusal{http.StatusServiceUnavailable, "try again"}
+		if out, err := pushPlan(t, root, PlanLayerRequirements); err == nil {
+			t.Fatalf("refused push succeeded:\n%s", out)
+		}
+		delete(f.refuse, "/v1/requirements")
+		if record := planPushRecord(t, root, "req-new"); record.Phase != PlanPushIntent || record.Version != 1 {
+			t.Fatalf("intent = %+v, want one that follows v1", record)
+		}
+		expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "posted req-new:", "req-new v2 (pending)")
+	})
+
 	// Another item can take the title of a dismissed draft.
 	t.Run("title of a dismissed draft under a new ID", func(t *testing.T) {
 		f := newPlanFakeFactory(t)

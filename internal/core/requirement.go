@@ -495,13 +495,21 @@ func ValidateRequirementStatements(statements []RequirementStatement) error {
 // out. An ID belongs to its statement for the document's whole life, so the
 // check that matters is whether the ID is new to the *document*.
 func ValidateRequirementRevision(highWaterMark int, issuedIDs []string, next []RequirementStatement) error {
+	return validateRequirementRevision(highWaterMark, issuedIDs, issuedIDs, next)
+}
+
+// validateRequirementRevision accepts every ID in issuedIDs again. A new
+// criterion must exceed the criteria of its statement in boundingIDs.
+func validateRequirementRevision(highWaterMark int, issuedIDs, boundingIDs []string, next []RequirementStatement) error {
 	if err := ValidateRequirementStatements(next); err != nil {
 		return err
 	}
 	issued := map[string]bool{}
-	acHighWater := map[int]int{}
 	for _, id := range issuedIDs {
 		issued[id] = true
+	}
+	acHighWater := map[int]int{}
+	for _, id := range boundingIDs {
 		if parent, child, ok := AcceptanceCriterionNumber(id); ok && child > acHighWater[parent] {
 			acHighWater[parent] = child
 		}
@@ -705,17 +713,20 @@ func ReopenedDraftIdentity(id, title, slug, content string) (string, string) {
 
 // ValidateRequirementProposal checks the statements of a document's next
 // version. Statement numbers become permanent with the first confirmed
-// version. Before that, only the numbers of versions that still wait for a
-// decision are taken, so a redraft can use a dismissed number again. The caller
-// leaves the dismissed versions out of issuedIDs while currentVersion is zero.
-func ValidateRequirementProposal(currentVersion, highWaterMark int, issuedIDs []string, next []RequirementStatement) error {
-	if currentVersion == 0 {
-		highWaterMark = 0
-		for _, id := range issuedIDs {
-			if number, ok := RequirementStatementNumber(id); ok {
-				highWaterMark = max(highWaterMark, number)
-			}
+// version. Before that, a redraft can use any number of a dismissed version
+// again, and only the numbers of versions that still wait for a decision bound
+// a new one. dismissedIDs are the numbers of the dismissed versions, and
+// issuedIDs are those of every other version.
+func ValidateRequirementProposal(currentVersion, highWaterMark int, issuedIDs, dismissedIDs []string, next []RequirementStatement) error {
+	all := append(append([]string{}, issuedIDs...), dismissedIDs...)
+	if currentVersion > 0 {
+		return ValidateRequirementRevision(highWaterMark, all, next)
+	}
+	highWaterMark = 0
+	for _, id := range issuedIDs {
+		if number, ok := RequirementStatementNumber(id); ok {
+			highWaterMark = max(highWaterMark, number)
 		}
 	}
-	return ValidateRequirementRevision(highWaterMark, issuedIDs, next)
+	return validateRequirementRevision(highWaterMark, all, issuedIDs, next)
 }
