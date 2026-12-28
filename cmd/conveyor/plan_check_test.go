@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -21,6 +22,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 // Fixture items for a draft that passes every check (req-local-planning
@@ -615,15 +617,14 @@ func TestPlanCheckWarningOnly(t *testing.T) {
 }
 
 // planLongDecision is the fixture decision, still cited and valid, grown to
-// 130 words in short sentences: 20 fixture words and 22 five-word sentences.
+// 218 words in short sentences: 20 fixture words and 22 nine-word pairs.
 var planLongDecision = "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\ncontext: req-demo AC-1.1 needs an offline check." +
-	strings.Repeat(" Short drafts stay easy reading.", 22) + "\nalternatives_rejected: A server-side check was rejected.\n"
+	strings.Repeat(" Long ones take time. Short drafts stay easy reading.", 22) + "\nalternatives_rejected: A server-side check was rejected.\n"
 
-const planLongDecisionWarning = "warning: draft:dec/use-cli: size: This decision has 130 words. The limit is 120."
+const planLongDecisionWarning = "warning: draft:dec/use-cli: size: This decision has 218 words (guideline: 200). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."
 
-// req-short-documents REQ-3; DEC-188(1): a draft whose only problem is a
-// 130-word decision prints one size warning, exits zero, and opens no
-// network connection.
+// A draft whose only problem is a 218-word decision prints one size warning,
+// exits zero, and opens no network connection.
 func TestPlanCheckSizeWarning(t *testing.T) {
 	var requests atomic.Int32
 	transport := planFailingTransport{t: t, requests: &requests}
@@ -873,7 +874,7 @@ func TestShortDocStructuralCeilings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bullet ceiling failed check: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "warning: req-demo: short-docs: requirement prose has 11 bullet items; the limit is 10") {
+		if !strings.Contains(out, "warning: req-demo: short-docs: requirement prose has 11 bullet items (guideline: 10). Consider splitting broad scope or moving detail to code rather than squeezing prose.") {
 			t.Fatalf("missing bullet warning:\n%s", out)
 		}
 	})
@@ -889,14 +890,14 @@ func TestShortDocStructuralCeilings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decision bullet ceiling failed check: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "warning: draft:dec/use-cli: short-docs: decision statement has 6 list items") {
+		if !strings.Contains(out, "warning: draft:dec/use-cli: short-docs: decision statement has 6 list items (6 bullet, 0 numbered; guideline: 5). Consider splitting the decision or moving detail to code rather than squeezing prose.") {
 			t.Fatalf("missing decision bullet warning:\n%s", out)
 		}
 	})
 
 	t.Run("preserves sentence-length warning verbatim", func(t *testing.T) {
 		_, draft := newPlanRepo(t, true)
-		longSentence := strings.Repeat("word ", 27) + "end."
+		longSentence := strings.Repeat("word ", 37) + "end."
 		dec := "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\n" +
 			"context: req-demo AC-1.1 needs an offline check. " + longSentence + "\n" +
 			"alternatives_rejected: A server-side check was rejected.\n"
@@ -905,10 +906,88 @@ func TestShortDocStructuralCeilings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sentence warning failed check: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "warning: draft:dec/use-cli: size: 1 sentence is longer than 25 words. The longest has 28.") {
+		if !strings.Contains(out, "warning: draft:dec/use-cli: size: 1 sentence has over 35 words (longest: 38). Split run-on sentences for clarity rather than compressing into shorthand.") {
 			t.Fatalf("missing preserved sentence warning:\n%s", out)
 		}
 	})
+}
+
+// Each structure warning appears for the shape it names, stays quiet for the
+// shapes beside it, and never fails the check.
+func TestShortDocRequirementStructure(t *testing.T) {
+	const (
+		prefix   = "warning: req-demo: short-docs: "
+		packed   = prefix + "more than one sentence in %s. Split peer concepts into separate requirement statements, or move testable behavior into acceptance criteria."
+		order    = prefix + "%s comes after %s. List the statements in number order, and keep each confirmed statement's number."
+		noneYet  = prefix + "this new requirement has no acceptance criteria. Add criteria for the behaviors that prove the capability."
+		someLack = prefix + "no acceptance criteria in %s. Add criteria for the behaviors that prove the capability."
+	)
+	type entry struct {
+		id, statement string
+		criterion     bool
+	}
+	one := func(statement string) []entry { return []entry{{"REQ-1", statement, true}} }
+	for _, tc := range []struct {
+		name    string
+		revise  bool
+		entries []entry
+		want    []string
+	}{
+		{"ordered single sentences with criteria", false, []entry{{"REQ-1", "The CLI checks drafts.", true}, {"REQ-2", "The CLI pushes drafts.", true}}, nil},
+		{"several sentences", false, []entry{{"REQ-1", "The CLI checks drafts. It also pushes them.", true}, {"REQ-2", "One sentence.", true}, {"REQ-3", "Is it ready? Push it!", true}}, []string{fmt.Sprintf(packed, "REQ-1, REQ-3")}},
+		{"several sentences over two lines", false, one("The CLI checks drafts.\nIt also pushes them."), []string{fmt.Sprintf(packed, "REQ-1")}},
+		{"a sentence that starts with code", false, one("The CLI checks drafts. `plan push` sends them."), []string{fmt.Sprintf(packed, "REQ-1")}},
+		{"a sentence that ends in emphasis", false, one("**The CLI checks drafts.** It also pushes them."), []string{fmt.Sprintf(packed, "REQ-1")}},
+		{"dotted names and versions", false, one("The CLI reads v1.2 of plan.yaml and AC-1.1 at 3.5 seconds."), nil},
+		{"abbreviations", false, one("The CLI checks each draft, e.g. a decision, a design, etc. before it is pushed."), nil},
+		{"a sentence that ends in no", false, one("The CLI stops when the answer is no. It keeps the draft."), []string{fmt.Sprintf(packed, "REQ-1")}},
+		{"marks inside code", false, one("The CLI prints `Done. Next?` after ``a ! b`` in each run."), nil},
+		{"a question inside quotation marks", false, one("The CLI asks \"Push now?\" before it sends a draft."), nil},
+		{"a numbered list", false, one("The CLI does this work:\n\n1. check the draft\n2. push the draft"), nil},
+		{"IDs out of order", false, []entry{{"REQ-1", "One.", true}, {"REQ-3", "Three.", true}, {"REQ-2", "Two.", true}}, []string{fmt.Sprintf(order, "REQ-2", "REQ-3")}},
+		{"IDs with a gap", false, []entry{{"REQ-2", "Two.", true}, {"REQ-10", "Ten.", true}}, nil},
+		{"a new requirement with no criteria", false, []entry{{"REQ-1", "One.", false}, {"REQ-2", "Two.", false}}, []string{noneYet}},
+		{"a new requirement with one bare statement", false, []entry{{"REQ-1", "One.", true}, {"REQ-2", "Two.", false}}, []string{fmt.Sprintf(someLack, "REQ-2")}},
+		{"a revision with no criteria", true, []entry{{"REQ-1", "One.", false}, {"REQ-2", "Two.", false}}, nil},
+		{"a revision with packed, unordered statements", true, []entry{{"REQ-2", "Two. Three.", false}, {"REQ-1", "One.", false}}, []string{fmt.Sprintf(order, "REQ-1", "REQ-2"), fmt.Sprintf(packed, "REQ-2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statements []core.RequirementStatement
+			for _, e := range tc.entries {
+				statement := core.RequirementStatement{ID: e.id, Statement: e.statement}
+				if e.criterion {
+					number := strings.TrimPrefix(e.id, "REQ-")
+					statement.AcceptanceCriteria = []core.AcceptanceCriterion{{ID: "AC-" + number + ".1", Statement: "The CLI shall do it."}}
+				}
+				statements = append(statements, statement)
+			}
+			block, err := yaml.Marshal(statements)
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := "# Demo capability\n\n```conveyor:requirements\n" + string(block) + "```\n"
+			root := filepath.Join(t.TempDir(), "draft")
+			front := "---\nmode: create\n---\n"
+			if tc.revise {
+				front = "---\nmode: revise\nbase_version: 1\n---\n"
+				writePlanFile(t, root, "requirements/req-demo"+planBaseSuffix, content)
+			}
+			writePlanFile(t, root, "requirements/req-demo.md", front+content)
+			out, err := runPlanCommand(t, "check", root)
+			if err != nil {
+				t.Fatalf("a structure warning failed the check: %v\n%s", err, out)
+			}
+			var got []string
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "warning: ") {
+					got = append(got, line)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("warnings:\n got %q\nwant %q\n%s", got, tc.want, out)
+			}
+		})
+	}
 }
 
 func TestShortDocStrayCitations(t *testing.T) {

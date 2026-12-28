@@ -511,7 +511,7 @@ func TestSystemDesignDetailSizeWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := core.DocumentSizeWarnings(core.SizeKindSystemDesign, core.SizeContent{Markdown: oversized})
-	if !reflect.DeepEqual(want, []string{"This design has 9 steps. The limit is 8.", "This design has 11 rules. The limit is 10."}) {
+	if !reflect.DeepEqual(want, []string{"This design has 9 steps (guideline: 8). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.", "This design has 11 rules (guideline: 10). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}) {
 		t.Fatalf("shared measure sentences=%q", want)
 	}
 	server := NewServer(st)
@@ -563,7 +563,7 @@ func TestDecisionDetailSizeWarnings(t *testing.T) {
 	oversized := core.Decision{Statement: statement.String(), Context: "Records stay intact.", AlternativesRejected: "Mutable rows.", Origin: core.DecisionOriginOperator}
 	short := core.Decision{Statement: "Keep events append-only.", Context: "Records stay intact.", AlternativesRejected: "Mutable rows.", Origin: core.DecisionOriginOperator}
 	want := core.DocumentSizeWarnings(core.SizeKindDecision, core.SizeContent{Decision: oversized})
-	if !reflect.DeepEqual(want, []string{"This decision has 6 rules. The limit is 5."}) {
+	if !reflect.DeepEqual(want, []string{"This decision has 6 rules (guideline: 5). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}) {
 		t.Fatalf("shared measure sentences=%q", want)
 	}
 	propose := func(decision core.Decision) core.Decision {

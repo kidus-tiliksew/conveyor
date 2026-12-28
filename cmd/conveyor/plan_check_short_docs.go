@@ -10,9 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -21,7 +25,15 @@ const (
 
 	shortDocRequirementBulletLimit = 10
 	shortDocKitManifestRelPath     = ".conveyor/kits/manifest.yaml"
+
+	shortDocOpeningMarks = "\"'“‘([{*_"
+	shortDocClosingMarks = "\"'”’)]}*_"
 )
+
+// shortDocAbbreviations end with a full stop that does not end a sentence.
+var shortDocAbbreviations = map[string]bool{
+	"e.g.": true, "i.e.": true, "etc.": true, "vs.": true, "cf.": true, "approx.": true, "a.m.": true, "p.m.": true,
+}
 
 var (
 	shortDocHeadingPattern     = regexp.MustCompile(`^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*$`)
@@ -29,6 +41,8 @@ var (
 	shortDocBulletPattern      = regexp.MustCompile(`^\s*[-*+]\s+\S`)
 	shortDocNumberedPattern    = regexp.MustCompile(`^\s*[0-9]{1,9}[.)]\s+\S`)
 	shortDocCitationPattern    = regexp.MustCompile(`\b(?:REQ-[1-9][0-9]*|AC-[1-9][0-9]*\.[1-9][0-9]*|DEC-[1-9][0-9]*)\b`)
+	shortDocListMarkerPattern  = regexp.MustCompile(`^\s*(?:[-*+]|[0-9]{1,9}[.)])\s+`)
+	shortDocCodeSpanPattern    = regexp.MustCompile("`+[^`]+`+")
 	// A line of "=" or "-" makes the line above it a heading.
 	shortDocSetextUnderlinePattern = regexp.MustCompile(`^ {0,3}(=+|-+)[ \t]*$`)
 )
@@ -47,10 +61,10 @@ func shortDocCanBeUnderlined(line string) bool {
 		!shortDocNumberedPattern.MatchString(line)
 }
 
-// checkShortDocRequirement warns on uncovered bullet ceilings and excluded
-// detail in a requirement draft.
-func (c *planChecker) checkShortDocRequirement(item PlanItem, markdown string) {
-	lines := core.ShortDocLines(markdown)
+// checkShortDocRequirement warns on uncovered bullet ceilings, excluded detail
+// and statement structure in a requirement draft.
+func (c *planChecker) checkShortDocRequirement(item PlanItem, document pipeline.RequirementDocument) {
+	lines := core.ShortDocLines(document.Markdown)
 	bullets := 0
 	for _, line := range lines {
 		if shortDocBulletPattern.MatchString(line) {
@@ -58,9 +72,72 @@ func (c *planChecker) checkShortDocRequirement(item PlanItem, markdown string) {
 		}
 	}
 	if bullets > shortDocRequirementBulletLimit {
-		c.warn(item.ID, planRuleShortDocs, "requirement prose has %d bullet items; the limit is %d", bullets, shortDocRequirementBulletLimit)
+		c.warn(item.ID, planRuleShortDocs, "requirement prose has %d bullet items (guideline: %d). Consider splitting broad scope or moving detail to code rather than squeezing prose.", bullets, shortDocRequirementBulletLimit)
 	}
 	c.checkShortDocExcludedDetail(item.ID, lines)
+	c.checkShortDocStatements(item, document.Statements)
+}
+
+// checkShortDocStatements warns when a statement holds several sentences, when
+// the statement IDs are out of order, and when a new requirement leaves
+// statements without acceptance criteria. A revision gets no criteria warning,
+// because many confirmed requirements predate that advice.
+func (c *planChecker) checkShortDocStatements(item PlanItem, statements []core.RequirementStatement) {
+	var packed, unproven []string
+	previousID, previousNumber := "", 0
+	outOfOrder := false
+	for _, statement := range statements {
+		if shortDocHoldsSeveralSentences(statement.Statement) {
+			packed = append(packed, statement.ID)
+		}
+		if len(statement.AcceptanceCriteria) == 0 {
+			unproven = append(unproven, statement.ID)
+		}
+		number, err := strconv.Atoi(strings.TrimPrefix(statement.ID, "REQ-"))
+		if err != nil {
+			continue
+		}
+		if number <= previousNumber && !outOfOrder {
+			outOfOrder = true
+			c.warn(item.ID, planRuleShortDocs, "%s comes after %s. List the statements in number order, and keep each confirmed statement's number.", statement.ID, previousID)
+		}
+		previousID, previousNumber = statement.ID, number
+	}
+	if len(packed) > 0 {
+		c.warn(item.ID, planRuleShortDocs, "more than one sentence in %s. Split peer concepts into separate requirement statements, or move testable behavior into acceptance criteria.", strings.Join(packed, ", "))
+	}
+	if item.Mode != PlanModeCreate || len(unproven) == 0 {
+		return
+	}
+	if len(unproven) == len(statements) {
+		c.warn(item.ID, planRuleShortDocs, "this new requirement has no acceptance criteria. Add criteria for the behaviors that prove the capability.")
+		return
+	}
+	c.warn(item.ID, planRuleShortDocs, "no acceptance criteria in %s. Add criteria for the behaviors that prove the capability.", strings.Join(unproven, ", "))
+}
+
+// shortDocHoldsSeveralSentences reports whether text goes on after the end of a
+// sentence. A sentence ends at a token-final ".", "?" or "!", so a dotted name
+// or version ends none. Code spans, code blocks, list numbers and common
+// abbreviations end none either. A mark inside closing quotes, brackets or
+// emphasis can belong to a quotation, so it counts only before a capital.
+func shortDocHoldsSeveralSentences(text string) bool {
+	prose := shortDocCodeSpanPattern.ReplaceAllString(strings.Join(core.ShortDocLines(text), "\n"), "code")
+	ended, closed := false, false
+	for _, line := range strings.Split(prose, "\n") {
+		for _, token := range strings.Fields(shortDocListMarkerPattern.ReplaceAllString(line, "")) {
+			word := strings.TrimLeft(token, shortDocOpeningMarks)
+			first, _ := utf8.DecodeRuneInString(word)
+			if ended && word != "" && (!closed || unicode.IsUpper(first)) {
+				return true
+			}
+			bare := strings.TrimRight(word, shortDocClosingMarks)
+			closed = bare != word
+			ended = strings.HasSuffix(bare, "?") || strings.HasSuffix(bare, "!") ||
+				(strings.HasSuffix(bare, ".") && !strings.HasSuffix(bare, "..") && !shortDocAbbreviations[strings.ToLower(bare)])
+		}
+	}
+	return false
 }
 
 // checkShortDocSystemDesign warns on stray inline REQ/AC/DEC citations outside
@@ -87,7 +164,7 @@ func (c *planChecker) checkShortDocDecision(item PlanItem) {
 		}
 	}
 	if bullets > 0 && bullets+numbered > core.DecisionRuleLimit {
-		c.warn(item.ID, planRuleShortDocs, "decision statement has %d list items (%d bullet, %d numbered); the rule limit is %d", bullets+numbered, bullets, numbered, core.DecisionRuleLimit)
+		c.warn(item.ID, planRuleShortDocs, "decision statement has %d list items (%d bullet, %d numbered; guideline: %d). Consider splitting the decision or moving detail to code rather than squeezing prose.", bullets+numbered, bullets, numbered, core.DecisionRuleLimit)
 	}
 	var allLines []string
 	allLines = append(allLines, stmtLines...)

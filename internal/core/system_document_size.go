@@ -1,11 +1,11 @@
 package core
 
-// Document size measure (req-short-documents REQ-2, REQ-3; DEC-191; DEC-188).
+// Document size measure.
 //
 // DocumentSizeWarnings(kind string, content SizeContent) []string is the one
 // shared measure for every caller: `conveyor plan check` and push, the
 // planning chat tools, and the read that shows a pending proposal. Each
-// finding is a ready-to-show sentence, and every caller shows it unchanged.
+// finding is ready-to-show advice, and every caller shows it unchanged.
 // A finding is a warning only: no caller refuses, fails, or blocks for it.
 
 import (
@@ -22,16 +22,18 @@ const (
 	SizeKindDecision     = "decision"
 )
 
-// Size limits (DEC-191). A document at a limit gives no finding.
+// Size guidelines. A document at a guideline gives no finding. Task
+// descriptions have their own sentence length, so a change here leaves them
+// alone.
 const (
 	RequirementWordLimit      = 250
 	RequirementStatementLimit = 7
 	SystemDesignWordLimit     = 600
 	SystemDesignStepLimit     = 8
 	SystemDesignRuleLimit     = 10
-	DecisionWordLimit         = 120
+	DecisionWordLimit         = 200
 	DecisionRuleLimit         = 5
-	SentenceWordLimit         = 25
+	SentenceWordLimit         = 35
 )
 
 // SizeContent is the text a size measure reads. Only the fields of the given
@@ -70,9 +72,13 @@ type sizeCounts struct {
 	longest       int
 }
 
-// DocumentSizeWarnings measures one document against the limits of its kind
-// and returns one sentence for each limit it passes: totals first, then the
-// sentence-length summary. An unknown kind returns no finding.
+// sizeSplitAdvice follows every total. Without it, writers silence a warning by
+// squeezing the prose, which leaves the document broad and hard to read.
+const sizeSplitAdvice = "Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."
+
+// DocumentSizeWarnings measures one document against the guidelines of its
+// kind and returns one finding for each guideline it passes: totals first, then
+// the sentence-length summary. An unknown kind returns no finding.
 func DocumentSizeWarnings(kind string, content SizeContent) []string {
 	counts, ok := measureDocument(kind, content)
 	if !ok {
@@ -93,9 +99,9 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 	}
 	switch {
 	case counts.longSentences == 1:
-		warnings = append(warnings, fmt.Sprintf("1 sentence is longer than %d words. The longest has %d.", SentenceWordLimit, counts.longest))
+		warnings = append(warnings, fmt.Sprintf("1 sentence has over %d words (longest: %d). Split run-on sentences for clarity rather than compressing into shorthand.", SentenceWordLimit, counts.longest))
 	case counts.longSentences > 1:
-		warnings = append(warnings, fmt.Sprintf("%d sentences are longer than %d words. The longest has %d.", counts.longSentences, SentenceWordLimit, counts.longest))
+		warnings = append(warnings, fmt.Sprintf("%d sentences have over %d words (longest: %d). Split run-on sentences for clarity rather than compressing into shorthand.", counts.longSentences, SentenceWordLimit, counts.longest))
 	}
 	return warnings
 }
@@ -106,7 +112,7 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 // body always drops its conveyor:requirements block, whose statement text is
 // read from the decoded Statements instead.
 func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
-	var measure sizeMeasure
+	measure := sizeMeasure{sentenceLimit: SentenceWordLimit}
 	var counts sizeCounts
 	switch kind {
 	case SizeKindRequirement:
@@ -144,7 +150,7 @@ func appendSizeWarning(warnings []string, name string, count int, unit string, l
 	if count <= limit {
 		return warnings
 	}
-	return append(warnings, fmt.Sprintf("This %s has %d %s. The limit is %d.", name, count, unit, limit))
+	return append(warnings, fmt.Sprintf("This %s has %d %s (guideline: %d). %s", name, count, unit, limit, sizeSplitAdvice))
 }
 
 // sizeFencePolicy reports whether the measure drops a fenced block, given its
@@ -157,6 +163,8 @@ func sizeKeepFences(string) bool { return false }
 // sizeMeasure accumulates word, sentence, and list counts over the counted
 // text of one document.
 type sizeMeasure struct {
+	// sentenceLimit is the most words a sentence holds before it is long.
+	sentenceLimit int
 	words         int
 	longSentences int
 	longest       int
@@ -325,7 +333,7 @@ func (m *sizeMeasure) text(text string) {
 }
 
 func (m *sizeMeasure) endSentence() {
-	if m.sentence > SentenceWordLimit {
+	if m.sentence > m.sentenceLimit {
 		m.longSentences++
 		if m.sentence > m.longest {
 			m.longest = m.sentence

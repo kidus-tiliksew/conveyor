@@ -15,6 +15,11 @@ import (
 // it gets a warning. A description at the limit gets none.
 const TaskDescriptionWordLimit = 200
 
+// TaskDescriptionSentenceWordLimit is the most words one sentence of a task
+// description holds. It is stricter than the document guideline, because a
+// person reads a description quickly and its detail belongs in the plan.
+const TaskDescriptionSentenceWordLimit = 25
+
 // The warning names no matched text, so a description that holds a secret or
 // a long path never comes back in a reply.
 const taskDescriptionDetailWarning = "The task description holds implementation detail, such as a file path, a route list or a code value. Move it to the execution plan."
@@ -61,13 +66,13 @@ func TaskDescriptionWarnings(body string) []string {
 	if words := sizeWordCount(body); words > TaskDescriptionWordLimit {
 		warnings = append(warnings, fmt.Sprintf("The task description has %d words. The limit is %d.", words, TaskDescriptionWordLimit))
 	}
-	var measure sizeMeasure
+	measure := sizeMeasure{sentenceLimit: TaskDescriptionSentenceWordLimit}
 	measure.markdown(strings.Join(withoutLinksLines(ShortDocLines(body)), "\n"), sizeDropFences)
 	switch {
 	case measure.longSentences == 1:
-		warnings = append(warnings, fmt.Sprintf("1 sentence is longer than %d words. The longest has %d.", SentenceWordLimit, measure.longest))
+		warnings = append(warnings, fmt.Sprintf("1 sentence is longer than %d words. The longest has %d.", TaskDescriptionSentenceWordLimit, measure.longest))
 	case measure.longSentences > 1:
-		warnings = append(warnings, fmt.Sprintf("%d sentences are longer than %d words. The longest has %d.", measure.longSentences, SentenceWordLimit, measure.longest))
+		warnings = append(warnings, fmt.Sprintf("%d sentences are longer than %d words. The longest has %d.", measure.longSentences, TaskDescriptionSentenceWordLimit, measure.longest))
 	}
 	// Detail inside a code block is still detail, so this check reads every line.
 	if taskDescriptionHoldsDetail(withoutLinksLines(splitDocLines(body))) {
