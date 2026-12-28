@@ -27,9 +27,8 @@ func (m *memory) CreateSystemDesign(ctx context.Context, document core.SystemDes
 	if err := core.ValidateSystemDesignID(document.ID); err != nil {
 		return core.SystemDesign{}, core.SystemDesignVersion{}, err
 	}
-	if document.Slug == "" {
-		document.Slug = core.RequirementSlug(document.Title)
-	}
+	document = document.WithoutArchive()
+	document.Slug = core.CreatedDocumentSlug(document.ID, document.Title, document.Slug)
 	key := memoryScopedKey{workspace: workspace, id: document.ID}
 	draft, reopening := m.systemDesigns[key]
 	if reopening && !draft.DismissedDraft() {
@@ -90,8 +89,18 @@ func (m *memory) releaseSystemDesignSlugLocked(holder *memoryScopedKey) {
 	if holder == nil {
 		return
 	}
+	taken := map[string]bool{}
+	for key, existing := range m.systemDesigns {
+		if key.workspace == holder.workspace {
+			taken[existing.Slug] = true
+		}
+	}
 	draft := m.systemDesigns[*holder]
-	draft.Slug = core.ReleasedDraftSlug(draft.Slug, draft.ID)
+	released := core.ReleasedDraftSlug(draft.Slug, draft.ID, 1)
+	for ordinal := 2; taken[released]; ordinal++ {
+		released = core.ReleasedDraftSlug(draft.Slug, draft.ID, ordinal)
+	}
+	draft.Slug = released
 	m.systemDesigns[*holder] = draft
 }
 

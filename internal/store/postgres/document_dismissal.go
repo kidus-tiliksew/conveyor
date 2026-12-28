@@ -104,8 +104,16 @@ func releaseDraftSlugTx(ctx context.Context, tx pgx.Tx, table, slug, id string) 
 	if err != nil || !found || !holder.dismissed || holder.id == id {
 		return err
 	}
-	_, err = tx.Exec(ctx, "UPDATE "+table+" SET slug=$3 WHERE workspace_id=$1 AND id=$2", workspace(ctx), holder.id, core.ReleasedDraftSlug(slug, holder.id))
-	return err
+	for ordinal := 1; ; ordinal++ {
+		released, taken := core.ReleasedDraftSlug(slug, holder.id, ordinal), false
+		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" WHERE workspace_id=$1 AND slug=$2)", workspace(ctx), released).Scan(&taken); err != nil {
+			return err
+		}
+		if !taken {
+			_, err = tx.Exec(ctx, "UPDATE "+table+" SET slug=$3 WHERE workspace_id=$1 AND id=$2", workspace(ctx), holder.id, released)
+			return err
+		}
+	}
 }
 
 // reopenDraftTx returns a dismissed draft to the active lists under the given

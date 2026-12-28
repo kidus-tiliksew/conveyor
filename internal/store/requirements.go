@@ -112,9 +112,8 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	if requirement.Title == "" {
 		return core.Requirement{}, core.RequirementVersion{}, Refusef("requirement title is required")
 	}
-	if requirement.Slug == "" {
-		requirement.Slug = core.RequirementSlug(requirement.Title)
-	}
+	requirement = requirement.WithoutArchive()
+	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	key := memoryScopedKey{workspace: workspace, id: requirement.ID}
 	draft, reopening := m.requirements[key]
 	if reopening && !draft.DismissedDraft() {
@@ -202,8 +201,18 @@ func (m *memory) releaseRequirementSlugLocked(holder *memoryScopedKey) {
 	if holder == nil {
 		return
 	}
+	taken := map[string]bool{}
+	for key, existing := range m.requirements {
+		if key.workspace == holder.workspace {
+			taken[existing.Slug] = true
+		}
+	}
 	draft := m.requirements[*holder]
-	draft.Slug = core.ReleasedDraftSlug(draft.Slug, draft.ID)
+	released := core.ReleasedDraftSlug(draft.Slug, draft.ID, 1)
+	for ordinal := 2; taken[released]; ordinal++ {
+		released = core.ReleasedDraftSlug(draft.Slug, draft.ID, ordinal)
+	}
+	draft.Slug = released
 	m.requirements[*holder] = draft
 }
 

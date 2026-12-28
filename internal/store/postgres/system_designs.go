@@ -25,9 +25,8 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	if err := core.ValidateSystemDesignID(document.ID); err != nil {
 		return document, first, err
 	}
-	if document.Slug == "" {
-		document.Slug = core.RequirementSlug(document.Title)
-	}
+	document = document.WithoutArchive()
+	document.Slug = core.CreatedDocumentSlug(document.ID, document.Title, document.Slug)
 	if err := core.NormalizeSystemDesignVersion(&first); err != nil {
 		return document, first, err
 	}

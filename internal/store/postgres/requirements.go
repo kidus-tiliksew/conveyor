@@ -27,9 +27,8 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if requirement.Title == "" {
 		return core.Requirement{}, core.RequirementVersion{}, store.Refusef("requirement title is required")
 	}
-	if requirement.Slug == "" {
-		requirement.Slug = core.RequirementSlug(requirement.Title)
-	}
+	requirement = requirement.WithoutArchive()
+	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	if err := core.ValidateRequirementOrigin(first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
 	}

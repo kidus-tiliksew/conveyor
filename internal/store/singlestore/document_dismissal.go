@@ -103,8 +103,16 @@ func releaseDraftSlugTx(ctx context.Context, tx *sql.Tx, table, slug, id string)
 	if !holder.dismissed {
 		return true, nil
 	}
-	_, err = documentExec(ctx, tx, "UPDATE "+table+" SET slug=? WHERE workspace_id=? AND id=?", core.ReleasedDraftSlug(slug, holder.id), documentWorkspace(ctx), holder.id)
-	return false, err
+	for ordinal := 1; ; ordinal++ {
+		released, holders := core.ReleasedDraftSlug(slug, holder.id, ordinal), 0
+		if err = documentRow(ctx, tx, "SELECT COUNT(*) FROM "+table+" WHERE workspace_id=? AND slug=?", documentWorkspace(ctx), released).Scan(&holders); err != nil {
+			return false, err
+		}
+		if holders == 0 {
+			_, err = documentExec(ctx, tx, "UPDATE "+table+" SET slug=? WHERE workspace_id=? AND id=?", released, documentWorkspace(ctx), holder.id)
+			return false, err
+		}
+	}
 }
 
 // reopenDraftTx returns a dismissed draft to the active lists under the given

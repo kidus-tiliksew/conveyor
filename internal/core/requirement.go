@@ -126,6 +126,14 @@ func (r Requirement) DismissedDraft() bool {
 	return DismissedDraft(r.CurrentVersion, r.Archived, r.ArchiveReason)
 }
 
+// WithoutArchive returns the requirement as a live document. A creation uses
+// it, because its caller can send back an archived document that it read.
+func (r Requirement) WithoutArchive() Requirement {
+	r.Archived, r.ArchivedBy, r.ArchivedAt = false, "", time.Time{}
+	r.ArchiveReason, r.ArchiveNote, r.SupersededBy = "", "", nil
+	return r
+}
+
 // Requirement is the document identity. Prose and statements live on versions;
 // the row records only which version is currently confirmed.
 type Requirement struct {
@@ -688,15 +696,30 @@ func releasedDraftSlugSuffix(id string) string {
 	return "--dismissed-" + hex.EncodeToString(digest[:8])
 }
 
-// ReleasedDraftSlug is the slug a dismissed draft moves to when another
-// document takes its slug. It stays within the 80-byte slug bound.
-func ReleasedDraftSlug(slug, id string) string {
+// ReleasedDraftSlug is a slug for a dismissed draft to move to when another
+// document takes its slug. It stays within the 80-byte slug bound. A caller can
+// give a document any slug, so ordinal, from 1, names the next candidate when
+// an earlier one is taken. Every candidate ends in the draft's own suffix.
+func ReleasedDraftSlug(slug, id string, ordinal int) string {
 	suffix := releasedDraftSlugSuffix(id)
+	if ordinal > 1 {
+		suffix = "-" + strconv.Itoa(ordinal) + suffix
+	}
 	if limit := 80 - len(suffix); len(slug) > limit {
 		// A caller can supply its own slug, so the cut can split a character.
 		slug = strings.ToValidUTF8(slug[:limit], "")
 	}
 	return slug + suffix
+}
+
+// CreatedDocumentSlug is the slug that a creation asks for. A caller can send
+// back a dismissed draft that it read, and the slug that the draft moved to is
+// only a placeholder, so the title decides then too.
+func CreatedDocumentSlug(id, title, slug string) string {
+	if slug == "" || strings.HasSuffix(slug, releasedDraftSlugSuffix(id)) {
+		return RequirementSlug(title)
+	}
+	return slug
 }
 
 // ReopenedDraftIdentity decides the title and slug of a dismissed draft that a

@@ -17,6 +17,8 @@ type draftView struct {
 	id, slug, title, category, reason, note, archivedBy string
 	current                                             int
 	archived                                            bool
+	successors                                          int
+	archivedAt                                          bool
 }
 
 type draftVersionView struct {
@@ -32,15 +34,19 @@ type draftTier struct {
 	exists       func(error) bool
 	archived     func(error) bool
 	create       func(ctx context.Context, id, title, category, content string) (draftView, int, error)
-	propose      func(ctx context.Context, id, content string) (int, error)
-	confirm      func(ctx context.Context, id string, version int) error
-	dismiss      func(ctx context.Context, id string, version int) error
-	archive      func(ctx context.Context, id string) error
-	restore      func(ctx context.Context, id string) error
-	get          func(ctx context.Context, id string) (draftView, error)
-	listed       func(ctx context.Context) ([]string, error)
-	versions     func(ctx context.Context, id string) ([]draftVersionView, error)
-	events       func(ctx context.Context, id string) ([]core.Event, error)
+	// createAt creates a document under an explicit slug.
+	createAt func(ctx context.Context, id, title, slug, content string) error
+	// recreate sends the stored document back to the creation with new text.
+	recreate func(ctx context.Context, id, content string) (draftView, int, error)
+	propose  func(ctx context.Context, id, content string) (int, error)
+	confirm  func(ctx context.Context, id string, version int) error
+	dismiss  func(ctx context.Context, id string, version int) error
+	archive  func(ctx context.Context, id string) error
+	restore  func(ctx context.Context, id string) error
+	get      func(ctx context.Context, id string) (draftView, error)
+	listed   func(ctx context.Context) ([]string, error)
+	versions func(ctx context.Context, id string) ([]draftVersionView, error)
+	events   func(ctx context.Context, id string) ([]core.Event, error)
 }
 
 func draftErrorAs[T error](err error) bool {
@@ -54,7 +60,7 @@ func requirementDraftTier(st store.Store) draftTier {
 		return core.RequirementVersion{RequirementID: id, Content: content, Statements: statements, Origin: core.RequirementOriginOperator}
 	}
 	view := func(d core.Requirement) draftView {
-		return draftView{id: d.ID, slug: d.Slug, title: d.Title, reason: d.ArchiveReason, note: d.ArchiveNote, archivedBy: d.ArchivedBy, current: d.CurrentVersion, archived: d.Archived}
+		return draftView{id: d.ID, slug: d.Slug, title: d.Title, reason: d.ArchiveReason, note: d.ArchiveNote, archivedBy: d.ArchivedBy, current: d.CurrentVersion, archived: d.Archived, successors: len(d.SupersededBy), archivedAt: !d.ArchivedAt.IsZero()}
 	}
 	return draftTier{
 		name: "requirement", slugConflict: store.ErrRequirementSlugConflict,
@@ -62,6 +68,20 @@ func requirementDraftTier(st store.Store) draftTier {
 		create: func(ctx context.Context, id, title, _, content string) (draftView, int, error) {
 			document, first, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: title}, version(id, content))
 			return view(document), first.Version, err
+		},
+		createAt: func(ctx context.Context, id, title, slug, content string) error {
+			_, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: title, Slug: slug}, version(id, content))
+			return err
+		},
+		recreate: func(ctx context.Context, id, content string) (draftView, int, error) {
+			stored, err := st.GetRequirement(ctx, id)
+			if err != nil {
+				return draftView{}, 0, err
+			}
+			// A caller can hold successor links from an earlier archive too.
+			stored.SupersededBy = []string{"successor"}
+			document, next, err := st.CreateRequirement(ctx, stored, version(id, content))
+			return view(document), next.Version, err
 		},
 		propose: func(ctx context.Context, id, content string) (int, error) {
 			next, err := st.ProposeRequirementVersion(ctx, version(id, content))
@@ -111,7 +131,7 @@ func designDraftTier(st store.Store) draftTier {
 		return core.SystemDesignVersion{DocumentID: id, Content: content, Origin: core.SystemDesignOriginOperator}
 	}
 	view := func(d core.SystemDesign) draftView {
-		return draftView{id: d.ID, slug: d.Slug, title: d.Title, category: d.Category, reason: d.ArchiveReason, note: d.ArchiveNote, archivedBy: d.ArchivedBy, current: d.CurrentVersion, archived: d.Archived}
+		return draftView{id: d.ID, slug: d.Slug, title: d.Title, category: d.Category, reason: d.ArchiveReason, note: d.ArchiveNote, archivedBy: d.ArchivedBy, current: d.CurrentVersion, archived: d.Archived, successors: len(d.SupersededBy), archivedAt: !d.ArchivedAt.IsZero()}
 	}
 	return draftTier{
 		name: "system design", slugConflict: store.ErrSystemDesignSlugConflict,
@@ -120,6 +140,20 @@ func designDraftTier(st store.Store) draftTier {
 		create: func(ctx context.Context, id, title, category, content string) (draftView, int, error) {
 			document, first, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: title, Category: category}, version(id, content))
 			return view(document), first.Version, err
+		},
+		createAt: func(ctx context.Context, id, title, slug, content string) error {
+			_, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: title, Slug: slug, Category: "Architecture"}, version(id, content))
+			return err
+		},
+		recreate: func(ctx context.Context, id, content string) (draftView, int, error) {
+			stored, err := st.GetSystemDesign(ctx, id)
+			if err != nil {
+				return draftView{}, 0, err
+			}
+			// A caller can hold successor links from an earlier archive too.
+			stored.SupersededBy = []string{"successor"}
+			document, next, err := st.CreateSystemDesign(ctx, stored, version(id, content))
+			return view(document), next.Version, err
 		},
 		propose: func(ctx context.Context, id, content string) (int, error) {
 			next, err := st.ProposeSystemDesignVersion(ctx, version(id, content))
@@ -188,7 +222,7 @@ func runDismissedDraftReuse(t *testing.T, factory RequirementFactory) {
 			t.Helper()
 			got, err := tier.get(base, id)
 			requireOK(t, err)
-			if got.archived || got.reason != "" || got.note != "" || got.archivedBy != "" || got.current != 0 || got.title != title || got.slug != slug {
+			if got.archived || got.reason != "" || got.note != "" || got.archivedBy != "" || got.archivedAt || got.successors != 0 || got.current != 0 || got.title != title || got.slug != slug {
 				t.Fatalf("reopened document=%+v, want live %q with slug %q", got, title, slug)
 			}
 			ids, err := tier.listed(base)
@@ -297,7 +331,7 @@ func runDismissedDraftReuse(t *testing.T, factory RequirementFactory) {
 			}
 			moved, err := tier.get(base, first)
 			requireOK(t, err)
-			if !moved.archived || moved.title != title || moved.slug != core.ReleasedDraftSlug(slug, first) {
+			if !moved.archived || moved.title != title || moved.slug != core.ReleasedDraftSlug(slug, first, 1) {
 				t.Fatalf("dismissed holder=%+v", moved)
 			}
 			// The live document keeps the slug against the older draft.
@@ -311,6 +345,60 @@ func runDismissedDraftReuse(t *testing.T, factory RequirementFactory) {
 				t.Fatalf("refused reopening changed the draft: %+v err=%v", after, err)
 			}
 			// Once the second draft is dismissed too, the first takes it back.
+			requireOK(t, tier.dismiss(base, second, 1))
+			_, err = tier.propose(base, first, "# "+title)
+			requireOK(t, err)
+			reopened(t, first, title, slug, "# "+title, "# "+title)
+		})
+
+		t.Run(tier.name+" create accepts the document it reopens", func(t *testing.T) {
+			title := "Sent back " + core.NewTaskID()
+			id := dismissed(t, title)
+			got, number, err := tier.recreate(base, id, "# "+title+"\n\nBetter text.")
+			requireOK(t, err)
+			stored, err := tier.get(base, id)
+			requireOK(t, err)
+			if number != 2 || got != stored {
+				t.Fatalf("version=%d returned=%+v stored=%+v, want version 2 and one state", number, got, stored)
+			}
+			reopened(t, id, title, core.RequirementSlug(title), "# "+title, "# "+title+"\n\nBetter text.")
+			if _, _, err = tier.recreate(base, id, "# "+title); !tier.exists(err) {
+				t.Fatalf("second create: err=%v, want the ID conflict", err)
+			}
+
+			// A draft that lost its slug does not ask for the placeholder.
+			taker := "design-" + core.NewTaskID()
+			requireOK(t, tier.dismiss(base, id, 2))
+			_, _, err = tier.create(base, taker, title, "Architecture", "# "+title)
+			requireOK(t, err)
+			if _, _, err = tier.recreate(base, id, "# "+title); !errors.Is(err, tier.slugConflict) {
+				t.Fatalf("create with a placeholder slug: err=%v, want the slug conflict", err)
+			}
+		})
+
+		t.Run(tier.name+" release skips a taken placeholder slug", func(t *testing.T) {
+			title := "Crowded " + strings.Repeat("long ", 12) + core.NewTaskID()
+			slug := core.RequirementSlug(title)
+			first := dismissed(t, title)
+			taken := map[string]string{}
+			for ordinal := 1; ordinal <= 2; ordinal++ {
+				id := "design-" + core.NewTaskID()
+				taken[id] = core.ReleasedDraftSlug(slug, first, ordinal)
+				requireOK(t, tier.createAt(base, id, "Holder "+id, taken[id], "# Holder "+id))
+			}
+			second := "design-" + core.NewTaskID()
+			got, _, err := tier.create(base, second, title, "Architecture", "# "+title)
+			requireOK(t, err)
+			if got.slug != slug {
+				t.Fatalf("second=%+v, want slug %q", got, slug)
+			}
+			taken[first], taken[second] = core.ReleasedDraftSlug(slug, first, 3), slug
+			for id, want := range taken {
+				if stored, err := tier.get(base, id); err != nil || stored.slug != want || len(want) > 80 {
+					t.Fatalf("%s slug=%q err=%v, want %q", id, stored.slug, err, want)
+				}
+			}
+			// The placeholder still gives way to the title once it is free.
 			requireOK(t, tier.dismiss(base, second, 1))
 			_, err = tier.propose(base, first, "# "+title)
 			requireOK(t, err)
