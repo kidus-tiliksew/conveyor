@@ -97,6 +97,73 @@ func TestPackRequiresAndLoadsPlanningRole(t *testing.T) {
 	}
 }
 
+// The planning prompt carries the writing guide itself, whole and once, from the
+// embedded pack and from an override. The role file keeps no copy of the
+// guide's rules, because a copy could drift from the guide that people read.
+func TestPlanningRoleCarriesTheWritingGuide(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join("..", "..", "pack")
+	content, err := os.ReadFile(filepath.Join("..", "..", "docs", "writing-documents.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guide := strings.TrimSpace(string(content))
+	for name, load := range map[string]func() (string, error){
+		"embedded": func() (string, error) {
+			bundle, err := Load("")
+			if err != nil {
+				return "", err
+			}
+			return bundle.PlanningRole()
+		},
+		"override": func() (string, error) {
+			bundle, err := Load(dir)
+			if err != nil {
+				return "", err
+			}
+			return bundle.PlanningRole()
+		},
+		"loader": Loader{Dir: dir}.PlanningRole,
+	} {
+		role, err := load()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Count(role, "<writing-guide>\n"+guide+"\n</writing-guide>") != 1 {
+			t.Errorf("%s planning role does not carry the writing guide once", name)
+		}
+		if strings.Contains(role, writingGuideMarker) {
+			t.Errorf("%s planning role still holds the marker", name)
+		}
+		for _, kept := range []string{
+			"Write each task body in a bundle for people, not for agents:",
+			"Use at most 200 words, and at most 25 words in a sentence.",
+			"Every System Design version is a complete Markdown replacement",
+		} {
+			if !strings.Contains(role, kept) {
+				t.Errorf("%s planning role lost %q", name, kept)
+			}
+		}
+	}
+	source, err := os.ReadFile(filepath.Join(dir, "roles", "planning.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalized := strings.Join(strings.Fields(string(source)), " ")
+	if strings.Count(normalized, writingGuideMarker) != 1 {
+		t.Error("planning role file does not place the writing guide once")
+	}
+	for _, copied := range []string{
+		"250 words", "600 words", "35 words", "Split, don't squeeze",
+		"asked about before it changes", "at most 7 statements",
+		"number up to", "modal verbs", "conversational residue", "`Links: <",
+	} {
+		if strings.Contains(normalized, copied) {
+			t.Errorf("planning role file keeps its own copy of the guide's rule %q", copied)
+		}
+	}
+}
+
 func TestReviewRoleCompletionContractMatchesExecutionPath(t *testing.T) {
 	role, err := (Loader{Dir: filepath.Join("..", "..", "pack")}).Role(core.StageReview)
 	if err != nil {
@@ -1156,9 +1223,8 @@ func timelineTextSection(role string) string {
 // words, because a stage agent can run where the profile skill is not
 // installed. Each role states the three person-text rules immediately before
 // that section. The planning role applies the profile as advice to the task
-// descriptions, requirements, System Design documents, decisions, and proposal
-// notes it drafts, because people read all of them, and keeps only reference
-// documents exempt. The test checks the published guidance only. No test or
+// descriptions and proposal notes it drafts. The documents it drafts follow the
+// writing guide instead. The test checks the published guidance only. No test or
 // gate checks agent prose against the profile.
 func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 	bundle, err := Load("")

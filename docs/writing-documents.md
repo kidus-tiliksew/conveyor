@@ -68,8 +68,8 @@ capability. Someone outside the code must be able to check each one. Write
 > say that it is truncated and how to continue.
 
 A statement names something people can do; its criteria show that it works. If a
-criterion adds a new ability, it is a statement of its own. Never reuse a REQ or
-AC ID, even after you delete it.
+criterion adds a new ability, it is a statement of its own. Once a version is
+confirmed, never reuse its REQ or AC IDs, even after you delete them.
 
 ## System Designs
 

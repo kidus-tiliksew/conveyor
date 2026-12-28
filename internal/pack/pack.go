@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/docs"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
@@ -56,7 +57,7 @@ func loadFS(source fs.FS, sourceName string) (*Bundle, error) {
 	if len(bytes.TrimSpace(planningRole)) == 0 {
 		return nil, fmt.Errorf("load planning role prompt from %s: file is empty", sourceName)
 	}
-	bundle.planningRole = string(planningRole)
+	bundle.planningRole = withWritingGuide(string(planningRole))
 	return bundle, nil
 }
 
@@ -94,7 +95,18 @@ func (l Loader) PlanningRole() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load planning role prompt: %w", err)
 	}
-	return string(data), nil
+	return withWritingGuide(string(data)), nil
+}
+
+// writingGuideMarker is the line of the planning role that the writing guide
+// replaces.
+const writingGuideMarker = "{{WRITING_GUIDE}}"
+
+// withWritingGuide puts the writing guide into the planning role. The planning
+// agent cannot open Conveyor's own files, so the prompt must carry the rules,
+// and it takes them from the guide so that nobody has to keep two copies equal.
+func withWritingGuide(role string) string {
+	return strings.ReplaceAll(role, writingGuideMarker, strings.TrimSpace(docs.WritingGuide))
 }
 
 // InProcessReviewRole adds the execution environment and the structured

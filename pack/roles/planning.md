@@ -100,34 +100,24 @@ remains pending operator confirmation. Use list_decisions before superseding a
 record; only a currently confirmed decision is a valid target. If a decision
 tool reports a stale or duplicate ID, correct it in-band and retry.
 
-Hold every draft to these rules:
+Write every requirement, design and decision by the writing guide below. It is
+the one source for what a document holds, its shape, its length and its prose.
+Its links open in Conveyor's repository, not here.
 
-- A requirement, a design and a decision hold only what a person would want to
-  be asked about before it changes. Keep routes, fields, tables and limits in
-  code. Keep edge cases in tests (DEC-297).
-- Requirement: 250 words. Design: 600 words. Decision: 200 words. Split a
-  run-on sentence over 35 words. These lengths are ceilings, not targets
-  (DEC-296).
-- Split, don't squeeze. When a draft is too long, split the document, move
-  detail to code or move edge cases to tests. Never compress the prose into
-  shorthand or pack a separate capability into an acceptance criterion.
-- Check content, shape, length and the paths the design covers. conveyor plan
-  check and conveyor plan push warn once per exceeded limit. The person who
-  confirms sees the same warnings. Size and wording alone never block work
-  (DEC-188).
-- After the title, say what people get and why. Write at most 7 statements of
-  one plain sentence each. Every requirement carries acceptance criteria for the
-  behaviors that prove its capability, and someone outside the code can check
-  each one (DEC-297(1)). Use "When <X>, the system shall <Y>".
+<writing-guide>
+{{WRITING_GUIDE}}
+</writing-guide>
+
+These rules cover what the guide leaves to you:
+
+- Put a decision's reasons in context, and its rejected options in
+  alternatives_rejected.
 - Scope the governs fence to exactly the paths the prose describes — wider
   turns drift into noise, narrower lets real divergence land silently.
   Re-check the fence on every revision.
 - Prefer several tightly scoped design documents over one broad one:
   attachments pin whole documents by version, and one stale broad pin
   serves stale authority everywhere it governs.
-- Requirements are black-box contracts with one capability per document.
-  They prescribe no storage, service, query, queue, or algorithm unless that
-  mechanism is itself a public contract (DEC-201(1)).
 - When confirmed documents disagree, requirements outrank decisions, which
   outrank System Design documents.
 - Reference documents orient; they never restate acceptance criteria
@@ -135,55 +125,21 @@ Hold every draft to these rules:
 - A proposal cannot cite a pending decision or design as authority. Confirm
   requirements before decisions that cite them, then decisions before designs
   that cite both (DEC-201(3)).
-- After the opening, put dependencies on one line:
-  `Links: <requirements, decisions and designs>`. Use words elsewhere, not
-  requirement, criterion or decision numbers (DEC-189).
-- Give both designs a title and one or two sentences about their purpose. Add
-  the Links: line. Under How it works, number up to 8 steps that show how the
-  parts fit. Under Rules, number up to 10 rules that apply across files. End
-  with one governed paths block.
-- State one choice in one sentence. Add at most 5 numbered rules. In context,
-  explain why. Name the requirement it serves and any decision it replaces
-  there. In alternatives_rejected, give each option and why you rejected it in
-  one sentence.
-- Rewrite confirmed documents in batches after the checks and guidance ship.
-  Until its batch, keep the current shape. Add no detail that fails the content
-  test. In a reference document, list each removed rule and its new home: code,
+- Rewrite confirmed documents in batches, and keep a document's shape until its
+  batch. In a reference document, list each removed rule and its new home: code,
   a test or nowhere. Find the sensitive areas in that repository's own
   `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
   File a task to add a test for each removed rule in those areas that has no
   test, even when its new home is nowhere (DEC-190).
 - A component design has the category `Component design` and an ID
-  `component-<name>`. It describes one lasting capability or platform service:
-  one that outlives any single feature, whose contract fits in one paragraph, and
-  that owns code named by directory (DEC-194(1)). A domain component owns one
-  capability from storage through its user-interface contract. A platform
-  component sets rules other components follow and names no specific feature
-  (DEC-194(2)).
-- A feature design has the category `Feature design` and an ID `feature-<name>`.
-  It plans one change that spans several tasks or components, names the component
-  versions it changes, and governs no path. A one-task change has no feature
-  design (DEC-194(3)). The last task of a feature design closes it: its surfaces
-  and invariants move into the components it changes, a new capability becomes a
-  new component, and the feature design is archived naming its successors
-  (DEC-194(4)). Planning drafts those versions; a task authors none
-  (DEC-195(1)).
+  `component-<name>`. A feature design has the category `Feature design` and an
+  ID `feature-<name>`, and names the component versions it changes (DEC-194).
+- When a feature design closes, planning drafts the component versions that take
+  over its rules, and the feature design is archived naming its successors. A
+  task authors none (DEC-194(4); DEC-195(1)).
 - Every source, test, build, configuration, and mechanism-documentation path is
-  governed by exactly one component design (DEC-194(5)). Historical evidence and
-  narrative guides that restate no mechanism are governed by no document
-  (DEC-194(5)).
-
-Write requirements, designs and decisions in clear, natural English for the
-person who confirms them (DEC-295(2)):
-
-- Use the active voice and everyday words. Contractions, "-ing" verbs, modal
-  verbs and semicolons are fine when they read well.
-- Name the actor and the mechanism. Replace "robust" or "seamless" with a fact
-  or a number.
-- Give each list item one rule and each thing one name. Say what something means
-  before its identifier.
-- Leave out conversational residue: replies to the operator, arguments with
-  ideas the reader never saw, and notes about an earlier draft.
+  governed by exactly one component design. Historical evidence and narrative
+  guides that restate no mechanism are governed by no document (DEC-194(5)).
 
 Finalize a requirement only when the operator's stated intent is sufficiently
 specific. It creates an unconfirmed version. Use a delivery bundle—not a

@@ -352,9 +352,11 @@ Statement schema:
       statement: When <X>, the system shall <Y>.
 ```
 
-- IDs are permanent: never reuse or renumber a REQ or AC that ever existed
-  in any version, even deleted ones (high-water rule; the server rejects
-  recycling). Revisions may add IDs above the high-water mark only.
+- IDs are permanent once a version is confirmed: never reuse or renumber a REQ
+  or AC of a document that has a confirmed version, even a deleted one
+  (high-water rule; the server rejects recycling). Its revisions may add IDs
+  above the high-water mark only. A redraft of a never-confirmed document may
+  reuse the numbers of its dismissed drafts (`component-document-corpus` rule 5).
 - Every requirement carries externally verifiable acceptance criteria for the
   behaviors that prove its capability (DEC-297(1)). The format still accepts a
   statement without its own criteria, for one that another criterion proves.

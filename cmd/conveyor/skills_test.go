@@ -1243,10 +1243,10 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 	}
 }
 
-// The writing guide and the planning role prompt teach the content test, the
-// length ceilings, required criteria, and splitting over squeezing, in every
-// copy that ships. The other guides point to the writing guide and keep none of
-// the rules that it replaced: an agent that read an old limit beside a new one
+// The writing guide teaches the content test, the length ceilings, required
+// criteria, and splitting over squeezing, in every copy that ships. The planning
+// role prompt takes in the guide when the server loads it. The other guides
+// point to the writing guide and keep none of the rules that it replaced: an agent that read an old limit beside a new one
 // would not know which to follow. The test reads guidance text only.
 func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 	t.Parallel()
@@ -1278,11 +1278,8 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 			"Every requirement carries externally verifiable acceptance criteria for the behaviors that prove its capability (DEC-297(1)).",
 		},
 		role: {
-			"A requirement, a design and a decision hold only what a person would want to be asked about before it changes.",
-			"Requirement: 250 words. Design: 600 words. Decision: 200 words. Split a run-on sentence over 35 words. These lengths are ceilings, not targets (DEC-296).",
-			"Split, don't squeeze.",
-			"Every requirement carries acceptance criteria for the behaviors that prove its capability",
-			"Contractions, \"-ing\" verbs, modal verbs and semicolons are fine when they read well.",
+			"Write every requirement, design and decision by the writing guide below. It is the one source for what a document holds, its shape, its length and its prose.",
+			"{{WRITING_GUIDE}}",
 		},
 		"docs/playbooks/conveyor-plain-english.md": nil,
 		"docs/document-corpus.md":                  {"[Writing requirements, designs, and decisions](writing-documents.md) is the one guide"},
