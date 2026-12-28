@@ -26,14 +26,15 @@ const (
 // descriptions have their own sentence length, so a change here leaves them
 // alone.
 const (
-	RequirementWordLimit      = 250
-	RequirementStatementLimit = 7
-	SystemDesignWordLimit     = 600
-	SystemDesignStepLimit     = 8
-	SystemDesignRuleLimit     = 10
-	DecisionWordLimit         = 200
-	DecisionRuleLimit         = 5
-	SentenceWordLimit         = 35
+	RequirementWordLimit          = 600
+	RequirementStatementLimit     = 7
+	SystemDesignWordLimit         = 600
+	SystemDesignStepLimit         = 8
+	SystemDesignRuleLimit         = 10
+	DecisionWordLimit             = 500
+	ArchitectureDecisionWordLimit = 800
+	DecisionRuleLimit             = 5
+	SentenceWordLimit             = 35
 )
 
 // SizeContent is the text a size measure reads. Only the fields of the given
@@ -52,6 +53,7 @@ type SizeContent struct {
 
 var (
 	sizeFenceOpen    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	sizeListFence    = regexp.MustCompile("^(\\s*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \\t]{1,4})+)((?:`{3,}|~{3,}).*)$")
 	sizeHeadingOpen  = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*))?$`)
 	sizeClosingHash  = regexp.MustCompile(`(?:^|[ \t]+)#+[ \t]*$`)
 	sizeNumberedItem = regexp.MustCompile(`^\s*[0-9]{1,9}[.)](?:\s|$)`)
@@ -62,8 +64,14 @@ var (
 
 const requirementsBlockInfo = "conveyor:requirements"
 
+// architectureSections are the headings that mark a decision's context as an
+// architecture decision. A decision stores no kind, so the measure reads its
+// shape from the text. The shape only picks which advice to show.
+var architectureSections = []string{"Target state", "Transition rules", "Rollback plan"}
+
 // sizeCounts is what the measure reads from one document.
 type sizeCounts struct {
+	architecture  bool
 	words         int
 	statements    int
 	steps         int
@@ -94,8 +102,12 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 		warnings = appendSizeWarning(warnings, "design", counts.steps, "steps", SystemDesignStepLimit)
 		warnings = appendSizeWarning(warnings, "design", counts.rules, "rules", SystemDesignRuleLimit)
 	case SizeKindDecision:
-		warnings = appendSizeWarning(warnings, "decision", counts.words, "words", DecisionWordLimit)
-		warnings = appendSizeWarning(warnings, "decision", counts.rules, "rules", DecisionRuleLimit)
+		name, wordLimit := "decision", DecisionWordLimit
+		if counts.architecture {
+			name, wordLimit = "architecture decision", ArchitectureDecisionWordLimit
+		}
+		warnings = appendSizeWarning(warnings, name, counts.words, "words", wordLimit)
+		warnings = appendSizeWarning(warnings, name, counts.rules, "rules", DecisionRuleLimit)
 	}
 	switch {
 	case counts.longSentences == 1:
@@ -107,10 +119,11 @@ func DocumentSizeWarnings(kind string, content SizeContent) []string {
 }
 
 // measureDocument reads every counted text of a document through the same
-// Markdown block reader. The one difference between kinds is fenced text: a
-// design drops it, and a requirement and a decision count it. A requirement
-// body always drops its conveyor:requirements block, whose statement text is
-// read from the decoded Statements instead.
+// Markdown block reader. The one difference between shapes is fenced text: a
+// design drops it, a requirement and a standard decision count it, and an
+// architecture decision drops only diagram source. A requirement body always
+// drops its conveyor:requirements block, whose statement text is read from the
+// decoded Statements instead.
 func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	measure := sizeMeasure{sentenceLimit: SentenceWordLimit}
 	var counts sizeCounts
@@ -134,9 +147,13 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 		counts.steps = measure.sectionItems["How it works"]
 		counts.rules = measure.sectionItems["Rules"]
 	case SizeKindDecision:
-		counts.rules = measure.markdown(content.Decision.Statement, sizeKeepFences)
-		measure.markdown(content.Decision.Context, sizeKeepFences)
-		measure.markdown(content.Decision.AlternativesRejected, sizeKeepFences)
+		drop := sizeKeepFences
+		if counts.architecture = isArchitectureContext(content.Decision.Context); counts.architecture {
+			drop, measure.listFences = sizeDropDiagrams, true
+		}
+		counts.rules = measure.markdown(content.Decision.Statement, drop)
+		measure.markdown(content.Decision.Context, drop)
+		measure.markdown(content.Decision.AlternativesRejected, drop)
 	default:
 		return sizeCounts{}, false
 	}
@@ -144,6 +161,20 @@ func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
 	counts.longSentences = measure.longSentences
 	counts.longest = measure.longest
 	return counts, true
+}
+
+// isArchitectureContext reports whether a decision's context has a heading for
+// every architecture section. It uses the block reader, so a heading inside a
+// fence or a quotation is an example and does not count.
+func isArchitectureContext(context string) bool {
+	scan := sizeMeasure{listFences: true}
+	scan.markdown(context, sizeDropFences)
+	for _, section := range architectureSections {
+		if !scan.headings[section] {
+			return false
+		}
+	}
+	return true
 }
 
 func appendSizeWarning(warnings []string, name string, count int, unit string, limit int) []string {
@@ -160,6 +191,13 @@ type sizeFencePolicy func(info string) bool
 func sizeDropFences(string) bool { return true }
 func sizeKeepFences(string) bool { return false }
 
+// sizeDropDiagrams drops a fence whose first info word is mermaid. Readers see
+// the drawing, not its source, so the source is not prose to shorten.
+func sizeDropDiagrams(info string) bool {
+	fields := strings.Fields(info)
+	return len(fields) > 0 && fields[0] == "mermaid"
+}
+
 // sizeMeasure accumulates word, sentence, and list counts over the counted
 // text of one document.
 type sizeMeasure struct {
@@ -171,12 +209,21 @@ type sizeMeasure struct {
 	// sectionItems counts numbered list items under each heading text, up
 	// to the next heading of the same or a higher level.
 	sectionItems map[string]int
-	sentence     int
+	// headings holds the text of every heading outside a fence.
+	headings map[string]bool
+	// listFences also reads a fence that opens on a list item's own line, so
+	// that an example or a diagram in a list is not read as prose. Only
+	// architecture decisions use it; the other shapes keep their counts.
+	listFences bool
+	sentence   int
 }
 
 type sizeFence struct {
 	marker string
 	drop   bool
+	// indent is the width of the list marker before the fence. A line with
+	// less indentation leaves the list item and so ends the fence.
+	indent int
 }
 
 // markdown reads one counted text as Markdown blocks and returns the number
@@ -199,6 +246,7 @@ type sizeFence struct {
 func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	if m.sectionItems == nil {
 		m.sectionItems = map[string]int{}
+		m.headings = map[string]bool{}
 	}
 	type section struct {
 		level int
@@ -208,8 +256,29 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	var fence *sizeFence
 	inTable, delimiterRow := false, -1
 	numbered := 0
+	countItem := func(line string) {
+		if !sizeNumberedItem.MatchString(line) {
+			return
+		}
+		numbered++
+		seen := map[string]bool{}
+		for _, open := range sections {
+			if !seen[open.text] {
+				seen[open.text] = true
+				m.sectionItems[open.text]++
+			}
+		}
+	}
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for index, line := range lines {
+		if fence != nil && fence.indent > 0 && strings.TrimSpace(line) != "" {
+			if len(line)-len(strings.TrimLeft(line, " \t")) < fence.indent {
+				fence = nil
+				m.endSentence()
+			} else {
+				line = line[fence.indent:]
+			}
+		}
 		if fence != nil {
 			if sizeClosesFence(line, fence.marker) {
 				fence = nil
@@ -227,10 +296,19 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 			m.endSentence()
 			continue
 		}
-		if match := sizeFenceOpen.FindStringSubmatch(line); match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
+		opener, indent := line, 0
+		if m.listFences {
+			if match := sizeListFence.FindStringSubmatch(line); match != nil {
+				opener, indent = match[2], len(match[1])
+			}
+		}
+		if match := sizeFenceOpen.FindStringSubmatch(opener); match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
 			inTable = false
 			m.endSentence()
-			fence = &sizeFence{marker: match[1], drop: drop(strings.TrimSpace(match[2]))}
+			if indent > 0 {
+				countItem(line)
+			}
+			fence = &sizeFence{marker: match[1], drop: drop(strings.TrimSpace(match[2])), indent: indent}
 			continue
 		}
 		if match := sizeHeadingOpen.FindStringSubmatch(line); match != nil {
@@ -242,6 +320,7 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 				sections = sections[:len(sections)-1]
 			}
 			sections = append(sections, section{level: level, text: heading})
+			m.headings[heading] = true
 			m.words += sizeWordCount(heading)
 			m.text(heading)
 			m.endSentence()
@@ -264,16 +343,7 @@ func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 		}
 		if sizeListItem.MatchString(line) {
 			m.endSentence()
-			if sizeNumberedItem.MatchString(line) {
-				numbered++
-				seen := map[string]bool{}
-				for _, open := range sections {
-					if !seen[open.text] {
-						seen[open.text] = true
-						m.sectionItems[open.text]++
-					}
-				}
-			}
+			countItem(line)
 		}
 		m.words += sizeWordCount(line)
 		m.text(line)

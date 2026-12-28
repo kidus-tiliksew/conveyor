@@ -43,7 +43,7 @@ workflow around them.
 - Treat a length warning from `conveyor plan check` or `conveyor plan push` as
   advice. The person who confirms sees the same warning. Size and wording alone
   never block work (DEC-188). Split the document or move detail out. Never
-  compress the prose to silence a warning (DEC-296(5)).
+  compress the prose to silence a warning (DEC-303).
 - Verify every mechanism claim against the code at the current head before
   writing it, and record each correction where a reviewer can see it.
 - Keep the workspace's orientation indexes (requirements by title, decisions
@@ -360,7 +360,11 @@ Statement schema:
 - Every requirement carries externally verifiable acceptance criteria for the
   behaviors that prove its capability (DEC-297(1)). The format still accepts a
   statement without its own criteria, for one that another criterion proves.
-- Don't force user stories onto requirements that aren't user-facing.
+- Give a new requirement one statement that holds one `user_story`. Put each
+  behavior that proves the story in a criterion (DEC-303(1)). A second story
+  goes in a second requirement.
+- The format still accepts a statement without a story. A confirmed requirement
+  with several statements keeps that form until a revision converts it.
 - When splitting a document, keep the most-cited capability in place so its
   identifiers and their citations stay valid; moved statements get fresh
   identifiers in their new document.
@@ -470,6 +474,48 @@ rejected alternatives — extraction, not description. The
 ```
 
 The example shows the form of a statement, not a product rule.
+
+Use an architecture decision for a structural change that takes several tasks or
+is hard to reverse (DEC-303(3)). Add its three sections to `context`, after the
+reasons. Keep the numbered steps of a transition there too, because the limit of
+five rules counts only `statement`. Write each field as a literal block (`|`), so
+that YAML keeps the headings and line breaks. A complete `decisions/<name>.yaml`
+item:
+
+````yaml
+statement: |
+  Reports move from the main database to their own store.
+
+  1. Only the report service writes to the report store.
+  2. Each report keeps its link when it moves.
+context: |
+  Large reports slow every other page. Serves `req-report-export` REQ-1.
+
+  ## Target state
+
+  The report service owns the report store. Other parts ask the service for a
+  report and never read the store.
+
+  ```mermaid
+  flowchart LR
+    page[Report page] --> service[Report service] --> store[(Report store)]
+  ```
+
+  ## Transition rules
+
+  1. New reports go to both places until every old report is copied.
+  2. Pages read the main database until the two places match.
+
+  ## Rollback plan
+
+  Pages can return to the main database until the old copies are deleted. Delete
+  them only after 30 days without a mismatch.
+alternatives_rejected: |
+  A larger database costs more and still shares its load with every page.
+````
+
+Keep the three headings exactly as written. The diagram is optional, and its
+`mermaid` source does not count toward the length ceiling.
 
 - A decision item has no DEC-n: push chooses one above the highest DEC-n
   that `GET /v1/decisions` lists and records it before posting. Set

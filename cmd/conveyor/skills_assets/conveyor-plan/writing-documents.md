@@ -18,9 +18,14 @@ A document holds only what a person wants to be asked about before it changes.
 
 | Document | It says | Length ceiling |
 | --- | --- | --- |
-| Requirement | What users get and why, with criteria that prove it | 250 words, 7 statements |
+| Requirement | One user story: who wants what and why, with criteria that prove it | 600 words |
 | System Design | How the parts fit, and the few rules that hold across files | 600 words, 8 steps, 10 rules |
-| Decision | One durable choice, why you made it, and what you rejected | 200 words, 5 rules |
+| Standard decision | One durable choice, why you made it, and what you rejected | 500 words, 5 rules |
+| Architecture decision | A structural choice, with its target state, transition rules, and rollback plan | 800 words, 5 rules |
+
+An older requirement that still holds several statements keeps a ceiling of 7
+statements as well as its 600 words. The 800 words of an architecture decision
+leave out diagram source.
 
 Internal routes, schema fields, tables, and tuning limits live in code. Edge
 cases live in tests. Write each rule in one document only.
@@ -56,9 +61,10 @@ for style alone.
 
 ## Requirements
 
-Cover one capability. Open with what people get and why, then write one plain
-sentence per statement. Say nothing about storage, queues, or algorithms unless
-people outside the system rely on them.
+Cover one capability with one user story: who wants an outcome, what they want,
+and why. Open with what people get, then write the story as one statement in one
+plain sentence. Say nothing about storage, queues, or algorithms unless people
+outside the system rely on them.
 
 Every requirement carries acceptance criteria for the behaviors that prove the
 capability. Someone outside the code must be able to check each one. Write
@@ -67,9 +73,12 @@ capability. Someone outside the code must be able to check each one. Write
 > When a search has more matches than one response holds, the response shall
 > say that it is truncated and how to continue.
 
-A statement names something people can do; its criteria show that it works. If a
-criterion adds a new ability, it is a statement of its own. Once a version is
-confirmed, never reuse its REQ or AC IDs, even after you delete them.
+The statement names something people can do; its criteria show that it works. If
+a criterion adds a new ability, that ability is a requirement of its own. Once a
+version is confirmed, never reuse its REQ or AC IDs, even after you delete them.
+
+Some confirmed requirements hold several statements from before this shape. They
+stay valid, and you can revise one without converting it.
 
 ## System Designs
 
@@ -88,9 +97,23 @@ descriptions, test lists, task IDs, and removed features.
 
 ## Decisions
 
-Open with one sentence that states the choice, then add numbered rules if you
-need them. The context explains why, and names the requirement served and any
-decision replaced. Give each rejected alternative with the reason it lost.
+Open with one sentence that states the choice, then add up to five numbered
+rules if you need them. The context explains why, and names the requirement
+served and any decision replaced. Give each rejected alternative with the reason
+it lost.
+
+- A **standard decision** needs nothing more. Most decisions are standard.
+- An **architecture decision** is for a structural change that takes several
+  tasks or is hard to reverse. After the reasons, its context adds three
+  sections under these exact headings:
+  - `## Target state` says how the parts fit when the change is done.
+  - `## Transition rules` says what must hold while old and new exist together.
+  - `## Rollback plan` says how to go back, and when you no longer can.
+
+Conveyor recognizes an architecture decision by those three headings. If one is
+missing, the standard ceiling applies. You can add a diagram in a code block
+marked `mermaid`. Its source doesn't count toward the 800 words, but its caption
+and any other code block do.
 
 ## Which document do you need?
 
@@ -98,7 +121,8 @@ decision replaced. Give each rejected alternative with the reason it lost.
 | --- | --- |
 | A fix that restores stated behavior, or a change that breaks no rule | None |
 | New behavior that users will see | A requirement first |
-| A choice that will bind future work | A decision |
+| A choice that will bind future work | A standard decision |
+| A structural change that takes several tasks or is hard to reverse | An architecture decision |
 | A change to a component's rule or public surface | A new version of its design |
 | A change with many tasks in many components | A feature design |
 
@@ -115,8 +139,9 @@ export works.
 >
 > Good: REQ-1: People can export a report. AC-1.1: When a person exports a
 > report, the system shall give them a file with every row they can see.
-> REQ-2: People can schedule a report. AC-2.1: When a scheduled time arrives,
-> the system shall email the report to the person who scheduled it.
+> A second requirement holds the other story. REQ-1: People can schedule a
+> report. AC-1.1: When a scheduled time arrives, the system shall email the
+> report to the person who scheduled it.
 
 **Leftovers from the conversation.** The reader never saw the earlier idea.
 
@@ -130,9 +155,8 @@ export works.
 > Bad: REQ-1: People can share a report. Links expire. The owner can revoke a
 > link, and viewers without an account see a read-only page.
 >
-> Good: REQ-1: People can share a report through a link. REQ-2: The owner of a
-> report controls how long its link works. Expiry, revocation, and the read-only
-> page become criteria under the statement they prove.
+> Good: REQ-1: People can share a report through a link that they control.
+> Expiry, revocation, and the read-only page become criteria that prove it.
 
 **Robotic or squeezed prose.** Short sentences are not the goal. Clear ones are.
 
