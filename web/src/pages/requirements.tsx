@@ -1783,21 +1783,30 @@ function RequirementDocument({ version, title }: { version: RequirementVersion; 
                   </div>
                 </div>
                 {(statement.acceptance_criteria?.length ?? 0) > 0 && (
-                  <ol className="space-y-2.5 border-t border-border bg-surface/40 px-4 py-3">
-                    {statement.acceptance_criteria?.map((criterion, criterionIndex) => (
-                      <li key={criterion.id} id={criterion.id.toLowerCase()} className="scroll-mt-6 flex gap-3 text-xs">
-                        <a
-                          href={`#${criterion.id.toLowerCase()}`}
-                          aria-label={`Link to ${criterion.id}`}
-                          className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-border tabular-nums text-[11px] font-semibold text-muted hover:border-primary hover:text-primary"
-                          title={criterion.id}
+                  <div className="border-t border-border bg-surface/40 px-4 py-3">
+                    <h4 id={`${statement.id.toLowerCase()}-criteria`} className="text-xs font-medium text-muted">
+                      Acceptance criteria
+                    </h4>
+                    <ol aria-labelledby={`${statement.id.toLowerCase()}-criteria`} className="mt-2.5 space-y-2.5">
+                      {statement.acceptance_criteria?.map((criterion) => (
+                        <li
+                          key={criterion.id}
+                          id={criterion.id.toLowerCase()}
+                          className="scroll-mt-6 flex items-start gap-3 text-xs"
                         >
-                          {criterionIndex + 1}
-                        </a>
-                        <span className="leading-5">{criterion.statement}</span>
-                      </li>
-                    ))}
-                  </ol>
+                          <a
+                            href={`#${criterion.id.toLowerCase()}`}
+                            aria-label={`Link to ${criterion.id}`}
+                            className="flex h-5 min-w-18 shrink-0 items-center justify-center rounded-full border border-border px-2 whitespace-nowrap tabular-nums text-[11px] font-semibold text-muted hover:border-primary hover:text-primary"
+                            title={criterion.id}
+                          >
+                            {criterion.id}
+                          </a>
+                          <span className="min-w-0 flex-1 leading-5">{criterion.statement}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
                 )}
               </li>
             ))}
