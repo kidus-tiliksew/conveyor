@@ -818,7 +818,7 @@ function proposalFixture(): Fixture {
 test('every proposal tier still confirms and dismisses from the inbox without task wait copy', async ({
   page,
   context,
-}) => {
+}, testInfo) => {
   const fixture = proposalFixture()
   fixture.documents = {
     '/v1/requirements/req-attention': versionView('requirement', 'req-attention', 2, 3),
@@ -882,6 +882,17 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
     decision.getByRole('region', { name: 'Proposed decision' }).locator('ol').getByRole('listitem'),
   ).toHaveText(['Each repository names its own reviewers.', 'No repository shares a merge gate.'])
   await expect(decision.getByText('No repository shares a merge gate.')).toHaveCount(1)
+  // The Playwright report carries both images for the reviewer.
+  for (const [width, height] of [
+    [375, 812],
+    [1280, 900],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await testInfo.attach(`inbox-decision-summary-${width}.png`, {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+  }
   await expect(decision.getByRole('region', { name: 'Proposed decision' })).toContainText(
     'One shared kit was rejected: repositories diverge.',
   )

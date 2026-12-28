@@ -241,7 +241,7 @@ test('primary navigation places Decisions directly after System Design and opens
 
 test('the list orders by DEC-n, filters by state with counts, and shows each row meta line (AC-7.1, AC-7.2)', async ({
   page,
-}) => {
+}, testInfo) => {
   await serve(page)
   await page.goto('/w/demo/decisions')
   const filters = page.getByRole('group', { name: 'Filter decisions' })
@@ -266,6 +266,17 @@ test('the list orders by DEC-n, filters by state with counts, and shows each row
   await expect(row(page, 'DEC-9')).toContainText('Cited by 0')
   // A Markdown-numbered statement shows its opening paragraph without the rules.
   await expect(row(page, 'DEC-9').locator('[data-decision-preview]')).toHaveText('Keep the queue oldest first.')
+  // The Playwright report carries both images for the reviewer.
+  for (const [width, height] of [
+    [375, 812],
+    [1280, 900],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await testInfo.attach(`decisions-summary-${width}.png`, {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+  }
 
   await filters.getByRole('button', { name: /Superseded/ }).click()
   await expect(page).toHaveURL(/filter=superseded/)
