@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"gopkg.in/yaml.v3"
 )
 
 // planFakeFactory is an httptest stand-in for the factory routes push uses
@@ -1563,11 +1564,55 @@ func TestPlanPushSizeWarning(t *testing.T) {
 	if len(sent) != 1 || !reflect.DeepEqual(predicted["draft:dec/use-cli"], sent[0].Body) {
 		t.Fatalf("dry run printed %v, push sent %+v", predicted["draft:dec/use-cli"], sent)
 	}
-	if context, _ := sent[0].Body["context"].(string); !strings.HasSuffix(context, "Short drafts stay easy reading.") || strings.Count(context, "Short drafts") != 22 {
+	if context, _ := sent[0].Body["context"].(string); !strings.HasSuffix(context, "Short drafts stay easy reading.") || strings.Count(context, "Short drafts") != 54 {
 		t.Fatalf("push changed the long context: %q", context)
 	}
 	if record := planPushRecord(t, root, "draft:dec/use-cli"); record.Phase != PlanPushPosted {
 		t.Fatalf("record = %+v", record)
+	}
+}
+
+// An architecture decision over its limit still posts, and the body that push
+// sends holds every section and the diagram as written.
+func TestPlanPushArchitectureDecision(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	item := strings.Replace(planPlaybookArchitecture(t), "  ## Target state\n", "  "+strings.Repeat("Short words stay easy. ", 200)+"\n\n  ## Target state\n", 1)
+	writePlanFile(t, root, "decisions/use-cli.yaml", item)
+	approveAllPlanItems(t, root)
+	pushPlanThrough(t, f, root, PlanLayerDecisions)
+
+	const warning = "warning: draft:dec/use-cli: size: This architecture decision has "
+	dryOut, err := pushPlan(t, root, PlanLayerDecisions, "--dry-run")
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, dryOut)
+	}
+	expectPlanLine(t, dryOut, warning, "(guideline: 800)")
+	predicted := planDryRunPayloads(t, dryOut)
+	expectPlanLine(t, mustPushPlan(t, root, PlanLayerDecisions), warning, "(guideline: 800)")
+
+	var fields struct {
+		Statement    string `yaml:"statement"`
+		Context      string `yaml:"context"`
+		Alternatives string `yaml:"alternatives_rejected"`
+	}
+	if err := yaml.Unmarshal([]byte(item), &fields); err != nil {
+		t.Fatal(err)
+	}
+	sent := f.postsTo("/v1/decisions")
+	if len(sent) != 1 || !reflect.DeepEqual(predicted["draft:dec/use-cli"], sent[0].Body) {
+		t.Fatalf("dry run printed %v, push sent %+v", predicted["draft:dec/use-cli"], sent)
+	}
+	for name, want := range map[string]string{"statement": fields.Statement, "context": fields.Context, "alternatives_rejected": fields.Alternatives} {
+		if got := sent[0].Body[name]; got != strings.TrimSpace(want) {
+			t.Errorf("%s = %q, want %q", name, got, strings.TrimSpace(want))
+		}
+	}
+	posted, _ := sent[0].Body["context"].(string)
+	for _, part := range []string{"\n## Target state\n", "\n```mermaid\n", "\n## Transition rules\n", "\n## Rollback plan\n"} {
+		if strings.Count(posted, part) != 1 {
+			t.Errorf("posted context lost %q: %q", part, posted)
+		}
 	}
 }
 

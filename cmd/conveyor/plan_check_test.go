@@ -617,13 +617,13 @@ func TestPlanCheckWarningOnly(t *testing.T) {
 }
 
 // planLongDecision is the fixture decision, still cited and valid, grown to
-// 218 words in short sentences: 20 fixture words and 22 nine-word pairs.
+// 506 words in short sentences: 20 fixture words and 54 nine-word pairs.
 var planLongDecision = "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\ncontext: req-demo AC-1.1 needs an offline check." +
-	strings.Repeat(" Long ones take time. Short drafts stay easy reading.", 22) + "\nalternatives_rejected: A server-side check was rejected.\n"
+	strings.Repeat(" Long ones take time. Short drafts stay easy reading.", 54) + "\nalternatives_rejected: A server-side check was rejected.\n"
 
-const planLongDecisionWarning = "warning: draft:dec/use-cli: size: This decision has 218 words (guideline: 200). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."
+const planLongDecisionWarning = "warning: draft:dec/use-cli: size: This decision has 506 words (guideline: 500). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."
 
-// A draft whose only problem is a 218-word decision prints one size warning,
+// A draft whose only problem is a 506-word decision prints one size warning,
 // exits zero, and opens no network connection.
 func TestPlanCheckSizeWarning(t *testing.T) {
 	var requests atomic.Int32
@@ -644,6 +644,45 @@ func TestPlanCheckSizeWarning(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("plan check made %d request(s)", requests.Load())
+	}
+}
+
+// planPlaybookArchitecture returns the architecture decision item that the
+// shipped planning playbook shows, with its citation pointed at the fixture.
+func planPlaybookArchitecture(t *testing.T) string {
+	t.Helper()
+	playbook, err := embeddedSkills.ReadFile("skills_assets/conveyor-plan/conveyor-planning.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(playbook), "````yaml\n")
+	example, _, closed := strings.Cut(rest, "````\n")
+	if !found || !closed || strings.Count(example, "`req-report-export` REQ-1") != 1 {
+		t.Fatalf("the planning playbook lost its architecture decision example: %q", example)
+	}
+	return strings.Replace(example, "`req-report-export`", "req-demo", 1)
+}
+
+// The example that agents copy passes the check with no warning, and the check
+// reads it as an architecture decision: 600 more words stay under the limit,
+// and a large diagram adds nothing.
+func TestPlanCheckArchitectureDecisionExample(t *testing.T) {
+	example := planPlaybookArchitecture(t)
+	grown := strings.Replace(example, "  ## Target state\n", "  "+strings.Repeat("Short words stay easy. ", 150)+"\n\n  ## Target state\n", 1)
+	diagram := strings.Replace(grown, "  flowchart LR\n", "  flowchart LR\n"+strings.Repeat("    one --> two\n", 500), 1)
+	for name, item := range map[string]string{"as shown": example, "grown": grown, "large diagram": diagram} {
+		_, draft := newPlanRepo(t, true)
+		writePlanFile(t, draft, "decisions/use-cli.yaml", item)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil || strings.TrimSpace(out) != "plan check: 5 item(s) passed with 0 warning(s)" {
+			t.Errorf("%s: err=%v out=%q", name, err, out)
+		}
+	}
+	_, draft := newPlanRepo(t, true)
+	writePlanFile(t, draft, "decisions/use-cli.yaml", strings.Replace(grown, "## Rollback plan", "## Rollback", 1))
+	out, err := runPlanCommand(t, "check", draft)
+	if err != nil || !strings.Contains(out, "size: This decision has ") || !strings.Contains(out, "(guideline: 500)") {
+		t.Errorf("missing section: err=%v out=%q", err, out)
 	}
 }
 

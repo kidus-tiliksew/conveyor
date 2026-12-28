@@ -594,7 +594,15 @@ func TestDecisionDetailSizeWarnings(t *testing.T) {
 		}
 		return proposed
 	}
+	// The person who confirms sees the architecture limit, and a diagram adds
+	// nothing to the count.
+	architecture := short
+	architecture.Context = strings.Repeat("Short words stay easy. ", 197) + "\n\n```mermaid\n" + strings.Repeat("one --> two\n", 500) + "```\n\n## Target state\n\n## Transition rules\n\n## Rollback plan"
+	overArchitecture := architecture
+	overArchitecture.Context += "\n\nOne more."
+	wantArchitecture := []string{"This architecture decision has 801 words (guideline: 800). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}
 	pending, quiet, confirmed, dismissed := propose(oversized), propose(short), propose(oversized), propose(oversized)
+	pendingArchitecture, pendingOverArchitecture := propose(architecture), propose(overArchitecture)
 	if _, err := st.ConfirmDecision(ctx, confirmed.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -628,6 +636,8 @@ func TestDecisionDetailSizeWarnings(t *testing.T) {
 	}{
 		{pending.ID, core.DecisionProposed, want},
 		{quiet.ID, core.DecisionProposed, nil},
+		{pendingArchitecture.ID, core.DecisionProposed, nil},
+		{pendingOverArchitecture.ID, core.DecisionProposed, wantArchitecture},
 		{confirmed.ID, core.DecisionConfirmed, nil},
 		{dismissed.ID, core.DecisionDismissed, nil},
 		{superseded.ID, core.DecisionSuperseded, nil},

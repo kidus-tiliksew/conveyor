@@ -170,6 +170,14 @@ func (w *decisionWorld) scope(t *testing.T) {
 		}
 		requireDecisionState(t, got, core.DecisionProposed, core.DecisionPending, core.DecisionHuman, core.DecisionHuman)
 	}
+	headings := w.decision("Architecture in headings.")
+	headings.Kind, headings.Origin = core.DecisionArchitecture, core.DecisionOriginOperator
+	headings.Context = "## Target state\n\nTwo.\n\n## Transition rules\n\nFirst.\n\n## Rollback plan\n\nBack."
+	written, err := w.st.ProposeDecision(w.ctx, headings)
+	requireOK(t, err)
+	if got := w.read(t, written.ID); got.Kind != core.DecisionArchitecture || got.Context != headings.Context {
+		t.Fatalf("architecture in headings=%+v", got)
+	}
 	// A caller that changes what it read changes nothing stored.
 	mutated := w.read(t, proposed.ID)
 	mutated.RequirementIDs[0], mutated.Governs[0].Paths[0] = "changed", "changed"

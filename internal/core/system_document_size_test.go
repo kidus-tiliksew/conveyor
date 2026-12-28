@@ -67,20 +67,24 @@ func TestDocumentSizeWarnings(t *testing.T) {
 	}{
 		// Requirement words: prose plus each statement, criterion and story
 		// field. "# Title" is 1 word, each "Thing." is 1 word.
-		{"requirement words at limit", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(248), 1), nil},
-		{"requirement words over", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(249), 1),
-			[]string{"This requirement has 251 words (guideline: 250). " + sizeAdvice}},
+		{"requirement words at limit", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(598), 1), nil},
+		{"requirement words over", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(599), 1),
+			[]string{"This requirement has 601 words (guideline: 600). " + sizeAdvice}},
 		{"requirement statement fields count", SizeKindRequirement, SizeContent{
-			Markdown:   "# Title\n\n" + sizeProse(199) + "\n\n```conveyor:requirements\n- id: REQ-1\n  statement: ignored by the measure\n```",
+			Markdown:   "# Title\n\n" + sizeProse(549) + "\n\n```conveyor:requirements\n- id: REQ-1\n  statement: ignored by the measure\n```",
 			Statements: []RequirementStatement{longStory},
-		}, []string{"This requirement has 251 words (guideline: 250). " + sizeAdvice}},
+		}, []string{"This requirement has 601 words (guideline: 600). " + sizeAdvice}},
 		{"requirement block keys and IDs do not count", SizeKindRequirement, SizeContent{
 			Markdown:   "# Title\n\n```conveyor:requirements\n" + strings.Repeat("- id: REQ-1\n  statement: many words in yaml here\n", 100) + "```\n" + sizeProse(10),
 			Statements: []RequirementStatement{{ID: "REQ-1", Statement: "Thing."}},
 		}, nil},
 		{"requirement statements at limit", SizeKindRequirement, sizeRequirement("# Title", 7), nil},
-		{"requirement statements over", SizeKindRequirement, sizeRequirement("# Title", 9),
-			[]string{"This requirement has 9 statements (guideline: 7). " + sizeAdvice}},
+		{"requirement statements over", SizeKindRequirement, sizeRequirement("# Title", 8),
+			[]string{"This requirement has 8 statements (guideline: 7). " + sizeAdvice}},
+		{"requirement words over at the statement limit", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(593), 7),
+			[]string{"This requirement has 601 words (guideline: 600). " + sizeAdvice}},
+		{"requirement words and statements over", SizeKindRequirement, sizeRequirement("# Title\n\n"+sizeProse(592), 8),
+			[]string{"This requirement has 601 words (guideline: 600). " + sizeAdvice, "This requirement has 8 statements (guideline: 7). " + sizeAdvice}},
 		{"requirement criteria are not statements", SizeKindRequirement, SizeContent{
 			Markdown: "# Title",
 			Statements: []RequirementStatement{{ID: "REQ-1", Statement: "Thing.", AcceptanceCriteria: []AcceptanceCriterion{
@@ -119,10 +123,10 @@ func TestDocumentSizeWarnings(t *testing.T) {
 			[]string{"1 sentence has over 35 words (longest: 36). " + sentenceAdvice}},
 
 		// Decision words: statement, context and alternatives_rejected.
-		{"decision words at limit", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(70), Context: sizeProse(70), AlternativesRejected: sizeProse(60)}}, nil},
-		{"decision words over", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(70), Context: sizeProse(70), AlternativesRejected: sizeProse(61)}},
-			[]string{"This decision has 201 words (guideline: 200). " + sizeAdvice}},
-		{"decision other fields do not count", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(10), ID: "DEC-1", Supersedes: sizeProse(200), Workspace: sizeProse(200)}}, nil},
+		{"decision words at limit", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(170), Context: sizeProse(170), AlternativesRejected: sizeProse(160)}}, nil},
+		{"decision words over", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(170), Context: sizeProse(170), AlternativesRejected: sizeProse(161)}},
+			[]string{"This decision has 501 words (guideline: 500). " + sizeAdvice}},
+		{"decision other fields do not count", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(10), ID: "DEC-1", Supersedes: sizeProse(500), Workspace: sizeProse(500)}}, nil},
 		{"decision rules at limit", SizeKindDecision, SizeContent{Decision: Decision{Statement: "**Bold.**\n\n" + sizeNumbered(5)}}, nil},
 		{"decision rules over", SizeKindDecision, SizeContent{Decision: Decision{Statement: "**Bold.**\n\n" + sizeNumbered(6)}},
 			[]string{"This decision has 6 rules (guideline: 5). " + sizeAdvice}},
@@ -150,8 +154,8 @@ func TestDocumentSizeWarnings(t *testing.T) {
 
 		// Review round 1 findings: each kind reads Markdown blocks the same
 		// way, and only a design drops fenced text.
-		{"decision counts words in a fence", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(200), Context: "```\nword\n```"}},
-			[]string{"This decision has 201 words (guideline: 200). " + sizeAdvice}},
+		{"decision counts words in a fence", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(500), Context: "```\nword\n```"}},
+			[]string{"This decision has 501 words (guideline: 500). " + sizeAdvice}},
 		{"decision fence is never a numbered rule", SizeKindDecision, SizeContent{Decision: Decision{Statement: "```\n" + sizeNumbered(6) + "\n```"}}, nil},
 		{"requirement field honors paragraphs", SizeKindRequirement, SizeContent{
 			Markdown:   "# Title",
@@ -169,8 +173,8 @@ func TestDocumentSizeWarnings(t *testing.T) {
 			[]string{"This design has 11 rules (guideline: 10). " + sizeAdvice}},
 
 		// Totals come before the sentence summary, one finding each.
-		{"findings in order", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeNumbered(6) + "\n\n" + sizeSentence(40), Context: sizeProse(200)}},
-			[]string{"This decision has 246 words (guideline: 200). " + sizeAdvice, "This decision has 6 rules (guideline: 5). " + sizeAdvice, "1 sentence has over 35 words (longest: 40). " + sentenceAdvice}},
+		{"findings in order", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeNumbered(6) + "\n\n" + sizeSentence(40), Context: sizeProse(500)}},
+			[]string{"This decision has 546 words (guideline: 500). " + sizeAdvice, "This decision has 6 rules (guideline: 5). " + sizeAdvice, "1 sentence has over 35 words (longest: 40). " + sentenceAdvice}},
 		{"design findings in order", SizeKindSystemDesign, SizeContent{Markdown: "## How it works\n\n" + sizeNumbered(9) + "\n\n## Rules\n\n" + sizeNumbered(11) + "\n\n" + sizeProse(600) + "\n\n" + sizeSentence(41) + "\n\n" + sizeSentence(40) + "\n\n" + sizeSentence(36)},
 			[]string{"This design has 741 words (guideline: 600). " + sizeAdvice, "This design has 9 steps (guideline: 8). " + sizeAdvice, "This design has 11 rules (guideline: 10). " + sizeAdvice, "3 sentences have over 35 words (longest: 41). " + sentenceAdvice}},
 		{"unknown kind", "reference", SizeContent{Markdown: sizeProse(5000)}, nil},
@@ -179,6 +183,75 @@ func TestDocumentSizeWarnings(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			got := DocumentSizeWarnings(test.kind, test.content)
 			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("DocumentSizeWarnings = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// sizeArchitecture returns an architecture decision whose three section
+// headings hold six words, with body under the first of them.
+func sizeArchitecture(statement, body string) SizeContent {
+	return SizeContent{Decision: Decision{
+		Statement: statement,
+		Context:   "## Target state\n\n" + body + "\n\n## Transition rules\n\n## Rollback plan\n",
+	}}
+}
+
+// A decision whose context has all three architecture headings gets the higher
+// word limit and leaves out diagram source. Any other decision is standard.
+func TestArchitectureDecisionSizeWarnings(t *testing.T) {
+	over := func(words int) []string {
+		return []string{fmt.Sprintf("This architecture decision has %d words (guideline: 800). ", words) + sizeAdvice}
+	}
+	standard := func(words int) []string {
+		return []string{fmt.Sprintf("This decision has %d words (guideline: 500). ", words) + sizeAdvice}
+	}
+	source := strings.Repeat("a node --> another node\n", 300)
+	sections := "## Target state\n\n## Transition rules\n\n## Rollback plan\n"
+	alternatives := sizeArchitecture(sizeProse(400), sizeProse(300))
+	alternatives.Decision.AlternativesRejected = sizeProse(95)
+	cases := []struct {
+		name    string
+		content SizeContent
+		want    []string
+	}{
+		{"words at limit", sizeArchitecture(sizeProse(400), sizeProse(394)), nil},
+		{"sections in fields at limit", SizeContent{Decision: Decision{Kind: DecisionArchitecture, Statement: sizeProse(500), TargetState: sizeProse(100), TransitionRules: sizeProse(100), RollbackPlan: sizeProse(100)}}, nil},
+		{"sections in fields over", SizeContent{Decision: Decision{Kind: DecisionArchitecture, Statement: sizeProse(500), TargetState: sizeProse(100), TransitionRules: sizeProse(100), RollbackPlan: sizeProse(101)}}, over(801)},
+		{"words over", sizeArchitecture(sizeProse(400), sizeProse(395)), over(801)},
+		{"alternatives count", alternatives, over(801)},
+		{"rules at limit", sizeArchitecture(sizeNumbered(5), sizeNumbered(9)), nil},
+		{"rules over", sizeArchitecture(sizeNumbered(6), ""), []string{"This architecture decision has 6 rules (guideline: 5). " + sizeAdvice}},
+		{"sentence at limit", sizeArchitecture("", sizeSentence(35)), nil},
+		{"sentence over", sizeArchitecture("", sizeSentence(36)), []string{"1 sentence has over 35 words (longest: 36). " + sentenceAdvice}},
+		{"backtick diagram source does not count", sizeArchitecture(sizeProse(794), "```mermaid\n"+source+"```"), nil},
+		{"tilde diagram with more info does not count", sizeArchitecture(sizeProse(794), "~~~ mermaid title=flow\n"+source+"~~~"), nil},
+		{"prose after a diagram counts", sizeArchitecture(sizeProse(794), "```mermaid\n"+source+"```\nCaption."), over(801)},
+		{"long sentence after a diagram", sizeArchitecture("", "```mermaid\n"+source+"```\n"+sizeSentence(36)), []string{"1 sentence has over 35 words (longest: 36). " + sentenceAdvice}},
+		{"other fences count", sizeArchitecture(sizeProse(794), "```text\nword\n```"), over(801)},
+		{"mermaid later in the info counts", sizeArchitecture(sizeProse(794), "```text mermaid\nword\n```"), over(801)},
+		{"a longer first word is not mermaid", sizeArchitecture(sizeProse(794), "```mermaidish\nword\n```"), over(801)},
+
+		{"headings after a fence in a list", sizeArchitecture(sizeProse(794), "- ```text\n  word\n  ```"), over(801)},
+		{"headings that end an open fence in a list", sizeArchitecture(sizeProse(794), "- ```text\n  word"), over(801)},
+		{"diagram in a list does not count", sizeArchitecture(sizeProse(794), "- ```mermaid\n"+strings.Repeat("  a node --> another node\n", 300)+"  ```"), nil},
+		{"prose after a diagram in a list counts", sizeArchitecture(sizeProse(794), "- ```mermaid\n  a --> b\n  ```\n  Caption."), over(801)},
+		{"a rule that opens with a fence counts", sizeArchitecture(sizeNumbered(5)+"\n6. ```text\n   word\n   ```", ""), []string{"This architecture decision has 6 rules (guideline: 5). " + sizeAdvice}},
+
+		// Without every real heading in the context, the decision is standard.
+		{"standard decision counts diagram source", SizeContent{Decision: Decision{Statement: sizeProse(500), Context: "```mermaid\nword\n```"}}, standard(501)},
+		{"two headings", SizeContent{Decision: Decision{Statement: sizeProse(497), Context: "## Target state\n\n## Rollback plan"}}, standard(501)},
+		{"fenced headings", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "```markdown\n" + sections + "```"}}, standard(501)},
+		{"fenced headings in a list", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "- ```\n  ## Target state\n  ## Transition rules\n  ## Rollback plan\n  ```"}}, standard(501)},
+		{"fenced headings in a numbered nested list", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "1. - ~~~\n     ## Target state\n\n     ## Transition rules\n     ## Rollback plan\n     ~~~"}}, standard(501)},
+		{"quoted headings", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "> ## Target state\n>\n> ## Transition rules\n>\n> ## Rollback plan"}}, standard(501)},
+		{"names in prose", SizeContent{Decision: Decision{Statement: sizeProse(495), Context: "Target state, Transition rules, Rollback plan."}}, standard(501)},
+		{"headings in the statement", SizeContent{Decision: Decision{Statement: sections + "\n" + sizeProse(495)}}, standard(501)},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if got := DocumentSizeWarnings(SizeKindDecision, test.content); !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("DocumentSizeWarnings = %q, want %q", got, test.want)
 			}
 		})

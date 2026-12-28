@@ -123,8 +123,10 @@ func NormalizeDecision(d Decision) (Decision, error) {
 	}
 	d.TargetState, d.TransitionRules, d.RollbackPlan = strings.TrimSpace(d.TargetState), strings.TrimSpace(d.TransitionRules), strings.TrimSpace(d.RollbackPlan)
 	if d.Kind == DecisionArchitecture {
-		if d.TargetState == "" || d.TransitionRules == "" || d.RollbackPlan == "" {
-			return d, fmt.Errorf("an architecture decision requires target_state, transition_rules, and rollback_plan")
+		// The three sections stand in their own fields or, as the writing
+		// guidance shows them, under headings of the context.
+		if (d.TargetState == "" || d.TransitionRules == "" || d.RollbackPlan == "") && !isArchitectureContext(d.Context) {
+			return d, fmt.Errorf("an architecture decision requires target_state, transition_rules, and rollback_plan, or a context heading for each")
 		}
 	} else if d.TargetState != "" || d.TransitionRules != "" || d.RollbackPlan != "" {
 		return d, fmt.Errorf("only an architecture decision takes target_state, transition_rules, or rollback_plan")
