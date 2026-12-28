@@ -172,6 +172,7 @@ func runVerificationReadVolume(t *testing.T, x Fixture) {
 	t.Run("DeliveryReadsNewestGeneration", func(t *testing.T) { runVerificationDeliveryGeneration(t, x) })
 	t.Run("ReconcilerSupersedesOlderGeneration", func(t *testing.T) { runVerificationReconcilerReads(t, x) })
 	t.Run("ReviewBatchReadsOwnTasks", func(t *testing.T) { runVerificationReviewBatchScope(t, x) })
+	t.Run("NarrowSave", func(t *testing.T) { runVerificationNarrowSave(t, x) })
 	t.Run("OneTaskIndependentOfOthers", func(t *testing.T) { runVerificationTaskIndependence(t, x) })
 }
 

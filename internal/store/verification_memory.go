@@ -359,7 +359,11 @@ func AuthorizeVerificationUserRead(ctx context.Context, b MembershipStore, a Ver
 	}
 	return nil
 }
-func VerificationReadSnapshot(rows []VerificationRow, a VerificationAccess, id string, stage core.Stage) (VerificationSnapshot, error) {
+
+// VerificationReadContext resolves the context row a read names, by its ID or,
+// for a verify claim, by the request that created it. It is false when the
+// caller's task holds no such context.
+func VerificationReadContext(rows []VerificationRow, a VerificationAccess, id string, stage core.Stage) (VerificationRow, bool) {
 	if strings.HasPrefix(id, "request:") && a.UserID == "" && stage == core.StageVerify {
 		for _, r := range rows {
 			if r.Table == "verification_contexts" && r.TaskID == a.TaskID && r.LogicalKey == a.WorkOrderID+":"+strings.TrimPrefix(id, "request:") {
@@ -369,7 +373,11 @@ func VerificationReadSnapshot(rows []VerificationRow, a VerificationAccess, id s
 		}
 	}
 	row, ok := verificationFind(rows, "verification_contexts", id)
-	if !ok || row.TaskID != a.TaskID {
+	return row, ok && row.TaskID == a.TaskID
+}
+func VerificationReadSnapshot(rows []VerificationRow, a VerificationAccess, id string, stage core.Stage) (VerificationSnapshot, error) {
+	row, ok := VerificationReadContext(rows, a, id, stage)
+	if !ok {
 		return VerificationSnapshot{}, ErrVerificationAccess
 	}
 	vc := verificationDecode[VerificationContext](row)
@@ -382,7 +390,7 @@ func VerificationReadSnapshot(rows []VerificationRow, a VerificationAccess, id s
 			return VerificationSnapshot{}, ErrVerificationAccess
 		}
 	}
-	return VerificationSnapshotFromRows(rows, id)
+	return VerificationSnapshotFromRows(rows, row.ID)
 }
 func VerificationArtifactAccess(rows []VerificationRow, a VerificationAccess, evidenceID, artifactID string, stage core.Stage) error {
 	row, ok := verificationFind(rows, "verification_evidence", evidenceID)

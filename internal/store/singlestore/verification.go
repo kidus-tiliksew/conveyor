@@ -30,25 +30,157 @@ import (
 func verificationRowsTx(ctx context.Context, tx *sql.Tx, ws, task string, tables store.VerificationTableSet) ([]store.VerificationRow, error) {
 	var out []store.VerificationRow
 	for _, table := range tables {
-		rows, err := tx.QueryContext(ctx, "SELECT id,task_id,context_id,run_id,logical_key,state,body,expires_at FROM "+table+" WHERE workspace_id=? AND task_id=? ORDER BY id", ws, task)
+		rows, err := verificationTableRowsTx(ctx, tx, ws, task, verificationTableRead{table: table})
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			v := store.VerificationRow{Table: table}
-			if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &v.Body, &v.ExpiresAt); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, v)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		out = append(out, rows...)
 	}
 	return out, nil
+}
+
+// verificationTableRead narrows the read of one table. body is the SQL
+// expression to select in place of the body column, and filter is a condition
+// added to the task's own.
+type verificationTableRead struct {
+	table      string
+	body       string
+	bodyArgs   []any
+	filter     string
+	filterArgs []any
+}
+
+func verificationTableRowsTx(ctx context.Context, tx *sql.Tx, ws, task string, read verificationTableRead) ([]store.VerificationRow, error) {
+	body, filter := "body", ""
+	if read.body != "" {
+		body = read.body
+	}
+	if read.filter != "" {
+		filter = " AND " + read.filter
+	}
+	args := append(append([]any{}, read.bodyArgs...), ws, task)
+	rows, err := tx.QueryContext(ctx, "SELECT id,task_id,context_id,run_id,logical_key,state,"+body+",expires_at FROM "+read.table+" WHERE workspace_id=? AND task_id=?"+filter+" ORDER BY id", append(args, read.filterArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.VerificationRow
+	for rows.Next() {
+		v := store.VerificationRow{Table: read.table}
+		// A body the read leaves out is NULL, which json.RawMessage cannot scan.
+		var raw []byte
+		if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &raw, &v.ExpiresAt); err != nil {
+			return nil, err
+		}
+		v.Body = raw
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// verificationCommandRowsTx reads the rows a command's mutation decodes. An
+// ordinary new evidence save receives every row's identity and state but only
+// the bodies it decodes, so its bytes do not grow by the bodies of the task's
+// history. Every other command reads its tables whole. The choice never refuses
+// a command: the mutation gives every refusal.
+func verificationCommandRowsTx(ctx context.Context, tx *sql.Tx, ws string, c store.VerificationCommand) ([]store.VerificationRow, error) {
+	task := c.Access.TaskID
+	save, ok := verificationNewSaveOf(c)
+	if ok {
+		// A retry compares the saved batch with items whose IDs the redactor may
+		// have changed, so it needs the whole read.
+		var exists []byte
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM verification_evidence WHERE workspace_id=? AND task_id=? AND id=? LIMIT 1", ws, task, save.batchID).Scan(&exists)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		ok = errors.Is(err, sql.ErrNoRows)
+	}
+	if !ok {
+		return verificationRowsTx(ctx, tx, ws, task, store.VerificationCommandTables(c))
+	}
+	reads := []verificationTableRead{
+		{table: "verification_contexts"},
+		{table: "verification_attempts", body: "CASE WHEN id=? THEN body END", bodyArgs: []any{c.RunID}},
+	}
+	if c.Kind == store.VerificationWriteEvidence {
+		evidence := verificationTableRead{table: "verification_evidence", body: "CASE WHEN state='finalized' AND run_id=? THEN body END", bodyArgs: []any{c.RunID}}
+		if save.artifacts {
+			// An item may name an artifact any earlier evidence of the task holds.
+			evidence.body = "CASE WHEN state='finalized' AND run_id=? THEN body WHEN state='evidence' AND JSON_LENGTH(JSON_EXTRACT_JSON(body,'Envelope','artifacts'))>0 THEN body END"
+		}
+		reads = append(reads,
+			verificationTableRead{table: "verification_operations", body: "NULL"},
+			evidence,
+			verificationTableRead{table: "verification_evidence_links"},
+			verificationTableRead{table: "verification_publications"},
+		)
+	}
+	if len(save.uploads) > 0 {
+		reads = append(reads, verificationTableRead{table: "verification_upload_chunks", filter: "logical_key IN (?" + strings.Repeat(",?", len(save.uploads)-1) + ")", filterArgs: save.uploads})
+	}
+	var out []store.VerificationRow
+	for _, read := range reads {
+		rows, err := verificationTableRowsTx(ctx, tx, ws, task, read)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
+}
+
+// verificationNewSave is what a narrow read needs to know about a save.
+type verificationNewSave struct {
+	// batchID is the row that exists only when the command is a retry.
+	batchID string
+	uploads []any
+	// artifacts reports that an item names artifacts.
+	artifacts bool
+}
+
+// verificationNewSaveOf reports false for a command whose shape is unusual, or
+// that carries an operator observation, whose rules decode more rows.
+func verificationNewSaveOf(c store.VerificationCommand) (verificationNewSave, bool) {
+	var save verificationNewSave
+	if c.OperatorObservation != nil {
+		return save, false
+	}
+	for _, artifact := range c.Artifacts {
+		save.uploads = append(save.uploads, artifact.UploadID)
+	}
+	switch c.Kind {
+	case store.VerificationFinalizeArtifact:
+		if len(c.Artifacts) != 1 {
+			return save, false
+		}
+		save.batchID = "finalization:" + c.RunID + ":" + c.Artifacts[0].UploadID
+		return save, true
+	case store.VerificationWriteEvidence:
+		if len(c.Evidence) == 0 || len(c.Evidence) > 100 {
+			return save, false
+		}
+		save.batchID = "submission:" + c.RunID + ":" + c.Key
+		for _, raw := range c.Evidence {
+			var item map[string]json.RawMessage
+			if json.Unmarshal(raw, &item) != nil {
+				return save, false
+			}
+			for name, value := range item {
+				// The item's decoder matches field names in any letter case.
+				if !strings.EqualFold(name, "artifacts") {
+					continue
+				}
+				var artifacts []json.RawMessage
+				if json.Unmarshal(value, &artifacts) != nil {
+					return save, false
+				}
+				save.artifacts = save.artifacts || len(artifacts) > 0
+			}
+		}
+		return save, true
+	}
+	return save, false
 }
 func verificationPutTx(ctx context.Context, tx *sql.Tx, ws string, v store.VerificationRow) error {
 	allowed := false
@@ -237,7 +369,7 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 		}
 		store.BindVerificationAuthority(&c, authority, order)
 		ws := documentWorkspace(ctx)
-		rows, err := verificationRowsTx(ctx, tx, ws, c.Access.TaskID, store.VerificationCommandTables(c))
+		rows, err := verificationCommandRowsTx(ctx, tx, ws, c)
 		if err != nil {
 			return err
 		}
@@ -325,7 +457,7 @@ func (s *Store) ReadVerification(ctx context.Context, a store.VerificationAccess
 		if err != nil {
 			return err
 		}
-		rows, err := verificationRowsTx(ctx, tx, documentWorkspace(ctx), a.TaskID, store.VerificationSnapshotTables)
+		rows, err := verificationSnapshotRowsTx(ctx, tx, documentWorkspace(ctx), a, id, order.Stage)
 		if err != nil {
 			return err
 		}
@@ -354,6 +486,39 @@ func (s *Store) ReadVerification(ctx context.Context, a store.VerificationAccess
 		return nil
 	})
 	return result, err
+}
+
+// verificationSnapshotRowsTx reads the rows one context's snapshot shows. When
+// the ID names no context of the task it returns only the context rows, from
+// which VerificationReadSnapshot gives the refusal.
+func verificationSnapshotRowsTx(ctx context.Context, tx *sql.Tx, ws string, a store.VerificationAccess, id string, stage core.Stage) ([]store.VerificationRow, error) {
+	out, err := verificationRowsTx(ctx, tx, ws, a.TaskID, store.VerificationTableSet{"verification_contexts"})
+	if err != nil {
+		return nil, err
+	}
+	row, ok := store.VerificationReadContext(out, a, id, stage)
+	if !ok {
+		return out, nil
+	}
+	for _, table := range store.VerificationSnapshotTables {
+		read := verificationTableRead{table: table, filter: "context_id=?", filterArgs: []any{row.ID}}
+		switch table {
+		case "verification_contexts":
+			continue
+		case "verification_operations":
+			// Another context's operation can name this one as a successor.
+			read.filter, read.filterArgs = "", nil
+		case "verification_evidence":
+			// The snapshot shows no receipts, which the other states hold.
+			read.filter += " AND state='evidence'"
+		}
+		rows, err := verificationTableRowsTx(ctx, tx, ws, a.TaskID, read)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
 }
 func (s *Store) ReadVerificationArtifact(ctx context.Context, a store.VerificationAccess, evidenceID, artifactID string) (core.Artifact, []byte, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ReadVerificationArtifact")
@@ -454,21 +619,27 @@ func deliveryLatestRowTx(ctx context.Context, tx *sql.Tx, ws, key string) (core.
 	return d, true, nil
 }
 
-func deliveryRowsTx(ctx context.Context, tx *sql.Tx, ws, key string) ([]core.VerificationDelivery, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT body FROM verification_publication_deliveries WHERE workspace_id=? AND pr_key=? ORDER BY generation`, ws, key)
+// deliveryRowsTx returns every generation of the pull request's deliveries. A
+// superseded one carries only what planning a new delivery reads from it, so
+// its saved summary stays on the server.
+func deliveryRowsTx(ctx context.Context, tx *sql.Tx, ws string, pr store.VerificationPR) ([]core.VerificationDelivery, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT task_id,source_publication_id,generation,state,CASE WHEN state<>'superseded' THEN body END FROM verification_publication_deliveries WHERE workspace_id=? AND pr_key=? ORDER BY generation`, ws, store.VerificationDeliveryKey(pr.Repository, pr.Number))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var ds []core.VerificationDelivery
 	for rows.Next() {
+		d := core.VerificationDelivery{WorkspaceID: ws, Repository: pr.Repository, PullRequestNumber: pr.Number}
 		var raw []byte
-		if err = rows.Scan(&raw); err != nil {
+		if err = rows.Scan(&d.TaskID, &d.SourcePublicationID, &d.Generation, &d.State, &raw); err != nil {
 			return nil, err
 		}
-		var d core.VerificationDelivery
-		if err = json.Unmarshal(raw, &d); err != nil {
-			return nil, err
+		if d.State != "superseded" {
+			d = core.VerificationDelivery{}
+			if err = json.Unmarshal(raw, &d); err != nil {
+				return nil, err
+			}
 		}
 		ds = append(ds, d)
 	}
@@ -594,7 +765,12 @@ func writeDeliveryRow(ctx context.Context, tx *sql.Tx, d core.VerificationDelive
 }
 func (s *Store) deliveryIntentTx(ctx context.Context, tx *sql.Tx, task string, rows []store.VerificationRow, sourceID string) error {
 	ws := documentWorkspace(ctx)
-	events, err := documentTaskEvents(ctx, tx, task)
+	// Every such event is read, because a malformed newest one is passed over.
+	eventRows, err := documentRows(ctx, tx, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='pull_request.opened' ORDER BY at,id`, ws, task)
+	if err != nil {
+		return err
+	}
+	events, err := scanDocumentEvents(eventRows)
 	if err != nil {
 		return err
 	}
@@ -605,7 +781,7 @@ func (s *Store) deliveryIntentTx(ctx context.Context, tx *sql.Tx, task string, r
 	if err = claimVerificationDeliveryTx(ctx, tx, ws, store.VerificationDeliveryKey(pr.Repository, pr.Number)); err != nil {
 		return err
 	}
-	prior, err := deliveryRowsTx(ctx, tx, ws, store.VerificationDeliveryKey(pr.Repository, pr.Number))
+	prior, err := deliveryRowsTx(ctx, tx, ws, pr)
 	if err != nil {
 		return err
 	}
