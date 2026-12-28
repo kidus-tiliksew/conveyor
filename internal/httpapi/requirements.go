@@ -475,7 +475,14 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
-		return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
+		title := requirement.Title
+		// A proposal that reopens a dismissed draft can rename it.
+		if requirement.DismissedDraft() {
+			if reopened, getErr := s.Store.GetRequirement(r.Context(), id); getErr == nil {
+				title = reopened.Title
+			}
+		}
+		return notifications.RequirementProposalEvent(workspace, title, version, actor)
 	})
 	writeJSON(w, http.StatusCreated, version)
 }

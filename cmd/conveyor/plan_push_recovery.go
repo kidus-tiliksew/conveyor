@@ -147,35 +147,6 @@ func (p *planPusher) earlierPendingVersions(ctx context.Context, item PlanItem, 
 	return pending, nil
 }
 
-// dismissalArchived reports whether a created document item's document was
-// archived because its only proposal was dismissed. Such a document refuses
-// new versions and cannot be restored, so it takes no new proposal
-// (conveyor:internal/store/requirements.go#DismissRequirementVersion; DEC-83(2)).
-func (p *planPusher) dismissalArchived(ctx context.Context, item PlanItem) (bool, error) {
-	if item.Mode != PlanModeCreate {
-		return false, nil
-	}
-	var archived bool
-	var reason string
-	switch item.Kind {
-	case PlanKindRequirement:
-		requirement, found, err := p.api.requirement(ctx, item.ID)
-		if err != nil || !found {
-			return false, err
-		}
-		archived, reason = requirement.Archived, requirement.ArchiveReason
-	case PlanKindSystemDesign:
-		design, found, err := p.api.systemDesign(ctx, item.ID)
-		if err != nil || !found {
-			return false, err
-		}
-		archived, reason = design.Archived, design.ArchiveReason
-	default:
-		return false, nil
-	}
-	return archived && reason == core.ArchiveReasonOnlyProposalDismissed, nil
-}
-
 // planNormalizeContent applies the factory's content normalization for the
 // kind: the requirement parser's edge trimming, or
 // conveyor:internal/core/system_design.go#NormalizeSystemDesignContent.
@@ -215,12 +186,13 @@ type planDocumentRecovery struct {
 // version names its author.
 func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
-		number  int
-		content string
-		closed  bool
+		number    int
+		content   string
+		closed    bool
+		dismissed bool
 	}
 	var versions []version
-	current := 0
+	current, reopenable := 0, false
 	switch item.Kind {
 	case PlanKindRequirement:
 		requirement, found, err := p.api.requirement(ctx, item.ID)
@@ -230,13 +202,13 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
-		current = requirement.CurrentVersion
+		current, reopenable = requirement.CurrentVersion, requirement.DismissedDraft()
 		listed, err := p.api.requirementVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Retired})
+			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Retired, entry.Retired})
 		}
 	case PlanKindSystemDesign:
 		design, found, err := p.api.systemDesign(ctx, item.ID)
@@ -246,20 +218,21 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
-		current = design.CurrentVersion
+		current, reopenable = design.CurrentVersion, design.DismissedDraft()
 		listed, err := p.api.systemDesignVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed})
+			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed, entry.Dismissed})
 		}
 	}
 	want := planNormalizeContent(item.Kind, content)
 	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
-	// foreign reports a waiting version that is older than one the record
-	// names and is not named itself. It is not the lost post, so another
-	// person's text must not lead to its adoption.
+	// foreign reports a version that cannot be the lost post, so its text must
+	// not lead to its adoption: a waiting version that is older than one the
+	// record names and is not named itself, or a version that was dismissed
+	// before the lost post.
 	foreign := func(version) bool { return false }
 	if record.Version > 0 {
 		named := append([]int{record.Version}, record.PendingVersions...)
@@ -304,6 +277,12 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return planDocumentRecovery{Ambiguous: equal}, nil
 		}
 		foreign = func(candidate version) bool {
+			// The lost post followed the dismissal of record.Version, so a
+			// version dismissed up to there is an earlier post. A redraft can
+			// repeat its text, for example to change only the title.
+			if candidate.dismissed && candidate.number <= record.Version {
+				return true
+			}
 			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)
 		}
 	}
@@ -319,7 +298,9 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil
 	}
-	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && len(record.PendingVersions) == 0}, nil
+	// A dismissed draft does not hold its ID, so a create posts again and
+	// reopens it.
+	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && len(record.PendingVersions) == 0 && !reopenable}, nil
 }
 
 // planDecisionEqual compares a server decision with the fields push sends.

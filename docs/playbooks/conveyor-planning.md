@@ -281,8 +281,9 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
   draft, dismisses all pending proposals, and deletes local draft files)
   (AC-3.13, AC-3.14; DEC-162(2)).
 - Dismissing the only proposal of a created requirement or System Design
-  document archives that document, and it keeps its ID and title slug. Push
-  refuses the revised item. Give it a new document ID and title (DEC-162(2)).
+  document archives that document. Its ID and title stay free. Push sends the
+  revised item under the same ID and title, and the factory reopens the
+  document as its next version (DEC-294(3)).
 - A changed item whose proposal is still pending is not pushed again until
   the operator decides that proposal (DEC-162(3)).
 

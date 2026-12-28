@@ -175,11 +175,7 @@ func (p *planPusher) checkEarlierLayers(ctx context.Context, rank int) error {
 		case planProposalPending:
 			p.refuse(item.ID, "AC-3.8", "the %s item's proposal %s is pending; it must be confirmed first", item.Layer, state.Detail)
 		default:
-			remedy := "change and push it again"
-			if item.Mode == PlanModeCreate {
-				remedy = "give it a new document ID and title and push its layer again"
-			}
-			p.refuse(item.ID, "AC-3.8", "the %s item's proposal %s is %s; %s, or remove the item from the draft", item.Layer, state.Detail, state.State, remedy)
+			p.refuse(item.ID, "AC-3.8", "the %s item's proposal %s is %s; change and push it again, or remove the item from the draft", item.Layer, state.Detail, state.State)
 		}
 	}
 	return nil
@@ -400,7 +396,9 @@ func (p *planPusher) checkBaseContent(item PlanItem, contents map[int]string) {
 
 // checkCreatedDocument applies AC-3.12 to a created document: neither its ID
 // nor the slug of its title is held, archived documents included
-// (conveyor:internal/core/requirement.go#RequirementSlug).
+// (conveyor:internal/core/requirement.go#RequirementSlug). A document archived
+// because its never-confirmed draft was dismissed holds neither, because the
+// factory lets the created document reuse them.
 func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) error {
 	type held struct{ id, slug string }
 	var documents []held
@@ -411,7 +409,9 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 			return err
 		}
 		for _, id := range planSortedKeys(requirements) {
-			documents = append(documents, held{id, requirements[id].Slug})
+			if requirement := requirements[id]; !requirement.DismissedDraft() {
+				documents = append(documents, held{id, requirement.Slug})
+			}
 		}
 		document, err := planRequirementContent(item.Content)
 		if err == nil {
@@ -423,7 +423,9 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 			return err
 		}
 		for _, id := range planSortedKeys(designs) {
-			documents = append(documents, held{id, designs[id].Slug})
+			if design := designs[id]; !design.DismissedDraft() {
+				documents = append(documents, held{id, design.Slug})
+			}
 		}
 	}
 	noun := planDocumentNoun(item.Kind)

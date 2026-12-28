@@ -68,6 +68,7 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 	runContextEligibility(t, factory)
 	runSourcedTaskContextAttachment(t, factory)
 	RunDocumentTitleConformance(t, factory)
+	t.Run("dismissed draft reuse", func(t *testing.T) { runDismissedDraftReuse(t, factory) })
 
 	t.Run("requirement and system design archive lifecycle", func(t *testing.T) {
 		fixture := factory(t, requirementConformanceRepos)

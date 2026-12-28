@@ -273,18 +273,10 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		case planProposalCreated:
 			p.refuse(item.ID, "AC-3.13", "the item changed after %s was created", state.Detail)
 		default:
-			archived, err := p.dismissalArchived(ctx, item)
-			if err != nil {
-				return err
-			}
-			if archived {
-				// The factory archived the created document with its only
-				// proposal, so it takes no new proposal (AC-3.13; DEC-162(2)).
-				p.refuse(item.ID, "AC-3.13", "the item creates %s %s, whose only proposal %s was dismissed, so the factory archived %s and it takes no new proposal; give the item a new document ID and title", planDocumentNoun(item.Kind), item.ID, state.Detail, item.ID)
-				return nil
-			}
 			// A dismissed proposal is replaced by a new intent and a new
-			// proposal without a new approval (AC-3.13; DEC-162(2)).
+			// proposal without a new approval. When it was the only proposal
+			// of a created document, the create post reopens that document
+			// under the same ID.
 			pending, err := p.earlierPendingVersions(ctx, item, record)
 			if err != nil {
 				return err

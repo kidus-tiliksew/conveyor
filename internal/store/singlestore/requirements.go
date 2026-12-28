@@ -69,22 +69,37 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	reopening := false
 	err = s.documentTx(ctx, func(tx *sql.Tx) error {
-		var conflicts int
-		if err := documentRow(ctx, tx, `SELECT COUNT(*) FROM requirements WHERE workspace_id=? AND id=?`, requirement.Workspace, requirement.ID).Scan(&conflicts); err != nil {
+		draft, exists, err := lockDraftIdentityTx(ctx, tx, "requirements", "id", requirement.ID)
+		if err != nil {
 			return err
 		}
-		if conflicts > 0 {
+		if exists && !draft.dismissed {
 			return &store.RequirementExistsError{RequirementID: requirement.ID}
 		}
-		if err := documentRow(ctx, tx, `SELECT COUNT(*) FROM requirements WHERE workspace_id=? AND slug=?`, requirement.Workspace, requirement.Slug).Scan(&conflicts); err != nil {
+		if held, err := releaseDraftSlugTx(ctx, tx, "requirements", requirement.Slug, requirement.ID); err != nil {
 			return err
-		}
-		if conflicts > 0 {
+		} else if held {
 			return store.ErrRequirementSlugConflict
 		}
-
-		if _, err := documentExec(ctx, tx, `INSERT INTO requirements
+		if reopening = exists; reopening {
+			var mark int
+			if err := documentRow(ctx, tx, `SELECT statement_high_water_mark FROM requirements WHERE workspace_id=? AND id=?`, requirement.Workspace, requirement.ID).Scan(&mark); err != nil {
+				return err
+			}
+			requirement.StatementHighWaterMark = max(mark, requirement.StatementHighWaterMark)
+			requirement.CreatedAt = draft.createdAt
+			if err := reopenDraftTx(ctx, tx, "requirements", requirement.ID, requirement.Title, requirement.Slug, now); err != nil {
+				return err
+			}
+			if _, err := documentExec(ctx, tx, `UPDATE requirements SET statement_high_water_mark=? WHERE workspace_id=? AND id=?`, requirement.StatementHighWaterMark, requirement.Workspace, requirement.ID); err != nil {
+				return err
+			}
+			if err := documentRow(ctx, tx, `SELECT coalesce(max(version),0)+1 FROM requirement_versions WHERE workspace_id=? AND requirement_id=?`, requirement.Workspace, requirement.ID).Scan(&first.Version); err != nil {
+				return err
+			}
+		} else if _, err := documentExec(ctx, tx, `INSERT INTO requirements
 			(workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at)
 			VALUES (?,?,?,?,NULL,?,?,?)`, requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title, requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt); err != nil {
 			return err
@@ -94,11 +109,13 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 			VALUES (?,?,?,?,?,?,?,?,?,false,?,?)`, first.Workspace, first.RequirementID, first.Version, first.Content, statements, string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom); err != nil {
 			return err
 		}
-		if err := insertRequirementEvent(ctx, tx, "requirement.created", map[string]any{
-			"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
-			"slug": requirement.Slug, "title": requirement.Title,
-		}); err != nil {
-			return err
+		if !reopening {
+			if err := insertRequirementEvent(ctx, tx, "requirement.created", map[string]any{
+				"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
+				"slug": requirement.Slug, "title": requirement.Title,
+			}); err != nil {
+				return err
+			}
 		}
 		return insertRequirementEvent(ctx, tx, "requirement.version_proposed", map[string]any{
 			"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
@@ -383,9 +400,9 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
 		// Lock the document so concurrent proposals cannot pick the same
 		// version number or race the high-water mark forward.
-		var highWaterMark int
-		if err := documentRow(ctx, tx, `SELECT statement_high_water_mark FROM requirements
-			 WHERE workspace_id=? AND id=? FOR UPDATE`, version.Workspace, version.RequirementID).Scan(&highWaterMark); err != nil {
+		var currentVersion, highWaterMark int
+		if err := documentRow(ctx, tx, `SELECT COALESCE(current_version,0),statement_high_water_mark FROM requirements
+			 WHERE workspace_id=? AND id=? FOR UPDATE`, version.Workspace, version.RequirementID).Scan(&currentVersion, &highWaterMark); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return store.Missingf("requirement %s not found", version.RequirementID)
 			}
@@ -394,25 +411,45 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "requirements", version.Workspace, version.RequirementID); archiveErr != nil {
 			return archiveErr
 		} else if archived {
-			return &store.RequirementArchivedError{RequirementID: version.RequirementID}
+			draft, _, draftErr := lockDraftIdentityTx(ctx, tx, "requirements", "id", version.RequirementID)
+			if draftErr != nil {
+				return draftErr
+			}
+			if !draft.dismissed {
+				return &store.RequirementArchivedError{RequirementID: version.RequirementID}
+			}
+			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
+			if held, err := releaseDraftSlugTx(ctx, tx, "requirements", slug, draft.id); err != nil {
+				return err
+			} else if held {
+				return fmt.Errorf("%w: %s", store.ErrRequirementSlugConflict, slug)
+			}
+			if err := reopenDraftTx(ctx, tx, "requirements", draft.id, title, slug, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
-		// dropped is not mistaken for identifier reuse.
+		// dropped is not mistaken for identifier reuse. The
+		// numbers of dismissed versions count only after a first confirmation.
 		var latestVersion int
 		var issued []string
-		history, err := documentRows(ctx, tx, `SELECT version,statements_json FROM requirement_versions WHERE workspace_id=? AND requirement_id=? ORDER BY version`, version.Workspace, version.RequirementID)
+		history, err := documentRows(ctx, tx, `SELECT version,statements_json,retired FROM requirement_versions WHERE workspace_id=? AND requirement_id=? ORDER BY version`, version.Workspace, version.RequirementID)
 		if err != nil {
 			return err
 		}
 		for history.Next() {
 			var n int
 			var raw []byte
-			if err = history.Scan(&n, &raw); err != nil {
+			var dismissed bool
+			if err = history.Scan(&n, &raw, &dismissed); err != nil {
 				history.Close()
 				return err
 			}
 			latestVersion = n
+			if currentVersion == 0 && dismissed {
+				continue
+			}
 			statements, e := unmarshalRequirementStatements(raw)
 			if e != nil {
 				history.Close()
@@ -457,7 +494,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			}
 			rows.Close()
 		}
-		if err := core.ValidateRequirementRevision(highWaterMark, issued, version.Statements); err != nil {
+		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, version.Statements); err != nil {
 			return store.Refuse(err)
 		}
 		version.Version = latestVersion + 1

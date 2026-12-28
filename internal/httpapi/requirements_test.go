@@ -2103,6 +2103,27 @@ func TestRequirementOnlyProposalDismissalArchiveHTTP(t *testing.T) {
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "no confirmed version to restore to") {
 		t.Fatalf("restore=%d %s", response.Code, response.Body)
 	}
+	// A new proposal reopens the dismissed draft, by the version route and by
+	// the create route.
+	response = call(http.MethodPost, base+"/versions", `{"content":"# Second try\n\n`+"`"+``+"`"+``+"`"+`conveyor:requirements\n- id: REQ-1\n  statement: The system tries again.\n`+"`"+``+"`"+``+"`"+`"}`)
+	if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), `"version":2`) {
+		t.Fatalf("propose again=%d %s", response.Code, response.Body)
+	}
+	response = call(http.MethodGet, "/v1/requirements", "")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), id) {
+		t.Fatalf("live list after the reopening=%d %s", response.Code, response.Body)
+	}
+	if response = call(http.MethodPost, base+"/versions/2/dismiss", ""); response.Code != http.StatusOK {
+		t.Fatalf("dismiss again=%d %s", response.Code, response.Body)
+	}
+	response = call(http.MethodPost, "/v1/requirements", `{"id":"`+id+`","title":"Second try","content":"# Second try\n\n`+"`"+``+"`"+``+"`"+`conveyor:requirements\n- id: REQ-1\n  statement: The system tries again.\n`+"`"+``+"`"+``+"`"+`"}`)
+	var created map[string]map[string]any
+	if err = json.Unmarshal(response.Body.Bytes(), &created); response.Code != http.StatusCreated || err != nil {
+		t.Fatalf("create again=%d %s err=%v", response.Code, response.Body, err)
+	}
+	if document := created["requirement"]; document["id"] != id || document["archived"] != false || document["title"] != "Second try" || document["archive_reason"] != nil || created["version"]["version"] != float64(3) {
+		t.Fatalf("created=%v", created)
+	}
 }
 
 // sizeWarningsByVersion reads the pending versions of a detail response and

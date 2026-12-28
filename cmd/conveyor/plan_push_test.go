@@ -295,17 +295,21 @@ func (f *planFakeFactory) createRequirement(w http.ResponseWriter, r *http.Reque
 	id, _ := body["id"].(string)
 	title, _ := body["title"].(string)
 	content, _ := body["content"].(string)
-	if _, held := f.requirements[id]; held {
-		http.Error(w, "requirement "+id+" already exists", http.StatusConflict)
-		return
+	var history []core.RequirementVersion
+	if existing, held := f.requirements[id]; held {
+		if !existing.doc.DismissedDraft() {
+			http.Error(w, "requirement "+id+" already exists", http.StatusConflict)
+			return
+		}
+		history = existing.versions
 	}
-	version, err := f.newRequirementVersion(id, 1, content)
+	version, err := f.newRequirementVersion(id, len(history)+1, content)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	doc := core.Requirement{ID: id, Title: title, Slug: core.RequirementSlug(title), StatementHighWaterMark: core.RequirementStatementHighWaterMark(version.Statements), Workspace: "demo"}
-	f.requirements[id] = &planFakeRequirement{doc: doc, versions: []core.RequirementVersion{version}}
+	f.requirements[id] = &planFakeRequirement{doc: doc, versions: append(history, version)}
 	f.answer(w, r, http.StatusCreated, map[string]any{"requirement": doc, "version": version})
 }
 
@@ -375,13 +379,17 @@ func (f *planFakeFactory) createDesign(w http.ResponseWriter, r *http.Request) {
 	title, _ := body["title"].(string)
 	category, _ := body["category"].(string)
 	content, _ := body["content"].(string)
-	if _, held := f.designs[id]; held {
-		http.Error(w, "system design id conflict", http.StatusConflict)
-		return
+	var history []core.SystemDesignVersion
+	if existing, held := f.designs[id]; held {
+		if !existing.doc.DismissedDraft() {
+			http.Error(w, "system design id conflict", http.StatusConflict)
+			return
+		}
+		history = existing.versions
 	}
 	doc := core.SystemDesign{ID: id, Title: title, Slug: core.RequirementSlug(title), Category: category, Workspace: "demo"}
-	version := core.SystemDesignVersion{DocumentID: id, Version: 1, Content: core.NormalizeSystemDesignContent(content), Origin: core.SystemDesignOriginOperator, Workspace: "demo"}
-	f.designs[id] = &planFakeDesign{doc: doc, versions: []core.SystemDesignVersion{version}}
+	version := core.SystemDesignVersion{DocumentID: id, Version: len(history) + 1, Content: core.NormalizeSystemDesignContent(content), Origin: core.SystemDesignOriginOperator, Workspace: "demo"}
+	f.designs[id] = &planFakeDesign{doc: doc, versions: append(history, version)}
 	f.answer(w, r, http.StatusCreated, map[string]any{"document": doc, "version": version})
 }
 
@@ -1292,51 +1300,96 @@ func TestPlanPushChangedItems(t *testing.T) {
 		}
 	})
 
-	// req-local-planning v8 AC-3.13, DEC-162(2): a created document whose only
-	// proposal was dismissed stays archived, so the revised item is refused
-	// with the remedy, and the renamed item posts.
+	// A created document whose only proposal was dismissed takes the revised
+	// item under the same ID and title, as its next version.
 	dismissedCreations := []struct {
-		name, rel, renamed, first, changed, again string
-		dismiss                                   func(f *planFakeFactory)
-		posts                                     string
+		name, rel, first, changed, title string
+		dismiss                          func(f *planFakeFactory, number int)
+		posts                            string
 	}{
-		{"dismissed created requirement", "requirements/req-new.md", "requirements/req-new-two.md",
+		{"dismissed created requirement", "requirements/req-new.md",
 			"---\nmode: create\n---\n" + planRequirementText("New capability", "AC-1.1"),
 			"---\nmode: create\n---\n" + strings.Replace(planRequirementText("New capability", "AC-1.1"), "keeps drafts", "keeps all drafts", 1),
-			"---\nmode: create\n---\n" + strings.Replace(planRequirementText("Second capability", "AC-1.1"), "keeps drafts", "keeps all drafts", 1),
-			func(f *planFakeFactory) { f.dismissRequirement("req-new", 1) }, "/v1/requirements"},
-		{"dismissed created system design", "system-designs/feature-new.md", "system-designs/feature-new-two.md",
+			"New capability",
+			func(f *planFakeFactory, number int) { f.dismissRequirement("req-new", number) }, "/v1/requirements"},
+		{"dismissed created system design", "system-designs/feature-new.md",
 			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + planDesignText,
 			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + strings.Replace(planDesignText, "The design text.", "The changed design text.", 1),
-			"---\nmode: create\ntitle: Second design\ncategory: Feature design\n---\n" + strings.Replace(planDesignText, "The design text.", "The changed design text.", 1),
-			func(f *planFakeFactory) { f.dismissDesign("feature-new", 1) }, "/v1/system-designs"},
+			"New design",
+			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs"},
+		{"dismissed created system design with only a new title", "system-designs/feature-new.md",
+			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + planDesignText,
+			"---\nmode: create\ntitle: Better design\ncategory: Feature design\n---\n" + planDesignText,
+			"Better design",
+			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs"},
 	}
 	for _, tc := range dismissedCreations {
-		t.Run(tc.name, func(t *testing.T) {
+		layer := strings.Split(tc.rel, "/")[0]
+		itemID := strings.TrimSuffix(strings.Split(tc.rel, "/")[1], ".md")
+		start := func(t *testing.T) (*planFakeFactory, string) {
 			f := newPlanFakeFactory(t)
 			root := newPlanDraftDir(t)
-			layer := strings.Split(tc.rel, "/")[0]
-			itemID := strings.TrimSuffix(strings.Split(tc.rel, "/")[1], ".md")
 			writePlanFile(t, root, tc.rel, tc.first)
 			mustPushPlan(t, root, layer)
-			tc.dismiss(f)
+			tc.dismiss(f, 1)
 			writePlanFile(t, root, tc.rel, tc.changed)
-			out := expectPlanRefusal(t, f, root, layer, itemID+": AC-3.13:", "whose only proposal "+itemID+" v1 was dismissed", "archived "+itemID, "new document ID and title")
-			if lines := planLinesWith(strings.Split(strings.TrimSpace(out), "\n"), itemID+":"); len(lines) != 1 {
-				t.Fatalf("refusal lines = %q", lines)
+			return f, root
+		}
+		reopened := func(t *testing.T, f *planFakeFactory, root string, posts int) {
+			t.Helper()
+			if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.ServerID != itemID || record.Version != 2 {
+				t.Fatalf("record after the reopening = %+v", record)
 			}
-			if err := os.Remove(filepath.Join(root, filepath.FromSlash(tc.rel))); err != nil {
-				t.Fatal(err)
+			sent := f.postsTo(tc.posts)
+			if len(sent) != posts || sent[len(sent)-1].Body["id"] != itemID || sent[len(sent)-1].Body["title"] != tc.title {
+				t.Fatalf("create posts = %+v, want %d with the last for %s titled %q", sent, posts, itemID, tc.title)
 			}
-			writePlanFile(t, root, tc.renamed, tc.again)
-			renamed := strings.TrimSuffix(strings.Split(tc.renamed, "/")[1], ".md")
-			out = mustPushPlan(t, root, layer)
-			expectPlanLine(t, out, "posted "+renamed+":", renamed+" v1 (pending)")
-			if posts := f.postsTo(tc.posts); len(posts) != 2 {
-				t.Fatalf("create posts = %d, want the original and the renamed item", len(posts))
+			out := mustPushPlan(t, root, layer)
+			expectPlanLine(t, out, itemID+": unchanged since push", itemID+" v2", "pending")
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			f, root := start(t)
+			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", itemID+" v2 (pending)")
+			reopened(t, f, root, 2)
+		})
+		// The factory accepted the post and its answer was lost.
+		t.Run(tc.name+" recovers a lost answer", func(t *testing.T) {
+			f, root := start(t)
+			f.dropAnswer[tc.posts] = true
+			if out, err := pushPlan(t, root, layer); err == nil {
+				t.Fatalf("push with a lost answer succeeded:\n%s", out)
 			}
+			delete(f.dropAnswer, tc.posts)
+			expectPlanLine(t, mustPushPlan(t, root, layer), "recovered "+itemID+":", itemID+" v2")
+			reopened(t, f, root, 2)
+		})
+		// The post never reached the factory, so the push sends it again.
+		t.Run(tc.name+" sends a lost post again", func(t *testing.T) {
+			f, root := start(t)
+			f.refuse[tc.posts] = planFakeRefusal{http.StatusServiceUnavailable, "try again"}
+			if out, err := pushPlan(t, root, layer); err == nil {
+				t.Fatalf("refused push succeeded:\n%s", out)
+			}
+			delete(f.refuse, tc.posts)
+			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", itemID+" v2 (pending)")
+			reopened(t, f, root, 3)
 		})
 	}
+
+	// Another item can take the title of a dismissed draft.
+	t.Run("title of a dismissed draft under a new ID", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanDraftDir(t)
+		text := "---\nmode: create\n---\n" + planRequirementText("New capability", "AC-1.1")
+		writePlanFile(t, root, "requirements/req-new.md", text)
+		mustPushPlan(t, root, PlanLayerRequirements)
+		f.dismissRequirement("req-new", 1)
+		if err := os.Remove(filepath.Join(root, "requirements", "req-new.md")); err != nil {
+			t.Fatal(err)
+		}
+		writePlanFile(t, root, "requirements/req-other.md", text)
+		expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "posted req-other:", "req-other v1 (pending)")
+	})
 
 	t.Run("dismissed decision", func(t *testing.T) {
 		f := newPlanFakeFactory(t)

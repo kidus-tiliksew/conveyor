@@ -31,13 +31,13 @@ func (m *memory) CreateSystemDesign(ctx context.Context, document core.SystemDes
 		document.Slug = core.RequirementSlug(document.Title)
 	}
 	key := memoryScopedKey{workspace: workspace, id: document.ID}
-	if _, exists := m.systemDesigns[key]; exists {
+	draft, reopening := m.systemDesigns[key]
+	if reopening && !draft.DismissedDraft() {
 		return core.SystemDesign{}, core.SystemDesignVersion{}, fmt.Errorf("%w: %s", ErrSystemDesignIDConflict, document.ID)
 	}
-	for existingKey, existing := range m.systemDesigns {
-		if existingKey.workspace == workspace && existing.Slug == document.Slug {
-			return core.SystemDesign{}, core.SystemDesignVersion{}, fmt.Errorf("%w: %s", ErrSystemDesignSlugConflict, document.Slug)
-		}
+	slugHolder, err := m.systemDesignSlugHolderLocked(key, document.Slug)
+	if err != nil {
+		return core.SystemDesign{}, core.SystemDesignVersion{}, err
 	}
 	if err := core.NormalizeSystemDesignVersion(&first); err != nil {
 		return core.SystemDesign{}, core.SystemDesignVersion{}, err
@@ -47,19 +47,52 @@ func (m *memory) CreateSystemDesign(ctx context.Context, document core.SystemDes
 	if document.CreatedAt.IsZero() {
 		document.CreatedAt = now
 	}
-	first.Workspace, first.DocumentID, first.Version = workspace, document.ID, 1
+	if reopening {
+		// The dismissed versions stay in history, so the document keeps its
+		// creation time.
+		document.CreatedAt = draft.CreatedAt
+	}
+	first.Workspace, first.DocumentID, first.Version = workspace, document.ID, len(m.systemDesignVersions[key])+1
 	first.Confirmed, first.ConfirmedBy, first.ConfirmedAt = false, "", time.Time{}
 	first.DismissalNote = ""
 	first.Dismissed, first.DismissedBy, first.DismissedAt = false, "", time.Time{}
 	if first.CreatedAt.IsZero() {
 		first.CreatedAt = now
 	}
-	m.systemDesigns[key], m.systemDesignVersions[key] = document, []core.SystemDesignVersion{first}
-	m.appendEventLocked(ctx, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{
-		"workspace_id": workspace, "document_id": document.ID, "title": document.Title, "category": document.Category,
-	})})
+	m.releaseSystemDesignSlugLocked(slugHolder)
+	m.systemDesigns[key], m.systemDesignVersions[key] = document, append(m.systemDesignVersions[key], first)
+	if !reopening {
+		m.appendEventLocked(ctx, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspace, "document_id": document.ID, "title": document.Title, "category": document.Category,
+		})})
+	}
 	m.appendSystemDesignProposalEventLocked(ctx, first)
 	return document, first, nil
+}
+
+// systemDesignSlugHolderLocked returns the dismissed draft that must give up
+// slug to the document at key, or nil when the slug is free. Every other
+// holder is a conflict.
+func (m *memory) systemDesignSlugHolderLocked(key memoryScopedKey, slug string) (*memoryScopedKey, error) {
+	for existingKey, existing := range m.systemDesigns {
+		if existingKey.workspace != key.workspace || existingKey == key || existing.Slug != slug {
+			continue
+		}
+		if !existing.DismissedDraft() {
+			return nil, fmt.Errorf("%w: %s", ErrSystemDesignSlugConflict, slug)
+		}
+		return &existingKey, nil
+	}
+	return nil, nil
+}
+
+func (m *memory) releaseSystemDesignSlugLocked(holder *memoryScopedKey) {
+	if holder == nil {
+		return
+	}
+	draft := m.systemDesigns[*holder]
+	draft.Slug = core.ReleasedDraftSlug(draft.Slug, draft.ID)
+	m.systemDesigns[*holder] = draft
 }
 
 func (m *memory) GetSystemDesign(ctx context.Context, id string) (core.SystemDesign, error) {
@@ -208,7 +241,7 @@ func (m *memory) ProposeSystemDesignVersion(ctx context.Context, version core.Sy
 	if !ok {
 		return core.SystemDesignVersion{}, fmt.Errorf("%w: system design %s", ErrNotFound, version.DocumentID)
 	}
-	if document.Archived {
+	if document.Archived && !document.DismissedDraft() {
 		return core.SystemDesignVersion{}, &SystemDesignArchivedError{DocumentID: version.DocumentID}
 	}
 	if err := core.NormalizeSystemDesignVersion(&version); err != nil {
@@ -223,6 +256,16 @@ func (m *memory) ProposeSystemDesignVersion(ctx context.Context, version core.Sy
 				return existing, nil
 			}
 		}
+	}
+	if document.DismissedDraft() {
+		document.Title, document.Slug = core.ReopenedDraftIdentity(document.ID, document.Title, document.Slug, version.Content)
+		slugHolder, err := m.systemDesignSlugHolderLocked(key, document.Slug)
+		if err != nil {
+			return core.SystemDesignVersion{}, err
+		}
+		m.releaseSystemDesignSlugLocked(slugHolder)
+		document.Archived, document.ArchivedBy, document.ArchivedAt = false, "", time.Time{}
+		document.ArchiveReason, document.ArchiveNote, document.SupersededBy = "", "", nil
 	}
 	version.Workspace, version.Version, version.Confirmed = workspace, len(versions)+1, false
 	version.ConfirmedBy, version.ConfirmedAt = "", time.Time{}

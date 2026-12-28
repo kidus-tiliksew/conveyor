@@ -1,6 +1,8 @@
 package core
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -111,6 +113,19 @@ type DoneCriteriaAssessment struct {
 // ArchiveReasonOnlyProposalDismissed marks an archive with no prior authority.
 const ArchiveReasonOnlyProposalDismissed = "only_proposal_dismissed"
 
+// DismissedDraft reports whether a document is archived only because its first
+// draft was dismissed before any version was confirmed. Such a document never
+// was authority, so a new proposal can reopen it and another document can take
+// its slug. Every other archived document waits for a person to restore it.
+func DismissedDraft(currentVersion int, archived bool, archiveReason string) bool {
+	return currentVersion == 0 && archived && archiveReason == ArchiveReasonOnlyProposalDismissed
+}
+
+// DismissedDraft applies the shared rule to a requirement.
+func (r Requirement) DismissedDraft() bool {
+	return DismissedDraft(r.CurrentVersion, r.Archived, r.ArchiveReason)
+}
+
 // Requirement is the document identity. Prose and statements live on versions;
 // the row records only which version is currently confirmed.
 type Requirement struct {
@@ -121,7 +136,8 @@ type Requirement struct {
 	CurrentVersion int `json:"current_version,omitempty"`
 	// StatementHighWaterMark is the largest REQ-n ever used by this document.
 	// It is monotonic so a retired statement's ID is never reissued to a
-	// different statement in a later revision.
+	// different statement in a later revision. It binds once a version is
+	// confirmed; before that, a redraft can use a dismissed number again.
 	StatementHighWaterMark int       `json:"statement_high_water_mark"`
 	Archived               bool      `json:"archived"`
 	ArchivedBy             string    `json:"archived_by,omitempty"`
@@ -653,4 +669,53 @@ func RequirementSlugCandidate(base string, ordinal int) string {
 		return ""
 	}
 	return base + suffix
+}
+
+// releasedDraftSlugSuffix ends the slug of a dismissed draft whose own slug
+// another document took. A digest of the ID keeps the slug unique at a fixed
+// length, whatever the ID holds. A title never yields it, because
+// RequirementSlug joins words with a single hyphen.
+func releasedDraftSlugSuffix(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return "--dismissed-" + hex.EncodeToString(digest[:8])
+}
+
+// ReleasedDraftSlug is the slug a dismissed draft moves to when another
+// document takes its slug. It stays within the 80-byte slug bound.
+func ReleasedDraftSlug(slug, id string) string {
+	suffix := releasedDraftSlugSuffix(id)
+	if limit := 80 - len(suffix); len(slug) > limit {
+		// A caller can supply its own slug, so the cut can split a character.
+		slug = strings.ToValidUTF8(slug[:limit], "")
+	}
+	return slug + suffix
+}
+
+// ReopenedDraftIdentity decides the title and slug of a dismissed draft that a
+// proposal reopens. A proposal carries text only, so the title follows the
+// text's heading, as it does on confirmation. The slug stays unless the title
+// changed or another document took it.
+func ReopenedDraftIdentity(id, title, slug, content string) (string, string) {
+	next, changed := ConfirmedDocumentTitle(title, content)
+	if changed || strings.HasSuffix(slug, releasedDraftSlugSuffix(id)) {
+		slug = RequirementSlug(next)
+	}
+	return next, slug
+}
+
+// ValidateRequirementProposal checks the statements of a document's next
+// version. Statement numbers become permanent with the first confirmed
+// version. Before that, only the numbers of versions that still wait for a
+// decision are taken, so a redraft can use a dismissed number again. The caller
+// leaves the dismissed versions out of issuedIDs while currentVersion is zero.
+func ValidateRequirementProposal(currentVersion, highWaterMark int, issuedIDs []string, next []RequirementStatement) error {
+	if currentVersion == 0 {
+		highWaterMark = 0
+		for _, id := range issuedIDs {
+			if number, ok := RequirementStatementNumber(id); ok {
+				highWaterMark = max(highWaterMark, number)
+			}
+		}
+	}
+	return ValidateRequirementRevision(highWaterMark, issuedIDs, next)
 }

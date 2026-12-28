@@ -35,6 +35,11 @@ type SystemDesign struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// DismissedDraft applies the shared rule to a System Design.
+func (d SystemDesign) DismissedDraft() bool {
+	return DismissedDraft(d.CurrentVersion, d.Archived, d.ArchiveReason)
+}
+
 type SystemDesignOrigin string
 
 const (
