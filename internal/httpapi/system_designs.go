@@ -487,8 +487,20 @@ func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 		writeBodyTooLarge(w)
 		return
 	}
-	if err := json.NewDecoder(reader).Decode(&input); err != nil {
+	var body json.RawMessage
+	var sent struct {
+		Summary *string `json:"summary"`
+	}
+	if json.NewDecoder(reader).Decode(&body) != nil || json.Unmarshal(body, &input) != nil || json.Unmarshal(body, &sent) != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	if sent.Summary != nil && strings.TrimSpace(*sent.Summary) == "" {
+		http.Error(w, "decision summary must not be blank", http.StatusBadRequest)
+		return
+	}
+	if input.AuthorKind != "" || input.OwnerKind != "" || input.AdoptedBy != "" || !input.AdoptedAt.IsZero() || input.Lifecycle != "" {
+		http.Error(w, "a decision proposal cannot state its author, owner, adoption, or lifecycle", http.StatusBadRequest)
 		return
 	}
 	if input.Origin != "" && input.Origin != core.DecisionOriginOperator {
@@ -500,7 +512,7 @@ func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.Origin, input.OriginSessionID, input.OriginTaskID = core.DecisionOriginOperator, "", ""
-	if err := core.ValidateDecision(input); err != nil {
+	if _, err := core.NormalizeDecision(input); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -531,6 +543,18 @@ func (s *Server) dismissDecision(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+// adoptDecision makes the calling person the owner of a factory decision. The
+// route's capability check admits a person only, and the store records the
+// person from the credential.
+func (s *Server) adoptDecision(w http.ResponseWriter, r *http.Request) {
+	item, err := s.Store.AdoptDecision(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeSystemDesignMutationError(w, r, "adopt decision: ", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
 func (s *Server) dismissDecisionSupersessionSweep(w http.ResponseWriter, r *http.Request) {
 	entry, err := s.Store.DismissDecisionSupersessionSweep(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "tier"), chi.URLParam(r, "document_id"))
 	if err != nil {
@@ -544,10 +568,11 @@ func (s *Server) dismissDecisionSupersessionSweep(w http.ResponseWriter, r *http
 // its type, with act before the refusal's text. Any other error is a store
 // failure.
 func writeSystemDesignMutationError(w http.ResponseWriter, r *http.Request, act string, err error) {
-	refusals := []storeRefusal{refuseNamed(store.ErrNotFound, http.StatusNotFound)}
+	refusals := []storeRefusal{refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrDecisionInvalid, http.StatusBadRequest)}
 	for _, conflict := range []error{
 		store.ErrSystemDesignIDConflict, store.ErrSystemDesignSlugConflict,
 		store.ErrDecisionIDConflict, store.ErrDecisionSupersessionConflict, store.ErrDecisionSweepTransition,
+		store.ErrDecisionAdoption, store.ErrDecisionHumanOwned, store.ErrDecisionAuthority,
 	} {
 		refusals = append(refusals, refuseNamed(conflict, http.StatusConflict))
 	}

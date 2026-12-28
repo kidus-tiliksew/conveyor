@@ -1955,6 +1955,9 @@ func (m *memory) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskL
 			return core.Task{}, err
 		}
 	}
+	if err := m.taskDecisionMergeRefusalLocked(ctx, task, core.TaskMerged, true); err != nil {
+		return core.Task{}, err
+	}
 	if err := m.createInterventionLocked(ctx, intervention); err != nil {
 		return core.Task{}, err
 	}
@@ -2012,7 +2015,7 @@ func (m *memory) cancelTaskLocked(ctx context.Context, intervention core.Interve
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, Kind: "task.state_changed", ActorID: intervention.ActorID, ActorRole: intervention.ActorRole, Payload: core.JSONPayload(map[string]any{"from": from, "to": taskState, "command": core.TaskCancel}), At: intervention.At})
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, Kind: "task.cancelled", ActorID: intervention.ActorID, ActorRole: intervention.ActorRole, Payload: core.JSONPayload(map[string]any{"actor": intervention.ActorID, "reason": intervention.ReasonCode, "comment": intervention.Comment, "from": from, "cancelled_work_orders": cancelled}), At: intervention.At})
 	m.recordDependencyOutcomeLocked(ctx, task.ID, taskState, intervention.At)
-	return task, nil
+	return task, SettleTaskDecisions(ctx, m.decisionRowsLocked(ctx), task.ID, taskState, false)
 }
 
 // cancelTaskWorkOrdersLocked is the terminal sweep: every order of the task

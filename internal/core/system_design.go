@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"fmt"
-	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -142,15 +141,9 @@ func ParseGovernedScopes(content string) ([]GovernedScope, error) {
 		}
 		seenPath := map[string]bool{}
 		for j, glob := range scopes[i].Paths {
-			glob = strings.TrimSpace(strings.ReplaceAll(glob, "\\", "/"))
-			if glob == "" || strings.HasPrefix(glob, "/") || glob == ".." || strings.HasPrefix(glob, "../") || strings.Contains(glob, "/../") {
-				return nil, fmt.Errorf("governed path %q must be repository-relative", glob)
-			}
-			if strings.ContainsAny(glob, "[]") {
-				return nil, fmt.Errorf("governed path glob %q uses unsupported character-class syntax", glob)
-			}
-			if _, err := path.Match(strings.ReplaceAll(glob, "**", "*"), "validation"); err != nil {
-				return nil, fmt.Errorf("invalid governed path glob %q: %w", glob, err)
+			glob, err := normalizeGovernedGlob(glob)
+			if err != nil {
+				return nil, err
 			}
 			if seenPath[glob] {
 				return nil, fmt.Errorf("governed path glob %q is duplicated", glob)
@@ -328,6 +321,23 @@ type Decision struct {
 	Sweep                DecisionSupersessionSweep `json:"sweep"`
 	Workspace            string                    `json:"workspace"`
 	CreatedAt            time.Time                 `json:"created_at"`
+
+	// The fields below are left out when empty. A snapshot pinned before they
+	// existed then encodes to the same bytes and keeps its digest.
+	Kind            DecisionKind    `json:"kind,omitempty"`
+	Summary         string          `json:"summary,omitempty"`
+	RequirementIDs  []string        `json:"requirement_ids,omitempty"`
+	Governs         []GovernedScope `json:"governs,omitempty"`
+	TargetState     string          `json:"target_state,omitempty"`
+	TransitionRules string          `json:"transition_rules,omitempty"`
+	RollbackPlan    string          `json:"rollback_plan,omitempty"`
+	// AuthorKind never changes. OwnerKind moves from factory to human when a
+	// person adopts the decision, and AdoptedBy and AdoptedAt record that act.
+	AuthorKind DecisionParty     `json:"author_kind,omitempty"`
+	OwnerKind  DecisionParty     `json:"owner_kind,omitempty"`
+	AdoptedBy  string            `json:"adopted_by,omitempty"`
+	AdoptedAt  time.Time         `json:"adopted_at,omitzero"`
+	Lifecycle  DecisionLifecycle `json:"lifecycle,omitempty"`
 }
 
 // ContainsDecisionToken applies the corpus whole-token rule. Decision IDs use

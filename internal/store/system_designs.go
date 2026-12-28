@@ -566,18 +566,13 @@ func (m *memory) ProposeDecision(ctx context.Context, decision core.Decision) (c
 	defer m.mu.Unlock()
 	workspace := workspaceOrDefault(ctx, decision.Workspace)
 	if decision.ID == "" {
-		high := 0
-		for key, item := range m.decisions {
-			if key.workspace == workspace {
-				n, _ := strconv.Atoi(strings.TrimPrefix(item.ID, "DEC-"))
-				if n > high {
-					high = n
-				}
-			}
-		}
-		decision.ID = fmt.Sprintf("DEC-%d", high+1)
+		decision.ID = m.nextDecisionIDLocked(workspace)
 	}
-	if err := core.ValidateDecision(decision); err != nil {
+	decision, err := PrepareProposedDecision(decision)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err := CheckDecisionRequirements(&memoryDecisionRows{m: m, ctx: ctx, workspace: workspace}, decision); err != nil {
 		return core.Decision{}, err
 	}
 	key := memoryScopedKey{workspace: workspace, id: decision.ID}
@@ -590,17 +585,13 @@ func (m *memory) ProposeDecision(ctx context.Context, decision core.Decision) (c
 			return core.Decision{}, fmt.Errorf("%w: decision %s can supersede only a confirmed decision", ErrDecisionSupersessionConflict, decision.ID)
 		}
 	}
-	decision.Workspace, decision.Status = workspace, core.DecisionProposed
-	decision.ConfirmedBy, decision.ConfirmedAt, decision.DismissedBy, decision.DismissedAt, decision.SupersededBy = "", time.Time{}, "", time.Time{}, ""
+	decision.Workspace = workspace
 	if decision.CreatedAt.IsZero() {
 		decision.CreatedAt = time.Now().UTC()
 	}
 	m.decisions[key] = decision
-	m.appendEventLocked(ctx, core.Event{Kind: "decision.proposed", Payload: core.JSONPayload(map[string]any{
-		"workspace_id": workspace, "decision_id": decision.ID, "origin": decision.Origin,
-		"origin_session_id": decision.OriginSessionID, "origin_task_id": decision.OriginTaskID, "supersedes": decision.Supersedes,
-	})})
-	return decision, nil
+	m.appendEventLocked(ctx, core.Event{Kind: "decision.proposed", Payload: core.JSONPayload(DecisionProposedPayload(workspace, decision))})
+	return decision.WithDefaults(), nil
 }
 
 func (m *memory) DismissDecision(ctx context.Context, id string) (core.Decision, error) {
@@ -647,6 +638,9 @@ func (m *memory) ConfirmDecision(ctx context.Context, id string) (core.Decision,
 	}
 	if decision.Status != core.DecisionProposed {
 		return core.Decision{}, fmt.Errorf("%w: decision %s is %s and cannot be confirmed", ErrDecisionSupersessionConflict, id, decision.Status)
+	}
+	if err := DecisionConfirmRefusal(decision); err != nil {
+		return core.Decision{}, err
 	}
 	if decision.Supersedes != "" {
 		priorKey := memoryScopedKey{workspace: workspace, id: decision.Supersedes}
@@ -871,7 +865,7 @@ func (m *memory) decisionWithSupersessionSweepLocked(decision core.Decision) cor
 		return entries[i].DocumentTier < entries[j].DocumentTier
 	})
 	decision.Sweep = core.DecisionSupersessionSweep{Clean: clean, Entries: entries}
-	return decision
+	return decision.WithDefaults()
 }
 
 func (m *memory) DismissDecisionSupersessionSweep(ctx context.Context, decisionID, documentTier, documentID string) (core.DecisionSupersessionSweepEntry, error) {

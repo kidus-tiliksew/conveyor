@@ -1,0 +1,575 @@
+package storetest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+)
+
+// decisionWorld holds one fixture of the decision lifecycle cases.
+type decisionWorld struct {
+	t  *testing.T
+	x  Fixture
+	st store.Backend
+	// ctx has no decision policy, person acts as one person, and allowed
+	// carries a policy that permits every kind with nothing to stop it.
+	ctx, person, allowed context.Context
+	requirement          string
+}
+
+// runDecisionLifecycle proves on every backend who can write, own and replace a
+// decision, and when a factory decision takes effect.
+func runDecisionLifecycle(t *testing.T, x Fixture) {
+	w := &decisionWorld{t: t, x: x, st: x.Backend, ctx: x.Context, requirement: "req-decision-scope"}
+	w.person = store.WithActor(x.Context, store.Actor{ID: "user:adopter", Role: core.ActorUser})
+	w.allowed = w.policy(core.DecisionPolicy{Modes: core.DecisionModes{Workspace: core.DecisionModeProductOnly}, SafetyAssessed: true})
+	document, version, err := w.st.CreateRequirement(w.ctx, core.Requirement{ID: w.requirement, Title: "Decision scope"}, core.RequirementVersion{
+		Content: "# Decision scope", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Keep scope."}}, Origin: core.RequirementOriginOperator})
+	requireOK(t, err)
+	_, _, err = w.st.ConfirmRequirementVersion(w.ctx, document.ID, version.Version)
+	requireOK(t, err)
+	for _, run := range []struct {
+		name string
+		run  func(*decisionWorld, *testing.T)
+	}{
+		{"Scope", (*decisionWorld).scope},
+		{"RefusedScope", (*decisionWorld).refusedScope},
+		{"DeniedAuthority", (*decisionWorld).deniedAuthority},
+		{"DeniedClaims", (*decisionWorld).deniedClaims},
+		{"PendingUntilMerge", (*decisionWorld).pendingUntilMerge},
+		{"UnmergedCloses", (*decisionWorld).unmergedCloses},
+		{"Adoption", (*decisionWorld).adoption},
+		{"AdoptedTaskDecision", (*decisionWorld).adoptedTaskDecision},
+		{"MergeRefusals", (*decisionWorld).mergeRefusals},
+		{"Initial", (*decisionWorld).initial},
+		{"AdoptionRace", (*decisionWorld).adoptionRace},
+	} {
+		t.Run(run.name, func(t *testing.T) { run.run(w, t) })
+	}
+}
+
+func (w *decisionWorld) policy(policy core.DecisionPolicy) context.Context {
+	return store.WithDecisionPolicySource(w.ctx, func(context.Context, string, core.Decision) (core.DecisionPolicy, error) { return policy, nil })
+}
+
+func (w *decisionWorld) decision(statement string) core.Decision {
+	return core.Decision{Statement: statement, Context: "Fixture.", AlternativesRejected: "None.", Summary: "Summary of " + statement, RequirementIDs: []string{w.requirement}}
+}
+
+func (w *decisionWorld) claim(t *testing.T, stage core.Stage) (core.WorkOrder, store.TaskDecisionRequest) {
+	t.Helper()
+	order := newAggregateOrder(t, w.x, stage)
+	session := order.ID + "-session"
+	claimed, err := ClaimWorkOrder(w.ctx, w.st, order.ID, core.WorkOrderClaim{ClaimantID: "run:decider", OwnerUserID: "decider", SessionID: session,
+		ClientToken: session + "-" + core.NewTaskID(), Lease: time.Hour, ExecutionTimeout: 4 * time.Hour})
+	requireOK(t, err)
+	return claimed, store.TaskDecisionRequest{TaskID: claimed.TaskID, Claim: store.ClaimBinding{WorkOrderID: claimed.ID, SessionID: session, ClaimantID: "run:decider"}}
+}
+
+// record stores one pending decision for a new task and returns both.
+func (w *decisionWorld) record(t *testing.T, decision core.Decision) (string, core.Decision) {
+	t.Helper()
+	_, request := w.claim(t, core.StageImplement)
+	request.Decision = decision
+	recorded, err := w.st.RecordTaskDecision(w.allowed, request)
+	requireOK(t, err)
+	return request.TaskID, recorded
+}
+
+func (w *decisionWorld) initialDecision(t *testing.T, statement string) core.Decision {
+	t.Helper()
+	decision := w.decision(statement)
+	decision.Origin, decision.OriginSessionID = core.DecisionOriginPlanning, "planning-"+statement
+	active, err := w.st.ActivateInitialDecision(w.allowed, decision)
+	requireOK(t, err)
+	return active
+}
+
+func (w *decisionWorld) read(t *testing.T, id string) core.Decision {
+	t.Helper()
+	decision, err := w.st.GetDecision(w.ctx, id)
+	requireOK(t, err)
+	return decision
+}
+
+func (w *decisionWorld) perform(ctx context.Context, taskID string, kind core.TaskCommand) error {
+	_, err := taskops.New(w.st).Perform(ctx, taskID, taskops.Command{Kind: kind, ProjectStages: true})
+	return err
+}
+
+func (w *decisionWorld) approve(t *testing.T, taskID string) {
+	t.Helper()
+	requireOK(t, w.perform(w.ctx, taskID, core.TaskReviewAccept))
+}
+
+// events counts the decision's events of one kind and returns the last actor.
+func (w *decisionWorld) events(t *testing.T, id, kind string) (int, string) {
+	t.Helper()
+	events, err := w.x.WorkspaceEvents(w.ctx, "decision.")
+	requireOK(t, err)
+	count, actor := 0, ""
+	for _, event := range events {
+		var payload struct {
+			ID string `json:"decision_id"`
+		}
+		if event.Kind == kind && json.Unmarshal(event.Payload, &payload) == nil && payload.ID == id {
+			count, actor = count+1, event.ActorID
+		}
+	}
+	return count, actor
+}
+
+func (w *decisionWorld) requireEvents(t *testing.T, id, kind string, want int) {
+	t.Helper()
+	if got, _ := w.events(t, id, kind); got != want {
+		t.Fatalf("%s has %d %s events, want %d", id, got, kind, want)
+	}
+}
+
+func requireDecisionError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("error=%v, want %v", err, want)
+	}
+}
+
+func requireDecisionState(t *testing.T, d core.Decision, status core.DecisionStatus, lifecycle core.DecisionLifecycle, author, owner core.DecisionParty) {
+	t.Helper()
+	if d.Status != status || d.Lifecycle != lifecycle || d.AuthorKind != author || d.OwnerKind != owner {
+		t.Fatalf("%s is %s/%s author=%s owner=%s, want %s/%s author=%s owner=%s", d.ID, d.Status, d.Lifecycle, d.AuthorKind, d.OwnerKind, status, lifecycle, author, owner)
+	}
+}
+
+func (w *decisionWorld) scope(t *testing.T) {
+	architecture := core.Decision{Statement: "Split the service.", Context: "Load.", AlternativesRejected: "One service.", Origin: core.DecisionOriginOperator,
+		Kind: core.DecisionArchitecture, Summary: "  Two services.  ", RequirementIDs: []string{" " + w.requirement, w.requirement},
+		Governs:     []core.GovernedScope{{Repository: "conveyor", Paths: []string{"web/**", "internal/**"}}, {Repository: " conveyor ", Paths: []string{"web/**"}}},
+		TargetState: "Two services.", TransitionRules: "Move reads first.", RollbackPlan: "Route back."}
+	proposed, err := w.st.ProposeDecision(w.ctx, architecture)
+	requireOK(t, err)
+	wantScope := []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/**", "web/**"}}}
+	for label, got := range map[string]core.Decision{"proposed": proposed, "read": w.read(t, proposed.ID)} {
+		if got.Kind != core.DecisionArchitecture || got.Summary != "Two services." || !reflect.DeepEqual(got.RequirementIDs, []string{w.requirement}) ||
+			!reflect.DeepEqual(got.Governs, wantScope) || got.TargetState != "Two services." || got.TransitionRules != "Move reads first." || got.RollbackPlan != "Route back." {
+			t.Fatalf("%s decision=%+v", label, got)
+		}
+		requireDecisionState(t, got, core.DecisionProposed, core.DecisionPending, core.DecisionHuman, core.DecisionHuman)
+	}
+	// A caller that changes what it read changes nothing stored.
+	mutated := w.read(t, proposed.ID)
+	mutated.RequirementIDs[0], mutated.Governs[0].Paths[0] = "changed", "changed"
+	if got := w.read(t, proposed.ID); !reflect.DeepEqual(got.Governs, wantScope) || got.RequirementIDs[0] != w.requirement {
+		t.Fatalf("a caller changed the stored links: %+v", got)
+	}
+	// An older client sends no scope field.
+	legacy, err := w.st.ProposeDecision(w.ctx, core.Decision{Statement: "Keep it simple.", Context: "Old client.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	requireOK(t, err)
+	if got := w.read(t, legacy.ID); got.Kind != core.DecisionStandard || got.Summary != got.Statement || got.RequirementIDs != nil || got.Governs != nil {
+		t.Fatalf("legacy decision=%+v", got)
+	}
+	confirmed, err := w.st.ConfirmDecision(w.ctx, legacy.ID)
+	requireOK(t, err)
+	requireDecisionState(t, confirmed, core.DecisionConfirmed, core.DecisionActive, core.DecisionHuman, core.DecisionHuman)
+	dismissed, err := w.st.DismissDecision(w.ctx, proposed.ID)
+	requireOK(t, err)
+	requireDecisionState(t, dismissed, core.DecisionDismissed, core.DecisionLapsed, core.DecisionHuman, core.DecisionHuman)
+	page, total, err := w.st.ListDecisionPage(w.ctx, store.PageQuery{Limit: 1, Offset: total(t, w) - 1})
+	requireOK(t, err)
+	if total == 0 || len(page) != 1 || page[0].Summary == "" || page[0].Lifecycle == "" {
+		t.Fatalf("page=%+v total=%d", page, total)
+	}
+	_, err = w.st.AdoptDecision(w.person, legacy.ID)
+	requireDecisionError(t, err, store.ErrDecisionAdoption)
+}
+
+func total(t *testing.T, w *decisionWorld) int {
+	t.Helper()
+	all, err := w.st.ListDecisions(w.ctx)
+	requireOK(t, err)
+	return len(all)
+}
+
+func (w *decisionWorld) refusedScope(t *testing.T) {
+	draft, _, err := w.st.CreateRequirement(w.ctx, core.Requirement{ID: "req-decision-draft", Title: "Draft"}, core.RequirementVersion{
+		Content: "# Draft", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Draft."}}, Origin: core.RequirementOriginOperator})
+	requireOK(t, err)
+	before := total(t, w)
+	for name, edit := range map[string]func(*core.Decision){
+		"invalid kind":            func(d *core.Decision) { d.Kind = "major" },
+		"blank summary":           func(d *core.Decision) { d.Summary = "   " },
+		"missing summary":         func(d *core.Decision) { d.Summary = "" },
+		"no link":                 func(d *core.Decision) { d.RequirementIDs = nil },
+		"malformed requirement":   func(d *core.Decision) { d.RequirementIDs = []string{"req/other"} },
+		"unknown requirement":     func(d *core.Decision) { d.RequirementIDs = []string{"req-of-another-workspace"} },
+		"unconfirmed requirement": func(d *core.Decision) { d.RequirementIDs = []string{draft.ID} },
+		"unknown repository": func(d *core.Decision) {
+			d.Governs = []core.GovernedScope{{Repository: "elsewhere", Paths: []string{"**"}}}
+		},
+		"absolute path": func(d *core.Decision) {
+			d.Governs = []core.GovernedScope{{Repository: "conveyor", Paths: []string{"/etc/**"}}}
+		},
+		"escaping path": func(d *core.Decision) {
+			d.Governs = []core.GovernedScope{{Repository: "conveyor", Paths: []string{"a/../../b"}}}
+		},
+		"no path":                   func(d *core.Decision) { d.Governs = []core.GovernedScope{{Repository: "conveyor", Paths: []string{}}} },
+		"architecture without plan": func(d *core.Decision) { d.Kind = core.DecisionArchitecture },
+		"plan on a standard choice": func(d *core.Decision) { d.TargetState = "Later." },
+	} {
+		decision := w.decision("Refused: " + name)
+		decision.Origin = core.DecisionOriginOperator
+		edit(&decision)
+		_, err := w.st.ProposeDecision(w.ctx, decision)
+		if !errors.Is(err, store.ErrDecisionInvalid) {
+			t.Errorf("%s: error=%v, want an invalid decision", name, err)
+		}
+	}
+	if after := total(t, w); after != before {
+		t.Fatalf("refused proposals stored %d decisions", after-before)
+	}
+}
+
+func (w *decisionWorld) deniedAuthority(t *testing.T) {
+	auto := core.DecisionModes{Workspace: core.DecisionModeAuto}
+	_, request := w.claim(t, core.StageImplement)
+	architecture := w.decision("Architecture under Auto.")
+	architecture.Kind, architecture.TargetState, architecture.TransitionRules, architecture.RollbackPlan = core.DecisionArchitecture, "A.", "B.", "C."
+	before := total(t, w)
+	for name, test := range map[string]struct {
+		ctx      context.Context
+		decision core.Decision
+	}{
+		"no policy source":  {w.ctx, w.decision("No source.")},
+		"no mode set":       {w.policy(core.DecisionPolicy{SafetyAssessed: true}), w.decision("No mode.")},
+		"task asks":         {w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: core.DecisionModes{Task: core.DecisionModeAsk, Workspace: core.DecisionModeAuto}}), w.decision("Task asks.")},
+		"crate asks":        {w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: core.DecisionModes{Crate: core.DecisionModeAsk, Workspace: core.DecisionModeAuto}}), w.decision("Crate asks.")},
+		"unknown mode":      {w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: core.DecisionModes{Task: "free", Workspace: core.DecisionModeAuto}}), w.decision("Unknown mode.")},
+		"auto architecture": {w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: auto}), architecture},
+		"safety not judged": {w.policy(core.DecisionPolicy{Modes: auto}), w.decision("Not judged.")},
+		"data access stop": {w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: core.DecisionModes{Workspace: core.DecisionModeProductOnly},
+			Stops: []core.DecisionStop{core.DecisionStopDataAccess}}), w.decision("Opens data.")},
+	} {
+		request.Decision = test.decision
+		if _, err := w.st.RecordTaskDecision(test.ctx, request); !errors.Is(err, store.ErrDecisionAuthority) {
+			t.Errorf("%s: record error=%v", name, err)
+		}
+		initial := test.decision
+		initial.Origin, initial.OriginSessionID = core.DecisionOriginPlanning, "planning-denied"
+		if _, err := w.st.ActivateInitialDecision(test.ctx, initial); !errors.Is(err, store.ErrDecisionAuthority) {
+			t.Errorf("%s: initial error=%v", name, err)
+		}
+	}
+	if after := total(t, w); after != before {
+		t.Fatalf("denied decisions stored %d rows", after-before)
+	}
+	request.Decision = w.decision("Routine under Auto.")
+	routine, err := w.st.RecordTaskDecision(w.policy(core.DecisionPolicy{SafetyAssessed: true, Modes: auto}), request)
+	requireOK(t, err)
+	requireDecisionState(t, routine, core.DecisionProposed, core.DecisionPending, core.DecisionFactory, core.DecisionFactory)
+	request.Decision = architecture
+	_, err = w.st.RecordTaskDecision(w.allowed, request)
+	requireOK(t, err)
+}
+
+func (w *decisionWorld) deniedClaims(t *testing.T) {
+	before := total(t, w)
+	try := func(name string, request store.TaskDecisionRequest, want error) {
+		t.Helper()
+		request.Decision = w.decision("Claim " + name)
+		if _, err := w.st.RecordTaskDecision(w.allowed, request); !errors.Is(err, want) {
+			t.Errorf("%s: error=%v, want %v", name, err, want)
+		}
+	}
+	_, live := w.claim(t, core.StageImplement)
+	_, other := w.claim(t, core.StageImplement)
+	foreign := live
+	foreign.Claim.SessionID = "someone-else"
+	try("foreign session", foreign, store.ErrWorkOrderClaimUnauthorized)
+	mixed := live
+	mixed.TaskID = other.TaskID
+	try("another task", mixed, store.ErrWorkOrderClaimUnauthorized)
+	_, verify := w.claim(t, core.StageVerify)
+	try("verify stage", verify, store.ErrWorkOrderClaimUnauthorized)
+	queued := newAggregateOrder(t, w.x)
+	try("no claim", store.TaskDecisionRequest{TaskID: queued.TaskID, Claim: store.ClaimBinding{WorkOrderID: queued.ID, SessionID: "none", ClaimantID: "run:decider"}}, store.ErrWorkOrderClaimUnauthorized)
+	if after := total(t, w); after != before {
+		t.Fatalf("denied claims stored %d rows", after-before)
+	}
+	_, plan := w.claim(t, core.StageSpec)
+	plan.Decision = w.decision("Chosen while planning.")
+	_, err := w.st.RecordTaskDecision(w.allowed, plan)
+	requireOK(t, err)
+}
+
+func (w *decisionWorld) pendingUntilMerge(t *testing.T) {
+	prior := w.initialDecision(t, "Cache in memory.")
+	replacement := w.decision("Cache on disk.")
+	replacement.Supersedes = prior.ID
+	_, request := w.claim(t, core.StageImplement)
+	request.Decision = replacement
+	recorded, err := w.st.RecordTaskDecision(w.allowed, request)
+	requireOK(t, err)
+	retried, err := w.st.RecordTaskDecision(w.allowed, request)
+	requireOK(t, err)
+	if retried.ID != recorded.ID {
+		t.Fatalf("a retry stored %s beside %s", retried.ID, recorded.ID)
+	}
+	w.requireEvents(t, recorded.ID, "decision.proposed", 1)
+	request.Decision.Statement = "Cache remotely."
+	_, err = w.st.RecordTaskDecision(w.allowed, request)
+	requireDecisionError(t, err, store.ErrDecisionSupersessionConflict)
+	if recorded.OriginTaskID != request.TaskID || recorded.OriginSessionID != "" {
+		t.Fatalf("recorded origin=%+v", recorded)
+	}
+
+	// Review sees the record, but nothing treats it as authority or offers to
+	// confirm it.
+	requireDecisionState(t, w.read(t, recorded.ID), core.DecisionProposed, core.DecisionPending, core.DecisionFactory, core.DecisionFactory)
+	_, err = w.st.ConfirmDecision(w.person, recorded.ID)
+	requireDecisionError(t, err, store.ErrDecisionSupersessionConflict)
+	proposals, err := w.st.ListPendingProposals(w.ctx)
+	requireOK(t, err)
+	for _, proposal := range proposals {
+		if proposal.ID == recorded.ID {
+			t.Fatal("the pending proposals offer a task's own decision")
+		}
+	}
+	cited, err := w.st.ListCitedDecisions(w.ctx, []string{prior.ID})
+	requireOK(t, err)
+	if _, ok := cited[recorded.ID]; ok || !cited[prior.ID].IsActive() {
+		t.Fatalf("cited decisions=%+v", cited)
+	}
+	snapshot, err := store.GovernanceForRepository(w.ctx, w.st, "conveyor")
+	requireOK(t, err)
+	for _, decision := range snapshot.Decisions {
+		if decision.ID == recorded.ID {
+			t.Fatal("a pending decision reached the governance snapshot")
+		}
+	}
+
+	w.approve(t, request.TaskID)
+	requireOK(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, request.TaskID))
+	requireOK(t, w.perform(w.allowed, request.TaskID, core.TaskMergeConfirm))
+	active := w.read(t, recorded.ID)
+	requireDecisionState(t, active, core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionFactory)
+	replaced := w.read(t, prior.ID)
+	requireDecisionState(t, replaced, core.DecisionSuperseded, core.DecisionLapsed, core.DecisionFactory, core.DecisionFactory)
+	if replaced.SupersededBy != active.ID || active.ConfirmedAt.IsZero() {
+		t.Fatalf("replaced=%+v active=%+v", replaced, active)
+	}
+	w.requireEvents(t, active.ID, store.DecisionActivatedEvent, 1)
+	if err = w.perform(w.allowed, request.TaskID, core.TaskMergeConfirm); err == nil {
+		t.Fatal("a merged task merged again")
+	}
+	w.requireEvents(t, active.ID, store.DecisionActivatedEvent, 1)
+}
+
+func (w *decisionWorld) unmergedCloses(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T, taskID string) error{
+		"cancel": func(_ *testing.T, taskID string) error {
+			_, err := (Adapter{w.st}).CancelTask(w.person, core.Intervention{TaskID: taskID, Action: core.InterventionCancel, ReasonCode: "not needed"})
+			return err
+		},
+		"start over": func(t *testing.T, taskID string) error {
+			result, err := taskops.New(w.st).StartOver(w.person, core.TaskStartOverRequest{TaskID: taskID, RequestID: "decisions-" + taskID, Reason: "retry"})
+			if err == nil {
+				all, listErr := w.st.ListDecisions(w.ctx)
+				requireOK(t, listErr)
+				for _, decision := range all {
+					if decision.OriginTaskID == result.Successor.ID {
+						t.Error("the successor task took a decision over")
+					}
+				}
+			}
+			return err
+		},
+	} {
+		prior := w.initialDecision(t, "Kept after "+name+".")
+		pending := w.decision("Lapses on " + name + ".")
+		pending.Supersedes = prior.ID
+		taskID, recorded := w.record(t, pending)
+		// A person's own proposal that came from the same task is no factory
+		// decision, so the close leaves it.
+		legacy, err := w.st.ProposeDecision(w.ctx, core.Decision{Statement: "Legacy " + name + ".", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginImplementation, OriginTaskID: taskID})
+		requireOK(t, err)
+		requireOK(t, end(t, taskID))
+		lapsed := w.read(t, recorded.ID)
+		requireDecisionState(t, lapsed, core.DecisionDismissed, core.DecisionLapsed, core.DecisionFactory, core.DecisionFactory)
+		if count, actor := w.events(t, recorded.ID, store.DecisionLapsedEvent); count != 1 || actor != "user:adopter" || lapsed.DismissedBy != actor {
+			t.Fatalf("%s: lapse events=%d actor=%q decision=%+v", name, count, actor, lapsed)
+		}
+		if !w.read(t, prior.ID).IsActive() || w.read(t, legacy.ID).Status != core.DecisionProposed {
+			t.Fatalf("%s changed a decision that is not the task's own", name)
+		}
+		_, err = w.st.AdoptDecision(w.person, recorded.ID)
+		requireDecisionError(t, err, store.ErrDecisionAdoption)
+	}
+}
+
+func (w *decisionWorld) adoption(t *testing.T) {
+	decision := w.initialDecision(t, "Adopt me.")
+	for name, actor := range map[string]store.Actor{"system": store.SystemActor(), "agent": {ID: "agent:one", Role: core.ActorAgent}} {
+		if _, err := w.st.AdoptDecision(store.WithActor(w.ctx, actor), decision.ID); !errors.Is(err, store.ErrDecisionAdoption) {
+			t.Errorf("%s adopted: %v", name, err)
+		}
+	}
+	_, err := w.st.AdoptDecision(w.person, "DEC-99999")
+	requireDecisionError(t, err, store.ErrNotFound)
+	adopted, err := w.st.AdoptDecision(w.person, decision.ID)
+	requireOK(t, err)
+	requireDecisionState(t, adopted, core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionHuman)
+	if adopted.AdoptedBy != "user:adopter" || adopted.AdoptedAt.IsZero() {
+		t.Fatalf("adoption=%+v", adopted)
+	}
+	again, err := w.st.AdoptDecision(store.WithActor(w.ctx, store.Actor{ID: "user:second", Role: core.ActorUser}), decision.ID)
+	requireOK(t, err)
+	if again.AdoptedBy != "user:adopter" || !again.AdoptedAt.Equal(adopted.AdoptedAt) {
+		t.Fatalf("a repeat rewrote the adoption: %+v", again)
+	}
+	w.requireEvents(t, decision.ID, store.DecisionAdoptedEvent, 1)
+	w.requireEvents(t, decision.ID, "decision.proposed", 1)
+
+	// The factory cannot replace it, and a person still can.
+	_, request := w.claim(t, core.StageImplement)
+	request.Decision = w.decision("Replace the adopted choice.")
+	request.Decision.Supersedes = decision.ID
+	_, err = w.st.RecordTaskDecision(w.allowed, request)
+	requireDecisionError(t, err, store.ErrDecisionHumanOwned)
+	human := w.decision("A person replaces it.")
+	human.Origin, human.Supersedes = core.DecisionOriginOperator, decision.ID
+	proposed, err := w.st.ProposeDecision(w.person, human)
+	requireOK(t, err)
+	_, err = w.st.ConfirmDecision(w.person, proposed.ID)
+	requireOK(t, err)
+	history := w.read(t, decision.ID)
+	requireDecisionState(t, history, core.DecisionSuperseded, core.DecisionLapsed, core.DecisionFactory, core.DecisionHuman)
+	if history.AdoptedBy != "user:adopter" {
+		t.Fatalf("replacement lost the adoption: %+v", history)
+	}
+}
+
+func (w *decisionWorld) adoptedTaskDecision(t *testing.T) {
+	merged, kept := w.record(t, w.decision("Adopted before the merge."))
+	adopted, err := w.st.AdoptDecision(w.person, kept.ID)
+	requireOK(t, err)
+	requireDecisionState(t, adopted, core.DecisionProposed, core.DecisionPending, core.DecisionFactory, core.DecisionHuman)
+	w.approve(t, merged)
+	// The person's adoption stands in for the mode, which permits nothing here.
+	requireOK(t, w.perform(w.ctx, merged, core.TaskMergeConfirm))
+	requireDecisionState(t, w.read(t, kept.ID), core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionHuman)
+
+	closed, lost := w.record(t, w.decision("Adopted before the close."))
+	_, err = w.st.AdoptDecision(w.person, lost.ID)
+	requireOK(t, err)
+	_, err = (Adapter{w.st}).CancelTask(w.person, core.Intervention{TaskID: closed, Action: core.InterventionCancel, ReasonCode: "not needed"})
+	requireOK(t, err)
+	requireDecisionState(t, w.read(t, lost.ID), core.DecisionDismissed, core.DecisionLapsed, core.DecisionFactory, core.DecisionHuman)
+}
+
+func (w *decisionWorld) mergeRefusals(t *testing.T) {
+	refused := func(name string, ctx context.Context, taskID, decisionID string, command core.TaskCommand, want error) {
+		t.Helper()
+		before, err := w.st.GetTask(w.ctx, taskID)
+		requireOK(t, err)
+		if err = w.perform(ctx, taskID, command); !errors.Is(err, want) {
+			t.Fatalf("%s: merge error=%v, want %v", name, err, want)
+		}
+		after, err := w.st.GetTask(w.ctx, taskID)
+		requireOK(t, err)
+		if after.State != before.State || w.read(t, decisionID).Status != core.DecisionProposed {
+			t.Fatalf("%s: a refused merge changed the task or its decision", name)
+		}
+	}
+
+	tightened, narrow := w.record(t, w.decision("Allowed, then tightened."))
+	refused("no review", w.allowed, tightened, narrow.ID, core.TaskMergeRecover, store.ErrDecisionAuthority)
+	w.approve(t, tightened)
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, tightened), store.ErrDecisionAuthority)
+	refused("tightened mode", w.ctx, tightened, narrow.ID, core.TaskMergeConfirm, store.ErrDecisionAuthority)
+	_, err := w.st.DismissDecision(w.person, narrow.ID)
+	requireOK(t, err)
+	requireOK(t, w.perform(w.ctx, tightened, core.TaskMergeConfirm))
+	requireDecisionState(t, w.read(t, narrow.ID), core.DecisionDismissed, core.DecisionLapsed, core.DecisionFactory, core.DecisionFactory)
+
+	prior := w.initialDecision(t, "Contested choice.")
+	replace := func(statement string) core.Decision {
+		decision := w.decision(statement)
+		decision.Supersedes = prior.ID
+		return decision
+	}
+	firstTask, first := w.record(t, replace("First replacement."))
+	secondTask, second := w.record(t, replace("Second replacement."))
+	w.approve(t, firstTask)
+	w.approve(t, secondTask)
+	requireOK(t, w.perform(w.allowed, firstTask, core.TaskMergeConfirm))
+	refused("competing replacement", w.allowed, secondTask, second.ID, core.TaskMergeConfirm, store.ErrDecisionSupersessionConflict)
+	if got := w.read(t, prior.ID); got.SupersededBy != first.ID {
+		t.Fatalf("contested choice=%+v", got)
+	}
+
+	lateTask, late := func() (string, core.Decision) {
+		decision := w.decision("Replaces what a person adopts.")
+		decision.Supersedes = first.ID
+		return w.record(t, decision)
+	}()
+	_, err = w.st.AdoptDecision(w.person, first.ID)
+	requireOK(t, err)
+	w.approve(t, lateTask)
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, lateTask), store.ErrDecisionHumanOwned)
+	refused("adopted predecessor", w.allowed, lateTask, late.ID, core.TaskMergeConfirm, store.ErrDecisionHumanOwned)
+}
+
+func (w *decisionWorld) initial(t *testing.T) {
+	active := w.initialDecision(t, "Start with one queue.")
+	requireDecisionState(t, active, core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionFactory)
+	if repeated := w.initialDecision(t, "Start with one queue."); repeated.ID != active.ID {
+		t.Fatalf("a repeated start stored %s beside %s", repeated.ID, active.ID)
+	}
+	w.requireEvents(t, active.ID, "decision.proposed", 1)
+	w.requireEvents(t, active.ID, store.DecisionActivatedEvent, 1)
+	missing := w.decision("No summary.")
+	missing.Summary, missing.Origin, missing.OriginSessionID = "", core.DecisionOriginPlanning, "planning-x"
+	_, err := w.st.ActivateInitialDecision(w.allowed, missing)
+	requireDecisionError(t, err, store.ErrDecisionInvalid)
+	_, err = w.st.ActivateInitialDecision(store.WithActor(w.allowed, store.Actor{}), core.Decision{Statement: "S.", Context: "C.", AlternativesRejected: "A.", Summary: "S.", RequirementIDs: []string{w.requirement}, Origin: core.DecisionOriginPlanning, OriginSessionID: "p"})
+	requireDecisionError(t, err, store.ErrMissingActor)
+}
+
+// adoptionRace runs an adoption beside the merge of a task that replaces the
+// same decision. Whichever commits first, a person's decision is never replaced
+// by the factory and at most one of the two acts wins.
+func (w *decisionWorld) adoptionRace(t *testing.T) {
+	for range 4 {
+		prior := w.initialDecision(t, "Raced "+core.NewTaskID())
+		decision := w.decision("Race winner " + prior.ID)
+		decision.Supersedes = prior.ID
+		taskID, recorded := w.record(t, decision)
+		w.approve(t, taskID)
+		var group sync.WaitGroup
+		var adoptErr, mergeErr error
+		group.Add(2)
+		go func() { defer group.Done(); _, adoptErr = w.st.AdoptDecision(w.person, prior.ID) }()
+		go func() { defer group.Done(); mergeErr = w.perform(w.allowed, taskID, core.TaskMergeConfirm) }()
+		group.Wait()
+		after, next := w.read(t, prior.ID), w.read(t, recorded.ID)
+		switch {
+		case adoptErr == nil && mergeErr != nil:
+			if !after.IsActive() || after.OwnerKind != core.DecisionHuman || next.Status != core.DecisionProposed {
+				t.Fatalf("adoption won but prior=%+v next=%+v", after, next)
+			}
+		case adoptErr != nil && mergeErr == nil:
+			if after.SupersededBy != recorded.ID || after.OwnerKind != core.DecisionFactory || !next.IsActive() {
+				t.Fatalf("merge won but prior=%+v next=%+v", after, next)
+			}
+		default:
+			t.Fatalf("adoption error=%v, merge error=%v", adoptErr, mergeErr)
+		}
+	}
+}

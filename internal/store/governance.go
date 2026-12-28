@@ -27,7 +27,7 @@ func GovernanceForRepository(ctx context.Context, st Store, repository string) (
 		return snapshot, err
 	}
 	for _, decision := range decisions {
-		if decision.Status == core.DecisionConfirmed || decision.Status == core.DecisionSuperseded {
+		if decision.IsActive() || decision.Status == core.DecisionSuperseded {
 			snapshot.Decisions = append(snapshot.Decisions, decision)
 		}
 	}

@@ -2071,3 +2071,33 @@ func TestGateProofLatestRefused(t *testing.T) {
 	gateProofControlMerge(t, "gate-proof-latest-refused-first", gateProofFirst)
 	gateProofControlMerge(t, "gate-proof-latest-refused-second", gateProofSecond)
 }
+
+// A task decision that cannot take effect stops the merge before the forge is
+// asked, and a person's adoption clears the stop.
+func TestMergeAtGateWaitsForTaskDecision(t *testing.T) {
+	ctx, st, task, d, forge := gateMergeFixture(t, "gate-decision")
+	// Only a live claim records a task decision, and the fixture task is past
+	// its claims, so the store answers the reads with one.
+	decision := core.Decision{ID: "DEC-1", Status: core.DecisionProposed, AuthorKind: core.DecisionFactory, OwnerKind: core.DecisionFactory, OriginTaskID: task.ID, Kind: core.DecisionStandard}
+	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}}
+	_, err := d.MergeAtGate(ctx, task, gateOperator)
+	var refusal *core.Refusal
+	if !errors.As(err, &refusal) || refusal.Code != MergeDecisionPendingCode || !MergeRouteRefusal(err) || !errors.Is(err, store.ErrDecisionAuthority) || forge.merges != 0 {
+		t.Fatalf("error=%v merges=%d", err, forge.merges)
+	}
+	assertGatePending(t, st, ctx, task.ID)
+	decision.OwnerKind = core.DecisionHuman
+	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}}
+	if out, err := d.MergeAtGate(ctx, task, gateOperator); err != nil || out.State != core.TaskMerged || forge.merges != 1 {
+		t.Fatalf("out=%+v err=%v merges=%d", out, err, forge.merges)
+	}
+}
+
+type decisionListStore struct {
+	mergeIdentityStore
+	decisions []core.Decision
+}
+
+func (s decisionListStore) ListDecisions(context.Context) ([]core.Decision, error) {
+	return s.decisions, nil
+}

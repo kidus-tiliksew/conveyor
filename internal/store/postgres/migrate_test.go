@@ -98,7 +98,9 @@ func TestLineageMigrationVocabularyAgreesWithProjector(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if version < 57 {
+		// Migration 215 maps a decision's status to its lifecycle, which is no
+		// lineage kind.
+		if version < 57 || version == 215 {
 			continue
 		}
 		raw, err := migrationFiles.ReadFile(name)

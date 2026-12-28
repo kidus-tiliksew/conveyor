@@ -597,6 +597,16 @@ type DocumentStore interface {
 	ProposeDecision(ctx context.Context, decision core.Decision) (core.Decision, error)
 	ConfirmDecision(ctx context.Context, id string) (core.Decision, error)
 	DismissDecision(ctx context.Context, id string) (core.Decision, error)
+	// AdoptDecision records the calling person as the owner of a factory
+	// decision. It keeps the author and never changes the decision's effect.
+	AdoptDecision(ctx context.Context, id string) (core.Decision, error)
+	// RecordTaskDecision stores a pending factory decision under the live plan
+	// or implementation claim that the request names. It takes effect only when
+	// the task merges.
+	RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error)
+	// ActivateInitialDecision stores a factory choice and puts it into effect.
+	// It is for the server's Build start alone and no route reaches it.
+	ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error)
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	ListDecisions(ctx context.Context) ([]core.Decision, error)
 	// ListDecisionPage also loads the supersession records of the page's

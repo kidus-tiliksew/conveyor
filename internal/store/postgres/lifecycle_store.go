@@ -384,6 +384,12 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				result.State = core.TaskClosed
 			}
 		}
+		// Decisions are documents, so they come after every task lock.
+		if core.TaskTerminal(state) {
+			if err := s.settleTaskDecisionsTx(ctx, tx, q, id, state, store.ReviewedMerge(core.TaskState(before.State), taskFromDB(before).GateKind, command.Kind)); err != nil {
+				return err
+			}
+		}
 		if result.State == core.TaskQueued {
 			_, err := s.enqueueTaskTx(ctx, tx, id, before.WorkspaceID)
 			return err
@@ -446,7 +452,7 @@ func (s *Store) closeBlueprintParentTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	if err = s.recordDependencyOutcomeTx(ctx, tx, parentID, closed, time.Now().UTC()); err != nil {
 		return false, err
 	}
-	return true, nil
+	return true, s.settleTaskDecisionsTx(ctx, tx, q, parentID, closed, false)
 }
 
 func (s *Store) resumeDependencyQueueClocksTx(ctx context.Context, tx pgx.Tx, taskID string, now time.Time) error {

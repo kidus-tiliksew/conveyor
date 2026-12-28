@@ -586,6 +586,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"SeatApprovalCoverage", true, runSeatApprovalCoverage},
 		{"RequirementInsight", true, RunRequirementInsightConformance},
 		{"Decisions", true, runDecisions},
+		{"DecisionLifecycle", true, runDecisionLifecycle},
 		{"Monitor", true, runMonitor},
 		{"EmptyProjections", true, runEmptyProjections},
 		{"ProjectionReads", true, runProjectionReads},

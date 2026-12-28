@@ -108,7 +108,7 @@ func (m *memory) citedDecisionsLocked(workspace string, ids []string) map[string
 		}
 	}
 	for key, decision := range m.decisions {
-		if key.workspace == workspace && decision.Status == core.DecisionProposed && cited[decision.Supersedes] {
+		if key.workspace == workspace && decision.Status == core.DecisionProposed && !decision.BoundToTask() && cited[decision.Supersedes] {
 			out[key.id] = CitedDecisionFields(decision)
 		}
 	}

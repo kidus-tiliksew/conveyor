@@ -434,7 +434,8 @@ func corpusWindowConnector(badScan, failed string) *monitorPageConnector {
 			case "reference_document_versions":
 				rows[i] = []driver.Value{n, id, text, text, int64(0), text, at}
 			case "decisions":
-				rows[i] = []driver.Value{"demo", id, text, text, text, text, text, text, text, text, text, nil, text, nil, text, at}
+				rows[i] = []driver.Value{"demo", id, text, text, text, text, text, text, text, text, text, nil, text, nil, text, at,
+					"standard", text, []byte("[]"), []byte("[]"), text, text, text, "human", "human", text, nil}
 			case "decision_supersession_sweeps":
 				rows[i] = []driver.Value{"row-1", "row-0", "requirement", id, "open", text, at, text, nil}
 			default:
@@ -775,7 +776,7 @@ const planningHistoryArms = `SELECT v.document_id AS proposal_id,d.title,'system
 	`UNION ALL SELECT v.requirement_id,r.title,'requirement' AS tier,v.version, CASE WHEN v.origin_task_id <> '' THEN 'task' WHEN v.origin_session_id <> '' THEN 'session' WHEN v.origin_drift_id <> '' THEN 'drift' ELSE v.origin END AS origin_type, coalesce(nullif(v.origin_task_id,''),nullif(v.origin_session_id,''),nullif(v.origin_drift_id,''),'') AS origin_id,'' AS target_kind,'' AS justification,v.created_at AS proposed_at ` +
 	`FROM requirement_versions v JOIN requirements r ON r.workspace_id=v.workspace_id AND r.id=v.requirement_id WHERE v.workspace_id=? AND r.archived_at IS NULL AND NOT v.confirmed AND NOT v.retired AND v.version > coalesce(r.current_version,0) ` +
 	`UNION ALL SELECT d.id,d.statement,'decision' AS tier,NULL AS version, CASE WHEN d.origin_task_id IS NOT NULL THEN 'task' WHEN d.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type, coalesce(d.origin_task_id,d.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,d.created_at AS proposed_at ` +
-	`FROM decisions d WHERE d.workspace_id=? AND d.status='proposed'`
+	`FROM decisions d WHERE d.workspace_id=? AND d.status='proposed' AND d.author_kind='human'`
 
 var planningHistoryPage = store.PageQuery{Limit: 2, Offset: 1}
 

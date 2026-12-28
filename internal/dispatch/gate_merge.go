@@ -262,6 +262,9 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		}
 		return core.Task{}, err
 	}
+	if err = d.refuseUnsettledDecisions(ctx, current.ID); err != nil {
+		return core.Task{}, err
+	}
 	head := pr.HeadSHA
 	// The policy status success precedes the merge request, evaluated with
 	// the acting person's provisional final approval. A failed publication
