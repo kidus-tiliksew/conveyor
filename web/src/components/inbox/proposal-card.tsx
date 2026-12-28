@@ -14,6 +14,7 @@ import type { MutationWorkspace } from '../../lib/query-keys'
 import type { InboxItem, PendingProposal, RequirementView, SystemDesignView } from '../../lib/types'
 import { relativeTime } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { decisionHeadline } from '../decisions/decision-model'
 import { ConfirmAlert, confirmTriggerKey, useVersionConfirm } from '../documents/version-confirm-dialog'
 import { VersionDismissDialog } from '../documents/version-dismiss-dialog'
 import { type ReviseTarget, VersionReviseDialog } from '../documents/version-revise-dialog'
@@ -33,6 +34,12 @@ export const tierLabels: Record<PendingProposal['tier'], string> = {
 
 export function knownTier(tier: string): tier is PendingProposal['tier'] {
   return tier === 'requirement' || tier === 'system_design' || tier === 'decision'
+}
+
+// The title a proposal's heading and list row show. A decision has no title of
+// its own: the server sends its whole statement, so only its summary shows.
+export function proposalHeadline({ tier, title }: Pick<PendingProposal, 'tier' | 'title'>) {
+  return tier === 'decision' ? decisionHeadline(title) : title
 }
 
 // One opening of the version dismissal dialog. The read behind it answers
@@ -210,12 +217,13 @@ export function ProposalDetail({
   const canAct = canConfirmDocuments && known
   const canRevise = canAct && canProposeDocuments && proposal.tier !== 'decision' && proposal.version != null
   const age = proposalAge(proposal)
+  const headline = proposalHeadline(proposal)
   const label = item.label || (known ? `${tierLabels[proposal.tier]} proposal` : 'Document proposal')
 
   return (
     <article
       data-inbox-item="document_proposal"
-      aria-label={proposal.title}
+      aria-label={headline}
       className="flex min-h-0 min-w-0 flex-1 flex-col rounded-xl border border-border bg-card md:overflow-hidden"
     >
       {confirm.dialog}
@@ -268,7 +276,7 @@ export function ProposalDetail({
           tabIndex={-1}
           className="break-words text-lg font-semibold leading-snug outline-none"
         >
-          <InlineMarkdown>{proposal.title}</InlineMarkdown>
+          <InlineMarkdown>{headline}</InlineMarkdown>
         </h2>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
           <span>Origin: {originLink(proposal, workspace)}</span>

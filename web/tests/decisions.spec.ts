@@ -1,4 +1,5 @@
 import { expect, type Page, type Request, test } from '@playwright/test'
+import { decisionHeadline } from '../src/components/decisions/decision-model'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 
@@ -78,7 +79,7 @@ function demoDecisions(sweepStatus = { alpha: 'open', beta: 'open' }): DecisionF
     },
     {
       id: 'DEC-9',
-      statement: 'Keep the queue oldest first.',
+      statement: 'Keep the queue oldest first.\n\n1. A retry keeps its place.\n2. No field reorders work.',
       context: 'Lease renewal must never reorder work.',
       alternatives_rejected: 'A priority field.',
       status: 'confirmed',
@@ -263,6 +264,8 @@ test('the list orders by DEC-n, filters by state with counts, and shows each row
   await expect(dec7).toContainText('2 still cite DEC-4')
   await expect(dec7.locator('time')).toHaveAttribute('datetime', '2026-10-20T09:00:00Z')
   await expect(row(page, 'DEC-9')).toContainText('Cited by 0')
+  // A Markdown-numbered statement shows its opening paragraph without the rules.
+  await expect(row(page, 'DEC-9').locator('[data-decision-preview]')).toHaveText('Keep the queue oldest first.')
 
   await filters.getByRole('button', { name: /Superseded/ }).click()
   await expect(page).toHaveURL(/filter=superseded/)
@@ -285,6 +288,20 @@ test('the list orders by DEC-n, filters by state with counts, and shows each row
   await expect(filters.getByRole('button', { name: /All/ })).toHaveAttribute('aria-pressed', 'true')
 })
 
+test('the headline is the first clause or the opening paragraph, and a list-only statement stays whole', () => {
+  const cases: Array<[string, string]> = [
+    ['Keep one queue.', 'Keep one queue.'],
+    ['  Keep one queue.\n\n1. First.\n2. Second.\n', 'Keep one queue.'],
+    ['Keep one\nqueue.\n1) First.', 'Keep one queue.'],
+    ['Keep one queue.\r\n\r\n- First.', 'Keep one queue.'],
+    ['Keep one queue.\n \nMore prose.', 'Keep one queue.'],
+    ['(1) First clause. (2) Second clause.', 'First clause.'],
+    ['(1) First. (3) Third.', '(1) First. (3) Third.'],
+    ['1. First.\n2. Second.', '1. First.\n2. Second.'],
+  ]
+  for (const [statement, headline] of cases) expect(decisionHeadline(statement), statement).toBe(headline)
+})
+
 test('search matches DEC-n, statement, or context inside the chosen filter, ignoring case (AC-7.3)', async ({
   page,
 }) => {
@@ -292,6 +309,9 @@ test('search matches DEC-n, statement, or context inside the chosen filter, igno
   await page.goto('/w/demo/decisions')
   const search = page.getByRole('textbox', { name: 'Search decisions' })
   await search.fill('LEASE RENEWAL')
+  await expect.poll(() => rowIds(page)).toEqual(['DEC-9'])
+  // A rule that the row leaves out still matches.
+  await search.fill('retry keeps its place')
   await expect.poll(() => rowIds(page)).toEqual(['DEC-9'])
   await search.fill('dec-40')
   await expect.poll(() => rowIds(page)).toEqual(['DEC-40'])
