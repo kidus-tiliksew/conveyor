@@ -422,6 +422,21 @@ func runDismissedDraftReuse(t *testing.T, factory RequirementFactory) {
 			reopened(t, id, title, core.RequirementSlug(title), "# "+title, "# "+title)
 		})
 
+		t.Run(tier.name+" two drafts swap titles at the same moment", func(t *testing.T) {
+			for round := 0; round < 5; round++ {
+				one, two := "One "+core.NewTaskID(), "Two "+core.NewTaskID()
+				first, second := dismissed(t, one), dismissed(t, two)
+				rename := func(id, title string) func() error {
+					return func() error { _, err := tier.propose(base, id, "# "+title); return err }
+				}
+				if errs := raceArchive(rename(first, two), rename(second, one)); errs[0] != nil || errs[1] != nil {
+					t.Fatalf("round %d: %v and %v, want both reopened", round, errs[0], errs[1])
+				}
+				reopened(t, first, two, core.RequirementSlug(two), "# "+one, "# "+two)
+				reopened(t, second, one, core.RequirementSlug(one), "# "+two, "# "+one)
+			}
+		})
+
 		t.Run(tier.name+" confirmed document stays blocked until restore", func(t *testing.T) {
 			title := "Confirmed " + core.NewTaskID()
 			id := "design-" + core.NewTaskID()

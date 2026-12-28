@@ -72,6 +72,9 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	}
 	reopening := false
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		draft, exists, err := lockDraftIdentityTx(ctx, tx, "requirements", "id", requirement.ID)
 		if err != nil {
 			return err
@@ -423,6 +426,9 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		version.CreatedAt = time.Now().UTC()
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		// Lock the document so concurrent proposals cannot pick the same
 		// version number or race the high-water mark forward.
 		var currentVersion, highWaterMark int

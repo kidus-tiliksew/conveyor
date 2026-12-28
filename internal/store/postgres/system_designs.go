@@ -39,6 +39,9 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	first.Dismissed, first.DismissedBy, first.DismissedAt = false, "", time.Time{}
 	governs, _ := json.Marshal(first.Governs)
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		draft, reopening, err := lockDraftIdentityTx(ctx, tx, "system_designs", "id", document.ID)
 		if err != nil {
 			return err
@@ -204,6 +207,9 @@ func (s *Store) ProposeSystemDesignVersion(ctx context.Context, version core.Sys
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var latest int
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), version.DocumentID).Scan(new(int)); err != nil {
 			return notFound(err, "system design %s", version.DocumentID)
 		}
@@ -628,7 +634,9 @@ func recheckRestoredDocumentSweepsTx(ctx context.Context, tx pgx.Tx, q *db.Queri
 // lockArchiveAndDecisionsTx puts a person's archive or restore, the start-up
 // repair and a decision's confirmation in one order for the workspace. Without
 // it, a decision confirmed beside a restore could miss the document while the
-// restore misses the decision, and no flag would open. It is the first
+// restore misses the decision, and no flag would open. A creation or proposal
+// takes it too, because a draft that it reopens can lock a second document for
+// its slug, and two of them could then wait for each other. It is the first
 // statement of its transaction, so every later read sees what an earlier holder
 // committed.
 func lockArchiveAndDecisionsTx(ctx context.Context, tx pgx.Tx) error {
