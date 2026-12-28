@@ -27,9 +27,8 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if requirement.Title == "" {
 		return core.Requirement{}, core.RequirementVersion{}, store.Refusef("requirement title is required")
 	}
-	if requirement.Slug == "" {
-		requirement.Slug = core.RequirementSlug(requirement.Title)
-	}
+	requirement = requirement.WithoutArchive()
+	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	if err := core.ValidateRequirementOrigin(first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
 	}
@@ -71,19 +70,49 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	reopening := false
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		// A repeated ID is a conflict that the caller can act on, so the insert
-		// skips it and the row count reports it.
-		inserted, err := tx.Exec(ctx, `INSERT INTO requirements
-			(workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at)
-			VALUES ($1,$2,$3,$4,NULL,$5,$6,$7) ON CONFLICT (workspace_id,id) DO NOTHING`,
-			requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title,
-			requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt)
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
+		draft, exists, err := lockDraftIdentityTx(ctx, tx, "requirements", "id", requirement.ID)
 		if err != nil {
 			return err
 		}
-		if inserted.RowsAffected() == 0 {
+		if exists && !draft.dismissed {
 			return &store.RequirementExistsError{RequirementID: requirement.ID}
+		}
+		if reopening = exists; reopening {
+			if err := reopenDraftTx(ctx, tx, "requirements", requirement.ID, requirement.Title, requirement.Slug, now); err != nil {
+				return err
+			}
+			requirement.CreatedAt = draft.createdAt
+			if err := tx.QueryRow(ctx, `UPDATE requirements SET statement_high_water_mark=GREATEST(statement_high_water_mark,$3)
+				WHERE workspace_id=$1 AND id=$2 RETURNING statement_high_water_mark`,
+				requirement.Workspace, requirement.ID, requirement.StatementHighWaterMark).Scan(&requirement.StatementHighWaterMark); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT coalesce(max(version),0)+1 FROM requirement_versions WHERE workspace_id=$1 AND requirement_id=$2`,
+				requirement.Workspace, requirement.ID).Scan(&first.Version); err != nil {
+				return err
+			}
+		} else {
+			if err := releaseDraftSlugTx(ctx, tx, "requirements", requirement.Slug, requirement.ID); err != nil {
+				return err
+			}
+			// A repeated ID is a conflict that the caller can act on, so the insert
+			// skips it and the row count reports it.
+			inserted, err := tx.Exec(ctx, `INSERT INTO requirements
+				(workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at)
+				VALUES ($1,$2,$3,$4,NULL,$5,$6,$7) ON CONFLICT (workspace_id,id) DO NOTHING`,
+				requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title,
+				requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt)
+			if err != nil {
+				return err
+			}
+			if inserted.RowsAffected() == 0 {
+				return &store.RequirementExistsError{RequirementID: requirement.ID}
+			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO requirement_versions
 			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from)
@@ -92,11 +121,13 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 			string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom); err != nil {
 			return err
 		}
-		if err := insertRequirementEvent(ctx, q, "requirement.created", map[string]any{
-			"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
-			"slug": requirement.Slug, "title": requirement.Title,
-		}); err != nil {
-			return err
+		if !reopening {
+			if err := insertRequirementEvent(ctx, q, "requirement.created", map[string]any{
+				"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
+				"slug": requirement.Slug, "title": requirement.Title,
+			}); err != nil {
+				return err
+			}
 		}
 		return insertRequirementEvent(ctx, q, "requirement.version_proposed", map[string]any{
 			"workspace_id": requirement.Workspace, "requirement_id": requirement.ID,
@@ -110,6 +141,10 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 		if err == store.ErrRequirementSlugConflict {
 			// Two creations of one ID at the same moment also share the slug, and
 			// the slug's index can answer first. The ID names the conflict then.
+			// A reopened draft exists by definition, so only its slug conflicts.
+			if reopening {
+				return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("%w: %s", store.ErrRequirementSlugConflict, requirement.Slug)
+			}
 			if _, readErr := s.GetRequirement(ctx, requirement.ID); readErr == nil {
 				return core.Requirement{}, core.RequirementVersion{}, &store.RequirementExistsError{RequirementID: requirement.ID}
 			} else if !errors.Is(readErr, store.ErrNotFound) {
@@ -391,13 +426,16 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		version.CreatedAt = time.Now().UTC()
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		// Lock the document so concurrent proposals cannot pick the same
 		// version number or race the high-water mark forward.
-		var highWaterMark int
+		var currentVersion, highWaterMark int
 		if err := tx.QueryRow(ctx,
-			`SELECT statement_high_water_mark FROM requirements
+			`SELECT COALESCE(current_version,0),statement_high_water_mark FROM requirements
 			 WHERE workspace_id=$1 AND id=$2 FOR UPDATE`,
-			version.Workspace, version.RequirementID).Scan(&highWaterMark); err != nil {
+			version.Workspace, version.RequirementID).Scan(&currentVersion, &highWaterMark); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return store.Missingf("requirement %s not found", version.RequirementID)
 			}
@@ -406,16 +444,28 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "requirements", version.Workspace, version.RequirementID); archiveErr != nil {
 			return archiveErr
 		} else if archived {
-			return &store.RequirementArchivedError{RequirementID: version.RequirementID}
+			draft, _, draftErr := lockDraftIdentityTx(ctx, tx, "requirements", "id", version.RequirementID)
+			if draftErr != nil {
+				return draftErr
+			}
+			if !draft.dismissed {
+				return &store.RequirementArchivedError{RequirementID: version.RequirementID}
+			}
+			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
+			if err := reopenDraftTx(ctx, tx, "requirements", draft.id, title, slug, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
-		// dropped is not mistaken for identifier reuse.
+		// dropped is not mistaken for identifier reuse. The numbers of dismissed
+		// versions stay free until a first confirmation.
 		var latestVersion int
-		var issued []string
+		var issued, dismissed []string
 		if err := tx.QueryRow(ctx,
 			`SELECT coalesce(max(rv.version), 0),
-			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL), '{}')
+			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL AND NOT rv.retired), '{}'),
+			        coalesce(array_agg(DISTINCT ids.id) FILTER (WHERE ids.id IS NOT NULL AND rv.retired), '{}')
 			 FROM requirement_versions rv
 			 LEFT JOIN LATERAL jsonb_array_elements(rv.statements_json) statement ON true
 			 LEFT JOIN LATERAL (
@@ -424,7 +474,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			   SELECT criterion->>'id' FROM jsonb_array_elements(coalesce(statement->'acceptance_criteria','[]'::jsonb)) criterion
 			 ) ids ON true
 			 WHERE rv.workspace_id=$1 AND rv.requirement_id=$2`,
-			version.Workspace, version.RequirementID).Scan(&latestVersion, &issued); err != nil {
+			version.Workspace, version.RequirementID).Scan(&latestVersion, &issued, &dismissed); err != nil {
 			return err
 		}
 		if version.Origin == core.RequirementOriginImplementation {
@@ -454,7 +504,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			}
 			rows.Close()
 		}
-		if err := core.ValidateRequirementRevision(highWaterMark, issued, version.Statements); err != nil {
+		if err := core.ValidateRequirementProposal(currentVersion, highWaterMark, issued, dismissed, version.Statements); err != nil {
 			return store.Refuse(err)
 		}
 		version.Version = latestVersion + 1

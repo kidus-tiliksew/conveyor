@@ -24,9 +24,8 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	if err := core.ValidateSystemDesignID(document.ID); err != nil {
 		return document, first, err
 	}
-	if document.Slug == "" {
-		document.Slug = core.RequirementSlug(document.Title)
-	}
+	document = document.WithoutArchive()
+	document.Slug = core.CreatedDocumentSlug(document.ID, document.Title, document.Slug)
 	if err := core.NormalizeSystemDesignVersion(&first); err != nil {
 		return document, first, err
 	}
@@ -39,28 +38,39 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	first.Dismissed, first.DismissedBy, first.DismissedAt = false, "", time.Time{}
 	governs, _ := json.Marshal(first.Governs)
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
-		var idCount, slugCount int
-		if err := documentRow(ctx, tx, `SELECT COUNT(*) FROM system_designs WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), document.ID).Scan(&idCount); err != nil {
+		draft, reopening, err := lockDraftIdentityTx(ctx, tx, "system_designs", "id", document.ID)
+		if err != nil {
 			return err
 		}
-		if idCount > 0 {
+		if reopening && !draft.dismissed {
 			return store.ErrSystemDesignIDConflict
 		}
-		if err := documentRow(ctx, tx, `SELECT COUNT(*) FROM system_designs WHERE workspace_id=? AND slug=?`, documentWorkspace(ctx), document.Slug).Scan(&slugCount); err != nil {
+		if held, err := releaseDraftSlugTx(ctx, tx, "system_designs", document.Slug, document.ID); err != nil {
 			return err
-		}
-		if slugCount > 0 {
+		} else if held {
 			return store.ErrSystemDesignSlugConflict
 		}
-
-		if _, err := documentExec(ctx, tx, `INSERT INTO system_designs (workspace_id,id,slug,title,category,current_version,created_at,updated_at) VALUES (?,?,?,?,?,NULL,?,?)`, documentWorkspace(ctx), document.ID, document.Slug, document.Title, document.Category, now, now); err != nil {
+		if reopening {
+			document.CreatedAt = draft.createdAt
+			if err := reopenDraftTx(ctx, tx, "system_designs", document.ID, document.Title, document.Slug, now); err != nil {
+				return err
+			}
+			if _, err := documentExec(ctx, tx, `UPDATE system_designs SET category=? WHERE workspace_id=? AND id=?`, document.Category, documentWorkspace(ctx), document.ID); err != nil {
+				return err
+			}
+			if err := documentRow(ctx, tx, `SELECT coalesce(max(version),0)+1 FROM system_design_versions WHERE workspace_id=? AND document_id=?`, documentWorkspace(ctx), document.ID).Scan(&first.Version); err != nil {
+				return err
+			}
+		} else if _, err := documentExec(ctx, tx, `INSERT INTO system_designs (workspace_id,id,slug,title,category,current_version,created_at,updated_at) VALUES (?,?,?,?,?,NULL,?,?)`, documentWorkspace(ctx), document.ID, document.Slug, document.Title, document.Category, now, now); err != nil {
 			return err
 		}
-		if _, err := documentExec(ctx, tx, `INSERT INTO system_design_versions (workspace_id,document_id,version,content,governs,origin,origin_session_id,origin_task_id,created_at) VALUES (?,?,1,?,?,?,?,?,?)`, documentWorkspace(ctx), document.ID, first.Content, governs, string(first.Origin), nullString(first.OriginSessionID), nullString(first.OriginTaskID), now); err != nil {
+		if _, err := documentExec(ctx, tx, `INSERT INTO system_design_versions (workspace_id,document_id,version,content,governs,origin,origin_session_id,origin_task_id,created_at) VALUES (?,?,?,?,?,?,?,?,?)`, documentWorkspace(ctx), document.ID, first.Version, first.Content, governs, string(first.Origin), nullString(first.OriginSessionID), nullString(first.OriginTaskID), now); err != nil {
 			return err
 		}
-		if err := insertWorkspaceEvent(ctx, tx, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{"workspace_id": documentWorkspace(ctx), "document_id": document.ID, "title": document.Title, "category": document.Category})}); err != nil {
-			return err
+		if !reopening {
+			if err := insertWorkspaceEvent(ctx, tx, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{"workspace_id": documentWorkspace(ctx), "document_id": document.ID, "title": document.Title, "category": document.Category})}); err != nil {
+				return err
+			}
 		}
 		return insertSystemDesignProposalEvent(ctx, tx, first)
 	})
@@ -204,7 +214,22 @@ func (s *Store) ProposeSystemDesignVersion(ctx context.Context, version core.Sys
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "system_designs", documentWorkspace(ctx), version.DocumentID); archiveErr != nil {
 			return archiveErr
 		} else if archived {
-			return &store.SystemDesignArchivedError{DocumentID: version.DocumentID}
+			draft, _, draftErr := lockDraftIdentityTx(ctx, tx, "system_designs", "id", version.DocumentID)
+			if draftErr != nil {
+				return draftErr
+			}
+			if !draft.dismissed {
+				return &store.SystemDesignArchivedError{DocumentID: version.DocumentID}
+			}
+			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
+			if held, err := releaseDraftSlugTx(ctx, tx, "system_designs", slug, draft.id); err != nil {
+				return err
+			} else if held {
+				return fmt.Errorf("%w: %s", store.ErrSystemDesignSlugConflict, slug)
+			}
+			if err := reopenDraftTx(ctx, tx, "system_designs", draft.id, title, slug, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if version.Origin == core.SystemDesignOriginImplementation {
 			rows, queryErr := documentRows(ctx, tx, systemDesignVersionSelect+` WHERE workspace_id=? AND document_id=? AND origin=? AND origin_task_id=? AND NOT confirmed AND NOT dismissed ORDER BY version`, documentWorkspace(ctx), version.DocumentID, string(version.Origin), version.OriginTaskID)

@@ -112,17 +112,16 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	if requirement.Title == "" {
 		return core.Requirement{}, core.RequirementVersion{}, Refusef("requirement title is required")
 	}
-	if requirement.Slug == "" {
-		requirement.Slug = core.RequirementSlug(requirement.Title)
-	}
+	requirement = requirement.WithoutArchive()
+	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	key := memoryScopedKey{workspace: workspace, id: requirement.ID}
-	if _, exists := m.requirements[key]; exists {
+	draft, reopening := m.requirements[key]
+	if reopening && !draft.DismissedDraft() {
 		return core.Requirement{}, core.RequirementVersion{}, &RequirementExistsError{RequirementID: requirement.ID}
 	}
-	for existingKey, existing := range m.requirements {
-		if existingKey.workspace == workspace && existing.Slug == requirement.Slug {
-			return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("%w: %s", ErrRequirementSlugConflict, requirement.Slug)
-		}
+	slugHolder, err := m.requirementSlugHolderLocked(key, requirement.Slug)
+	if err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
 	}
 	if err := core.ValidateRequirementOrigin(first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
@@ -143,10 +142,16 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 		requirement.CreatedAt = now
 	}
 	requirement.UpdatedAt = now
+	if reopening {
+		// The dismissed versions stay in history, so the document keeps its
+		// creation time and its mark.
+		requirement.CreatedAt = draft.CreatedAt
+		requirement.StatementHighWaterMark = max(draft.StatementHighWaterMark, requirement.StatementHighWaterMark)
+	}
 
 	first.Workspace = workspace
 	first.RequirementID = requirement.ID
-	first.Version = 1
+	first.Version = len(m.requirementVersions[key]) + 1
 	first.Confirmed = false
 	first.ConfirmedBy = ""
 	first.ConfirmedAt = time.Time{}
@@ -159,18 +164,56 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 		first.CreatedAt = now
 	}
 
+	m.releaseRequirementSlugLocked(slugHolder)
 	m.requirements[key] = requirement
-	m.requirementVersions[key] = []core.RequirementVersion{first}
-	m.appendEventLocked(ctx, core.Event{Kind: "requirement.created", Payload: core.JSONPayload(map[string]any{
-		"workspace_id": workspace, "requirement_id": requirement.ID,
-		"slug": requirement.Slug, "title": requirement.Title,
-	})})
+	m.requirementVersions[key] = append(m.requirementVersions[key], first)
+	if !reopening {
+		m.appendEventLocked(ctx, core.Event{Kind: "requirement.created", Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspace, "requirement_id": requirement.ID,
+			"slug": requirement.Slug, "title": requirement.Title,
+		})})
+	}
 	m.appendEventLocked(ctx, core.Event{Kind: "requirement.version_proposed", Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspace, "requirement_id": requirement.ID, "version": first.Version,
 		"origin": first.Origin, "origin_session_id": first.OriginSessionID, "origin_task_id": first.OriginTaskID, "origin_drift_id": first.OriginDriftID,
 		"statement_count": len(first.Statements),
 	})})
 	return requirement, first, nil
+}
+
+// requirementSlugHolderLocked returns the dismissed draft that must give up
+// slug to the document at key, or nil when the slug is free. Every other
+// holder is a conflict.
+func (m *memory) requirementSlugHolderLocked(key memoryScopedKey, slug string) (*memoryScopedKey, error) {
+	for existingKey, existing := range m.requirements {
+		if existingKey.workspace != key.workspace || existingKey == key || existing.Slug != slug {
+			continue
+		}
+		if !existing.DismissedDraft() {
+			return nil, fmt.Errorf("%w: %s", ErrRequirementSlugConflict, slug)
+		}
+		return &existingKey, nil
+	}
+	return nil, nil
+}
+
+func (m *memory) releaseRequirementSlugLocked(holder *memoryScopedKey) {
+	if holder == nil {
+		return
+	}
+	taken := map[string]bool{}
+	for key, existing := range m.requirements {
+		if key.workspace == holder.workspace {
+			taken[existing.Slug] = true
+		}
+	}
+	draft := m.requirements[*holder]
+	released := core.ReleasedDraftSlug(draft.Slug, draft.ID, 1)
+	for ordinal := 2; taken[released]; ordinal++ {
+		released = core.ReleasedDraftSlug(draft.Slug, draft.ID, ordinal)
+	}
+	draft.Slug = released
+	m.requirements[*holder] = draft
 }
 
 func (m *memory) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
@@ -359,7 +402,7 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 	if !ok {
 		return core.RequirementVersion{}, Missingf("requirement %s not found", version.RequirementID)
 	}
-	if requirement.Archived {
+	if requirement.Archived && !requirement.DismissedDraft() {
 		return core.RequirementVersion{}, &RequirementArchivedError{RequirementID: version.RequirementID}
 	}
 	if err := core.ValidateRequirementOrigin(version); err != nil {
@@ -379,15 +422,30 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 		}
 	}
 	// Every REQ-n the document has ever issued, so reinstating a statement that
-	// an unconfirmed proposal dropped is not mistaken for identifier reuse.
-	var issued []string
+	// an unconfirmed proposal dropped is not mistaken for identifier reuse. The
+	// numbers of dismissed versions stay free until a first confirmation.
+	var issued, dismissed []string
 	for _, previous := range existing {
 		for _, statement := range previous.Statements {
-			issued = append(issued, core.RequirementStatementIDs(statement)...)
+			if previous.Retired {
+				dismissed = append(dismissed, core.RequirementStatementIDs(statement)...)
+			} else {
+				issued = append(issued, core.RequirementStatementIDs(statement)...)
+			}
 		}
 	}
-	if err := core.ValidateRequirementRevision(requirement.StatementHighWaterMark, issued, version.Statements); err != nil {
+	if err := core.ValidateRequirementProposal(requirement.CurrentVersion, requirement.StatementHighWaterMark, issued, dismissed, version.Statements); err != nil {
 		return core.RequirementVersion{}, Refuse(err)
+	}
+	if requirement.DismissedDraft() {
+		requirement.Title, requirement.Slug = core.ReopenedDraftIdentity(requirement.ID, requirement.Title, requirement.Slug, version.Content)
+		slugHolder, err := m.requirementSlugHolderLocked(key, requirement.Slug)
+		if err != nil {
+			return core.RequirementVersion{}, err
+		}
+		m.releaseRequirementSlugLocked(slugHolder)
+		requirement.Archived, requirement.ArchivedBy, requirement.ArchivedAt = false, "", time.Time{}
+		requirement.ArchiveReason, requirement.ArchiveNote, requirement.SupersededBy = "", "", nil
 	}
 	now := time.Now().UTC()
 	version.Workspace = workspace

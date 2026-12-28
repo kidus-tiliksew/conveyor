@@ -1,6 +1,8 @@
 package core
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -111,6 +113,27 @@ type DoneCriteriaAssessment struct {
 // ArchiveReasonOnlyProposalDismissed marks an archive with no prior authority.
 const ArchiveReasonOnlyProposalDismissed = "only_proposal_dismissed"
 
+// DismissedDraft reports whether a document is archived only because its first
+// draft was dismissed before any version was confirmed. Such a document never
+// was authority, so a new proposal can reopen it and another document can take
+// its slug. Every other archived document waits for a person to restore it.
+func DismissedDraft(currentVersion int, archived bool, archiveReason string) bool {
+	return currentVersion == 0 && archived && archiveReason == ArchiveReasonOnlyProposalDismissed
+}
+
+// DismissedDraft applies the shared rule to a requirement.
+func (r Requirement) DismissedDraft() bool {
+	return DismissedDraft(r.CurrentVersion, r.Archived, r.ArchiveReason)
+}
+
+// WithoutArchive returns the requirement as a live document. A creation uses
+// it, because its caller can send back an archived document that it read.
+func (r Requirement) WithoutArchive() Requirement {
+	r.Archived, r.ArchivedBy, r.ArchivedAt = false, "", time.Time{}
+	r.ArchiveReason, r.ArchiveNote, r.SupersededBy = "", "", nil
+	return r
+}
+
 // Requirement is the document identity. Prose and statements live on versions;
 // the row records only which version is currently confirmed.
 type Requirement struct {
@@ -121,7 +144,8 @@ type Requirement struct {
 	CurrentVersion int `json:"current_version,omitempty"`
 	// StatementHighWaterMark is the largest REQ-n ever used by this document.
 	// It is monotonic so a retired statement's ID is never reissued to a
-	// different statement in a later revision.
+	// different statement in a later revision. It binds once a version is
+	// confirmed; before that, a redraft can use a dismissed number again.
 	StatementHighWaterMark int       `json:"statement_high_water_mark"`
 	Archived               bool      `json:"archived"`
 	ArchivedBy             string    `json:"archived_by,omitempty"`
@@ -479,13 +503,21 @@ func ValidateRequirementStatements(statements []RequirementStatement) error {
 // out. An ID belongs to its statement for the document's whole life, so the
 // check that matters is whether the ID is new to the *document*.
 func ValidateRequirementRevision(highWaterMark int, issuedIDs []string, next []RequirementStatement) error {
+	return validateRequirementRevision(highWaterMark, issuedIDs, issuedIDs, next)
+}
+
+// validateRequirementRevision accepts every ID in issuedIDs again. A new
+// criterion must exceed the criteria of its statement in boundingIDs.
+func validateRequirementRevision(highWaterMark int, issuedIDs, boundingIDs []string, next []RequirementStatement) error {
 	if err := ValidateRequirementStatements(next); err != nil {
 		return err
 	}
 	issued := map[string]bool{}
-	acHighWater := map[int]int{}
 	for _, id := range issuedIDs {
 		issued[id] = true
+	}
+	acHighWater := map[int]int{}
+	for _, id := range boundingIDs {
 		if parent, child, ok := AcceptanceCriterionNumber(id); ok && child > acHighWater[parent] {
 			acHighWater[parent] = child
 		}
@@ -653,4 +685,71 @@ func RequirementSlugCandidate(base string, ordinal int) string {
 		return ""
 	}
 	return base + suffix
+}
+
+// releasedDraftSlugSuffix ends the slug of a dismissed draft whose own slug
+// another document took. A digest of the ID keeps the slug unique at a fixed
+// length, whatever the ID holds. A title never yields it, because
+// RequirementSlug joins words with a single hyphen.
+func releasedDraftSlugSuffix(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return "--dismissed-" + hex.EncodeToString(digest[:8])
+}
+
+// ReleasedDraftSlug is a slug for a dismissed draft to move to when another
+// document takes its slug. It stays within the 80-byte slug bound. A caller can
+// give a document any slug, so ordinal, from 1, names the next candidate when
+// an earlier one is taken. Every candidate ends in the draft's own suffix.
+func ReleasedDraftSlug(slug, id string, ordinal int) string {
+	suffix := releasedDraftSlugSuffix(id)
+	if ordinal > 1 {
+		suffix = "-" + strconv.Itoa(ordinal) + suffix
+	}
+	if limit := 80 - len(suffix); len(slug) > limit {
+		// A caller can supply its own slug, so the cut can split a character.
+		slug = strings.ToValidUTF8(slug[:limit], "")
+	}
+	return slug + suffix
+}
+
+// CreatedDocumentSlug is the slug that a creation asks for. A caller can send
+// back a dismissed draft that it read, and the slug that the draft moved to is
+// only a placeholder, so the title decides then too.
+func CreatedDocumentSlug(id, title, slug string) string {
+	if slug == "" || strings.HasSuffix(slug, releasedDraftSlugSuffix(id)) {
+		return RequirementSlug(title)
+	}
+	return slug
+}
+
+// ReopenedDraftIdentity decides the title and slug of a dismissed draft that a
+// proposal reopens. A proposal carries text only, so the title follows the
+// text's heading, as it does on confirmation. The slug stays unless the title
+// changed or another document took it.
+func ReopenedDraftIdentity(id, title, slug, content string) (string, string) {
+	next, changed := ConfirmedDocumentTitle(title, content)
+	if changed || strings.HasSuffix(slug, releasedDraftSlugSuffix(id)) {
+		slug = RequirementSlug(next)
+	}
+	return next, slug
+}
+
+// ValidateRequirementProposal checks the statements of a document's next
+// version. Statement numbers become permanent with the first confirmed
+// version. Before that, a redraft can use any number of a dismissed version
+// again, and only the numbers of versions that still wait for a decision bound
+// a new one. dismissedIDs are the numbers of the dismissed versions, and
+// issuedIDs are those of every other version.
+func ValidateRequirementProposal(currentVersion, highWaterMark int, issuedIDs, dismissedIDs []string, next []RequirementStatement) error {
+	all := append(append([]string{}, issuedIDs...), dismissedIDs...)
+	if currentVersion > 0 {
+		return ValidateRequirementRevision(highWaterMark, all, next)
+	}
+	highWaterMark = 0
+	for _, id := range issuedIDs {
+		if number, ok := RequirementStatementNumber(id); ok {
+			highWaterMark = max(highWaterMark, number)
+		}
+	}
+	return validateRequirementRevision(highWaterMark, all, issuedIDs, next)
 }

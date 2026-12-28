@@ -35,6 +35,19 @@ type SystemDesign struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// DismissedDraft applies the shared rule to a System Design.
+func (d SystemDesign) DismissedDraft() bool {
+	return DismissedDraft(d.CurrentVersion, d.Archived, d.ArchiveReason)
+}
+
+// WithoutArchive returns the System Design as a live document. A creation uses
+// it, because its caller can send back an archived document that it read.
+func (d SystemDesign) WithoutArchive() SystemDesign {
+	d.Archived, d.ArchivedBy, d.ArchivedAt = false, "", time.Time{}
+	d.ArchiveReason, d.ArchiveNote, d.SupersededBy = "", "", nil
+	return d
+}
+
 type SystemDesignOrigin string
 
 const (

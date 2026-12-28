@@ -25,9 +25,8 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	if err := core.ValidateSystemDesignID(document.ID); err != nil {
 		return document, first, err
 	}
-	if document.Slug == "" {
-		document.Slug = core.RequirementSlug(document.Title)
-	}
+	document = document.WithoutArchive()
+	document.Slug = core.CreatedDocumentSlug(document.ID, document.Title, document.Slug)
 	if err := core.NormalizeSystemDesignVersion(&first); err != nil {
 		return document, first, err
 	}
@@ -40,14 +39,42 @@ func (s *Store) CreateSystemDesign(ctx context.Context, document core.SystemDesi
 	first.Dismissed, first.DismissedBy, first.DismissedAt = false, "", time.Time{}
 	governs, _ := json.Marshal(first.Governs)
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO system_designs (workspace_id,id,slug,title,category,current_version,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,NULL,$6,$6)`, workspace(ctx), document.ID, document.Slug, document.Title, document.Category, now); err != nil {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO system_design_versions (workspace_id,document_id,version,content,governs,origin,origin_session_id,origin_task_id,created_at) VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8)`, workspace(ctx), document.ID, first.Content, governs, string(first.Origin), nullString(first.OriginSessionID), nullString(first.OriginTaskID), now); err != nil {
+		draft, reopening, err := lockDraftIdentityTx(ctx, tx, "system_designs", "id", document.ID)
+		if err != nil {
 			return err
 		}
-		if err := insertWorkspaceEvent(ctx, q, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{"workspace_id": workspace(ctx), "document_id": document.ID, "title": document.Title, "category": document.Category})}); err != nil {
+		if reopening && !draft.dismissed {
+			return store.ErrSystemDesignIDConflict
+		}
+		if reopening {
+			if err := reopenDraftTx(ctx, tx, "system_designs", document.ID, document.Title, document.Slug, now); err != nil {
+				return err
+			}
+			document.CreatedAt = draft.createdAt
+			if _, err := tx.Exec(ctx, `UPDATE system_designs SET category=$3 WHERE workspace_id=$1 AND id=$2`, workspace(ctx), document.ID, document.Category); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT coalesce(max(version),0)+1 FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2`, workspace(ctx), document.ID).Scan(&first.Version); err != nil {
+				return err
+			}
+		} else {
+			if err := releaseDraftSlugTx(ctx, tx, "system_designs", document.Slug, document.ID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO system_designs (workspace_id,id,slug,title,category,current_version,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,NULL,$6,$6)`, workspace(ctx), document.ID, document.Slug, document.Title, document.Category, now); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO system_design_versions (workspace_id,document_id,version,content,governs,origin,origin_session_id,origin_task_id,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, workspace(ctx), document.ID, first.Version, first.Content, governs, string(first.Origin), nullString(first.OriginSessionID), nullString(first.OriginTaskID), now); err != nil {
 			return err
+		}
+		if !reopening {
+			if err := insertWorkspaceEvent(ctx, q, core.Event{Kind: "system_design.created", Payload: core.JSONPayload(map[string]any{"workspace_id": workspace(ctx), "document_id": document.ID, "title": document.Title, "category": document.Category})}); err != nil {
+				return err
+			}
 		}
 		return insertSystemDesignProposalEvent(ctx, q, first)
 	})
@@ -180,13 +207,26 @@ func (s *Store) ProposeSystemDesignVersion(ctx context.Context, version core.Sys
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var latest int
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), version.DocumentID).Scan(new(int)); err != nil {
 			return notFound(err, "system design %s", version.DocumentID)
 		}
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "system_designs", workspace(ctx), version.DocumentID); archiveErr != nil {
 			return archiveErr
 		} else if archived {
-			return &store.SystemDesignArchivedError{DocumentID: version.DocumentID}
+			draft, _, draftErr := lockDraftIdentityTx(ctx, tx, "system_designs", "id", version.DocumentID)
+			if draftErr != nil {
+				return draftErr
+			}
+			if !draft.dismissed {
+				return &store.SystemDesignArchivedError{DocumentID: version.DocumentID}
+			}
+			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
+			if err := reopenDraftTx(ctx, tx, "system_designs", draft.id, title, slug, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if version.Origin == core.SystemDesignOriginImplementation {
 			rows, queryErr := tx.Query(ctx, systemDesignVersionSelect+` WHERE workspace_id=$1 AND document_id=$2 AND origin=$3 AND origin_task_id=$4 AND NOT confirmed AND NOT dismissed ORDER BY version`, workspace(ctx), version.DocumentID, string(version.Origin), version.OriginTaskID)
@@ -594,7 +634,9 @@ func recheckRestoredDocumentSweepsTx(ctx context.Context, tx pgx.Tx, q *db.Queri
 // lockArchiveAndDecisionsTx puts a person's archive or restore, the start-up
 // repair and a decision's confirmation in one order for the workspace. Without
 // it, a decision confirmed beside a restore could miss the document while the
-// restore misses the decision, and no flag would open. It is the first
+// restore misses the decision, and no flag would open. A creation or proposal
+// takes it too, because a draft that it reopens can lock a second document for
+// its slug, and two of them could then wait for each other. It is the first
 // statement of its transaction, so every later read sees what an earlier holder
 // committed.
 func lockArchiveAndDecisionsTx(ctx context.Context, tx pgx.Tx) error {
