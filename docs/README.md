@@ -22,7 +22,7 @@ hold no setup procedure (DEC-93).
 - [Concepts](concepts.md): the software factory, the knowledge graph, light and dark factory patterns
 - [The document corpus](document-corpus.md): requirements, System Designs, decisions, and the propose-confirm cycle
 - [Planning guide](planning-guide.md): plan a feature with an agent, from open decisions to filed tasks
-- [Writing requirements and designs](writing-documents.md): what a good requirement and a good System Design look like, and when to write a component design or a feature design
+- [Writing requirements, designs, and decisions](writing-documents.md): what each document holds, how to write it clearly, and good and bad examples
 - [Tasks](tasks.md): how work is created, given context, executed, reviewed, and linked
 - [Environments](environments.md): the routes, fields, key format, and events of the places the software runs
 - [Production feedback](production-feedback.md): the signal route, its body, its refusals, the listening state, resolving versions, and live status

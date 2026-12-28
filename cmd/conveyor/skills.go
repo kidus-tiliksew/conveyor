@@ -91,9 +91,11 @@ var embeddedSkillManifest = []embeddedSkillFile{
 		skill:       true,
 	},
 	{
-		assetPath:  "skills_assets/conveyor-plain-english/conveyor-plain-english.md",
-		sourcePath: "docs/playbooks/conveyor-plain-english.md",
-		relative:   "conveyor-plain-english/conveyor-plain-english.md",
+		assetPath:   "skills_assets/conveyor-plain-english/conveyor-plain-english.md",
+		sourcePath:  "docs/playbooks/conveyor-plain-english.md",
+		relative:    "conveyor-plain-english/conveyor-plain-english.md",
+		rewriteFrom: "[docs/writing-documents.md](../writing-documents.md)",
+		rewriteTo:   "[writing-documents.md](../conveyor-plan/writing-documents.md)",
 	},
 	{
 		assetPath:   "skills_assets/conveyor-coordinate/SKILL.md",
@@ -130,9 +132,20 @@ var embeddedSkillManifest = []embeddedSkillFile{
 		skill:       true,
 	},
 	{
-		assetPath:  "skills_assets/conveyor-plan/conveyor-planning.md",
-		sourcePath: "docs/playbooks/conveyor-planning.md",
-		relative:   "conveyor-plan/conveyor-planning.md",
+		assetPath:   "skills_assets/conveyor-plan/conveyor-planning.md",
+		sourcePath:  "docs/playbooks/conveyor-planning.md",
+		relative:    "conveyor-plan/conveyor-planning.md",
+		rewriteFrom: "[docs/writing-documents.md](../writing-documents.md)",
+		rewriteTo:   "[writing-documents.md](writing-documents.md)",
+	},
+	// The writing guide ships beside the planning playbook, so a repository
+	// that is not Conveyor's own can still open the rules the playbook links to.
+	{
+		assetPath:   "skills_assets/conveyor-plan/writing-documents.md",
+		sourcePath:  "docs/writing-documents.md",
+		relative:    "conveyor-plan/writing-documents.md",
+		rewriteFrom: "[planning playbook](playbooks/conveyor-planning.md)",
+		rewriteTo:   "[planning playbook](conveyor-planning.md)",
 	},
 	{
 		assetPath:   "skills_assets/conveyor-file-tasks/SKILL.md",

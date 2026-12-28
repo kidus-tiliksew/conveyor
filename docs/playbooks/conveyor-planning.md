@@ -25,7 +25,7 @@ design, and the proposal path is not a limitation to work around.
   their direct instruction in this conversation, through the confirm
   endpoints in [Decide pushed proposals](#decide-pushed-proposals). A local
   `conveyor plan approve` confirms nothing. Push needs it only for a task
-  item with an execution plan file (DEC-162(4)).
+  item with an execution plan file (DEC-294(5)).
 - Draft in full before pushing: each version is a complete replacement.
   `conveyor plan check` runs the factory's own validators offline. Fix each
   line it prints before you push.
@@ -33,58 +33,37 @@ design, and the proposal path is not a limitation to work around.
   live in the `component-document-corpus` System Design document and the
   confirmed requirement documents.
 
-## House style
+## Write the documents
 
-- A requirement, a design and a decision hold only what a person would want to
-  be asked about before it changes. Keep routes, fields, tables and limits in
-  code. Keep edge cases in tests (DEC-187).
-- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
-  has at most 25 words. These limits are ceilings, not targets (DEC-191).
-- Check content, shape, length and the paths the design covers.
-  `conveyor plan check` and `conveyor plan push` warn once per exceeded limit.
-  The person who confirms sees the same warnings. Size and wording alone never
-  block work (DEC-188).
-- Rewrite confirmed documents in batches after the checks and guidance ship.
-  Until its batch, keep the current shape. Add no detail that fails the content
-  test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Find the sensitive areas in that repository's own
-  `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
-  File a task to add a test for each removed rule in those areas that has no
-  test, even when its new home is nowhere (DEC-190). When a rule or
-  invariant moves out of a document, include matching behavior tests and
-  plain-English "why" comments in handoffs.
+Read [docs/writing-documents.md](../writing-documents.md) before you draft. That
+writing guide owns the content test, the shape of each document, the length
+ceilings, the prose rules, and the examples (DEC-295(1)). This playbook owns the
+workflow around them.
+
+- Treat a length warning from `conveyor plan check` or `conveyor plan push` as
+  advice. The person who confirms sees the same warning. Size and wording alone
+  never block work (DEC-188). Split the document or move detail out. Never
+  compress the prose to silence a warning (DEC-296(5)).
 - Verify every mechanism claim against the code at the current head before
   writing it, and record each correction where a reviewer can see it.
 - Keep the workspace's orientation indexes (requirements by title, decisions
   by label, components by what they own, moved identifiers) current: update
   them in the same session as the confirmation that changes them.
-- Requirements are black-box contracts with one capability per document; do
-  not prescribe storage, services, queries, queues, or algorithms unless the
-  mechanism is itself a public contract (DEC-109(1)).
-- Confirmed-document precedence is requirements, then decisions, then System
-  Design documents (DEC-109(2)).
-- Reference documents orient and never restate acceptance criteria (DEC-109(3)).
+- When confirmed documents disagree, a requirement wins over a decision, and a
+  decision wins over a design (`component-document-corpus` rule 1).
+- Reference documents orient and never restate acceptance criteria (DEC-201(2)).
 - A proposal cannot cite a pending decision or design as authority; confirm
   requirements before decisions that cite them, then decisions before designs
-  that cite both (DEC-109(4)).
-- Name the actor and source. Put document references on the Links: line.
-- Use one name per concept, especially for schema columns and API fields.
-- Cut filler, hedging stacks, and ornamental adverbs; state the measurement or
-  remove the claim.
-- Prefer plain words, active voice, and one idea per sentence.
-- Let structure carry content: do not restate bold labels, use "not just X,
-  but Y", or force groups of three.
-- Remove conversational residue and celebratory framing. The full sentence
-  rules and their failure classes live in ref-260823-f4729f, current version
-  (informative).
+  that cite both (DEC-201(3)).
 
 ## The draft flow
 
 A planning draft is a local directory that `conveyor plan` checks and pushes
 layer by layer: requirements, then decisions, then System Design documents,
-then tasks. Once the design is settled with the operator, push each ready
+then tasks. Once the design is settled with the operator, a fresh reader has
+reviewed the draft, and the operator has seen each new document, push each ready
 layer directly. Only a task item with an execution plan file needs a local
-approval first (DEC-162(4)). The `component-cli-onboarding` System Design
+approval first (DEC-294(5)). The `component-cli-onboarding` System Design
 document specifies the mechanism. This section directs the session.
 
 ### Write the draft
@@ -147,17 +126,65 @@ document specifies the mechanism. This section directs the session.
 2. Run `conveyor plan status <draft-dir>` to show each item with its digest
    and state. Take each requested change from the operator's own text.
 3. Requirements, decisions, System Design documents, and task items without
-   a plan file need no local approval. Do not ask for one. When the design
+   a plan file need no local approval. Do not ask for one. Run the
+   [fresh-eyes review](#run-a-fresh-eyes-review) and
+   [preview new documents](#preview-new-documents). When the design
    decisions are settled and `conveyor plan check` passes, push the next
    ready layer as [Push a layer](#push-a-layer) describes (AC-4.3, AC-4.4;
-   DEC-162(4)).
+   DEC-294(5)).
+
+### Run a fresh-eyes review
+
+Before the first push of a draft, have a reader with a clean context review it
+(DEC-295(4)). You know what you meant, so you cannot see what the text leaves
+out. Run the review again after you change a document's meaning.
+
+1. Finish the draft until `conveyor plan check` passes.
+2. Start one separate agent with a fresh context. Give it the draft path, the
+   writing guide, and read access to the confirmed corpus. Give it none of your
+   conversation, notes, or reasoning. When your harness cannot start an agent,
+   ask the operator to open a new session for the review.
+3. Ask it to read every item and to report problems under these four heads:
+   - **Consistency.** Do the documents agree with each other and with the
+     confirmed documents they cite? Does one thing keep one name?
+   - **Hierarchy.** Does each acceptance criterion prove its own statement? Is a
+     separate capability hidden in a criterion? Does each requirement carry
+     criteria that someone outside the code can check?
+   - **Conversational residue.** Does any text answer the conversation, argue
+     with an idea the reader never saw, or describe an earlier draft?
+   - **Readability.** Can a person who saw none of the discussion understand
+     each item in one reading? Is any prose squeezed or robotic?
+4. Fix each problem or note why it stands. Take a problem that changes a settled
+   choice back to the operator. Then run `conveyor plan check` again.
+5. Tell the operator what the review found and what you changed.
+
+The review is advice to you. It approves, confirms, and dismisses nothing, and
+[Delegated agents](#delegated-agents) binds the reviewer.
+
+### Preview new documents
+
+Before you push an item that creates a document (`mode: create`), show the
+operator its rendered prose (DEC-294(4)). A decision counts too: each decision
+item is new.
+
+1. Show the text as the operator will read it, not as raw front matter or a
+   file path. Use the conversation or a presentation tool from
+   [Settle the design](#settle-the-design). Show the text that remains after the
+   fresh-eyes review.
+2. Take changes from the operator's own text, and show each changed document
+   again.
+3. Skip the preview only when the operator explicitly asks you to push directly.
+
+The preview is part of settling the design. It needs no digest, records no
+approval, and never calls for `conveyor plan approve`. When the operator has no
+more changes, push.
 
 ### Approve plan files
 
 Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs
 `conveyor plan approve` before push. Push files that plan as approved. The
 operator must approve the item at the digest that covers the plan (AC-3.1,
-AC-4.7; DEC-162(4)).
+AC-4.7; DEC-294(5)).
 
 1. Show the full text of the plan file, its task item, and the digest from
    `conveyor plan status`.
@@ -174,7 +201,7 @@ AC-4.7; DEC-162(4)).
    - The operator submits a review form on which the operator marked items
      approved. The form displayed each item's digest on its card, preselected
      no verdict, was sent by the operator's own submit action, and returned
-     each approved item as `<item-id>@<digest>` (DEC-162(4)).
+     each approved item as `<item-id>@<digest>` (DEC-294(5)).
 
    When the operator approved every task item that has a plan file, you can run
    `conveyor plan approve <draft-dir> --all-tasks` instead. It takes no item
@@ -194,9 +221,10 @@ AC-4.7; DEC-162(4)).
 
 ### Push a layer
 
-1. When the design decisions are settled and `conveyor plan check` passes,
+1. When the design decisions are settled, the fresh-eyes review and the
+   previews are done, and `conveyor plan check` passes,
    run `conveyor plan push <draft-dir> --layer <layer>`. Do not stop for a
-   separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-162(4)). Add `--confirm`
+   separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-294(5)). Add `--confirm`
    only when the operator explicitly instructs confirming every pushed proposal
    of that layer in the same step. Push applies
    every check and pre-check before its first post. You can add `--dry-run`
@@ -241,7 +269,7 @@ answer, wait for them (AC-4.10):
   operator inbox, is decided. Report what changed.
 - When no `AC-3.8` line remains, every earlier layer is confirmed. Push the
   next ready layer directly, unless an open design question or an
-  unapproved plan file remains (AC-4.10; DEC-162(4)). Do not ask for a
+  unapproved plan file remains (AC-4.10; DEC-294(5)). Do not ask for a
   go-ahead. Handle a reply the operator types between runs before the next
   run.
 
@@ -279,12 +307,16 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
   `conveyor plan drop <draft-dir> [<item-id>...]` (it refuses if any draft-owned
   version is already confirmed; omitting item IDs drops every item in the
   draft, dismisses all pending proposals, and deletes local draft files)
-  (AC-3.13, AC-3.14; DEC-162(2)).
+  (AC-3.13, AC-3.14; DEC-294(1)).
 - Dismissing the only proposal of a created requirement or System Design
-  document archives that document, and it keeps its ID and title slug. Push
-  refuses the revised item. Give it a new document ID and title (DEC-162(2)).
-- A changed item whose proposal is still pending is not pushed again until
-  the operator decides that proposal (DEC-162(3)).
+  document takes it out of the active lists. It never locks the document ID or
+  title slug for good (DEC-294(3)). Revise the item under the same ID and push
+  it again. When push refuses the revised item, show the operator the refusal
+  and take the step it names.
+- A changed requirement or System Design item whose proposal is still pending
+  goes up as the next version beside it. Confirming the newer version closes the
+  older one (DEC-294(2)). A changed decision waits until the operator decides its
+  pending proposal.
 
 ### Delegated agents
 
@@ -304,13 +336,7 @@ factory revisions (AC-4.8).
 
 Prose + exactly one `conveyor:requirements` fence.
 The first non-blank line must be a non-empty `# <title>` heading, and lines beginning with `REQ-n:` or `AC-n.m:` or a YAML `- id: REQ-`/`- id: AC-` item must stay inside that fence; inline identifier citations remain legal.
-After the title, say what people get and why. Write at most 7 statements of
-one plain sentence each. Add a criterion only to rule out a mistake the
-statement permits. Use "When <X>, the system shall <Y>" (DEC-187; DEC-191).
-
-After the opening, put dependencies on one line:
-`Links: <requirements, decisions and designs>`. Use words elsewhere, not
-requirement, criterion or decision numbers (DEC-189).
+The [writing guide](#write-the-documents) says what to put in it.
 
 Statement schema:
 
@@ -321,7 +347,7 @@ Statement schema:
     as_a: operator
     i_want: <capability>
     so_that: <outcome>
-  acceptance_criteria:   # optional, nested AC-<parent>.<m>
+  acceptance_criteria:   # nested AC-<parent>.<m>
     - id: AC-1.1
       statement: When <X>, the system shall <Y>.
 ```
@@ -329,8 +355,10 @@ Statement schema:
 - IDs are permanent: never reuse or renumber a REQ or AC that ever existed
   in any version, even deleted ones (high-water rule; the server rejects
   recycling). Revisions may add IDs above the high-water mark only.
-- Statement-only entries remain legal; don't force user stories onto
-  requirements that aren't user-facing.
+- Every requirement carries externally verifiable acceptance criteria for the
+  behaviors that prove its capability (DEC-297(1)). The format still accepts a
+  statement without its own criteria, for one that another criterion proves.
+- Don't force user stories onto requirements that aren't user-facing.
 - When splitting a document, keep the most-cited capability in place so its
   identifiers and their citations stay valid; moved statements get fresh
   identifiers in their new document.
@@ -341,7 +369,7 @@ Statement schema:
   which side is right, then leave one owning statement and make the others
   cite it. Code never changes confirmed intent on its own: record the
   disagreement, file code defects as tasks, and take product choices to the
-  operator (DEC-109(2)).
+  operator.
 - A draft requirement is a `requirements/` item that push sends as a new
   document or a revision; [The draft flow](#the-draft-flow) covers both.
 - **Promotion**: when a claim originates in an uploaded overview, name the
@@ -351,11 +379,9 @@ Statement schema:
 
 ## System Design (normative mechanism)
 
-A System Design document is a component design or a feature design. Give both
-designs a title and one or two sentences about their purpose. Add the Links:
-line. Under How it works, number up to 8 steps that show how the parts fit.
-Under Rules, number up to 10 rules that apply across files. End with one
-governed paths block (DEC-187; DEC-189; DEC-191).
+A System Design document is a component design or a feature design. The
+[writing guide](#write-the-documents) says when to write each one and what goes
+in it. Both use this template:
 
 ````markdown
 # <Title>
@@ -388,20 +414,13 @@ governed paths.
 - Glob dialect is `*`, `?`, `**` only — no `[..]` character classes (the
   server rejects them). Paths are repo-relative, case-sensitive.
 - Category is operator-named and immutable after creation. Name it
-  `Component design` or `Feature design` (DEC-101(2), (5)).
-- A component design has an ID `component-<name>`. It describes one lasting
-  capability or platform service: one that outlives any single feature, whose
-  contract fits in one paragraph, and that owns code named by directory
-  (DEC-101(2)). A domain component owns one capability from storage through its
-  user-interface contract. A platform component sets rules other components
-  follow and names no specific feature (DEC-101(3)).
-- A feature design has an ID `feature-<name>`. It plans one change that spans
-  several tasks or components, names the component versions it changes, and
-  governs no path. A one-task change has no feature design (DEC-101(5)).
-- The last task of a feature design closes it: its surfaces and invariants move
-  into the components it changes, a new capability becomes a new component, and
-  the feature design is archived naming its successors (DEC-101(6)). Draft those
-  versions here; a task authors none (DEC-102(1), (2)).
+  `Component design` or `Feature design` (DEC-194).
+- A component design has an ID `component-<name>` and owns code named by
+  directory (DEC-194(1), (2)). A feature design has an ID `feature-<name>`, names
+  the component versions it changes, and governs no path (DEC-194(3)).
+- The last task of a feature design closes it, and the design is archived naming
+  its successors (DEC-194(4)). Draft the component versions that take over its
+  rules here; a task authors none (DEC-195(1)).
 - A sentence that names code passes the content test too, so name directories
   and public surfaces before internal symbols. When a symbol passes, cite it as
   `<repo>:path#Symbol` (for example
@@ -411,7 +430,7 @@ governed paths.
   merge judgment with no drift, and any other change to those paths records
   drift (`component-monitor-drift`). Scope only what the document genuinely
   describes.
-- A document that owns no code, such as a feature design (DEC-101(5)), writes
+- A document that owns no code, such as a feature design (DEC-194(3)), writes
   `paths: []` for its repository. The empty list is a scope that matches
   nothing, not a repository-wide wildcard: the document is not repository
   authority, no submitted diff attaches it, and no merge raises drift against
@@ -420,10 +439,10 @@ governed paths.
   `conveyor plan check` refuses a repository entry whose `paths` is absent or
   null, so a misspelled key cannot empty a scope.
 - Every source, test, build, configuration, and mechanism-documentation path
-  is governed by exactly one component design (DEC-101(7)). Only historical
+  is governed by exactly one component design (DEC-194(5)). Only historical
   evidence (point-in-time measurements, incident reconciliations, retained
   screenshots) and narrative guides that restate no mechanism stay ungoverned
-  (DEC-101(8)), and the ownership map says so explicitly. A code file holding
+  (DEC-194(5)), and the ownership map says so explicitly. A code file holding
   several components' mechanisms defeats single ownership; split the file,
   not the rule.
 - A created document's ID matches `[A-Za-z0-9][A-Za-z0-9._-]*`, with no `/`
@@ -438,11 +457,8 @@ Dismissing the only proposal of a created document archives that document, as
 ## Decisions (DEC-n)
 
 Propose when deliberation settles an enforceable posture with real
-rejected alternatives — extraction, not description. State one choice in one
-sentence. Add at most 5 numbered rules. In `context`, explain why. Name the
-requirement it serves and any decision it replaces there. In
-`alternatives_rejected`, give each option and why you rejected it in one
-sentence (DEC-189; DEC-191). Shape:
+rejected alternatives — extraction, not description. The
+[writing guide](#write-the-documents) says what each field holds. Shape:
 
 ```json
 {"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",
@@ -468,7 +484,7 @@ The example shows the form of a statement, not a product rule.
   wording-only successor until those documents are being revised anyway.
 - Point pending drafts that cite the superseded decision at the successor
   before confirming it, and keep them pending until it is confirmed
-  (DEC-109(4)).
+  (DEC-201(3)).
 - The supersession check: confirming a successor scans the current confirmed
   version of every live requirement and System Design document, and the
   current version of every undeleted reference document, for the superseded
@@ -495,13 +511,22 @@ proposal or confirmation step, so treat it as outward-facing.
 ## Restructuring a corpus
 
 A restructuring changes many documents at once; order and checks matter
-more than any single document. The elaboration is the "Restructuring a
-corpus" section of ref-260823-f4729f, current version (informative).
+more than any single document.
 
+- Rewrite confirmed documents in batches. Until its batch, a document keeps its
+  shape, and a revision adds no detail that fails the content test. Never
+  rewrite one for style alone (DEC-190; DEC-295(5)).
+- In a reference document, list each rule a rewrite removes and its new home:
+  code, a test or nowhere. Find the sensitive areas in that repository's own
+  `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
+  File a task to add a test for each removed rule in those areas that has no
+  test, even when its new home is nowhere (DEC-190). When a rule or
+  invariant moves out of a document, include matching behavior tests and
+  plain-English "why" comments in handoffs.
 - Establish facts first: check each affected claim against the code at the
   current head and record every correction.
 - Then draft in tier order: decisions, then requirements, then designs.
-  Confirmation still follows DEC-109(4): a document is confirmed only after
+  Confirmation still follows DEC-201(3): a document is confirmed only after
   every document it cites, so no confirmed document cites unconfirmed
   authority.
 - When content moves, propose and have the operator confirm the receiving

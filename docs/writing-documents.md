@@ -1,197 +1,143 @@
-# Writing requirements and designs
+# Writing requirements, designs, and decisions
 
-The [planning guide](planning-guide.md) shows how you and an agent write
-documents together. This guide shows what a good document looks like.
+Citation scope: the REQ, AC, DEC, and component IDs in this guidance, and its
+other requirement, design, and reference IDs, cite the Conveyor product's own
+design corpus, not the corpus of the factory you work in. Task work cites the
+working factory's own confirmed corpus, as the delivered contract directs.
 
-The code and tests hold the details that you do not need to decide.
+This is the one guide to writing a good document, for people and for agents. The
+[planning playbook](playbooks/conveyor-planning.md) covers the steps around it:
+drafting, checking, and pushing.
 
-## Four kinds of document
+Write each document for the person who confirms it. They should understand it in
+one reading, without the code or your conversation beside them.
 
-Each kind of document has one job. Do not put one job in a different kind of
-document.
+## What belongs in a document
 
-| Document | It tells the reader | It changes when |
+A document holds only what a person wants to be asked about before it changes.
+
+| Document | It says | Length ceiling |
 | --- | --- | --- |
-| Requirement | What users get | You change what you promise to users |
-| Decision (DEC-n) | Why you made a choice, and what you did not choose | You change the choice |
-| Component design | What must stay true in one part of the system | A rule or a public surface of that part changes |
-| Feature design | How one large change will go into the system | Before the work starts. Then it closes. |
+| Requirement | What users get and why, with criteria that prove it | 250 words, 7 statements |
+| System Design | How the parts fit, and the few rules that hold across files | 600 words, 8 steps, 10 rules |
+| Decision | One durable choice, why you made it, and what you rejected | 200 words, 5 rules |
 
-The code tells how the system works today. Do not copy that into a document.
-A copy of the code becomes incorrect when the code changes.
+Internal routes, schema fields, tables, and tuning limits live in code. Edge
+cases live in tests. Write each rule in one document only.
 
-## What a document holds
+## Split, don't squeeze
 
-A requirement, a design and a decision hold only what a person would want to be
-asked about before it changes. Keep routes, fields, tables and limits in code.
-Keep edge cases in tests.
+The ceilings are advice, not targets, and no document is refused for its length.
+A length warning asks whether the document does too much. Answer it in one of
+these ways:
 
-Each kind of document has a limit. Requirement: 250 words. Design: 600 words.
-Decision: 120 words. A sentence has at most 25 words. These limits are
-ceilings, not targets.
+- Split a broad document into two, each with its own purpose.
+- Move implementation detail to code, and edge cases to tests.
+- Leave the text alone when it is clear and every part belongs.
 
-After the opening, put dependencies on one line:
-`Links: <requirements, decisions and designs>`. Use words elsewhere, not
-requirement, criterion or decision numbers.
+Never answer a warning by dropping articles and verbs, or by packing a second
+idea into an acceptance criterion. A sentence over 35 words is probably a
+run-on: make it two sentences, not a shorter puzzle.
+
+## Clear, natural English
+
+- Use everyday words and the active voice, and say who or what acts.
+- Contractions, "-ing" verbs, semicolons, and words like "should" and "may" are
+  all fine when they read well.
+- Give each list item one rule, and each thing one name throughout.
+- Say what something means before you give its identifier. Put the documents you
+  depend on in one `Links:` line after the opening, and use words elsewhere.
+- State facts you can check. Replace "robust" or "fast" with what happens.
+- Describe the result, not how you got there. Leave out the conversation, the
+  earlier draft, and ideas nobody will look for.
+
+These rules apply to new and changed text. Don't rewrite a confirmed document
+for style alone.
 
 ## Requirements
 
-A requirement tells what users get. It does not tell how the system does it.
-Write one capability in each requirement document.
+Cover one capability. Open with what people get and why, then write one plain
+sentence per statement. Say nothing about storage, queues, or algorithms unless
+people outside the system rely on them.
 
-After the title, say what people get and why. Write at most 7 statements of one
-plain sentence each. Add a criterion only to rule out a mistake the statement
-permits. Use "When _X_, the system shall _Y_."
-
-A good criterion:
+Every requirement carries acceptance criteria for the behaviors that prove the
+capability. Someone outside the code must be able to check each one. Write
+"When _X_, the system shall _Y_", with one condition and one result:
 
 > When a search has more matches than one response holds, the response shall
-> state that it is truncated and how to narrow or continue it.
+> say that it is truncated and how to continue.
 
-It gives one condition and one result. You can write a test for it, and you do
-not have to speak to a person.
-
-Criteria with problems:
-
-| Criterion | Problem |
-| --- | --- |
-| The search shall be fast. | You cannot prove that it is false. |
-| Search results shall be cached in Redis for 30 seconds. | It tells how, not what. Users do not see the cache. |
-| Results are truncated because long responses fill the agent context. | It gives a reason. Put the reason in a decision. |
-
-More rules:
-
-- Do not use a REQ or AC ID again after you delete it. Old code comments and
-  reviews still refer to it.
-- Write each rule in one document only.
+A statement names something people can do; its criteria show that it works. If a
+criterion adds a new ability, it is a statement of its own. Never reuse a REQ or
+AC ID, even after you delete it.
 
 ## System Designs
 
-Give both designs a title and one or two sentences about their purpose. Add the
-Links: line. Under How it works, number up to 8 steps that show how the parts
-fit. Under Rules, number up to 10 rules that apply across files. End with one
-governed paths block.
+Open with one or two sentences of purpose and the `Links:` line. "How it works"
+numbers the steps that show how the parts fit. "Rules" numbers what must stay
+true across files, so that a review can cite one. End with one governed paths
+block that lists directories rather than single files. Leave out function
+descriptions, test lists, task IDs, and removed features.
 
-The rules are the most important part. Give each rule a number. Then a
-review can refer to it. This rule is from Conveyor:
+- A **component design** covers a part that lasts beyond any one feature: one
+  capability from storage to screen, or a platform service whose rules the other
+  parts follow. It owns its code, and each path has exactly one.
+- A **feature design** plans one change that spans several tasks or components.
+  It governs no code. Its last task moves the lasting rules into the components,
+  and then the design is archived. File that task with the others.
 
-> A rating that could not be completed never counts as low. A malformed or
-> unreadable declaration gives high.
+## Decisions
 
-Do not put these items in a design:
+Open with one sentence that states the choice, then add numbered rules if you
+need them. The context explains why, and names the requirement served and any
+decision replaced. Give each rejected alternative with the reason it lost.
 
-- descriptions of functions, queries, or cache keys
-- lists of tests (give the name of the test suite)
-- task IDs, pull request numbers, or plans for future work
-- descriptions of features that you removed
-
-Each design also lists the code that it governs. Use directories, not
-individual files. Then a new file in that directory does not change the
-design. Each path must have only one design.
-
-## Component designs and feature designs
-
-There are two types of System Design. This split is the most important rule
-in this guide.
-
-### Component designs
-
-A component design is for one part of the system that will stay for a
-long time. Use a component design when all of these are true:
-
-- The part will continue to exist if you add no new features.
-- You can tell its purpose in one paragraph.
-- It owns code in one or more directories.
-
-There are two kinds of component:
-
-- A **domain component** owns one capability from the database to the
-  screen. Examples: review, lineage, risk review.
-- A **platform component** gives the rules that all other components obey.
-  Examples: storage, the HTTP API. It does not give the name of a specific
-  feature.
-
-Do not split one capability across many layers.
-
-### Feature designs
-
-A feature design is a plan for one large change. The change has many tasks,
-or it changes many components. Name the component versions the change affects.
-
-A feature design obeys three rules:
-
-- **It governs no code.** All code has a component owner. Thus, no other task
-  has a reason to change the feature design.
-- **It closes.** The last task moves each permanent rule into its component.
-  Then the feature design goes into the archive. A new capability becomes a
-  new component.
-- **A small change does not have one.** If one task does all the work, the
-  task and its plan are sufficient.
-
-```mermaid
-flowchart LR
-  P["Plan the<br>change"] --> F["Feature design"]
-  F --> T["Tasks do<br>the work"]
-  T --> C["Rules move into<br>components"]
-  C --> A["Feature design<br>goes to archive"]
-```
-
-File the last task, which closes the feature design, with the other tasks.
-If you do not, the feature design stays open. Before we made these rules, six
-of our feature designs stayed open after all of their work was complete. Other
-tasks continued to change them, and no person was able to find the current
-rules.
-
-### Which document is necessary?
+## Which document do you need?
 
 | Change | Document |
 | --- | --- |
-| A bug fix that gives the behavior that a design already states | None |
-| A change in one component that changes no rule | None |
-| A change to a rule or a public surface | A new version of the component design |
-| A change with many tasks in many components | A feature design |
-| A new capability that will stay | A feature design that closes into a new component |
-| A choice that is important for future work | A decision |
+| A fix that restores stated behavior, or a change that breaks no rule | None |
 | New behavior that users will see | A requirement first |
+| A choice that will bind future work | A decision |
+| A change to a component's rule or public surface | A new version of its design |
+| A change with many tasks in many components | A feature design |
 
-## Tasks do not change documents
+A task never changes the document it implements. Change and confirm the document
+first, then file the task.
 
-A design is a contract. The task that it controls cannot change it.
+## Good and bad examples
 
-Change the document first, with your agent. Then confirm the new version and
-file the tasks. If an agent finds an incorrect document during a task, the
-agent stops and tells you.
+**A second capability hidden in a criterion.** Scheduling is not proof that
+export works.
 
-We tried the other method first. The tasks changed almost three documents
-each, and no person had time to read all the changes. A task that writes its
-own rules gets no real review.
+> Bad: REQ-1: People can export a report. AC-1.1: When a person sets a schedule,
+> the system shall email the report every week.
+>
+> Good: REQ-1: People can export a report. AC-1.1: When a person exports a
+> report, the system shall give them a file with every row they can see.
+> REQ-2: People can schedule a report. AC-2.1: When a scheduled time arrives,
+> the system shall email the report to the person who scheduled it.
 
-## What we learned
+**Leftovers from the conversation.** The reader never saw the earlier idea.
 
-- **Detail makes more changes.** Our designs increased from 75,000 to 227,000
-  words in four weeks. Each cache key or test name in a design made the next code
-  change into a design change.
-- **Reviewers use the rules.** When a review referred to a design, it almost
-  always referred to a rule. The descriptions around the rules did not help.
-- **Compare each sentence with the code.** When we wrote our designs again,
-  checkers found 28 errors in the first two documents. Eight of these errors
-  were bugs in the code, not in the document.
-- **Small components stay stable.** Our narrow designs have few versions.
-  One broad design has more than a hundred.
+> Bad: As discussed, we are not using a pop-up after all. Exports now run in the
+> background instead of blocking the page like a naive design would.
+>
+> Good: Exports run in the background, so people can keep working.
 
-## Before you approve a draft
+**A statement that is really a paragraph.** Nobody can cite or test it as one.
 
-- Does each item need your agreement before it changes?
-- Does the draft follow its shape and limits?
-- Do the paths match the design?
-- Is the same rule in two documents?
-- Does a feature design govern no code? Does it have a last task that closes
-  it?
-- Did you compare each statement about the system with the code?
+> Bad: REQ-1: People can share a report. Links expire. The owner can revoke a
+> link, and viewers without an account see a read-only page.
+>
+> Good: REQ-1: People can share a report through a link. REQ-2: The owner of a
+> report controls how long its link works. Expiry, revocation, and the read-only
+> page become criteria under the statement they prove.
 
-## More information
+**Robotic or squeezed prose.** Short sentences are not the goal. Clear ones are.
 
-[The document corpus](document-corpus.md) gives the format of each document
-and tells how you confirm a proposal. The
-[planning playbook](playbooks/conveyor-planning.md) has the templates that
-your agent uses.
+> Bad: The operator does the start of the export. The system does the creation
+> of the file. Link: 7 d expiry, owner-only.
+>
+> Good: When you start an export, Conveyor builds the file and sends you a link.
+> Only you can open the link, and it stops working after seven days.

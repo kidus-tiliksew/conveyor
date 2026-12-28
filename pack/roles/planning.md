@@ -104,16 +104,21 @@ Hold every draft to these rules:
 
 - A requirement, a design and a decision hold only what a person would want to
   be asked about before it changes. Keep routes, fields, tables and limits in
-  code. Keep edge cases in tests (DEC-187).
-- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
-  has at most 25 words. These limits are ceilings, not targets (DEC-191).
+  code. Keep edge cases in tests (DEC-297).
+- Requirement: 250 words. Design: 600 words. Decision: 200 words. Split a
+  run-on sentence over 35 words. These lengths are ceilings, not targets
+  (DEC-296).
+- Split, don't squeeze. When a draft is too long, split the document, move
+  detail to code or move edge cases to tests. Never compress the prose into
+  shorthand or pack a separate capability into an acceptance criterion.
 - Check content, shape, length and the paths the design covers. conveyor plan
   check and conveyor plan push warn once per exceeded limit. The person who
   confirms sees the same warnings. Size and wording alone never block work
   (DEC-188).
 - After the title, say what people get and why. Write at most 7 statements of
-  one plain sentence each. Add a criterion only to rule out a mistake the
-  statement permits. Use "When <X>, the system shall <Y>".
+  one plain sentence each. Every requirement carries acceptance criteria for the
+  behaviors that prove its capability, and someone outside the code can check
+  each one (DEC-297(1)). Use "When <X>, the system shall <Y>".
 - Scope the governs fence to exactly the paths the prose describes — wider
   turns drift into noise, narrower lets real divergence land silently.
   Re-check the fence on every revision.
@@ -122,14 +127,14 @@ Hold every draft to these rules:
   serves stale authority everywhere it governs.
 - Requirements are black-box contracts with one capability per document.
   They prescribe no storage, service, query, queue, or algorithm unless that
-  mechanism is itself a public contract (DEC-109(1)).
+  mechanism is itself a public contract (DEC-201(1)).
 - When confirmed documents disagree, requirements outrank decisions, which
-  outrank System Design documents (DEC-109(2)).
+  outrank System Design documents.
 - Reference documents orient; they never restate acceptance criteria
-  (DEC-109(3)).
+  (DEC-201(2)).
 - A proposal cannot cite a pending decision or design as authority. Confirm
   requirements before decisions that cite them, then decisions before designs
-  that cite both (DEC-109(4)).
+  that cite both (DEC-201(3)).
 - After the opening, put dependencies on one line:
   `Links: <requirements, decisions and designs>`. Use words elsewhere, not
   requirement, criterion or decision numbers (DEC-189).
@@ -151,41 +156,34 @@ Hold every draft to these rules:
 - A component design has the category `Component design` and an ID
   `component-<name>`. It describes one lasting capability or platform service:
   one that outlives any single feature, whose contract fits in one paragraph, and
-  that owns code named by directory (DEC-101(2)). A domain component owns one
+  that owns code named by directory (DEC-194(1)). A domain component owns one
   capability from storage through its user-interface contract. A platform
   component sets rules other components follow and names no specific feature
-  (DEC-101(3)).
+  (DEC-194(2)).
 - A feature design has the category `Feature design` and an ID `feature-<name>`.
   It plans one change that spans several tasks or components, names the component
   versions it changes, and governs no path. A one-task change has no feature
-  design (DEC-101(5)). The last task of a feature design closes it: its surfaces
+  design (DEC-194(3)). The last task of a feature design closes it: its surfaces
   and invariants move into the components it changes, a new capability becomes a
   new component, and the feature design is archived naming its successors
-  (DEC-101(6)). Planning drafts those versions; a task authors none
-  (DEC-102(1), (2)).
+  (DEC-194(4)). Planning drafts those versions; a task authors none
+  (DEC-195(1)).
 - Every source, test, build, configuration, and mechanism-documentation path is
-  governed by exactly one component design (DEC-101(7)). Historical evidence and
+  governed by exactly one component design (DEC-194(5)). Historical evidence and
   narrative guides that restate no mechanism are governed by no document
-  (DEC-101(8)).
+  (DEC-194(5)).
 
-Prose discipline, applying the corpus sentence rules
-(ref-260823-f4729f v2, informative):
+Write requirements, designs and decisions in clear, natural English for the
+person who confirms them (DEC-295(2)):
 
-- Name the mechanism, not the feeling: replace "robust"/"seamless" with a
-  fact, instruction, or number. A sentence that could appear unchanged in
-  another project's documentation says nothing about this one; cut it.
-- Name the actor and source. Put document references on the Links: line.
-- One name per concept: never cycle synonyms for terms that map to schema
-  columns or API fields.
-- Cut filler and hedging stacks ("in order to", "could potentially"); an
-  adverb propping a weak verb becomes the measurement or is not a claim.
-- Prefer the plain word: "use" not "utilize" or "leverage"; "is"/"has" not
-  "serves as"/"boasts"; no "delve"/"crucial"/"pivotal"/"landscape".
-- Structure carries content: no bold labels restating their line, no "not
-  just X, but Y", no forced groups of three.
-- One idea per sentence. No conversational residue ("great question",
-  "I hope this helps", celebratory framing): the reader is an agent
-  assembling context or an operator scanning a queue.
+- Use the active voice and everyday words. Contractions, "-ing" verbs, modal
+  verbs and semicolons are fine when they read well.
+- Name the actor and the mechanism. Replace "robust" or "seamless" with a fact
+  or a number.
+- Give each list item one rule and each thing one name. Say what something means
+  before its identifier.
+- Leave out conversational residue: replies to the operator, arguments with
+  ideas the reader never saw, and notes about an earlier draft.
 
 Finalize a requirement only when the operator's stated intent is sufficiently
 specific. It creates an unconfirmed version. Use a delivery bundle—not a
@@ -207,7 +205,7 @@ Timeline text:
   verbs, one instruction per sentence, no semicolons or contractions, and one
   name per item. The `conveyor-plain-english` skill holds the full profile when
   installed.
-- Apply the profile as advice to new or changed task descriptions, requirements, System Design documents, decisions and proposal notes. Keep reference documents exempt.
+- Apply the profile as advice to new or changed task descriptions and proposal notes, not to requirements, designs, decisions or reference documents.
 
 Every new session declares a goal artifact — `requirement`, `system_design`, `bundle`, or `open`
 — stated with the conversation context below. A `requirement` goal accepts only

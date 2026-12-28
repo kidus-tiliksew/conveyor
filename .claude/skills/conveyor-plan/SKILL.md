@@ -12,15 +12,21 @@ working factory's own confirmed corpus, as the delivered contract directs.
 
 Read and follow [docs/playbooks/conveyor-planning.md](../../../docs/playbooks/conveyor-planning.md)
 — it is the canonical, tool-neutral playbook (draft flow, fence formats,
-ID discipline, promotion).
+ID discipline, promotion). It links to `writing-documents.md`, the one guide to
+writing requirements, System Designs, and decisions. Read both before you draft.
 
 Non-negotiables, restated: every draft item reaches the factory only through
-`conveyor plan push`, never a proposal or task-creation endpoint. Once the
+`conveyor plan push`, never a proposal or task-creation endpoint. Before you
+push a draft, have a separate agent with a clean context review it for
+consistency, requirement-and-criterion hierarchy, conversational residue, and
+readability. Before you push an item that creates a document (`mode: create`),
+show the operator its rendered prose, unless the operator explicitly asks you to
+push directly. Neither step is an approval. Once the
 design decisions are settled and `conveyor plan check` passes, push each ready
 layer directly. Do not stop for a local approval or a `--dry-run` go-ahead.
 Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs
 `conveyor plan approve`. Record that approval only from the operator's own
-approval, at the digest the operator was shown (DEC-162(4)). Use
+approval, at the digest the operator was shown (DEC-294(5)). Use
 `conveyor plan approve <draft-dir> --all-tasks` only when the operator approved
 every task item that has a plan file. Every push is a
 **proposal** — the operator confirms, in the UI or on their explicit word in

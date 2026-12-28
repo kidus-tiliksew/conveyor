@@ -1224,8 +1224,8 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 		}
 	}
 	planningSection := strings.Join(strings.Fields(timelineTextSection(planning)), " ")
-	if !strings.Contains(planningSection, "Apply the profile as advice to new or changed task descriptions, requirements, System Design documents, decisions and proposal notes. Keep reference documents exempt.") {
-		t.Error("planning role does not apply the profile as advice to the task descriptions and documents it drafts")
+	if !strings.Contains(planningSection, "Apply the profile as advice to new or changed task descriptions and proposal notes, not to requirements, designs, decisions or reference documents.") {
+		t.Error("planning role does not limit the profile to the task descriptions and proposal notes it drafts")
 	}
 	if strings.Contains(strings.Join(strings.Fields(planning), " "), "Keep task bodies") {
 		t.Error("planning role still keeps task descriptions exempt from the profile")
