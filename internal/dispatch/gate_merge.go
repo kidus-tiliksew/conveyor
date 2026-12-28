@@ -265,7 +265,7 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		}
 		return core.Task{}, err
 	}
-	if err = d.refuseUnsettledDecisions(ctx, current.ID); err != nil {
+	if err = d.refuseUnsettledDecisions(ctx, current); err != nil {
 		return core.Task{}, err
 	}
 	head := pr.HeadSHA

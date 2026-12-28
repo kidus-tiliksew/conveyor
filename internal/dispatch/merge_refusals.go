@@ -430,8 +430,8 @@ func approvalChangedRefusal(cause error, taskID string) error {
 // refuseUnsettledDecisions refuses a merge while one of the task's own decisions
 // cannot take effect. The forge merge cannot be undone, so both merge paths ask
 // this before they send anything to the forge.
-func (d *Dispatcher) refuseUnsettledDecisions(ctx context.Context, taskID string) error {
-	err := store.CheckTaskDecisionsMerge(ctx, d.Store, taskID)
+func (d *Dispatcher) refuseUnsettledDecisions(ctx context.Context, task core.Task) error {
+	err := store.CheckTaskDecisionsMerge(ctx, d.Store, task)
 	if err == nil || errors.Is(err, store.ErrBackendOperation) || !store.IsTaskDecisionRefusal(err) {
 		return err
 	}

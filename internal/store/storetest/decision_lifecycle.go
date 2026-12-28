@@ -109,6 +109,13 @@ func (w *decisionWorld) read(t *testing.T, id string) core.Decision {
 	return decision
 }
 
+func (w *decisionWorld) task(t *testing.T, id string) core.Task {
+	t.Helper()
+	task, err := w.st.GetTask(w.ctx, id)
+	requireOK(t, err)
+	return task
+}
+
 func (w *decisionWorld) perform(ctx context.Context, taskID string, kind core.TaskCommand) error {
 	_, err := taskops.New(w.st).Perform(ctx, taskID, taskops.Command{Kind: kind, ProjectStages: true})
 	return err
@@ -378,7 +385,7 @@ func (w *decisionWorld) pendingUntilMerge(t *testing.T) {
 	}
 
 	w.approve(t, request.TaskID)
-	requireOK(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, request.TaskID))
+	requireOK(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, w.task(t, request.TaskID)))
 	requireOK(t, w.perform(w.allowed, request.TaskID, core.TaskMergeConfirm))
 	active := w.read(t, recorded.ID)
 	requireDecisionState(t, active, core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionFactory)
@@ -516,9 +523,10 @@ func (w *decisionWorld) mergeRefusals(t *testing.T) {
 	}
 
 	tightened, narrow := w.record(t, w.decision("Allowed, then tightened."))
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, w.task(t, tightened)), store.ErrDecisionAuthority)
 	refused("no review", w.allowed, tightened, narrow.ID, core.TaskMergeRecover, store.ErrDecisionAuthority)
 	w.approve(t, tightened)
-	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, tightened), store.ErrDecisionAuthority)
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, w.task(t, tightened)), store.ErrDecisionAuthority)
 	refused("tightened mode", w.ctx, tightened, narrow.ID, core.TaskMergeConfirm, store.ErrDecisionAuthority)
 	_, err := w.st.DismissDecision(w.person, narrow.ID)
 	requireOK(t, err)
@@ -549,7 +557,7 @@ func (w *decisionWorld) mergeRefusals(t *testing.T) {
 	_, err = w.st.AdoptDecision(w.person, first.ID)
 	requireOK(t, err)
 	w.approve(t, lateTask)
-	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, lateTask), store.ErrDecisionHumanOwned)
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, w.task(t, lateTask)), store.ErrDecisionHumanOwned)
 	refused("adopted predecessor", w.allowed, lateTask, late.ID, core.TaskMergeConfirm, store.ErrDecisionHumanOwned)
 }
 
@@ -587,7 +595,7 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 	adopted, confirmed, started := make(chan error, 1), make(chan error, 1), make(chan error, 1)
 	requireOK(t, w.st.WithTaskSideEffectLock(w.allowed, taskID, func(ctx context.Context) error {
 		return store.WithTaskDecisionReplacements(ctx, w.st, taskID, func(ctx context.Context) error {
-			if err := store.CheckTaskDecisionsMerge(ctx, w.st, taskID); err != nil {
+			if err := store.CheckTaskDecisionsMerge(ctx, w.st, w.task(t, taskID)); err != nil {
 				return err
 			}
 			go func() { _, err := w.st.AdoptDecision(w.person, prior.ID); adopted <- err }()
@@ -595,11 +603,11 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 			go func() { _, err := w.st.ActivateInitialDecision(w.allowed, build); started <- err }()
 			select {
 			case err := <-adopted:
-				t.Errorf("the adoption did not wait for the merge: %v", err)
+				return fmt.Errorf("the adoption did not wait for the merge: %v", err)
 			case err := <-confirmed:
-				t.Errorf("the confirmation did not wait for the merge: %v", err)
+				return fmt.Errorf("the confirmation did not wait for the merge: %v", err)
 			case err := <-started:
-				t.Errorf("the initial choice did not wait for the merge: %v", err)
+				return fmt.Errorf("the initial choice did not wait for the merge: %v", err)
 			case <-time.After(300 * time.Millisecond):
 			}
 			return w.perform(ctx, taskID, core.TaskMergeConfirm)
@@ -614,7 +622,8 @@ func (w *decisionWorld) adoptionWaitsForMerge(t *testing.T) {
 }
 
 // manyReplacements merges a task that replaces more decisions than a store has
-// connections. A lock that held a connection for each would never finish.
+// connections, and then adopts as many at once. A lock that held a connection of
+// its own for each would never finish.
 func (w *decisionWorld) manyReplacements(t *testing.T) {
 	const count = 18
 	_, request := w.claim(t, core.StageImplement)
@@ -632,7 +641,7 @@ func (w *decisionWorld) manyReplacements(t *testing.T) {
 	defer cancel()
 	requireOK(t, w.st.WithTaskSideEffectLock(ctx, request.TaskID, func(ctx context.Context) error {
 		return store.WithTaskDecisionReplacements(ctx, w.st, request.TaskID, func(ctx context.Context) error {
-			if err := store.CheckTaskDecisionsMerge(ctx, w.st, request.TaskID); err != nil {
+			if err := store.CheckTaskDecisionsMerge(ctx, w.st, w.task(t, request.TaskID)); err != nil {
 				return err
 			}
 			return w.perform(ctx, request.TaskID, core.TaskMergeConfirm)
@@ -642,6 +651,17 @@ func (w *decisionWorld) manyReplacements(t *testing.T) {
 		if !w.read(t, decision.ID).IsActive() {
 			t.Fatalf("%s did not take effect", decision.ID)
 		}
+	}
+	// The acts that wait for the same locks must not use up the connections
+	// either.
+	ctx, cancel = context.WithTimeout(w.person, 45*time.Second)
+	defer cancel()
+	results := make(chan error, count)
+	for _, decision := range recorded {
+		go func() { _, err := w.st.AdoptDecision(ctx, decision.ID); results <- err }()
+	}
+	for range recorded {
+		requireOK(t, <-results)
 	}
 }
 

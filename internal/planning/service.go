@@ -1803,6 +1803,7 @@ func (s *Service) executeTool(ctx context.Context, session core.PlanningSession,
 		}
 		return toolExecution{Output: decisionRecord{
 			ID: decision.ID, Status: decision.Status, Kind: decision.Kind, Summary: decision.Summary,
+			AuthorKind: decision.AuthorKind, OwnerKind: decision.OwnerKind, AdoptedAt: decision.AdoptedAt, Lifecycle: decision.Lifecycle,
 			RequirementIDs: decision.RequirementIDs, Governs: decision.Governs,
 			TargetState: decision.TargetState, TransitionRules: decision.TransitionRules, RollbackPlan: decision.RollbackPlan, Statement: decision.Statement, Context: decision.Context,
 			AlternativesRejected: decision.AlternativesRejected, Supersedes: decision.Supersedes, SupersededBy: decision.SupersededBy,
@@ -2351,20 +2352,24 @@ type readDecisionArgs struct {
 // decisionRecord is the decision text a planning session may read. It leaves
 // out who proposed, confirmed, or dismissed the decision and its sweep state.
 type decisionRecord struct {
-	ID                   string               `json:"id"`
-	Status               core.DecisionStatus  `json:"status"`
-	Kind                 core.DecisionKind    `json:"kind"`
-	Summary              string               `json:"summary,omitempty"`
-	Statement            string               `json:"statement"`
-	Context              string               `json:"context"`
-	AlternativesRejected string               `json:"alternatives_rejected"`
-	RequirementIDs       []string             `json:"requirement_ids,omitempty"`
-	Governs              []core.GovernedScope `json:"governs,omitempty"`
-	TargetState          string               `json:"target_state,omitempty"`
-	TransitionRules      string               `json:"transition_rules,omitempty"`
-	RollbackPlan         string               `json:"rollback_plan,omitempty"`
-	Supersedes           string               `json:"supersedes"`
-	SupersededBy         string               `json:"superseded_by"`
+	ID                   string                 `json:"id"`
+	Status               core.DecisionStatus    `json:"status"`
+	Kind                 core.DecisionKind      `json:"kind"`
+	Summary              string                 `json:"summary,omitempty"`
+	Statement            string                 `json:"statement"`
+	Context              string                 `json:"context"`
+	AlternativesRejected string                 `json:"alternatives_rejected"`
+	AuthorKind           core.DecisionParty     `json:"author_kind"`
+	OwnerKind            core.DecisionParty     `json:"owner_kind"`
+	AdoptedAt            time.Time              `json:"adopted_at,omitzero"`
+	Lifecycle            core.DecisionLifecycle `json:"lifecycle"`
+	RequirementIDs       []string               `json:"requirement_ids,omitempty"`
+	Governs              []core.GovernedScope   `json:"governs,omitempty"`
+	TargetState          string                 `json:"target_state,omitempty"`
+	TransitionRules      string                 `json:"transition_rules,omitempty"`
+	RollbackPlan         string                 `json:"rollback_plan,omitempty"`
+	Supersedes           string                 `json:"supersedes"`
+	SupersededBy         string                 `json:"superseded_by"`
 }
 
 type systemDesignArgs struct {

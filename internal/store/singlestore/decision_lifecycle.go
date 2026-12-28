@@ -135,17 +135,30 @@ func (s *Store) decisionAct(ctx context.Context, tx func(func(*sql.Tx) error) er
 
 func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AdoptDecision")
-	var decision core.Decision
-	err := s.WithTaskSideEffectLock(ctx, store.DecisionReplaceLockKey(id), func(ctx context.Context) (err error) {
-		decision, err = s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
-			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-				return core.Decision{}, err
-			}
-			return store.AdoptDecision(ctx, rows, id)
-		})
-		return err
+	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.replacementTx(ctx, id, fn) }, func(rows *decisionRows) (core.Decision, error) {
+		return store.AdoptDecision(ctx, rows, id)
 	})
-	return decision, err
+}
+
+// replacementTx runs fn in one transaction that holds the replacement lock of
+// replaced, when there is one, and then the document locks. A merge that holds
+// the replacement lock asks for the document locks, so no act takes them first.
+func (s *Store) replacementTx(ctx context.Context, replaced string, fn func(*sql.Tx) error) error {
+	ws, err := workspace(ctx)
+	if err != nil {
+		return err
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if replaced != "" {
+			if err := s.lockTaskOperation(ctx, tx, ws, store.DecisionReplaceLockKey(replaced)); err != nil {
+				return err
+			}
+		}
+		if err := lockDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
 }
 
 // WithDecisionReplaceLocks takes every lock on the transaction that holds the
@@ -230,14 +243,9 @@ func (s *Store) ActivateInitialDecision(ctx context.Context, decision core.Decis
 	if err = store.CheckDecisionRepositories(ctx, s, decision); err != nil {
 		return core.Decision{}, err
 	}
-	return store.ActivateUnderReplaceLock(ctx, s.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
-		return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.documentTx(ctx, fn) }, func(rows *decisionRows) (core.Decision, error) {
-			// The lock also keeps two starts from recording the same choice twice.
-			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-				return core.Decision{}, err
-			}
-			return store.ActivateInitialDecision(ctx, rows, decision)
-		})
+	// The document locks also keep two starts from recording the same choice twice.
+	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.replacementTx(ctx, decision.Supersedes, fn) }, func(rows *decisionRows) (core.Decision, error) {
+		return store.ActivateInitialDecision(ctx, rows, decision)
 	})
 }
 

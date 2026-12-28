@@ -76,6 +76,9 @@ func withStableDecisionPolicy(ctx context.Context) context.Context {
 // decision is replaced, and an adoption or another replacement, an initial
 // choice of a Build included, waits for it. Without it, one of them could take
 // the decision away while the forge merges, and that merge cannot be undone.
+// Those acts take it inside their one transaction, before every document lock:
+// the merge holds it when it asks for the document locks, and a second
+// connection for it could wait on a pool that waiting acts have used up.
 func DecisionReplaceLockKey(decisionID string) string { return "decision-replace/" + decisionID }
 
 // WithTaskDecisionReplacements runs fn, a task's whole merge act, while it holds
@@ -357,21 +360,6 @@ func RecordTaskDecision(ctx context.Context, rows DecisionRows, request TaskDeci
 	return insertFactoryDecision(rows, decision)
 }
 
-// ActivateUnderReplaceLock runs activate, the whole transaction of an initial
-// choice, while it holds the lock of the decision that the choice replaces. It
-// takes the lock before the transaction, as an adoption does.
-func ActivateUnderReplaceLock(ctx context.Context, lock func(context.Context, string, func(context.Context) error) error, decision core.Decision, activate func(context.Context) (core.Decision, error)) (core.Decision, error) {
-	if decision.Supersedes == "" {
-		return activate(ctx)
-	}
-	var active core.Decision
-	err := lock(ctx, DecisionReplaceLockKey(decision.Supersedes), func(ctx context.Context) (err error) {
-		active, err = activate(ctx)
-		return err
-	})
-	return active, err
-}
-
 // ActivateInitialDecision stores a permitted initial choice and puts it into
 // effect. Only the server's Build start calls it. A repeated start returns the
 // stored decision in its present state, so it never revives a replaced one.
@@ -496,7 +484,7 @@ func taskDecisionMergeRefusal(ctx context.Context, taskID string, pending []core
 	for _, decision := range pending {
 		if decision.OwnerKind == core.DecisionFactory {
 			if !reviewed {
-				return fmt.Errorf("%w: decision %s merged without a passed review; adopt or dismiss it", ErrDecisionAuthority, decision.ID)
+				return fmt.Errorf("%w: decision %s has no passed review at this merge; adopt or dismiss it", ErrDecisionAuthority, decision.ID)
 			}
 			if err := factoryDecisionRefusal(ctx, taskID, decision); err != nil {
 				return fmt.Errorf("decision %s must be adopted or dismissed before the merge: %w", decision.ID, err)
@@ -523,15 +511,20 @@ func taskDecisionMergeRefusal(ctx context.Context, taskID string, pending []core
 // CheckTaskDecisionsMerge refuses a merge whose pending decisions cannot take
 // effect. The merge act calls it before it asks the forge, because the forge
 // merge cannot be undone when the task's own transition is refused later.
+//
+// It judges the review as the settlement will. A task still in work can also
+// reach a merge, on the evidence of an earlier review, and its completion does
+// not count as a reviewed merge.
 func CheckTaskDecisionsMerge(ctx context.Context, st interface {
 	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
 	GetDecision(context.Context, string) (core.Decision, error)
-}, taskID string) error {
-	pending, err := st.ListTaskPendingDecisions(ctx, taskID)
+}, task core.Task) error {
+	pending, err := st.ListTaskPendingDecisions(ctx, task.ID)
 	if err != nil {
 		return err
 	}
-	return taskDecisionMergeRefusal(ctx, taskID, pending, true, func(id string) (core.Decision, error) { return st.GetDecision(ctx, id) })
+	reviewed := ReviewedMerge(task.State, task.GateKind, core.TaskMergeRecover)
+	return taskDecisionMergeRefusal(ctx, task.ID, pending, reviewed, func(id string) (core.Decision, error) { return st.GetDecision(ctx, id) })
 }
 
 // IsTaskDecisionRefusal reports a merge that waits for a person's act on one of

@@ -122,11 +122,11 @@ func TestPlanningReadDecisionServesFullAuthorityText(t *testing.T) {
 
 	for _, want := range []decisionRecord{
 		{
-			ID: current.ID, Status: core.DecisionConfirmed, Kind: core.DecisionStandard, Statement: current.Statement, Context: current.Context,
+			ID: current.ID, Status: core.DecisionConfirmed, Kind: core.DecisionStandard, AuthorKind: core.DecisionHuman, OwnerKind: core.DecisionHuman, Lifecycle: core.DecisionActive, Statement: current.Statement, Context: current.Context,
 			AlternativesRejected: current.AlternativesRejected, Supersedes: original.ID,
 		},
 		{
-			ID: original.ID, Status: core.DecisionSuperseded, Kind: core.DecisionStandard, Statement: original.Statement, Context: original.Context,
+			ID: original.ID, Status: core.DecisionSuperseded, Kind: core.DecisionStandard, AuthorKind: core.DecisionHuman, OwnerKind: core.DecisionHuman, Lifecycle: core.DecisionLapsed, Statement: original.Statement, Context: original.Context,
 			AlternativesRejected: original.AlternativesRejected, SupersededBy: current.ID,
 		},
 	} {

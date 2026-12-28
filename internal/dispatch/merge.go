@@ -1668,7 +1668,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	// leaves the task approved for a later readiness read
 	// (req-risk-based-review AC-10.2; component-submission-merge invariant
 	// 65).
-	if err := d.refuseUnsettledDecisions(ctx, current.ID); err != nil {
+	if err := d.refuseUnsettledDecisions(ctx, current); err != nil {
 		return err
 	}
 	prospective := ""

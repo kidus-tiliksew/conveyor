@@ -167,8 +167,10 @@ The `lifecycle` follows from the status. A `proposed` decision is `pending`, a
 Only an active decision is authority. A decision that the factory records for a
 task stays pending through review. It becomes active when the task merges and
 lapses when the task closes without a merge. Nobody can confirm it earlier. A
-merge waits when such a decision needs a person, and adopting or dismissing the
-decision ends that wait. No released setting lets the factory record decisions
+merge waits when the mode does not permit such a decision, and adopting or
+dismissing it ends that wait. A merge also waits when a person owns the decision
+to be replaced, or when something else already replaced it. Then only dismissing
+the task's decision ends the wait, and a person can propose the replacement. No released setting lets the factory record decisions
 yet, so every decision is written by a person today.
 
 The server mints DEC-n IDs from a per-workspace sequence; like requirement

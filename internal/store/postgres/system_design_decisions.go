@@ -104,6 +104,16 @@ func insertDecisionTx(ctx context.Context, tx pgx.Tx, d core.Decision) error {
 	return err
 }
 
+// lockDecisionReplacementTx takes the replacement lock for the transaction. It
+// comes before the archive lock, which a merge that holds the replacement lock
+// asks for.
+func lockDecisionReplacementTx(ctx context.Context, tx pgx.Tx, replaced string) error {
+	if replaced == "" {
+		return nil
+	}
+	return lockTaskOperationTx(ctx, tx, workspace(ctx), store.DecisionReplaceLockKey(replaced))
+}
+
 // decisionTx runs one decision act and returns the decision as a read serves it.
 func (s *Store) decisionTx(ctx context.Context, act func(*decisionRows) (core.Decision, error)) (core.Decision, error) {
 	var decision core.Decision
@@ -120,14 +130,12 @@ func (s *Store) decisionTx(ctx context.Context, act func(*decisionRows) (core.De
 
 func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AdoptDecision")
-	var decision core.Decision
-	err := s.WithTaskSideEffectLock(ctx, store.DecisionReplaceLockKey(id), func(ctx context.Context) (err error) {
-		decision, err = s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
-			return store.AdoptDecision(ctx, rows, id)
-		})
-		return err
+	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
+		if err := lockDecisionReplacementTx(ctx, rows.tx, id); err != nil {
+			return core.Decision{}, err
+		}
+		return store.AdoptDecision(ctx, rows, id)
 	})
-	return decision, err
 }
 
 // WithDecisionReplaceLocks nests session locks, which all sit on the one
@@ -172,14 +180,15 @@ func (s *Store) ActivateInitialDecision(ctx context.Context, decision core.Decis
 	if err = store.CheckDecisionRepositories(ctx, s, decision); err != nil {
 		return core.Decision{}, err
 	}
-	return store.ActivateUnderReplaceLock(ctx, s.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
-		return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
-			// The lock also keeps two starts from recording the same choice twice.
-			if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-				return core.Decision{}, err
-			}
-			return store.ActivateInitialDecision(ctx, rows, decision)
-		})
+	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
+		if err := lockDecisionReplacementTx(ctx, rows.tx, decision.Supersedes); err != nil {
+			return core.Decision{}, err
+		}
+		// This lock also keeps two starts from recording the same choice twice.
+		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
+			return core.Decision{}, err
+		}
+		return store.ActivateInitialDecision(ctx, rows, decision)
 	})
 }
 

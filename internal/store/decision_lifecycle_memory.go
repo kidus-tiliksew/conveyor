@@ -96,21 +96,35 @@ func (m *memory) nextDecisionIDLocked(workspace string) string {
 	return fmt.Sprintf("DEC-%d", high+1)
 }
 
+// underReplaceLock runs act under the mutex while it holds the lock of the
+// decision that act changes or replaces. No act waits for that lock while it
+// holds the mutex.
+func (m *memory) underReplaceLock(ctx context.Context, replaced string, act func(context.Context) (core.Decision, error)) (core.Decision, error) {
+	var decision core.Decision
+	locked := func(ctx context.Context) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		changed, err := act(ctx)
+		if err == nil {
+			decision = m.decisionWithSupersessionSweepLocked(changed)
+		}
+		return err
+	}
+	if replaced == "" {
+		err := locked(ctx)
+		return decision, err
+	}
+	err := m.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(replaced), locked)
+	return decision, err
+}
+
 func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Decision{}, err
 	}
-	var decision core.Decision
-	err := m.WithTaskSideEffectLock(ctx, DecisionReplaceLockKey(id), func(ctx context.Context) error {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		adopted, err := AdoptDecision(ctx, m.decisionRowsLocked(ctx), id)
-		if err == nil {
-			decision = m.decisionWithSupersessionSweepLocked(adopted)
-		}
-		return err
+	return m.underReplaceLock(ctx, id, func(ctx context.Context) (core.Decision, error) {
+		return AdoptDecision(ctx, m.decisionRowsLocked(ctx), id)
 	})
-	return decision, err
 }
 
 func (m *memory) WithDecisionReplaceLocks(ctx context.Context, _ string, decisionIDs []string, fn func(context.Context) error) error {
@@ -131,16 +145,23 @@ func (m *memory) RecordTaskDecision(ctx context.Context, request TaskDecisionReq
 	if err != nil {
 		return core.Decision{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	order, ok := m.workOrders[request.Claim.WorkOrderID]
-	if !ok || m.tasks[order.TaskID].Workspace != workspaceOrDefault(ctx, "") {
-		return core.Decision{}, fmt.Errorf("%w: work order %s", ErrNotFound, request.Claim.WorkOrderID)
-	}
-	if decision, err = RecordTaskDecision(ctx, m.decisionRowsLocked(ctx), request, decision, order); err != nil {
-		return core.Decision{}, err
-	}
-	return m.decisionWithSupersessionSweepLocked(decision), nil
+	// A running merge has read the task's decisions, so a new one waits for it,
+	// as it waits for the task lock in the databases.
+	var recorded core.Decision
+	err = m.WithTaskSideEffectLock(ctx, request.TaskID, func(ctx context.Context) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		order, ok := m.workOrders[request.Claim.WorkOrderID]
+		if !ok || m.tasks[order.TaskID].Workspace != workspaceOrDefault(ctx, "") {
+			return fmt.Errorf("%w: work order %s", ErrNotFound, request.Claim.WorkOrderID)
+		}
+		stored, err := RecordTaskDecision(ctx, m.decisionRowsLocked(ctx), request, decision, order)
+		if err == nil {
+			recorded = m.decisionWithSupersessionSweepLocked(stored)
+		}
+		return err
+	})
+	return recorded, err
 }
 
 func (m *memory) ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error) {
@@ -151,14 +172,8 @@ func (m *memory) ActivateInitialDecision(ctx context.Context, decision core.Deci
 	if err != nil {
 		return core.Decision{}, err
 	}
-	return ActivateUnderReplaceLock(ctx, m.WithTaskSideEffectLock, decision, func(ctx context.Context) (core.Decision, error) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		active, err := ActivateInitialDecision(ctx, m.decisionRowsLocked(ctx), decision)
-		if err != nil {
-			return core.Decision{}, err
-		}
-		return m.decisionWithSupersessionSweepLocked(active), nil
+	return m.underReplaceLock(ctx, decision.Supersedes, func(ctx context.Context) (core.Decision, error) {
+		return ActivateInitialDecision(ctx, m.decisionRowsLocked(ctx), decision)
 	})
 }
 
