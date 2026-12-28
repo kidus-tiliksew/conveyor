@@ -9,6 +9,7 @@ import {
   type DecisionFilter,
   decisionDate,
   decisionFilters,
+  decisionHeadline,
   findDecision,
   formatDecisionDate,
   inFilter,
@@ -243,7 +244,7 @@ function DecisionRow({ decision, citingCount }: { decision: Decision; citingCoun
                 line clamp; search still reads the stored text (AC-7.3). */}
             <p className="line-clamp-3 text-sm text-foreground sm:line-clamp-2" data-decision-preview>
               {clauses?.[0] && '(1) '}
-              <InlineMarkdown>{clauses?.[0] || decision.statement}</InlineMarkdown>
+              <InlineMarkdown>{decisionHeadline(decision.statement)}</InlineMarkdown>
             </p>
             <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
               {decision.status !== 'confirmed' && (

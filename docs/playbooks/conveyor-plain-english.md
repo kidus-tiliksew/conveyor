@@ -17,7 +17,7 @@ text that can use every glossary name.
 ## Scope
 
 The profile applies to new and changed text of these kinds
-(DEC-291(1), (2); DEC-186(7), (8)):
+(DEC-291(1), (2); DEC-295(3)):
 
 - Timeline text: progress messages, release and checkpoint reasons, verdict
   summaries, decision reasons, and verification summaries.
@@ -30,11 +30,11 @@ The profile applies to new and changed text of these kinds
 - The opening section of an execution plan, the summary of a pull request
   body, and the note that goes with a document proposal
   (req-readable-agent-text AC-2.5).
-- Requirements, System Design documents, and decisions, as
-  [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them)
-  describes (DEC-186(8)).
 
-The profile does not apply to reference documents (DEC-291(3)).
+The profile does not apply to reference documents (DEC-291(3)). It also does
+not apply to requirements, System Design documents, and decisions. Those three
+use clear, natural English, as
+[docs/writing-documents.md](../writing-documents.md) describes (DEC-295(2)).
 
 Apply the profile to new and changed text only. Do not rewrite old text only
 to meet the profile. A later change to old text brings that text under the
@@ -90,7 +90,7 @@ Each rule is a test that a reader can apply to one sentence or one paragraph.
 ## Text for a person
 
 Text that the factory or an agent addresses to a person who manages tasks
-has one reader (DEC-186(1)). Write to that person as "you". The person has not
+has one reader (DEC-295(3)). Write to that person as "you". The person has not
 read the design documents. This text includes task descriptions, questions,
 gate offers, status lines, timeline text, dashboard text, and command messages.
 It follows rules 1 to 11 and four more rules (req-readable-agent-text AC-2.1 to AC-2.3):
@@ -118,7 +118,7 @@ An example of rule 13:
 ### Word list for people
 
 A person can read these 41 words without a meaning in the same sentence
-(DEC-186(2)). Each word has one line of meaning.
+(DEC-295(3)). Each word has one line of meaning.
 
 **Places and things**
 
@@ -193,7 +193,7 @@ A person can read these 41 words without a meaning in the same sentence
 
 ### Names for people
 
-For a person, one thing has one name (DEC-186(4)). This table gives the name
+For a person, one thing has one name (DEC-295(3)). This table gives the name
 for each thing that has several names today.
 
 | Thing and its other names | Name for people |
@@ -209,34 +209,6 @@ for each thing that has several names today.
 
 When you name a commit, explain it as a saved version of the code. Keep a
 reply label, such as `Request changes`, exactly as the gate tables give it.
-
-## Documents for the person who confirms them
-
-A person reads and confirms each requirement, System Design document, and
-decision. Write each one for that person first (DEC-186(8)).
-
-- Open the statement of a decision with one sentence that says what is
-  decided.
-- Write a statement with more than one rule as a numbered list. Put one rule
-  in each item.
-- **Requirement.** After the title, say what people get and why.
-- **Component and feature design.** Give both designs a title and one or two
-  sentences about their purpose.
-- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
-  has at most 25 words. These limits are ceilings, not targets (DEC-191).
-- After the opening, put dependencies on one line:
-  `Links: <requirements, decisions and designs>`. Use words elsewhere, not
-  requirement, criterion or decision numbers (DEC-189).
-- Apply the profile to new and changed text of these three kinds, as advice.
-  Code, identifiers, commands, paths, quoted text, and official names stay
-  exempt.
-- Rewrite confirmed documents in batches after the checks and guidance ship.
-  Until its batch, keep the current shape. Add no detail that fails the content
-  test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Find the sensitive areas in that repository's own
-  `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
-  File a task to add a test for each removed rule in those areas that has no
-  test, even when its new home is nowhere (DEC-190).
 
 ## Exemptions
 

@@ -2155,8 +2155,8 @@ func sizeWarningsByVersion(t *testing.T, body []byte) map[int][]string {
 	return byVersion
 }
 
-// A sentence of 30 words, which passes the 25-word sentence limit.
-var sizeWarningsLongSentence = strings.TrimSpace(strings.Repeat("word ", 29)) + " end."
+// A sentence of 40 words, which passes the 35-word sentence guideline.
+var sizeWarningsLongSentence = strings.TrimSpace(strings.Repeat("word ", 39)) + " end."
 
 // The requirement detail read carries the shared size measure's sentences on
 // each pending version that passes a limit, and on nothing else
@@ -2194,8 +2194,8 @@ func TestRequirementDetailSizeWarnings(t *testing.T) {
 	}
 	want := core.DocumentSizeWarnings(core.SizeKindRequirement, core.SizeContent{Markdown: "# Sizes", Statements: oversized()})
 	if !reflect.DeepEqual(want, []string{
-		"This requirement has 8 statements. The limit is 7.",
-		"1 sentence is longer than 25 words. The longest has 30.",
+		"This requirement has 8 statements (guideline: 7). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.",
+		"1 sentence has over 35 words (longest: 40). Split run-on sentences for clarity rather than compressing into shorthand.",
 	}) {
 		t.Fatalf("shared measure sentences=%q", want)
 	}

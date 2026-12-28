@@ -1678,8 +1678,8 @@ test('a pending System Design version shows its size sentences in the Inbox and 
   const number = '1234567890'.repeat(6)
   const word = `Unbroken${'word'.repeat(24)}`
   let warnings: string[] | undefined = [
-    `This design has ${number} words. The limit is 600.`,
-    `1 sentence is longer than 25 words. The longest has ${word}.`,
+    `This design has ${number} words (guideline: 600). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.`,
+    `1 sentence has over 35 words (longest: ${word}). Split run-on sentences for clarity rather than compressing into shorthand.`,
   ]
   // The confirmed version carries a list too, which the page must not show.
   const confirmed = { ...first, size_warnings: ['A confirmed version shows no note.'] }
@@ -1803,7 +1803,9 @@ test('a pending System Design version shows its size sentences in the Inbox and 
   // detail on every mount, and the page shows what the last read returned.
   await page.goto('/w/demo/system-design?document=design-dispatch&target=2')
   await expect(lines).toHaveText(warnings)
-  warnings = ['This design has 9 steps. The limit is 8.']
+  warnings = [
+    'This design has 9 steps (guideline: 8). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.',
+  ]
   await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Inbox' }).click()
   await expect(changes.locator('[data-size-note] p')).toHaveText(warnings)
   await expect(footer.getByRole('button', { name: 'Confirm' })).toBeEnabled()

@@ -756,8 +756,9 @@ test('a choice sends one request as stated, refetches the inbox and the badge, a
   }
 })
 
-const longDecision =
+const longDecisionSummary =
   'All FunnelFlux repositories are registered in the demo workspace, each with its own verification kit, its own review seats, and a merge gate that the operator decides for every pull request.'
+const longDecision = `${longDecisionSummary}\n\n1. Each repository names its own reviewers.\n2. No repository shares a merge gate.`
 
 // Document proposals as the server states them (feature-operator-next-action
 // NA-4, NA-5): the stored fields, a read-time age, and the label, question and
@@ -817,7 +818,7 @@ function proposalFixture(): Fixture {
 test('every proposal tier still confirms and dismisses from the inbox without task wait copy', async ({
   page,
   context,
-}) => {
+}, testInfo) => {
   const fixture = proposalFixture()
   fixture.documents = {
     '/v1/requirements/req-attention': versionView('requirement', 'req-attention', 2, 3),
@@ -869,7 +870,29 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
   await footer().getByRole('button', { name: 'Confirm' }).click()
   await expect(decisionRows(page)).toHaveCount(3)
 
+  // The row and the heading show the decision's summary without its rules, and
+  // the body renders the whole statement once.
   const decision = await select(page, 'All FunnelFlux repositories')
+  await expect(
+    decisionRows(page).filter({ hasText: 'All FunnelFlux repositories' }).locator('[data-row-title]'),
+  ).toHaveText(longDecisionSummary)
+  await expect(decision.locator('[data-detail-title]')).toHaveText(longDecisionSummary)
+  await expect(decision).toHaveAttribute('aria-label', longDecisionSummary)
+  await expect(
+    decision.getByRole('region', { name: 'Proposed decision' }).locator('ol').getByRole('listitem'),
+  ).toHaveText(['Each repository names its own reviewers.', 'No repository shares a merge gate.'])
+  await expect(decision.getByText('No repository shares a merge gate.')).toHaveCount(1)
+  // The Playwright report carries both images for the reviewer.
+  for (const [width, height] of [
+    [375, 812],
+    [1280, 900],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await testInfo.attach(`inbox-decision-summary-${width}.png`, {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+  }
   await expect(decision.getByRole('region', { name: 'Proposed decision' })).toContainText(
     'One shared kit was rejected: repositories diverge.',
   )
@@ -926,7 +949,7 @@ const dismissalTargets = {
     dismiss: '/v1/system-designs/design-dashboard/versions/4/dismiss',
   },
   'DEC-16': {
-    title: longDecision,
+    title: longDecisionSummary,
     key: 'decision:DEC-16:0',
     version: 0,
     read: '/v1/decisions/DEC-16',

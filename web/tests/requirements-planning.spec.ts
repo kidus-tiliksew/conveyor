@@ -992,7 +992,14 @@ test('requirements deep-link exact versions, render statements, diff pending int
     origin: 'operator',
     origin_session_id: undefined,
     content:
-      'Keep retries bounded and observable.\n\n```conveyor:requirements\n- id: REQ-1\n  statement: Retries stop after a finite limit.\n```',
+      'Keep retries bounded and observable.\n\n```conveyor:requirements\n- id: REQ-1\n  statement: Retries stop after a finite limit.\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: The record shows the limit.\n```',
+    statements: [
+      {
+        id: 'REQ-1',
+        statement: 'Retries stop after a finite limit.',
+        acceptance_criteria: [{ id: 'AC-1.1', statement: 'The record shows the limit.' }],
+      },
+    ],
   }
   const pending3 = {
     ...pending2,
@@ -1048,6 +1055,11 @@ test('requirements deep-link exact versions, render statements, diff pending int
   await expect(statement).toBeVisible()
   // The statement fills its card's measure instead of balancing its lines (REQ-2 AC-2.1).
   await expect(statement).not.toHaveCSS('text-wrap', /\bbalance\b/)
+  await expect(statements.getByRole('heading', { name: 'Acceptance criteria', exact: true })).toBeVisible()
+  const criterionLink = statements.getByRole('link', { name: 'Link to AC-1.1', exact: true })
+  await expect(criterionLink).toHaveText('AC-1.1')
+  await expect(criterionLink).toHaveAttribute('href', '#ac-1.1')
+  await expect(statements.locator('[id="ac-1.1"]')).toBeVisible()
   await expect(page.getByText('conveyor:requirements')).toHaveCount(0)
   await page.getByRole('tab', { name: 'history', exact: true }).click()
   await page.getByRole('button', { name: 'Compare version 2', exact: true }).click()
@@ -1073,7 +1085,17 @@ for (const width of [375, 1280]) {
       confirmed: true,
       confirmed_at: '2026-07-30T10:06:00Z',
       content: 'Keep retries bounded.',
-      statements: [{ id: 'REQ-1', statement, acceptance_criteria: [{ id: 'AC-1.1', statement: criterion }] }],
+      statements: [
+        { id: 'REQ-1', statement, acceptance_criteria: [{ id: 'AC-1.1', statement: criterion }] },
+        {
+          id: 'REQ-12',
+          statement: 'An operator can read every recorded attempt.',
+          acceptance_criteria: [
+            { id: 'AC-12.9', statement: 'The record lists each attempt in order.' },
+            { id: 'AC-12.10', statement: criterion },
+          ],
+        },
+      ],
     }
     const view = { ...requirement, current_version: confirmed, pending_versions: [], migrated_seed: false }
     await page.setViewportSize({ width, height: 900 })
@@ -1093,7 +1115,13 @@ for (const width of [375, 1280]) {
     await page.goto('/w/demo/requirements?requirement=req-retries')
     const statements = page.getByRole('region', { name: 'Requirement statements' })
     await expect(statements.getByText(statement, { exact: true })).toBeVisible()
-    await expect(statements.getByText(criterion, { exact: true })).toBeVisible()
+    await expect(statements.getByText(criterion, { exact: true })).toHaveCount(2)
+    await expect(statements.getByRole('heading', { name: 'Acceptance criteria', exact: true })).toHaveCount(2)
+    // A long identifier stays whole on one line beside its text.
+    const longLabel = statements.getByRole('link', { name: 'Link to AC-12.10', exact: true })
+    await expect(longLabel).toHaveText('AC-12.10')
+    expect(await longLabel.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0)
+    expect((await longLabel.boundingBox())?.height).toBe(20)
     await page.evaluate(() => document.fonts.ready)
     await statements.evaluate((element) => element.scrollIntoView({ block: 'center' }))
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
@@ -1101,6 +1129,10 @@ for (const width of [375, 1280]) {
     const file = `requirement-statement-${width}.png`
     const image = await page.screenshot({ path: shots ? `${shots}/${file}` : undefined })
     await testInfo.attach(file, { body: image, contentType: 'image/png' })
+    await longLabel.focus()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/#ac-12\.10$/)
+    await expect(page.locator('[id="ac-12.10"]')).toBeInViewport()
   })
 }
 

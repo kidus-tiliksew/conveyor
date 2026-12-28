@@ -1713,9 +1713,9 @@ func TestPlanningDocumentToolsReturnSizeWarnings(t *testing.T) {
 				}
 				designContent = "# Size\n\n" + sizeTestProse(940) + sizeTestGoverns
 				decisionStatement = "**Keep it short.**\n\n1. One.\n2. Two.\n3. Three.\n4. Four.\n5. Five.\n6. Six."
-				requirementWarnings = []string{"This requirement has 9 statements. The limit is 7."}
-				designWarnings = []string{"This design has 941 words. The limit is 600."}
-				decisionWarnings = []string{"This decision has 6 rules. The limit is 5."}
+				requirementWarnings = []string{"This requirement has 9 statements (guideline: 7). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}
+				designWarnings = []string{"This design has 941 words (guideline: 600). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}
+				decisionWarnings = []string{"This decision has 6 rules (guideline: 5). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria."}
 			}
 			requirement := func(extra map[string]any) string {
 				args := map[string]any{"prose": "# Size", "statements": statements}
@@ -1817,7 +1817,7 @@ func TestPlanningSizeWarningsCountTowardTheResultLimit(t *testing.T) {
 	for index := 1; index <= 11; index++ {
 		rules += fmt.Sprintf("%d. Rule.\n", index)
 	}
-	body := "# Size\n\n## How it works\n\n" + steps + "\n## Rules\n\n" + rules + "\n" + sizeTestProse(600) + "\n\n" + strings.Repeat("word ", 30) + "end."
+	body := "# Size\n\n## How it works\n\n" + steps + "\n## Rules\n\n" + rules + "\n" + sizeTestProse(600) + "\n\n" + strings.Repeat("word ", 40) + "end."
 	draft := func(padding int) map[string]any {
 		t.Helper()
 		content := body + "\n\n```text\n" + strings.Repeat("x", padding) + "\n```" + sizeTestGoverns
@@ -1841,10 +1841,10 @@ func TestPlanningSizeWarningsCountTowardTheResultLimit(t *testing.T) {
 		return copied
 	}
 	wantWarnings := []any{
-		"This design has 656 words. The limit is 600.",
-		"This design has 9 steps. The limit is 8.",
-		"This design has 11 rules. The limit is 10.",
-		"1 sentence is longer than 25 words. The longest has 31.",
+		"This design has 666 words (guideline: 600). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.",
+		"This design has 9 steps (guideline: 8). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.",
+		"This design has 11 rules (guideline: 10). Consider splitting broad scope or moving implementation detail to code rather than squeezing prose or cramming peer concepts into acceptance criteria.",
+		"1 sentence has over 35 words (longest: 41). Split run-on sentences for clarity rather than compressing into shorthand.",
 	}
 
 	// Padding that makes the result with its warnings exactly the limit.

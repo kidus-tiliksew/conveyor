@@ -12,7 +12,7 @@ import { Kbd } from './inbox-keyboard'
 import { compactAge, DueChip, inboxKind, itemKind, KindIcon, toneBar, UnblocksMark, useMinuteClock } from './inbox-kind'
 import { type InboxSearch, isReviewBand, type ReviewBand, reviewBandLabels } from './inbox-search'
 import { inboxItemKey } from './inbox-selection'
-import { knownTier, proposalAge, tierLabels } from './proposal-card'
+import { knownTier, proposalAge, proposalHeadline, tierLabels } from './proposal-card'
 
 // The Inbox's review list: decisions, then feedback. One compact row per item,
 // in the server's order, with a heading where each band starts. The heading
@@ -258,7 +258,7 @@ function describeRow(item: InboxItem, now: number) {
     const age = proposalAge(proposal)
     return {
       kind,
-      title: proposal.title,
+      title: proposalHeadline(proposal),
       source: '',
       reason: '',
       reasonKey: undefined,
