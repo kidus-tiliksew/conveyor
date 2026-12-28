@@ -6,28 +6,31 @@
 -- An empty summary reads as the statement. No stored text, status, actor, time,
 -- origin or replacement changes.
 ALTER TABLE decisions
-  ADD COLUMN kind text NOT NULL DEFAULT 'standard',
-  ADD COLUMN summary text NOT NULL DEFAULT '',
-  ADD COLUMN requirement_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN governs jsonb NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN target_state text NOT NULL DEFAULT '',
-  ADD COLUMN transition_rules text NOT NULL DEFAULT '',
-  ADD COLUMN rollback_plan text NOT NULL DEFAULT '',
-  ADD COLUMN author_kind text NOT NULL DEFAULT 'human',
-  ADD COLUMN owner_kind text NOT NULL DEFAULT 'human',
-  ADD COLUMN adopted_by text,
-  ADD COLUMN adopted_at timestamptz;
+  ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'standard',
+  ADD COLUMN IF NOT EXISTS summary text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS requirement_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS governs jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS target_state text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS transition_rules text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS rollback_plan text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS author_kind text NOT NULL DEFAULT 'human',
+  ADD COLUMN IF NOT EXISTS owner_kind text NOT NULL DEFAULT 'human',
+  ADD COLUMN IF NOT EXISTS adopted_by text,
+  ADD COLUMN IF NOT EXISTS adopted_at timestamptz;
 
 -- The database derives the effect from the status, so a status that an older
 -- server writes during an upgrade can never leave the two apart.
-ALTER TABLE decisions ADD COLUMN lifecycle text NOT NULL GENERATED ALWAYS AS (
+ALTER TABLE decisions ADD COLUMN IF NOT EXISTS lifecycle text NOT NULL GENERATED ALWAYS AS (
   CASE status WHEN 'proposed' THEN 'pending' WHEN 'confirmed' THEN 'active' ELSE 'lapsed' END
 ) STORED;
 
+ALTER TABLE decisions DROP CONSTRAINT IF EXISTS decisions_kind_check;
 ALTER TABLE decisions ADD CONSTRAINT decisions_kind_check CHECK (kind IN ('standard','architecture'));
+ALTER TABLE decisions DROP CONSTRAINT IF EXISTS decisions_links_check;
 ALTER TABLE decisions ADD CONSTRAINT decisions_links_check CHECK (
   jsonb_typeof(requirement_ids)='array' AND jsonb_typeof(governs)='array');
 -- Only a factory decision changes owner, and only an adoption changes it.
+ALTER TABLE decisions DROP CONSTRAINT IF EXISTS decisions_ownership_check;
 ALTER TABLE decisions ADD CONSTRAINT decisions_ownership_check CHECK (
   (author_kind='human' AND owner_kind='human' AND adopted_by IS NULL AND adopted_at IS NULL)
   OR (author_kind='factory' AND owner_kind='factory' AND adopted_by IS NULL AND adopted_at IS NULL)
@@ -35,8 +38,53 @@ ALTER TABLE decisions ADD CONSTRAINT decisions_ownership_check CHECK (
 );
 
 -- The end of a task finds its pending decisions here.
-CREATE INDEX decisions_origin_task_lifecycle_idx
+CREATE INDEX IF NOT EXISTS decisions_origin_task_lifecycle_idx
   ON decisions(workspace_id,origin_task_id,lifecycle) WHERE origin_task_id IS NOT NULL;
+
+-- Migration 190 generated the activity capture function of decisions from the
+-- columns that existed then. This regenerates it the same way, so a write of
+-- only the new columns, such as an adoption, advances the workspace's activity
+-- revision like any other covered write.
+DO $generate$
+DECLARE
+    projection text;
+    changed text;
+    capture text;
+BEGIN
+    SELECT string_agg('"' || replace(a.attname, '"', '""') || '"', ', ' ORDER BY a.attnum)
+    INTO projection
+    FROM pg_attribute a
+    WHERE a.attrelid = to_regclass('decisions')
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND a.attname <> ALL (ARRAY['context', 'alternatives_rejected']::text[]);
+    IF projection IS NULL THEN
+        RAISE EXCEPTION 'activity revisions: covered table decisions has no covered column';
+    END IF;
+    changed := format('((SELECT %1$s FROM o EXCEPT ALL SELECT %1$s FROM n) UNION ALL (SELECT %1$s FROM n EXCEPT ALL SELECT %1$s FROM o))', projection);
+    capture := 'INSERT INTO workspace_activity_revision_pending AS p (txid, counter_key, revision, event_count, event_max_id) '
+        || 'SELECT pg_current_xact_id(), k.counter_key, 1, 0, 0 FROM (SELECT DISTINCT r.workspace_id FROM %s r) AS k(counter_key) '
+        || 'ON CONFLICT (txid, counter_key) DO UPDATE SET revision = 1';
+    EXECUTE format($fn$
+CREATE OR REPLACE FUNCTION %1$I() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $body$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        %2$s;
+    ELSIF TG_OP = 'DELETE' THEN
+        %3$s;
+    ELSE
+        %4$s;
+    END IF;
+    RETURN NULL;
+END
+$body$$fn$,
+        'conveyor_activity_capture_decisions',
+        format(capture, 'n'),
+        format(capture, 'o'),
+        format(capture, changed));
+END
+$generate$;
 
 -- The event rule keeps every kind that migration 213 admits and adds the three
 -- decision kinds. NOT VALID keeps the table lock from scanning stored rows.

@@ -93,6 +93,9 @@ func (m *memory) nextDecisionIDLocked(workspace string) string {
 }
 
 func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	decision, err := AdoptDecision(ctx, m.decisionRowsLocked(ctx), id)
@@ -103,6 +106,9 @@ func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, e
 }
 
 func (m *memory) RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	decision, err := PrepareTaskDecision(request)
 	if err != nil {
 		return core.Decision{}, err
@@ -120,6 +126,9 @@ func (m *memory) RecordTaskDecision(ctx context.Context, request TaskDecisionReq
 }
 
 func (m *memory) ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	decision, err := PrepareInitialDecision(decision)
 	if err != nil {
 		return core.Decision{}, err
@@ -147,6 +156,9 @@ func (m *memory) taskDecisionMergeRefusalLocked(ctx context.Context, task core.T
 // stored workspace settings that only this store keeps.
 
 func (m *volatileMemory) ProposeDecision(ctx context.Context, decision core.Decision) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	if err := CheckDecisionRepositories(ctx, m, decision); err != nil {
 		return core.Decision{}, err
 	}
@@ -154,6 +166,9 @@ func (m *volatileMemory) ProposeDecision(ctx context.Context, decision core.Deci
 }
 
 func (m *volatileMemory) RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	if err := CheckDecisionRepositories(ctx, m, request.Decision); err != nil {
 		return core.Decision{}, err
 	}
@@ -161,6 +176,9 @@ func (m *volatileMemory) RecordTaskDecision(ctx context.Context, request TaskDec
 }
 
 func (m *volatileMemory) ActivateInitialDecision(ctx context.Context, decision core.Decision) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
 	if err := CheckDecisionRepositories(ctx, m, decision); err != nil {
 		return core.Decision{}, err
 	}
