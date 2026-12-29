@@ -107,11 +107,14 @@ function DecisionModeCard({ workspace, level, id }: Props) {
                 )}
               </div>
               <p className="text-xs leading-5 text-muted">
-                Agents can record choices within this mode. Each choice waits for review and takes effect when its task
-                merges. When you allow less, you must adopt or dismiss each waiting choice that goes beyond the new
-                mode.
+                Agents can record choices within this mode. Each one waits for review and takes effect on merge.
               </p>
               <p className="text-xs leading-5 text-muted">{effectText(level, read.data)}</p>
+              {canEdit && editing && (
+                <p className="text-xs leading-5 text-muted">
+                  When you allow less, you must adopt or dismiss each waiting choice that goes beyond the new mode.
+                </p>
+              )}
               {canEdit && editing && (
                 <DecisionModeForm
                   workspace={workspace}

@@ -276,6 +276,7 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   await page.goto(pages.task)
   const card = section(page)
   await card.getByRole('button', { name: 'Change' }).click()
+  await expect(card).toContainText('When you allow less, you must adopt or dismiss each waiting choice')
   await expect(card.getByRole('radio')).toHaveCount(4)
   await expect(card.getByRole('radio', { name: 'Use the mode of its crate or workspace' })).toBeChecked()
   await expect(card.getByRole('button', { name: 'Save mode' })).toBeDisabled()
