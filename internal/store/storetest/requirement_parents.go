@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -150,7 +151,7 @@ func (w parentWorld) want(t *testing.T, id, current string, versions ...string) 
 }
 
 func runRequirementParents(t *testing.T, factory RequirementFactory) {
-	st, ctx, _ := newRequirementFixture(t, factory)
+	st, ctx, workspace := newRequirementFixture(t, factory)
 	w := parentWorld{st, ctx}
 	text := func(value string) *string { return &value }
 
@@ -377,6 +378,118 @@ func runRequirementParents(t *testing.T, factory RequirementFactory) {
 				w.want(t, a, "", "", b)
 				w.want(t, b, a, "", a)
 			}
+		}
+	})
+
+	t.Run("a task receives every parent up to the root", func(t *testing.T) {
+		newTask := func(requirements ...string) string {
+			t.Helper()
+			id := core.NewTaskID()
+			if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, CreatedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			if len(requirements) > 0 {
+				if _, err := st.UpdateTaskContext(ctx, id, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: requirements}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return id
+		}
+		// check compares the whole delivered set with the confirmed records.
+		check := func(name, taskID string, want map[string]int) {
+			t.Helper()
+			served, err := store.ServedRequirementsForTask(ctx, st, taskID)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got := map[string]int{}
+			for i, requirement := range served.Requirements {
+				got[requirement.ID] = requirement.Version
+				if i > 0 && served.Requirements[i-1].ID >= requirement.ID {
+					t.Fatalf("%s: %s follows %s", name, requirement.ID, served.Requirements[i-1].ID)
+				}
+				version, err := st.GetRequirementVersion(ctx, requirement.ID, requirement.Version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if requirement.Title != "Tree "+requirement.ID || !reflect.DeepEqual(requirement.Statements, version.Statements) {
+					t.Fatalf("%s: delivered %+v, want the text of %+v", name, requirement, version)
+				}
+			}
+			if !reflect.DeepEqual(got, want) || len(served.Requirements) != len(want) {
+				t.Fatalf("%s: delivered %v, want %v", name, got, want)
+			}
+		}
+		root := w.add(t, "")
+		area := w.add(t, root)
+		left, right := w.add(t, area), w.add(t, area)
+		w.add(t, left)
+		other := w.add(t, "")
+		otherChild := w.add(t, other)
+		// A mention in the text is no link to another branch.
+		revision := w.version(left, nil)
+		revision.Content += "\n\nSee " + otherChild + "."
+		revision.Statements = []core.RequirementStatement{requirementStatement("REQ-1", "The second text, beside "+otherChild+".")}
+		stored, err := st.ProposeRequirementVersion(ctx, revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = w.confirm(left, stored.Version); err != nil {
+			t.Fatal(err)
+		}
+
+		check("no link", newTask(), map[string]int{})
+		check("a flat requirement", newTask(other), map[string]int{other: 1})
+		siblings := newTask(left, right)
+		check("two children", siblings, map[string]int{left: 2, right: 1, area: 1, root: 1})
+		check("an explicit link to another branch", newTask(left, otherChild), map[string]int{left: 2, area: 1, root: 1, otherChild: 1, other: 1})
+
+		// A proposed link is no authority until a person confirms it.
+		proposed := newTask()
+		if _, err = st.ProposeRequirementServes(ctx, proposed, left, core.RequirementServesPlanning, false); err != nil {
+			t.Fatal(err)
+		}
+		check("a proposed link", proposed, map[string]int{})
+
+		// A move counts only from its confirmation.
+		move := w.propose(t, left, &other)
+		check("a proposed move", siblings, map[string]int{left: 2, right: 1, area: 1, root: 1})
+		if err = w.confirm(left, move.Version); err != nil {
+			t.Fatal(err)
+		}
+		check("a confirmed move", siblings, map[string]int{left: move.Version, other: 1, right: 1, area: 1, root: 1})
+
+		// An archived parent stays in the chain and shows its state, and its
+		// successor does not join.
+		if err = st.ArchiveRequirement(ctx, area, requirementConformanceActor, []string{otherChild}); err != nil {
+			t.Fatal(err)
+		}
+		held := newTask(right)
+		check("an archived parent", held, map[string]int{right: 1, area: 1, root: 1})
+		served, err := store.ServedRequirementsForTask(ctx, st, held)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, requirement := range served.Requirements {
+			if requirement.Archived != (requirement.ID == area) || (len(requirement.SupersededBy) == 1) != (requirement.ID == area) {
+				t.Fatalf("delivered %+v, want only %s archived with its successor", requirement, area)
+			}
+		}
+
+		// The limit counts parents, and a set over it delivers nothing.
+		const limit = 8
+		leaf := w.add(t, "")
+		for range limit - 1 {
+			leaf = w.add(t, leaf)
+		}
+		served, err = store.ServedRequirementsForTask(ctx, st, newTask(leaf), limit)
+		if err != nil || len(served.Requirements) != limit {
+			t.Fatalf("a chain at the limit delivered %d requirements: %v", len(served.Requirements), err)
+		}
+		var budget *store.AuthorityBudgetError
+		served, err = store.ServedRequirementsForTask(ctx, st, newTask(w.add(t, leaf)), limit)
+		if !errors.As(err, &budget) || budget.Limit != limit || len(served.Requirements) != 0 {
+			t.Fatalf("a chain over the limit delivered %+v: %v", served.Requirements, err)
 		}
 	})
 

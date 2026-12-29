@@ -1009,8 +1009,9 @@ to the other. Every stage except risk carries it:
   "decision_list_note": "Use list_decisions to find decisions. …"}}
 ```
 
-- A decision matches when it names a requirement that the task serves directly,
-  or a path glob of the task's repository that covers one of the task's paths.
+- A decision matches when it names a requirement that the task serves directly
+  or any parent of that requirement up to the root. It also matches when a path
+  glob of the task's repository covers one of the task's paths.
   `requirement_ids` and `governed_paths` hold every reason. `matching_paths`
   holds at most 20 paths, and `matching_path_count` counts them all.
 - The task's paths are the repository paths that its title, its body, and the
@@ -1026,8 +1027,9 @@ to the other. Every stage except risk carries it:
 - A claimed review or verification matches the requirements and decisions that
   its claim fixed. Every other order matches the current ones. Conveyor works
   the list out at each read and saves nothing.
-- A decision on a parent of a served requirement is not matched yet, because
-  Conveyor stores no requirement tree.
+- The role prompt lists the same requirements: each one that the task serves
+  directly and each parent up to the root, once. A requirement in another
+  branch counts only when the task links it explicitly.
 
 **Reading further.** Use `search_documents` and the `outline` and `section_id`
 modes of `get_document` ([Design document reads](#design-document-reads)), and

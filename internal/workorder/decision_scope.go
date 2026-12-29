@@ -40,7 +40,9 @@ func (s *Service) decisionScopeForOrder(ctx context.Context, cfg *config.Config,
 	return scope, nil
 }
 
-// servedRequirementIDs are the requirements that the task serves directly.
+// servedRequirementIDs are the requirements that the order delivers: the ones
+// that the task serves directly and their parents up to each root. The caller
+// already resolved them, so a fixed set never mixes with a later move.
 func servedRequirementIDs(served []core.ServedRequirementContext) []string {
 	ids := make([]string, 0, len(served))
 	for _, requirement := range served {
