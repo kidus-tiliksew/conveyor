@@ -26,6 +26,8 @@ type planParentServer struct {
 	lose  bool
 	// beforePost runs once, after the push's checks and before its next post.
 	beforePost func()
+	// dropNextPost loses the next lost post on its way, so nothing is stored.
+	dropNextPost bool
 }
 
 func newPlanParentServer(t *testing.T) *planParentServer {
@@ -36,10 +38,11 @@ func newPlanParentServer(t *testing.T) *planParentServer {
 	handler := server.Handler()
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		lose := false
+		lose, drop := false, false
 		if r.Method == http.MethodPost {
 			s.posts = append(s.posts, r.URL.Path)
 			lose, s.lose = s.lose, false
+			drop, s.dropNextPost = s.dropNextPost, false
 			if s.beforePost != nil {
 				s.beforePost()
 				s.beforePost = nil
@@ -50,7 +53,9 @@ func newPlanParentServer(t *testing.T) *planParentServer {
 			handler.ServeHTTP(w, r)
 			return
 		}
-		handler.ServeHTTP(httptest.NewRecorder(), r)
+		if !drop {
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+		}
 		connection, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			t.Error(err)
@@ -479,37 +484,75 @@ func TestPlanPushChecksADraftedParent(t *testing.T) {
 }
 
 // Another person moves the requirement between the push's checks and its post.
-// The post keeps the new parent, and its lost answer is still found.
+// The post keeps the new parent, and its lost answer is still found. A proposal
+// of the same text in another place is never taken for it, because a
+// confirmation would then undo the move.
 func TestPlanPushRecoversAParentInheritedAfterTheCheck(t *testing.T) {
-	s := newPlanParentServer(t)
-	s.seed("req-one", "")
-	s.seed("req-two", "")
-	s.seed("req-item", "req-one")
-	root := newPlanDraftDir(t)
-	writePlanParentItem(t, root, PlanModeRevise, "req-item")
 	document, err := planRequirementContent(planParentText("req-item"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.beforePost = func() {
+	propose := func(s *planParentServer, parent string) int {
 		version, err := s.st.ProposeRequirementVersion(s.ctx, core.RequirementVersion{RequirementID: "req-item", Content: document.Markdown,
-			Statements: document.Statements, Origin: core.RequirementOriginOperator, ParentID: "req-two"})
-		if err == nil {
-			_, _, err = s.st.ConfirmRequirementVersion(s.ctx, "req-item", version.Version)
-		}
+			Statements: document.Statements, Origin: core.RequirementOriginOperator, ParentID: parent})
 		if err != nil {
 			t.Error(err)
 		}
+		return version.Version
 	}
-	s.loseNextAnswer()
-	if out, err := pushPlan(t, root, PlanLayerRequirements); err == nil {
-		t.Fatalf("the lost answer went unnoticed:\n%s", out)
-	}
-	s.want("req-item", "req-two", "req-one", "req-two", "req-two")
-	s.takePosts()
-	expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "recovered req-item:", "req-item v3")
-	if posts := s.takePosts(); len(posts) != 0 {
-		t.Fatalf("recovery posted %v", posts)
+	for name, tc := range map[string]struct {
+		// rival proposes the text under the old parent after the lost post.
+		rival bool
+		// unsent loses the post before the server gets it.
+		unsent   bool
+		versions []string
+		want     []string
+	}{
+		"alone":                  {versions: []string{"req-one", "req-two", "req-two"}},
+		"beside another place":   {rival: true, versions: []string{"req-one", "req-two", "req-two", "req-one"}, want: []string{"v3 (pending, has parent req-two)", "v4 (pending, has parent req-one)"}},
+		"only the other's place": {rival: true, unsent: true, versions: []string{"req-one", "req-two", "req-one"}, want: []string{"pending req-item v3 has its text but has parent req-one"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newPlanParentServer(t)
+			s.seed("req-one", "")
+			s.seed("req-two", "")
+			s.seed("req-item", "req-one")
+			root := newPlanDraftDir(t)
+			writePlanParentItem(t, root, PlanModeRevise, "req-item")
+			s.beforePost = func() {
+				if _, _, err := s.st.ConfirmRequirementVersion(s.ctx, "req-item", propose(s, "req-two")); err != nil {
+					t.Error(err)
+				}
+			}
+			s.dropNextPost = tc.unsent
+			s.loseNextAnswer()
+			if out, err := pushPlan(t, root, PlanLayerRequirements); err == nil {
+				t.Fatalf("the lost answer went unnoticed:\n%s", out)
+			}
+			if tc.rival {
+				propose(s, "req-one")
+			}
+			s.want("req-item", "req-two", tc.versions...)
+			s.takePosts()
+			if tc.want == nil {
+				expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "recovered req-item:", "req-item v3")
+			} else {
+				for _, flags := range [][]string{nil, {"--confirm"}} {
+					out, err := pushPlan(t, root, PlanLayerRequirements, flags...)
+					if err == nil {
+						t.Fatalf("push %v took another person's place:\n%s", flags, out)
+					}
+					expectPlanLine(t, out, "req-item: AC-3.13: ", tc.want...)
+					if record := planPushRecord(t, root, "req-item"); record.Phase != PlanPushIntent {
+						t.Fatalf("push %v adopted %+v", flags, record)
+					}
+				}
+				s.want("req-item", "req-two", tc.versions...)
+			}
+			if posts := s.takePosts(); len(posts) != 0 {
+				t.Fatalf("recovery posted %v", posts)
+			}
+		})
 	}
 }
 

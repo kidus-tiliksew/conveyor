@@ -225,7 +225,8 @@ type planDocumentRecovery struct {
 // version newer than every version the record names is then reported, because
 // it can be the lost post or a version of another person. The same text does
 // not identify the post either when two such versions hold it, because no
-// version names its author.
+// version names its author. The same holds for two versions with the text in
+// different places of the tree, whatever the record names.
 func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
 		number    int
@@ -235,7 +236,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		dismissed bool
 	}
 	var versions, laterParents []version
-	current, reopenable, wantParent := 0, false, ""
+	current, reopenable, wantParent, currentParent := 0, false, "", ""
 	switch item.Kind {
 	case PlanKindRequirement:
 		requirement, found, err := p.api.requirement(ctx, item.ID)
@@ -245,7 +246,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		if !found {
 			return planDocumentRecovery{}, nil
 		}
-		current, reopenable = requirement.CurrentVersion, requirement.DismissedDraft()
+		current, reopenable, currentParent = requirement.CurrentVersion, requirement.DismissedDraft(), requirement.ParentID
 		listed, err := p.api.requirementVersions(ctx, item.ID)
 		if err != nil {
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
@@ -353,7 +354,11 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)
 		}
 	}
+	// keeps reports an item that states no parent, so its confirmation must not
+	// move the requirement.
+	keeps := item.Kind == PlanKindRequirement && item.Mode == PlanModeRevise && item.ParentID == nil
 	adopted, moved := 0, version{}
+	var possible []version
 	for _, candidate := range versions {
 		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion || foreign(candidate) {
 			continue
@@ -364,11 +369,25 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		// A version that the record names has its answer, so it is not the lost
 		// post.
 		answered := candidate.number == record.Version || slices.Contains(record.PendingVersions, candidate.number)
-		if placed(candidate) {
+		if placed(candidate) && !answered {
+			possible = append(possible, candidate)
+		}
+		if placed(candidate) && (!keeps || !waits(candidate) || candidate.parent == currentParent) {
 			adopted = max(adopted, candidate.number)
 		} else if waits(candidate) && !answered && candidate.number > moved.number {
 			moved = candidate
 		}
+	}
+	if slices.ContainsFunc(possible, waits) && slices.ContainsFunc(possible, func(other version) bool { return other.parent != possible[0].parent }) {
+		var ambiguous []string
+		for _, candidate := range possible {
+			state := "closed"
+			if waits(candidate) {
+				state = "pending"
+			}
+			ambiguous = append(ambiguous, fmt.Sprintf("v%d (%s, %s)", candidate.number, state, planParentPhrase(candidate.parent)))
+		}
+		return planDocumentRecovery{Ambiguous: ambiguous}, nil
 	}
 	// An unchanged item adopts only its own move. A changed one cannot tell
 	// whether the lost post is the version with the old parent.
