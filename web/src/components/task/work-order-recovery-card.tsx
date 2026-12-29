@@ -696,11 +696,33 @@ function bulkConfirmation(documents: CitedDocument[]): BulkConfirmation | undefi
   return { count, documents: steps }
 }
 
-// The steps that change confirmed requirement text. The last version of a step
-// is the text that stays.
-function previewedEdits(plan: BulkConfirmation) {
-  return plan.documents.filter((step) => step.kind === 'requirement' && step.expected > 0)
+interface PreviewedEdit {
+  id: string
+  // The confirmed version, or 0 when the requirement has none yet.
+  confirmed: number
+  // The pending version that this act confirms just before, if any.
+  after?: number
+  version: number
 }
+
+// Every requirement edit of the plan, in the order of its confirms. Each one is
+// compared with the version that is current when its own confirm runs, because
+// a later refusal leaves the earlier versions confirmed.
+function previewedEdits(plan: BulkConfirmation): PreviewedEdit[] {
+  return plan.documents
+    .filter((step) => step.kind === 'requirement')
+    .flatMap((step) =>
+      step.versions.flatMap((version, index) =>
+        index > 0
+          ? [{ id: step.id, confirmed: step.expected, after: step.versions[index - 1], version }]
+          : step.expected > 0
+            ? [{ id: step.id, confirmed: step.expected, version }]
+            : [],
+      ),
+    )
+}
+
+const editKey = ({ id, version }: PreviewedEdit) => `${id}:${version}`
 
 function samePlan(left: BulkConfirmation, right: BulkConfirmation) {
   return JSON.stringify(left) === JSON.stringify(right)
@@ -723,20 +745,25 @@ function BulkConfirmDialog({
 }) {
   const edits = previewedEdits(plan)
   const [fresh, setFresh] = useState<Record<string, boolean>>({})
-  const ready = current && edits.every((step) => fresh[step.id])
+  const ready = current && edits.every((edit) => fresh[editKey(edit)])
   return (
     <Dialog label="Confirm the cited revisions" className="max-w-2xl" onClose={onClose}>
       <div className="border-b border-border px-5 py-4">
         <h2 className="font-semibold">Confirm the cited revisions and resume?</h2>
-        <p className="mt-1 text-sm text-muted">Read what each requirement edit affects first.</p>
+        <p className="mt-1 text-sm text-muted">
+          Read what each requirement edit affects first.
+          {edits.length > 1 &&
+            ' Conveyor confirms the versions in this order and stops at the first refusal. The versions before it stay confirmed.'}
+        </p>
       </div>
       <div className="space-y-4 px-5 py-4">
-        {edits.map((step) => (
-          <div key={step.id} className="min-w-0 space-y-2">
+        {edits.map((edit) => (
+          <div key={editKey(edit)} className="min-w-0 space-y-2">
             <p className="break-words text-sm font-medium">
-              {titles.get(step.id) ?? step.id} · version {step.versions.at(-1)}
+              {titles.get(edit.id) ?? edit.id} · version {edit.version}
+              <span className="font-normal text-muted">, compared with version {edit.after ?? edit.confirmed}</span>
             </p>
-            <BulkEditPreview step={step} workspace={workspace} onFresh={setFresh} />
+            <BulkEditPreview edit={edit} workspace={workspace} onFresh={setFresh} />
           </div>
         ))}
         {!current && (
@@ -758,26 +785,19 @@ function BulkConfirmDialog({
 }
 
 function BulkEditPreview({
-  step,
+  edit,
   workspace,
   onFresh,
 }: {
-  step: BulkConfirmation['documents'][number]
+  edit: PreviewedEdit
   workspace: string
   onFresh: Dispatch<SetStateAction<Record<string, boolean>>>
 }) {
-  const report = useCallback(
-    (fresh: boolean) => onFresh((known) => ({ ...known, [step.id]: fresh })),
-    [onFresh, step.id],
-  )
+  const key = editKey(edit)
+  const report = useCallback((fresh: boolean) => onFresh((known) => ({ ...known, [key]: fresh })), [onFresh, key])
   return (
     <RequirementEditImpactPreview
-      edit={{
-        workspace,
-        id: step.id,
-        base: step.expected,
-        candidate: { version: step.versions[step.versions.length - 1] },
-      }}
+      edit={{ workspace, id: edit.id, base: edit.confirmed, after: edit.after, candidate: { version: edit.version } }}
       onFresh={report}
     />
   )

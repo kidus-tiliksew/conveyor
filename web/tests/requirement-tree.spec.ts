@@ -1,5 +1,7 @@
 import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
 import type { Decision, RequirementInsightDocuments } from '../src/lib/types'
+import { parse } from 'yaml'
+import { itemChanges } from '../src/components/documents/requirement-impact-model'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { noInsightDocuments } from './helpers/requirement-impact'
@@ -35,6 +37,12 @@ interface Write {
   path: string
   body: Record<string, unknown> | null
   ifMatch?: string
+}
+
+// The statements of a text, as the server stores them beside it.
+function parsedStatements(content: string): unknown[] {
+  const block = /\n```conveyor:requirements\n([\s\S]*?)\n```/.exec(content)
+  return block ? parse(block[1], { schema: 'failsafe' }) : []
 }
 
 // A mocked corpus that answers as the server does: a proposal changes no
@@ -118,6 +126,7 @@ class Corpus {
       ...document.versions[document.versions.length - 1],
       version: document.versions.length + 1,
       content: String(body.content),
+      statements: parsedStatements(String(body.content)),
       format: String(body.format ?? confirmed?.format ?? 'legacy'),
       related_requirement_ids: (body.related_requirement_ids ?? confirmed?.related_requirement_ids) as string[],
       legacy_replacements: (body.legacy_replacements ??
@@ -584,6 +593,92 @@ test('an edit shows the decisions and work it affects before anyone confirms it'
     ['/v1/requirements/req-review/versions', undefined],
     ['/v1/requirements/req-review/versions/2/confirm', '"1"'],
   ])
+})
+
+test('an ID with a comment keeps its criterion in the preview of Edit, Revise and Confirm', async ({ page }) => {
+  const commented = (text: string) => text.replace('- id: AC-1.1', '- id: AC-1.1 # export')
+  const corpus = linkedCorpus()
+  const confirmed = (corpus.documents.get('req-review') as Document).versions[0]
+  confirmed.content = commented(confirmed.content)
+  const change = 'Update the behavior and tests for the changed criterion AC-1.1. Tasks that cite it: 261201-aaaaaa.'
+  await corpus.open(page, 'requirements?requirement=req-review')
+  const dialog = page.getByRole('dialog')
+  const expectChange = async () => {
+    await expect(impactOf(dialog)).toHaveAttribute('data-edit-impact', 'ready')
+    await expect(impactOf(dialog)).toContainText(change)
+    await expect(impactOf(dialog)).not.toContainText('REQ-1')
+  }
+  await canvas(page).getByRole('button', { name: 'Edit', exact: true }).click()
+  await dialog.getByLabel('Text').fill(commented(reviewEdit))
+  await expectChange()
+  await dialog.getByRole('button', { name: 'Propose edit' }).click()
+  await expect(dialog).toHaveCount(0)
+
+  await canvas(page).getByRole('button', { name: 'Revise', exact: true }).click()
+  await expectChange()
+  const send = dialog.getByRole('button', { name: 'Propose and confirm' })
+  await expect(send).toBeEnabled()
+  // Text that the browser cannot read is never shown as an edit without effect.
+  await dialog.getByLabel('Proposal content').fill(commented(reviewEdit).replace('- id: AC-1.1', '- id: [AC-1.1'))
+  await expect(impactOf(dialog)).toContainText('the statements in the text cannot be read here')
+  await expect(impactOf(dialog)).toContainText('The changed statements and criteria are not known.')
+  await expect(send).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await canvas(page).getByRole('button', { name: 'Confirm version 2' }).click()
+  await expectChange()
+  await dialog.getByRole('button', { name: 'Confirm version 2' }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(corpus.confirms).toHaveLength(1)
+})
+
+test('the preview reads a draft as the server does, or says that it cannot', () => {
+  const text = (block: string) => ({ content: `# Export\n\nWhy.\n\n\`\`\`conveyor:requirements\n${block}\n\`\`\`\n` })
+  const criterion = (line: string) =>
+    `- id: REQ-1\n  statement: Export a report.\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: ${line}`
+  const stored = {
+    ...text('not read'),
+    statements: [
+      {
+        id: 'REQ-1',
+        statement: 'Export a report.',
+        acceptance_criteria: [{ id: 'AC-1.1', statement: 'The file holds every row.' }],
+      },
+    ],
+  }
+  const changed = [{ id: 'AC-1.1', kind: 'changed' }]
+  const rows: [string, string, unknown][] = [
+    ['the same text', criterion('The file holds every row.'), []],
+    ['other quotes', criterion('"The file holds every row."'), []],
+    ['a folded value', criterion('>-\n        The file holds\n        every row.'), []],
+    ['a comment after a value', criterion('The file holds every row. # why'), []],
+    [
+      'flow style',
+      '[{id: REQ-1, statement: Export a report., acceptance_criteria: [{id: AC-1.1, statement: The file holds every row.}]}]',
+      [],
+    ],
+    [
+      'keys in another order',
+      '- statement: Export a report.\n  acceptance_criteria:\n    - {statement: The file holds every row., id: "AC-1.1"}\n  id: REQ-1',
+      [],
+    ],
+    ['another text', criterion('The file holds some rows.'), changed],
+    ['another text after a commented ID', criterion('Some rows.').replace('AC-1.1', 'AC-1.1 # export'), changed],
+    ['a number', criterion('12'), changed],
+    ['no criterion', '- id: REQ-1\n  statement: Export a report.', [{ id: 'AC-1.1', kind: 'removed' }]],
+    ['a broken list', criterion('"The file'), undefined],
+    [
+      'a repeated ID',
+      `${criterion('Some rows.')}\n    - id: AC-1.1\n      statement: The file holds every row.`,
+      undefined,
+    ],
+    ['an unknown field', `${criterion('Some rows.')}\n      note: x`, undefined],
+    ['an unknown ID', criterion('Some rows.').replace('AC-1.1', 'AC-one'), undefined],
+    ['no list', 'id: REQ-1', undefined],
+  ]
+  for (const [name, block, want] of rows) expect(itemChanges(stored, text(block)), name).toEqual(want)
+  const misspelled = { content: text(criterion('Some rows.')).content.replace('```conveyor', '``` conveyor') }
+  expect(itemChanges(stored, misspelled), 'a misspelled fence').toBeUndefined()
 })
 
 test('a preview that failed, is partial, or is out of date never confirms', async ({ page }) => {

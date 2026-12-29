@@ -18,6 +18,9 @@ export interface RequirementEdit {
   base: number
   // A pending version, or the text of a draft that nobody sent yet.
   candidate: { version: number } | { draft: RequirementText }
+  // The pending version that a confirm makes current first, when it confirms
+  // more than one. The preview then compares the candidate with that version.
+  after?: number
   // Both texts, from a surface that already follows the document and shows
   // them. Without it the preview reads the document itself, so it also finds a
   // version that changed. A confirm always leaves it out.
@@ -30,11 +33,18 @@ export interface RequirementEdit {
  * waits for it never follows a preview of another text. The reads do not depend
  * on a draft's words: each render compares the current draft again.
  */
-export function useRequirementEditImpact({ workspace, id, base, candidate, shown }: RequirementEdit, enabled = true) {
+export function useRequirementEditImpact(
+  { workspace, id, base, candidate, after: predecessor, shown }: RequirementEdit,
+  enabled = true,
+) {
   const version = 'version' in candidate ? candidate.version : undefined
   const draft = 'draft' in candidate ? candidate.draft : undefined
   const read = useQuery({
-    queryKey: [...requirementImpactQueryKey(workspace, id, base, version ?? 'draft'), Boolean(shown)],
+    queryKey: [
+      ...requirementImpactQueryKey(workspace, id, base, version ?? 'draft'),
+      predecessor ?? null,
+      Boolean(shown),
+    ],
     queryFn: async ({ signal }) => {
       const [document, associations, decisions] = await Promise.allSettled([
         shown ? undefined : fetchRequirement(id, workspace, signal),
@@ -62,10 +72,12 @@ export function useRequirementEditImpact({ workspace, id, base, candidate, shown
   // answer is not what the person asked for.
   const answer = read.isError || read.isFetching ? undefined : read.data
   const current = answer?.document?.current_version
-  const before = shown?.before ?? current
-  const after =
-    shown?.after ?? draft ?? answer?.document?.pending_versions?.find((pending) => pending.version === version)
-  const stale = answer !== undefined && !shown && (current?.version !== base || after === undefined)
+  const pendingVersion = (number: number | undefined) =>
+    answer?.document?.pending_versions?.find((pending) => pending.version === number)
+  const before = shown?.before ?? (predecessor === undefined ? current : pendingVersion(predecessor))
+  const after = shown?.after ?? draft ?? pendingVersion(version)
+  const stale =
+    answer !== undefined && !shown && ((current?.version ?? 0) !== base || before === undefined || after === undefined)
   const impact = useMemo(
     () =>
       answer && before && after && !stale
@@ -73,11 +85,14 @@ export function useRequirementEditImpact({ workspace, id, base, candidate, shown
         : undefined,
     [answer, before, after, stale, id],
   )
-  const partial = Boolean(impact && !(answer?.associations && answer.decisions))
+  const unread = Boolean(impact && !(answer?.associations && answer.decisions))
+  const unreadable = Boolean(impact?.unreadable)
+  const partial = unread || unreadable
   return {
     impact,
     stale,
     partial,
+    unread,
     fresh: Boolean(impact) && !partial,
     loading: read.isFetching,
     error: read.isError && !read.isFetching ? errorMessage(read.error, 'Could not read this requirement.') : undefined,
@@ -101,7 +116,7 @@ export function RequirementEditImpact({
   className?: string
 }) {
   const heading = useId()
-  const { impact, stale, partial, loading, error, retry } = reading
+  const { impact, stale, partial, unread, loading, error, retry } = reading
   const state = loading ? 'loading' : error ? 'failed' : stale ? 'stale' : partial ? 'partial' : 'ready'
   return (
     <section
@@ -127,9 +142,11 @@ export function RequirementEditImpact({
               ? `The effects of this edit are not known, because the read failed. ${error}`
               : stale
                 ? 'This requirement changed, so this preview does not apply. Close this and review the current version.'
-                : 'This list is not complete, because a part of the read failed. More decisions or tasks can be affected.'}
+                : unread
+                  ? 'This list is not complete, because a part of the read failed. More decisions or tasks can be affected.'
+                  : 'This list is not complete, because the statements in the text cannot be read here. Check the conveyor:requirements block.'}
           </span>
-          {!stale && (
+          {(error || unread) && (
             <Button type="button" size="sm" variant="secondary" onClick={retry}>
               <RotateCcw aria-hidden /> Try again
             </Button>
@@ -171,7 +188,8 @@ export function RequirementEditImpact({
           </div>
           <div className="min-w-0">
             <h4 className="text-xs font-medium text-muted">Suggested follow-up work, not filed</h4>
-            {impact.work.length === 0 ? (
+            {impact.unreadable && <p className="mt-1">The changed statements and criteria are not known.</p>}
+            {impact.work.length === 0 && !impact.unreadable ? (
               <p className="mt-1">
                 {impact.textOnly
                   ? 'No statement or criterion changed, only the text around them.'

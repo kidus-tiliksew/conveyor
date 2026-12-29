@@ -1,4 +1,5 @@
-import type { Decision, RequirementInsightDocuments, RequirementVersion } from '../../lib/types'
+import { parseDocument } from 'yaml'
+import type { Decision, RequirementInsightDocuments, RequirementStatement, RequirementVersion } from '../../lib/types'
 import { decisionNumber } from '../decisions/decision-model'
 
 // What an edit of a confirmed requirement can touch. Everything here compares
@@ -12,82 +13,113 @@ export interface ItemChange {
   kind: 'added' | 'changed' | 'removed'
 }
 
-interface Item {
-  id: string
-  text: string
-}
-
-const requirementBlock = /```conveyor:requirements[^\n]*\n([\s\S]*?)(?:\n```|$)/
-
 const fold = (text: string) => text.replace(/\s+/g, ' ').trim()
 
-// One YAML value as the words a person reads. Quotes and folding are
-// spelling, so a value that only changed those did not change.
-function scalar(lines: string[]) {
-  const text = fold(lines.join(' ').replace(/^\s*[>|][+-]?\s/, ''))
-  if (text.length > 1 && text.startsWith('"') && text.endsWith('"'))
-    return fold(
-      text
-        .slice(1, -1)
-        .replace(/\\n/g, ' ')
-        .replace(/\\(["\\])/g, '$1'),
-    )
-  if (text.length > 1 && text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1).replace(/''/g, "'")
-  return text
+const requirementFence = '```conveyor:requirements'
+
+// The same exact fence lines that the server looks for.
+function requirementBlocks(content: string) {
+  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  const blocks: string[] = []
+  for (let index = 0; index < lines.length; index++) {
+    if (lines[index] !== requirementFence) continue
+    const end = lines.indexOf('```', index + 1)
+    if (end < 0) break
+    blocks.push(lines.slice(index + 1, end).join('\n'))
+    index = end
+  }
+  return blocks
+}
+type Fields = Record<string, unknown>
+
+// A record that holds only the named fields, or undefined. A field that this
+// code does not know could change the meaning, so the text then counts as
+// unreadable.
+function record(value: unknown, known: string[]): Fields | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  return Object.keys(value).every((key) => known.includes(key)) ? (value as Fields) : undefined
 }
 
-const valueKeys = ['statement', 'as_a', 'i_want', 'so_that']
+const isText = (value: unknown): value is string => typeof value === 'string'
 
-// The statements and criteria of a draft, which only the server can judge.
-// Until then this reads the fixed shape that the editor shows: one ID line per
-// item, and its values below it.
-function draftItems(block: string): Item[] {
-  const items: Item[] = []
-  let values: string[][] = []
-  const finish = () => {
-    const item = items.at(-1)
-    if (item) item.text = fold(values.map(scalar).join(' '))
-    values = []
+// The statements of a draft that nobody sent yet, or undefined when this code
+// cannot read them. YAML has many spellings of one value, so a YAML parser
+// reads it. Every scalar stays text, as the server stores it.
+function draftStatements(block: string): RequirementStatement[] | undefined {
+  let list: unknown
+  try {
+    const document = parseDocument(block, { schema: 'failsafe' })
+    if (document.errors.length > 0) return undefined
+    list = document.toJS()
+  } catch {
+    return undefined
   }
-  for (const line of block.split('\n')) {
-    const id = /^\s*-\s+id:\s*["']?([A-Za-z]+-[\w.]+)["']?\s*$/.exec(line)
-    if (id) {
-      finish()
-      items.push({ id: id[1], text: '' })
-      continue
+  if (!Array.isArray(list)) return undefined
+  const statements: RequirementStatement[] = []
+  for (const entry of list) {
+    const statement = record(entry, ['id', 'statement', 'user_story', 'acceptance_criteria'])
+    if (!statement || !isText(statement.id) || !/^REQ-\d+$/.test(statement.id) || !isText(statement.statement))
+      return undefined
+    const read: RequirementStatement = { id: statement.id, statement: statement.statement }
+    if ('user_story' in statement) {
+      const story = record(statement.user_story, ['as_a', 'i_want', 'so_that'])
+      if (!story || !isText(story.as_a) || !isText(story.i_want) || !isText(story.so_that)) return undefined
+      read.user_story = { as_a: story.as_a, i_want: story.i_want, so_that: story.so_that }
     }
-    const key = /^\s*(?:-\s+)?([a-z_]+):(?:\s+(.*))?$/.exec(line)
-    if (key && valueKeys.includes(key[1])) values.push([key[2] ?? ''])
-    else if (key && (key[1] === 'user_story' || key[1] === 'acceptance_criteria')) continue
-    else values.at(-1)?.push(line)
+    if ('acceptance_criteria' in statement) {
+      if (!Array.isArray(statement.acceptance_criteria)) return undefined
+      read.acceptance_criteria = []
+      for (const item of statement.acceptance_criteria) {
+        const criterion = record(item, ['id', 'statement'])
+        if (!criterion || !isText(criterion.id) || !/^AC-\d+\.\d+$/.test(criterion.id) || !isText(criterion.statement))
+          return undefined
+        read.acceptance_criteria.push({ id: criterion.id, statement: criterion.statement })
+      }
+    }
+    statements.push(read)
   }
-  finish()
-  return items
+  return statements
 }
 
-function itemsOf({ content, statements }: RequirementText): Item[] {
-  const block = requirementBlock.exec(content)
-  if (block) return draftItems(block[1])
-  return (statements ?? []).flatMap((statement) => [
-    {
-      id: statement.id,
-      text: fold(
-        [
-          statement.statement,
-          statement.user_story?.as_a,
-          statement.user_story?.i_want,
-          statement.user_story?.so_that,
-        ].join(' '),
-      ),
-    },
-    ...(statement.acceptance_criteria ?? []).map(({ id, statement: text }) => ({ id, text: fold(text) })),
+// The server's own reading of a stored version always wins. Only a draft, or a
+// stored text that came without its statements, is read here.
+function statementsOf({ content, statements }: RequirementText): RequirementStatement[] | undefined {
+  if (statements?.length) return statements
+  const blocks = requirementBlocks(content)
+  if (blocks.length === 1) return draftStatements(blocks[0])
+  // A text without a block has no statements. A block that is misspelled, not
+  // closed, or repeated is a block that nobody can read yet.
+  return blocks.length === 0 && !content.includes('conveyor:requirements') ? [] : undefined
+}
+
+function itemsOf(text: RequirementText): Map<string, string> | undefined {
+  const statements = statementsOf(text)
+  if (!statements) return undefined
+  const items = statements.flatMap((statement) => [
+    [
+      statement.id,
+      // The separator keeps words that move between two fields a change.
+      [
+        statement.statement,
+        statement.user_story?.as_a ?? '',
+        statement.user_story?.i_want ?? '',
+        statement.user_story?.so_that ?? '',
+      ]
+        .map(fold)
+        .join('\n'),
+    ] as const,
+    ...(statement.acceptance_criteria ?? []).map((criterion) => [criterion.id, fold(criterion.statement)] as const),
   ])
+  const byId = new Map(items)
+  // A repeated ID would hide one of its texts.
+  return byId.size === items.length ? byId : undefined
 }
 
-/** The statements and criteria that differ, matched by their own IDs. */
-export function itemChanges(before: RequirementText, after: RequirementText): ItemChange[] {
-  const old = new Map(itemsOf(before).map((item) => [item.id, item.text]))
-  const next = new Map(itemsOf(after).map((item) => [item.id, item.text]))
+/** The statements and criteria that differ, matched by ID, or undefined when one text cannot be read. */
+export function itemChanges(before: RequirementText, after: RequirementText): ItemChange[] | undefined {
+  const old = itemsOf(before)
+  const next = itemsOf(after)
+  if (!old || !next) return undefined
   return [
     ...[...next].flatMap(([id, text]): ItemChange[] =>
       !old.has(id) ? [{ id, kind: 'added' }] : old.get(id) !== text ? [{ id, kind: 'changed' }] : [],
@@ -118,6 +150,8 @@ export interface ProposedWork {
 
 export interface RequirementImpact {
   changes: ItemChange[]
+  // One of the texts could not be read, so changes can be missing.
+  unreadable: boolean
   // The text outside the statements and criteria differs.
   textOnly: boolean
   decisions: AffectedDecision[]
@@ -134,7 +168,8 @@ export function requirementImpact(
   decisions: readonly Decision[] | undefined,
   summaryOf: (decision: Decision) => string,
 ): RequirementImpact {
-  const changes = itemChanges(before, after)
+  const compared = itemChanges(before, after)
+  const changes = compared ?? []
   const oldCitations = citedDecisions(before.content)
   const newCitations = citedDecisions(after.content)
   const records = new Map((decisions ?? []).map((decision) => [decision.id, decision]))
@@ -198,5 +233,11 @@ export function requirementImpact(
   for (const id of newCitations)
     if (!oldCitations.has(id)) work.push({ key: `cited:${id}`, text: `Check the behavior against ${id}.`, taskIds: [] })
 
-  return { changes, textOnly: changes.length === 0 && before.content !== after.content, decisions: affected, work }
+  return {
+    changes,
+    unreadable: !compared,
+    textOnly: changes.length === 0 && before.content !== after.content,
+    decisions: affected,
+    work,
+  }
 }

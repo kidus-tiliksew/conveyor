@@ -5952,9 +5952,22 @@ async function expectSingleConfirms(page: Page) {
 async function expectRequirementResumePreview(page: Page) {
   const text = (words: string) =>
     `# Resume work\n\n\`\`\`conveyor:requirements\n- id: REQ-1\n  statement: ${words}\n\`\`\``
-  const version = (number: number, words: string) => ({ version: number, content: text(words), statements: [] })
+  const version = (number: number, words: string, criterion?: string) => ({
+    version: number,
+    content: text(words),
+    statements: [
+      {
+        id: 'REQ-1',
+        statement: words,
+        ...(criterion ? { acceptance_criteria: [{ id: 'AC-1.1', statement: criterion }] } : {}),
+      },
+    ],
+  })
   const confirms: Array<{ path: string; ifMatch?: string }> = []
   let insightFails = true
+  let current = version(1, 'An agent resumes.')
+  let pending = [version(2, 'An agent resumes at once.')]
+  let refuse = 0
   await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
     const item = activity('operator-checkpoint', false)
     const order = item.work_orders?.[0]
@@ -5971,16 +5984,14 @@ async function expectRequirementResumePreview(page: Page) {
           statement_or_section_id: 'REQ-1',
           current_confirmed_version: 1,
           newer_confirmed: false,
-          pending_proposals: [
-            {
-              id: 'req-resume',
-              title: 'Resume work',
-              tier: 'requirement',
-              version: 2,
-              origin_type: 'operator',
-              proposed_at: createdAt,
-            },
-          ],
+          pending_proposals: pending.map(({ version }) => ({
+            id: 'req-resume',
+            title: 'Resume work',
+            tier: 'requirement' as const,
+            version,
+            origin_type: 'operator' as const,
+            proposed_at: createdAt,
+          })),
         },
       ],
     }
@@ -5991,15 +6002,17 @@ async function expectRequirementResumePreview(page: Page) {
     const path = new URL(route.request().url()).pathname
     if (route.request().method() === 'POST') {
       confirms.push({ path, ifMatch: route.request().headers()['if-match'] })
-      return route.fulfill({ json: {} })
+      return refuse && path.endsWith(`/versions/${refuse}/confirm`)
+        ? route.fulfill({ status: 409, json: { error: 'requirement_version_conflict', message: 'stale' } })
+        : route.fulfill({ json: {} })
     }
     if (path.endsWith('/insights/documents'))
       return insightFails ? route.fulfill({ status: 500 }) : route.fulfill({ json: noInsightDocuments })
     return route.fulfill({
       json: {
         requirement: { id: 'req-resume', title: 'Resume work', current_version: 1 },
-        current_version: version(1, 'An agent resumes.'),
-        pending_versions: [version(2, 'An agent resumes at once.')],
+        current_version: current,
+        pending_versions: pending,
       },
     })
   })
@@ -6027,6 +6040,54 @@ async function expectRequirementResumePreview(page: Page) {
   await expect
     .poll(() => confirms)
     .toEqual([{ path: '/v1/requirements/req-resume/versions/2/confirm', ifMatch: '"1"' }])
+
+  // Version 2 removes a criterion and version 3 brings it back. Each version is
+  // compared with the one before it, so the removal shows before anything is
+  // sent, and it was shown when the second confirm is refused.
+  confirms.length = 0
+  current = version(1, 'An agent resumes.', 'The order keeps its place.')
+  pending = [version(2, 'An agent resumes.'), version(3, 'An agent resumes.', 'The order keeps its place.')]
+  refuse = 3
+  await page.goto('/w/demo/tasks/operator-checkpoint/full')
+  await card.getByRole('button', { name: 'Confirm 2 revisions & resume' }).click()
+  const previews = dialog.getByRole('region', { name: 'What this edit affects' })
+  await expect(previews).toHaveCount(2)
+  await expect(dialog).toContainText('version 2, compared with version 1')
+  await expect(previews.first()).toContainText(
+    'Decide what happens to the behavior and tests of the removed criterion AC-1.1.',
+  )
+  await expect(dialog).toContainText('version 3, compared with version 2')
+  await expect(previews.last()).toContainText('Add the behavior and tests for the new criterion AC-1.1.')
+  await expect(dialog).toContainText('stops at the first refusal')
+  for (const width of [375, 1280]) {
+    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+    const name = `impact-resume-two-${width}.png`
+    await page.setViewportSize({ width, height: 900 })
+    const body = await page.screenshot({ path: shots ? join(shots, name) : undefined, animations: 'disabled' })
+    await test.info().attach(name, { body, contentType: 'image/png' })
+  }
+  expect(confirms).toEqual([])
+  await send.click()
+  await expect(card.getByRole('alert')).toBeVisible()
+  expect(confirms).toEqual([
+    { path: '/v1/requirements/req-resume/versions/2/confirm', ifMatch: '"1"' },
+    { path: '/v1/requirements/req-resume/versions/3/confirm', ifMatch: '"2"' },
+  ])
+  await expect(card.getByText('Confirmed — resuming')).toHaveCount(0)
+
+  // One incomplete preview holds back every confirm.
+  confirms.length = 0
+  insightFails = true
+  await page.goto('/w/demo/tasks/operator-checkpoint/full')
+  await card.getByRole('button', { name: 'Confirm 2 revisions & resume' }).click()
+  await expect(previews.last()).toContainText('This list is not complete')
+  insightFails = false
+  await previews.first().getByRole('button', { name: 'Try again' }).click()
+  await expect(previews.first()).toHaveAttribute('data-edit-impact', 'ready')
+  await expect(send).toBeDisabled()
+  await previews.last().getByRole('button', { name: 'Try again' }).click()
+  await expect(send).toBeEnabled()
+  expect(confirms).toEqual([])
 }
 
 // The card separates a cited document with a pending revision from one without:
