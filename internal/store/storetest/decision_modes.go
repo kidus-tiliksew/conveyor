@@ -71,7 +71,8 @@ func (w decisionModeCase) newCrate(t *testing.T) store.DecisionModeTarget {
 
 func (w decisionModeCase) newTask(t *testing.T) store.DecisionModeTarget {
 	t.Helper()
-	task := core.Task{ID: core.NewTaskID(), Workspace: w.Workspace, Title: "Modes", Repo: "app", BaseBranch: "main", State: core.TaskQueued}
+	id := core.NewTaskID()
+	task := core.Task{ID: id, Workspace: w.Workspace, Title: "Modes", Repo: "app", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskQueued}
 	requireOK(t, w.Backend.CreateTask(w.person, task))
 	return store.DecisionModeTarget{Scope: store.DecisionModeTask, ID: task.ID}
 }
