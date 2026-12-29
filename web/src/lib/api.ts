@@ -2307,6 +2307,16 @@ export async function resolveDecision(workspace: string, id: string, action: 'co
   return response.json() as Promise<import('./types').Decision>
 }
 export class DecisionConflictError extends Error {}
+// Makes the calling person the owner of a factory decision. The server checks
+// the person's right and returns the stored record.
+export async function adoptDecision(workspace: string, id: string) {
+  const response = await fetch(workspaceURL(`/v1/decisions/${encodeURIComponent(id)}/adopt`, workspace), {
+    method: 'POST',
+    headers: mutationHeaders(),
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  return response.json() as Promise<import('./types').Decision>
+}
 export async function dismissDecisionSupersessionSweep(
   workspace: string,
   decisionId: string,

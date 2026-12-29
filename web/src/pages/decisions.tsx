@@ -3,6 +3,8 @@ import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowRight, ChevronRight, Clock, Search } from 'lucide-react'
 import { Fragment, type ReactNode, useMemo } from 'react'
 import { useWorkspaceMembers, useWorkspaceSelection } from '../components/app-shell'
+import { DecisionAdoption } from '../components/decisions/decision-adoption'
+import { DecisionMetadata, DecisionRowMetadata } from '../components/decisions/decision-metadata'
 import {
   alternativeRows,
   citationsByDecision,
@@ -19,6 +21,8 @@ import {
   sortDecisions,
   statementClauses,
   supersessionChain,
+  waitsForMerge,
+  writtenSummary,
 } from '../components/decisions/decision-model'
 import { DecisionSweep } from '../components/decisions/decision-sweep'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
@@ -90,7 +94,7 @@ export function DecisionsPage() {
   const all = decisions.data ?? []
   const cited = useMemo(() => citationsByDecision(citations.data?.items ?? []), [citations.data])
   const openFlags = all.reduce((total, decision) => total + openSweepEntries(decision).length, 0)
-  const proposed = all.filter((decision) => decision.status === 'proposed').length
+  const proposed = all.filter((decision) => decision.status === 'proposed' && !waitsForMerge(decision)).length
   const rows = useMemo(
     () =>
       sortDecisions(
@@ -174,7 +178,7 @@ export function DecisionsPage() {
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint" />
               <Input
                 aria-label="Search decisions"
-                placeholder="Search DEC-n, statement, or context"
+                placeholder="Search DEC-n, text, requirement, or path"
                 className="pl-8"
                 value={search.q ?? ''}
                 onChange={(event) => setSearch({ ...search, q: event.target.value || undefined })}
@@ -227,6 +231,7 @@ export function DecisionsPage() {
 function DecisionRow({ decision, citingCount }: { decision: Decision; citingCount?: number }) {
   const { workspace } = useWorkspaceSelection()
   const clauses = statementClauses(decision.statement)
+  const summary = writtenSummary(decision)
   const open = openSweepEntries(decision).length
   return (
     <li>
@@ -243,9 +248,10 @@ function DecisionRow({ decision, citingCount }: { decision: Decision; citingCoun
             {/* The preview renders inline Markdown only, so it keeps its
                 line clamp; search still reads the stored text (AC-7.3). */}
             <p className="line-clamp-3 text-sm text-foreground sm:line-clamp-2" data-decision-preview>
-              {clauses?.[0] && '(1) '}
-              <InlineMarkdown>{decisionHeadline(decision.statement)}</InlineMarkdown>
+              {!summary && clauses?.[0] && '(1) '}
+              <InlineMarkdown>{summary ?? decisionHeadline(decision.statement)}</InlineMarkdown>
             </p>
+            <DecisionRowMetadata decision={decision} />
             <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
               {decision.status !== 'confirmed' && (
                 <Badge variant={statusVariants[decision.status]}>{statusLabels[decision.status]}</Badge>
@@ -336,8 +342,9 @@ export function DecisionPage() {
       }
     >
       <DecisionRecord
-        // Keyed by the decision, so no mutation state outlives it.
-        key={decision.id}
+        // Keyed by the workspace and the decision, so no mutation state
+        // outlives them.
+        key={`${workspace}:${decision.id}`}
         decision={decision}
         byId={byId}
         citations={citations.data?.items.filter((citation) => citation.decision_id === decision.id)}
@@ -438,6 +445,9 @@ function DecisionRecord({
             )}
           </span>
         </p>
+        <p className="mt-3 text-base leading-7 [overflow-wrap:anywhere]" data-decision-summary>
+          <InlineMarkdown>{writtenSummary(decision) ?? decisionHeadline(decision.statement)}</InlineMarkdown>
+        </p>
       </header>
       {decision.status === 'superseded' && decision.superseded_by && (
         <section
@@ -452,7 +462,17 @@ function DecisionRecord({
           </p>
         </section>
       )}
-      {decision.status === 'proposed' && (
+      {waitsForMerge(decision) && (
+        <section
+          aria-label="Waiting for its task"
+          className="mt-5 rounded-lg border border-attention/40 bg-attention-soft/50 px-4 py-3 text-sm"
+        >
+          <p>{decision.id} takes effect when its task merges. If the task closes without a merge, it never does.</p>
+        </section>
+      )}
+      <DecisionAdoption decision={decision} />
+      <DecisionMetadata decision={decision} />
+      {decision.status === 'proposed' && !waitsForMerge(decision) && (
         <section
           aria-label="Waiting for an operator"
           className="mt-5 rounded-lg border border-attention/40 bg-attention-soft/50 px-4 py-3 text-sm"
