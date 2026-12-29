@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 )
 
 // RequirementMetadataNode is what the metadata checks need to know about
@@ -123,6 +124,10 @@ func ValidateRequirementMetadata(version *core.RequirementVersion, state Require
 	story := version.Format == core.RequirementFormatStory
 	if story {
 		if err := core.ValidateRequirementStory(version.Statements); err != nil {
+			return Refuse(err)
+		}
+		// The statements come from what the parser reads. The text can hold more.
+		if err := pipeline.ValidateRequirementStoryBlock(version.Content); err != nil {
 			return Refuse(err)
 		}
 	} else if state.Current.Format == core.RequirementFormatStory {

@@ -57,6 +57,7 @@ func TestRequirementMetadataREST(t *testing.T) {
 	}
 	story := map[string]any{"format": "story"}
 
+	twoLists := strings.TrimSuffix(metadataStoryContent, "```") + "---\n- id: REQ-2\n  statement: Hidden.\n  user_story: {as_a: writer, i_want: two, so_that: it hides}\n  acceptance_criteria: [{id: AC-2.1, statement: It hides.}]\n```"
 	replace := func(old, new string) string { return strings.Replace(metadataStoryContent, old, new, 1) }
 	for name, c := range map[string]struct {
 		content string
@@ -70,6 +71,8 @@ func TestRequirementMetadataREST(t *testing.T) {
 		"second story":      {replace("      statement: The page shows one story.\n", "      statement: The page shows one story.\n- id: REQ-2\n  statement: Second.\n"), story},
 		"no criteria":       {replace("  acceptance_criteria:\n    - id: AC-1.1\n      statement: The page shows one story.\n", ""), story},
 		"blank criterion":   {replace("The page shows one story.", "\" \""), story},
+		"second list":       {twoLists, story},
+		"unknown field":     {replace("  acceptance_criteria:", "  second_story: hidden\n  acceptance_criteria:"), story},
 		"unknown format":    {metadataStoryContent, map[string]any{"format": "epic"}},
 		"legacy with links": {metadataLegacyContent, map[string]any{"legacy_replacements": []any{map[string]any{"source_id": "REQ-1", "target_requirement_id": "req-x"}}}},
 		"wrong list type":   {metadataStoryContent, map[string]any{"related_requirement_ids": "req-x"}},
@@ -187,6 +190,11 @@ func TestRequirementMetadataREST(t *testing.T) {
 		t.Fatalf("cleared=%+v", version.RequirementMetadata)
 	}
 	call(http.StatusBadRequest, post, "/v1/requirements/req-area/versions", map[string]any{"content": metadataLegacyContent, "format": "legacy"}, nil)
+	for _, fields := range []map[string]any{{"content": twoLists}, {"content": twoLists, "format": "story"}} {
+		if body := call(http.StatusBadRequest, post, "/v1/requirements/req-area/versions", fields, nil); !strings.Contains(body, "one YAML list") {
+			t.Fatalf("second list: %q", body)
+		}
+	}
 
 	// An archived replacement needs the same opt-in as an archived document.
 	if err := f.store.ArchiveRequirement(f.ctx, "req-part", "operator", nil); err != nil {

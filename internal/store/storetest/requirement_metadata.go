@@ -196,6 +196,40 @@ func runRequirementMetadata(t *testing.T, factory RequirementFactory) {
 		mismatch.Statements = with(func(s *core.RequirementStatement) { s.Statement = "Other text." })
 		_, err = st.ProposeRequirementVersion(ctx, mismatch)
 		requireTyped(t, "mismatched text", err, store.ErrRefusal)
+		// The parser reads the first YAML list and the fields that it knows. A
+		// story proposal cannot keep other text in its block. The first line of
+		// each case is a valid story alone.
+		block := func(extra string) string {
+			return "# Block\n\n```conveyor:requirements\n- id: REQ-1\n  statement: One.\n  user_story: {as_a: reader, i_want: one, so_that: it is clear}\n  acceptance_criteria: [{id: AC-1.1, statement: One shows.}]\n" + extra + "```"
+		}
+		one := []core.RequirementStatement{{ID: "REQ-1", Statement: "One.", UserStory: &core.RequirementUserStory{AsA: "reader", IWant: "one", SoThat: "it is clear"},
+			AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "One shows."}}}}
+		second := "---\n- id: REQ-2\n  statement: Two.\n  user_story: {as_a: writer, i_want: two, so_that: it hides}\n  acceptance_criteria: [{id: AC-2.1, statement: Two shows.}]\n"
+		for name, extra := range map[string]string{"second list": second, "second list after an end marker": "...\n" + second, "text after the list": "---\nmore text\n", "broken second list": "---\n- [\n", "unknown field": "  second_user_story: {as_a: writer, i_want: two, so_that: it hides}\n"} {
+			fresh := "req-" + core.NewTaskID()
+			hidden := metadataVersion(fresh, story, one...)
+			hidden.Content = block(extra)
+			_, _, err = st.CreateRequirement(ctx, core.Requirement{ID: fresh, Title: "Tree " + fresh}, hidden)
+			requireTyped(t, "create with a "+name, err, store.ErrRefusal)
+			for _, metadata := range []core.RequirementMetadata{story, {}} {
+				hidden = metadataVersion(held, metadata, one...)
+				hidden.Content = block(extra)
+				before := w.state(t, held)
+				_, err = st.ProposeRequirementVersion(ctx, hidden)
+				requireTyped(t, "revise with a "+name, err, store.ErrRefusal)
+				if got := w.state(t, held); !reflect.DeepEqual(got, before) {
+					t.Fatalf("%s: a refused revision changed the requirement", name)
+				}
+			}
+		}
+		// A comment is no second list. A legacy document keeps the lenient reading.
+		plain := metadataVersion(held, story, one...)
+		plain.Content = block("# end of the list\n")
+		w.proposeVersion(t, plain)
+		lenient := metadataVersion(w.addLegacy(t), core.RequirementMetadata{}, one...)
+		lenient.Content = block(second)
+		w.publish(t, lenient)
+
 		stored, err := st.GetRequirementVersion(ctx, held, 1)
 		if err != nil || !reflect.DeepEqual(stored.Statements, []core.RequirementStatement{storyStatement("held", 1, 1)}) {
 			t.Fatalf("stored story=%+v err=%v", stored, err)

@@ -73,8 +73,8 @@ the requirement can still change.
 Each version has a `format`. A version without one is `legacy`, and the rules
 above are all that apply to it. A version in the `story` format has exactly one
 statement in its code block. That statement carries the complete `user_story` and
-at least one acceptance criterion. Conveyor refuses a `story` proposal without
-them. Conveyor cannot check that a criterion states one result that people can
+at least one acceptance criterion. The block holds one YAML list with only the
+fields shown above. Conveyor refuses any other `story` proposal. Conveyor cannot check that a criterion states one result that people can
 observe, so a reviewer does.
 
 These fields are outside the Markdown text, beside `parent_id`, on
