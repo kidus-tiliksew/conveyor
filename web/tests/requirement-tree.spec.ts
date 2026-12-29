@@ -43,6 +43,7 @@ class Corpus {
   readonly reads: string[] = []
   refusal?: { status: number; body: string | object }
   role = 'operator'
+  failList = false
   // While set, the list read waits for it.
   holdList?: Promise<void>
   // Runs after a proposal arrives and before the server stores it.
@@ -201,6 +202,8 @@ class Corpus {
     }
     this.reads.push(path)
     if (path === '/v1/requirements') await this.holdList
+    if (path === '/v1/requirements' && this.failList)
+      return route.fulfill({ status: 503, json: { message: 'The document store is busy.' } })
     if (path === '/v1/requirements')
       return route.fulfill({ json: [...this.documents.values()].map((document) => this.summary(document)) })
     const [, id, part] = /^\/v1\/requirements\/([^/]+)(?:\/(versions|events))?$/.exec(path) ?? []
@@ -664,6 +667,25 @@ test('a form sends the parent it shows, also while the list loads or loses that 
   await sendMove.click()
   await expect(move).toHaveCount(0)
   expect(corpus.writes.map((write) => write.body?.parent_id)).toEqual(['req-merge'])
+})
+
+test('a new requirement stays open when the list does not load again', async ({ page }) => {
+  const corpus = nestedCorpus()
+  await corpus.open(page, 'requirements?requirement=req-people')
+  await canvas(page).getByRole('button', { name: 'Add child' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Create requirement' })
+  await dialog.getByLabel('Title').fill('Contacts')
+  await dialog.getByLabel('Text').fill(storyContent('Contacts'))
+  await expect(dialog.getByLabel('Parent')).toHaveValue('req-people')
+  corpus.failList = true
+  await dialog.getByRole('button', { name: 'Propose requirement' }).click()
+  await expect(dialog).toHaveCount(0, { timeout: 20_000 })
+  await expect(page.getByRole('heading', { name: 'Review version 1' })).toBeVisible()
+  await expect(canvas(page).getByText('The document store is busy.')).toBeVisible()
+  await expect(page).toHaveURL(/requirement=req-contacts&(?=.*tab=changes)(?=.*target=1)/)
+  // Another choice still works, and the page does not come back by itself.
+  await navigation(page).getByRole('button', { name: 'Alerts' }).click()
+  await expect(canvas(page).getByRole('heading', { name: 'Alerts', level: 2 })).toBeVisible()
 })
 
 test('Revise keeps a proposed move and never sends it again after a failed confirm', async ({ page }) => {

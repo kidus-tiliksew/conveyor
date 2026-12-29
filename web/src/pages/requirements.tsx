@@ -260,18 +260,21 @@ export function RequirementsPage() {
   useEffect(() => {
     if (form && !formOpen) setForm(undefined)
   }, [form, formOpen])
-  // The requirement that a sent proposal is about to open.
-  const openingProposal = useRef<string | undefined>(undefined)
+  // The last requirement that a form on this page proposed, and the selection
+  // that its address replaces.
+  const [proposed, setProposed] = useState<{ workspace: string; id: string }>()
+  const justProposed = proposed?.workspace === workspace && proposed.id === selectedId
+  const leaving = useRef<string | undefined>(undefined)
 
   useEffect(() => {
+    if (leaving.current !== selectedId) leaving.current = undefined
+    // The address of a sent proposal is still on its way, so the fallback must
+    // not take its place.
+    if (formOpen || leaving.current !== undefined) return
     if (!requirements?.length) return
-    if (requirements.some((item) => item.requirement.id === selectedId)) {
-      openingProposal.current = undefined
-      return
-    }
-    // The first requirement of a workspace enters the list before its own
-    // address opens. The fallback must not take the place of that address.
-    if (formOpen || requirements.some((item) => item.requirement.id === openingProposal.current)) return
+    // The list can lack a new requirement when its refresh failed. The server
+    // already accepted its proposal, so the requirement exists.
+    if (justProposed || requirements.some((item) => item.requirement.id === selectedId)) return
     const fallback = requirements.find((item) => !item.requirement.archived) ?? requirements[0]
     void navigate({
       to: '/w/$workspaceId/requirements',
@@ -279,7 +282,7 @@ export function RequirementsPage() {
       search: { requirement: fallback.requirement.id },
       replace: true,
     })
-  }, [formOpen, navigate, requirements, selectedId])
+  }, [formOpen, justProposed, navigate, requirements, selectedId])
   const selected = requirements?.find((item) => item.requirement.id === selectedId)
   // A deep-linked requirement renders from its detail read while the list is
   // still loading, so the list no longer gates the canvas. Once the list
@@ -289,7 +292,9 @@ export function RequirementsPage() {
   // an error (component-web-document-surfaces).
   const canvasShown =
     Boolean(selectedId) &&
-    (requirements ? Boolean(selected) : !openOverview && !error && Boolean(detail.data || detail.isLoading))
+    (requirements
+      ? Boolean(selected) || justProposed
+      : !openOverview && !error && Boolean(detail.data || detail.isLoading))
   const openOverviewDocument = overviews.find((document) => document.id === openOverview?.id)
 
   const selectRequirement = (requirement: string) => {
@@ -350,7 +355,8 @@ export function RequirementsPage() {
           proposal={shownForm.proposal}
           onClose={() => setForm(undefined)}
           onProposed={({ id, version }) => {
-            openingProposal.current = id
+            leaving.current = selectedId
+            setProposed({ workspace, id })
             setForm(undefined)
             setOpenOverview(undefined)
             void navigate({
