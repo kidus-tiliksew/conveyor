@@ -1431,6 +1431,78 @@ func TestPlanningGuidanceRetiresSystemDesignCreation(t *testing.T) {
 	}
 }
 
+// The in-product planning agent and the readers of the docs get the same rule as
+// the shipped playbooks. Indirect advice, such as splitting a design or covering
+// each path with one, would still lead them to draft a design that Conveyor
+// refuses.
+func TestPlanningRoleAndCorpusGuideRetireSystemDesignCreation(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		source   string
+		copies   int
+		required []string
+	}{
+		{"pack/roles/planning.md", 2, []string{
+			"Conveyor accepts no new System Design: both design tools need the document_id of an existing one.",
+			"Put new public behavior in a requirement and its acceptance criteria, and a durable choice in a decision. Leave implementation detail to code with tests.",
+			"Revise is a preview; finalize proposes the immutable next version.",
+			"Never split a design into new ones, and never widen one to hold a new subject.",
+			"both win over an existing System Design (DEC-304(2))",
+			"moves to an acceptance criterion, a decision, or code with tests, or is retired on purpose.",
+			"The warning does not block the retirement (DEC-304(4)).",
+			"A path that no design governs needs none (DEC-194(5)).",
+			"A session with a work order authors no requirement or System Design",
+		}},
+		{"docs/document-corpus.md", 1, []string{
+			"Conveyor rejects each new System Design (DEC-304(3)). You can still revise or [retire](#retiring-a-system-design) an existing one.",
+			"**A requirement** and its acceptance criteria hold new public behavior.",
+			"**A decision** holds a durable choice that constrains future work.",
+			"**Code with tests** holds implementation detail.",
+			"They carry no authority (DEC-304(5))",
+			"The rule moves to an acceptance criterion of a requirement.",
+			"The rule moves to a decision.",
+			"The rule moves to code with tests.",
+			"The rule is retired, because nobody needs it.",
+			"The warning does not block the retirement (`req-task-authority-boundary` AC-6.1).",
+			"They are not a reason to create one.",
+			"a requirement wins over a decision, and both win over an existing System Design (DEC-304(2);",
+			"A session holding a work order authors no requirement and no System Design (DEC-300(1)).",
+			"only when the task's decision mode permits that engineering choice (DEC-300(2)).",
+			"That record is not a document proposal",
+		}},
+		{"docs/README.md", 1, []string{
+			"[Testing strategy](playbooks/conveyor-testing-doc.md): revise an existing testing-strategy System Design",
+		}},
+	} {
+		copies := guidanceCopies(t, test.source)
+		if len(copies) != test.copies {
+			t.Errorf("%s has %d copies, want %d", test.source, len(copies), test.copies)
+		}
+		for _, copied := range copies {
+			for _, fragment := range test.required {
+				if !strings.Contains(copied.text, fragment) {
+					t.Errorf("%s lacks %q", copied.label, fragment)
+				}
+			}
+			for _, retired := range []string{
+				"Prefer several tightly scoped design documents",
+				"drafts the component versions that take over",
+				"authors the component versions that take over",
+				"governed by exactly one component design",
+				"the operator names it at creation",
+				"write the testing-strategy System Design",
+				"A task never proposes",
+				"DEC-195",
+				"DEC-265",
+			} {
+				if strings.Contains(copied.text, retired) {
+					t.Errorf("%s still carries %q", copied.label, retired)
+				}
+			}
+		}
+	}
+}
+
 // The planning guides link to the writing guide, and the installed copies must
 // open the guide that ships with them, not a path that only Conveyor's own
 // repository has.

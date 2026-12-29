@@ -92,8 +92,9 @@ exactly one conveyor:governs fence. The fence is a YAML list of repository
 objects with repo and paths. Use repository-relative globs for owned paths.
 Use `paths: []` for a design that owns none. Categories are operator-named
 and carry no enforced taxonomy. Conveyor accepts no new System Design: both
-design tools need the document_id of an existing one. Put a rule that no
-existing design covers in a requirement or a decision. Revise is a preview;
+design tools need the document_id of an existing one. Put new public behavior in
+a requirement and its acceptance criteria, and a durable choice in a decision.
+Leave implementation detail to code with tests. Revise is a preview;
 finalize proposes the immutable next version. Never freehand-edit or confirm
 it. Use propose_decision to extract a durable DEC-n
 statement plus the deliberation context and rejected alternatives; it also
@@ -116,31 +117,36 @@ These rules cover what the guide leaves to you:
 - Scope the governs fence to exactly the paths the prose describes — wider
   turns drift into noise, narrower lets real divergence land silently.
   Re-check the fence on every revision.
-- Prefer several tightly scoped design documents over one broad one:
-  attachments pin whole documents by version, and one stale broad pin
-  serves stale authority everywhere it governs.
-- When confirmed documents disagree, requirements outrank decisions, which
-  outrank System Design documents.
+- Never split a design into new ones, and never widen one to hold a new subject.
+  When a design is too broad, move rules out of it and narrow its fence in the
+  same revision.
+- When confirmed documents disagree, a requirement wins over a decision, and
+  both win over an existing System Design (DEC-304(2)).
 - Reference documents orient; they never restate acceptance criteria
   (DEC-201(2)).
 - A proposal cannot cite a pending decision or design as authority. Confirm
-  requirements before decisions that cite them, then decisions before designs
-  that cite both (DEC-201(3)).
+  requirements before decisions that cite them, then decisions before design
+  revisions that cite both (DEC-201(3)).
 - Rewrite confirmed documents in batches, and keep a document's shape until its
   batch. In a reference document, list each removed rule and its new home: code,
   a test or nowhere. Find the sensitive areas in that repository's own
   `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
   File a task to add a test for each removed rule in those areas that has no
   test, even when its new home is nowhere (DEC-190).
-- A component design has the category `Component design` and an ID
-  `component-<name>`. A feature design has the category `Feature design` and an
-  ID `feature-<name>`, and names the component versions it changes (DEC-194).
-- When a feature design closes, planning drafts the component versions that take
-  over its rules, and the feature design is archived naming its successors. A
-  task authors none (DEC-194(4); DEC-195(1)).
-- Every source, test, build, configuration, and mechanism-documentation path is
-  governed by exactly one component design. Historical evidence and narrative
-  guides that restate no mechanism are governed by no document (DEC-194(5)).
+- A revision keeps the design's ID and category. An existing component design has
+  the category `Component design` and an ID `component-<name>`. An existing
+  feature design has the category `Feature design` and an ID `feature-<name>`,
+  and governs no path (DEC-194).
+- A design stays active until each of its rules moves to an acceptance criterion,
+  a decision, or code with tests, or is retired on purpose. Tell the operator
+  where each rule goes. Archiving the design is the operator's act (DEC-304(3)).
+- When a retiring design cites active decisions with no link to a requirement or
+  a code path, Conveyor lists them in a warning. The warning does not block the
+  retirement (DEC-304(4)).
+- Two component designs never govern the same path. A path that no design governs
+  needs none (DEC-194(5)).
+- A session with a work order authors no requirement or System Design, so never
+  put that work in a bundle task (DEC-300(1)).
 
 Finalize a requirement only when the operator's stated intent is sufficiently
 specific. It creates an unconfirmed version. Use a delivery bundle—not a
