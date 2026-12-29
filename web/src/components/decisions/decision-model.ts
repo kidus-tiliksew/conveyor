@@ -1,4 +1,4 @@
-import type { Decision, DecisionCitation, DecisionSupersessionSweepEntry } from '../../lib/types'
+import type { Decision, DecisionCitation, DecisionParty, DecisionSupersessionSweepEntry } from '../../lib/types'
 
 // Pure derivations behind the Decisions surface and the decision page
 // (component-web-decision-surfaces). Every value comes from the workspace's
@@ -36,13 +36,75 @@ export function inFilter(decision: Decision, filter: DecisionFilter) {
   return filter === 'all' || decision.status === filterStatus[filter]
 }
 
-// Case-insensitive containment in the DEC-n, statement, or context (AC-7.3).
+// Case-insensitive containment in the DEC-n, statement, context, summary, or
+// one of the requirements, repositories, and paths that the decision governs.
 export function matchesSearch(decision: Decision, query: string) {
   const needle = query.trim().toLocaleLowerCase()
   if (!needle) return true
-  return [decision.id, decision.statement, decision.context].some((field) =>
-    (field ?? '').toLocaleLowerCase().includes(needle),
+  return [
+    decision.id,
+    decision.statement,
+    decision.context,
+    decision.summary,
+    ...(decision.requirement_ids ?? []),
+    ...(decision.governs ?? []).flatMap((scope) => [scope.repository, ...(scope.paths ?? [])]),
+  ].some((field) => (field ?? '').toLocaleLowerCase().includes(needle))
+}
+
+// An older record names no author, and a person wrote every one of them. The
+// origin says where a decision was written, never who wrote it.
+export function decisionAuthor(decision: Decision): DecisionParty {
+  return decision.author_kind || 'human'
+}
+
+export function decisionOwner(decision: Decision): DecisionParty {
+  return decision.owner_kind || decisionAuthor(decision)
+}
+
+export function decisionLifecycle(decision: Decision): NonNullable<Decision['lifecycle']> {
+  if (decision.lifecycle) return decision.lifecycle
+  if (decision.status === 'proposed') return 'pending'
+  return decision.status === 'confirmed' ? 'active' : 'lapsed'
+}
+
+// A factory decision that waits for its own task to merge. Nobody confirms it
+// in the Inbox.
+export function waitsForMerge(decision: Decision) {
+  return decisionAuthor(decision) === 'factory' && decision.status === 'proposed'
+}
+
+export function canBeAdopted(decision: Decision) {
+  return (
+    decisionAuthor(decision) === 'factory' &&
+    decisionOwner(decision) === 'factory' &&
+    decisionLifecycle(decision) !== 'lapsed'
   )
+}
+
+export interface DecisionScopeItem {
+  repository?: string
+  value: string
+}
+
+// Each requirement and each path glob that the decision governs, in the order
+// the server serves them.
+export function decisionScope(decision: Decision): DecisionScopeItem[] {
+  return [
+    ...(decision.requirement_ids ?? []).map((value) => ({ value })),
+    ...(decision.governs ?? []).flatMap((scope) =>
+      (scope.paths ?? []).map((value) => ({ repository: scope.repository, value })),
+    ),
+  ]
+}
+
+// The author's plain summary, or undefined. The server fills a missing summary
+// with the start of the statement, and that text is no summary: the opening
+// paragraph reads better.
+export function writtenSummary(decision: Decision): string | undefined {
+  const summary = decision.summary?.trim()
+  if (!summary) return undefined
+  const statement = decision.statement.trim().split(/\s+/).join(' ')
+  return statement.startsWith(summary.replace(/…$/, '')) ? undefined : summary
 }
 
 export function openSweepEntries(decision: Decision): DecisionSupersessionSweepEntry[] {

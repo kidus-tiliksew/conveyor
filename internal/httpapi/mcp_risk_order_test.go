@@ -177,6 +177,9 @@ type riskContractView struct {
 func (f *riskOrderFixture) contract(t *testing.T, orderID, session string) riskContractView {
 	t.Helper()
 	text := mcpToolText(t, f.handler, "operator-token", "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": orderID, "session_id": session})
+	if strings.Contains(text, `"decision_scope"`) {
+		t.Fatalf("a risk order lists decisions for its task: %s", text)
+	}
 	var view riskContractView
 	requireOKHTTP(t, json.Unmarshal([]byte(text), &view))
 	return view

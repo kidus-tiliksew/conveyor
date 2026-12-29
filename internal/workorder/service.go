@@ -1348,6 +1348,13 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		}
 		result.ApprovedSpec, result.ApprovedSpecRiskTier = &spec, tier
 	}
+	if order.Stage != core.StageRisk {
+		// A risk order rates one stored subject, so it lists no decision for
+		// the task.
+		if result.Task.Context.DecisionScope, err = s.decisionScopeForOrder(ctx, cfg, order, task, events, servedRequirements, governance, result.ApprovedSpec, review); err != nil {
+			return Context{}, err
+		}
+	}
 	result.RolePrompt += pack.DoneCriteriaReference(order.Stage, result.ApprovedSpec, task.Body, task.Source, len(servedRequirements) > 0)
 	for _, event := range events {
 		if event.Kind == "pipeline.bounced" {

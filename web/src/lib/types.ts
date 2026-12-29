@@ -2580,6 +2580,11 @@ export interface SystemDesignSummary {
   pending_version_count: number
   drift_count: number
 }
+export type DecisionParty = 'human' | 'factory'
+export interface DecisionGovernedScope {
+  repository: string
+  paths: string[]
+}
 export interface Decision {
   id: string
   statement: string
@@ -2597,6 +2602,18 @@ export interface Decision {
   dismissed_by?: string
   dismissed_at?: string
   superseded_by?: string
+  // An older record can lack every field from here to the lifecycle.
+  kind?: 'standard' | 'architecture'
+  summary?: string
+  requirement_ids?: string[]
+  governs?: DecisionGovernedScope[]
+  // The author never changes. The owner moves from factory to human when a
+  // person adopts the decision.
+  author_kind?: DecisionParty
+  owner_kind?: DecisionParty
+  adopted_by?: string
+  adopted_at?: string
+  lifecycle?: 'pending' | 'active' | 'lapsed'
   sweep: {
     clean: boolean
     entries: DecisionSupersessionSweepEntry[]

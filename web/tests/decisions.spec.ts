@@ -1,5 +1,6 @@
-import { expect, type Page, type Request, test } from '@playwright/test'
-import { decisionHeadline } from '../src/components/decisions/decision-model'
+import { expect, type Page, type Request, type TestInfo, test } from '@playwright/test'
+import { decisionHeadline, writtenSummary } from '../src/components/decisions/decision-model'
+import type { Decision } from '../src/lib/types'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 
@@ -491,6 +492,196 @@ test('both reads name the address workspace and show no data from another worksp
   // A decision page reads the workspace its address names.
   await page.goto('/w/other/decisions/DEC-7')
   await expect(page.getByRole('region', { name: 'Decision not found' })).toBeVisible()
+})
+
+// The shape the server returns for a decision that a planning session or a task
+// recorded for the factory.
+const factoryDecision = (id: string, change: Record<string, unknown> = {}): DecisionFixture => ({
+  id,
+  statement: `Store every retry of ${id} in the event log.\n\n1. A retry keeps its place.`,
+  context: 'Retries were lost on restart.',
+  alternatives_rejected: 'A second table.',
+  status: 'confirmed',
+  origin: 'implementation_deliberation',
+  origin_task_id: '261228-abc123',
+  confirmed_at: '2026-12-20T09:00:00Z',
+  kind: 'standard',
+  summary: 'Conveyor remembers each retry after a restart.',
+  requirement_ids: ['req-alpha'],
+  governs: [
+    { repository: 'conveyor', paths: ['internal/queue/**', 'internal/eventlog/a-very-long-folder-name/**/retry_*.go'] },
+  ],
+  author_kind: 'factory',
+  owner_kind: 'factory',
+  lifecycle: 'active',
+  sweep: { clean: true, entries: [] },
+  workspace: 'demo',
+  created_at: '2026-12-20T08:00:00Z',
+  ...change,
+})
+const pendingFactory = { status: 'proposed', lifecycle: 'pending', confirmed_at: '0001-01-01T00:00:00Z' }
+
+async function capture(page: Page, testInfo: TestInfo, name: string) {
+  for (const [width, height] of [
+    [375, 812],
+    [1280, 900],
+  ]) {
+    await page.setViewportSize({ width, height })
+    const path = testInfo.outputPath(`${name}-${width}.png`)
+    await page.screenshot({ path, animations: 'disabled' })
+    await testInfo.attach(`${name}-${width}.png`, { path, contentType: 'image/png' })
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    expect(overflow, `${name} at ${width} px`).toBeLessThanOrEqual(0)
+  }
+}
+
+test('the list and the page show who wrote and owns a decision, its effect, and what it governs', async ({
+  page,
+}, testInfo) => {
+  await serve(page, { extra: [factoryDecision('DEC-60'), factoryDecision('DEC-61', pendingFactory)] })
+  await page.goto('/w/demo/decisions?filter=all')
+  const scoped = row(page, 'DEC-60')
+  await expect(scoped.locator('[data-decision-preview]')).toHaveText('Conveyor remembers each retry after a restart.')
+  await expect(scoped).toContainText('Written and owned by the factory')
+  await expect(scoped).toContainText('In force now')
+  await expect(scoped).toContainText('Governs req-alpha, conveyor: internal/queue/** and 1 more')
+  await expect(row(page, 'DEC-61')).toContainText('Not in force until its task merges')
+  // An older record has a human author and names nothing that it governs, and
+  // that differs from a decision that no document cites.
+  const older = row(page, 'DEC-9')
+  await expect(older).toContainText('Written and owned by a person')
+  await expect(older).toContainText('Names no requirement or path')
+  await expect(older).toContainText('Cited by 0')
+  // Only the decision that a person can confirm waits in the Inbox.
+  await expect(page.getByText('1 proposed decision waits for an operator.')).toBeVisible()
+  await capture(page, testInfo, 'decisions-list')
+  const search = page.getByRole('textbox', { name: 'Search decisions' })
+  for (const query of ['remembers EACH retry', 'req-alpha', 'internal/queue']) {
+    await search.fill(query)
+    await expect.poll(() => rowIds(page), query).toEqual(['DEC-61', 'DEC-60'])
+  }
+
+  await page.goto('/w/demo/decisions/DEC-60')
+  const facts = page.getByRole('region', { name: 'Authorship and scope' })
+  await expect(facts.getByRole('definition')).toHaveText([
+    'The factory',
+    'The factory',
+    'In force now',
+    'req-alphaPaths in conveyorinternal/queue/**internal/eventlog/a-very-long-folder-name/**/retry_*.go',
+  ])
+  await expect(facts.getByRole('link', { name: 'req-alpha' })).toHaveAttribute(
+    'href',
+    '/w/demo/requirements?requirement=req-alpha',
+  )
+  await expect(page.locator('[data-decision-summary]')).toHaveText('Conveyor remembers each retry after a restart.')
+  await capture(page, testInfo, 'decision-factory')
+
+  await page.goto('/w/demo/decisions/DEC-9')
+  await expect(facts.getByRole('definition')).toHaveText([
+    'A person',
+    'A person',
+    'In force now',
+    'This decision names no requirement or code path.',
+  ])
+  await expect(page.locator('[data-decision-summary]')).toHaveText('Keep the queue oldest first.')
+  await expect(page.getByRole('region', { name: 'Adoption' })).toHaveCount(0)
+  await capture(page, testInfo, 'decision-older')
+
+  // The server fills a missing summary with the start of the statement.
+  const cases: Array<[string, string | undefined, string | undefined]> = [
+    ['Keep one queue.\n\n1. First.', 'Keep one queue. 1. First.', undefined],
+    ['Keep one queue for all work.', 'Keep one queue…', undefined],
+    ['Keep one queue.', '  ', undefined],
+    ['Keep one queue.', undefined, undefined],
+    ['Keep one queue.', 'All work waits in one line.', 'All work waits in one line.'],
+  ]
+  for (const [statement, summary, want] of cases)
+    expect(writtenSummary({ statement, summary } as Decision), `${statement} ${summary}`).toBe(want)
+})
+
+test('a person adopts a pending factory decision, and the factory stays its author', async ({ page }, testInfo) => {
+  let decision = factoryDecision('DEC-61', pendingFactory)
+  let release = () => {}
+  const answered = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let posts = 0
+  await serve(page, { extra: [] })
+  await page.route(
+    (url) => url.pathname === '/v1/decisions',
+    (route) => route.fulfill({ json: [...demoDecisions(), decision] }),
+  )
+  await page.route('**/v1/decisions/DEC-61/adopt*', async (route) => {
+    posts++
+    expect(route.request().method()).toBe('POST')
+    expect(new URL(route.request().url()).searchParams.get('workspace_id')).toBe('demo')
+    if (posts === 1) return route.fulfill({ status: 409, json: { message: 'The decision changed. Try again.' } })
+    await answered
+    decision = { ...decision, owner_kind: 'human', adopted_by: 'user:usr_operator', adopted_at: '2026-12-29T09:00:00Z' }
+    return route.fulfill({ json: decision })
+  })
+  await page.goto('/w/demo/decisions/DEC-61')
+  const adoption = page.getByRole('region', { name: 'Adoption' })
+  const facts = page.getByRole('region', { name: 'Authorship and scope' })
+  await expect(adoption).toContainText('It takes effect only when its task merges.')
+  await expect(page.getByRole('region', { name: 'Waiting for its task' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Waiting for an operator' })).toHaveCount(0)
+  await capture(page, testInfo, 'adoption-offered')
+
+  await adoption.getByRole('button', { name: 'Adopt decision' }).click()
+  await expect(adoption.getByRole('alert')).toHaveText('The decision changed. Try again.')
+  await expect(facts.getByRole('definition').nth(1)).toHaveText('The factory')
+  await capture(page, testInfo, 'adoption-refused')
+
+  await adoption.getByRole('button', { name: 'Adopt decision' }).click()
+  await expect(adoption.getByRole('button', { name: 'Adopting…' })).toBeDisabled()
+  release()
+  await expect(adoption.getByRole('status')).toHaveText('A person owns this decision now.')
+  await expect(adoption.getByRole('button')).toHaveCount(0)
+  expect(posts).toBe(2)
+  const adopted = async () => {
+    await expect(facts.getByRole('definition').nth(0)).toHaveText('The factory')
+    await expect(facts.getByRole('definition').nth(1)).toContainText('A personAdopted from the factory by')
+    await expect(facts.locator('time')).toHaveAttribute('datetime', '2026-12-29T09:00:00Z')
+    await expect(facts.getByRole('definition').nth(2)).toHaveText('Not in force until its task merges')
+  }
+  await adopted()
+  await capture(page, testInfo, 'adoption-done')
+  await page.reload()
+  await adopted()
+  await expect(adoption).toHaveCount(0)
+})
+
+test('adoption is hidden without the right and after a decision lapses, and a late refusal stays visible', async ({
+  page,
+}) => {
+  const lapsed = { status: 'dismissed', lifecycle: 'lapsed', dismissed_at: '2026-12-28T09:00:00Z' }
+  const extra = [factoryDecision('DEC-60'), factoryDecision('DEC-62', lapsed)]
+  await serve(page, { role: 'maintainer', extra })
+  const adoption = page.getByRole('region', { name: 'Adoption' })
+  const facts = page.getByRole('region', { name: 'Authorship and scope' })
+  await page.goto('/w/demo/decisions/DEC-60')
+  await expect(facts).toBeVisible()
+  await expect(adoption).toHaveCount(0)
+
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await serve(page, { extra })
+  await page.goto('/w/demo/decisions/DEC-62')
+  await expect(facts).toContainText('Not in force')
+  await expect(page.getByRole('button', { name: 'Knowledge explorer' })).toBeVisible()
+  await expect(adoption).toHaveCount(0)
+
+  // Someone dismisses the decision after this page read it.
+  await page.goto('/w/demo/decisions/DEC-60')
+  await expect(adoption.getByRole('button', { name: 'Adopt decision' })).toBeVisible()
+  await page.route('**/v1/decisions/DEC-60/adopt*', (route) => {
+    extra[0] = factoryDecision('DEC-60', lapsed)
+    return route.fulfill({ status: 409, json: { message: 'decision DEC-60 has lapsed' } })
+  })
+  await adoption.getByRole('button', { name: 'Adopt decision' }).click()
+  await expect(facts).toContainText('Not in force')
+  await expect(adoption.getByRole('alert')).toHaveText('decision DEC-60 has lapsed')
+  await expect(adoption.getByRole('button')).toHaveCount(0)
 })
 
 // The server answers a list request without a page with its first 100 records,
