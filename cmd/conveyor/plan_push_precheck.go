@@ -17,6 +17,9 @@ import (
 
 var planDecisionTokenPattern = regexp.MustCompile(`\bDEC-[1-9][0-9]*\b`)
 
+// planRuleDesignCreation names the confirmed criterion that ends new designs.
+const planRuleDesignCreation = "req-task-authority-boundary REQ-6"
+
 // planIntakeKeyLimit is the factory's intake key bound
 // (conveyor:internal/httpapi/task_intake.go#createTaskRecord).
 const planIntakeKeyLimit = 200
@@ -439,6 +442,34 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 		}
 	}
 	return nil
+}
+
+// checkDesignCreation refuses a System Design post that makes a new document.
+// The push refuses it here, because an older server still accepts the post and
+// a later refusal leaves half of the layer posted. A design that reopens keeps
+// its stored identity, so a title or category that the version route cannot
+// carry is refused too instead of being dropped.
+func (p *planPusher) checkDesignCreation(entry *planPushEntry) {
+	item := entry.Item
+	if item.Kind != PlanKindSystemDesign {
+		return
+	}
+	if _, isVersionPost := entry.destination(); !isVersionPost {
+		p.refuse(item.ID, planRuleDesignCreation, "creates a new System Design document, and Conveyor accepts none; revise an existing design with mode: revise, or record the rule in a requirement or a decision")
+		return
+	}
+	if !entry.Reopens {
+		return
+	}
+	held := p.designs[item.ID]
+	// The first heading of the text sets the title, so only a text without one
+	// loses the title that the item states.
+	if _, headed := core.DocumentHeadingTitle(item.Content); !headed && item.Title != held.Title {
+		p.refuse(item.ID, planRuleDesignCreation, "reopens the dismissed System Design document %q, and a revision cannot change its title to %q unless the text starts with that heading", held.Title, item.Title)
+	}
+	if item.Category != held.Category {
+		p.refuse(item.ID, planRuleDesignCreation, "reopens a System Design document of category %q, and a revision cannot change it to %q", held.Category, item.Category)
+	}
 }
 
 func planDocumentNoun(kind PlanItemKind) string {

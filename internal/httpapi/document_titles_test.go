@@ -68,7 +68,12 @@ func TestConfirmedHeadingRenamesDocumentAcrossFreshReads(t *testing.T) {
 		t.Run(tier.name, func(t *testing.T) {
 			oldTitle := tier.create["title"].(string)
 			newTitle := "Renamed " + tier.name
-			if response := call(http.MethodPost, tier.route, tier.create); response.Code != http.StatusCreated {
+			// Conveyor takes no new design, so the design is an existing one.
+			if tier.mcpKind == "system_design" {
+				if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: tier.id, Title: oldTitle, Category: tier.create["category"].(string)}, core.SystemDesignVersion{Content: tier.create["content"].(string), Origin: core.SystemDesignOriginOperator}); err != nil {
+					t.Fatal(err)
+				}
+			} else if response := call(http.MethodPost, tier.route, tier.create); response.Code != http.StatusCreated {
 				t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
 			}
 			if response := call(http.MethodPost, tier.route+"/"+tier.id+"/versions/1/confirm", nil); response.Code != http.StatusOK {

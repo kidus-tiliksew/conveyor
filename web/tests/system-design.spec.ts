@@ -952,6 +952,82 @@ test('System Design archives with successors, shows inline rejection, and restor
   await expect(page.getByRole('navigation', { name: 'Document tree' }).locator('details')).toHaveCount(0)
 })
 
+test('archiving a System Design lists its unlinked decisions and offers no way to create one', async ({ page }) => {
+  await initialize(page)
+  let archived = false
+  let empty = false
+  let answer: Record<string, unknown> = {}
+  const view = () => ({ ...design, document: { ...design.document, archived } })
+  await page.route('**/v1/**', async (route) => {
+    const handled = shell(route)
+    if (handled) return await handled
+    const { pathname } = new URL(route.request().url())
+    if (pathname === '/v1/system-designs') return route.fulfill({ json: empty ? [] : [summarizeDesign(view())] })
+    if (pathname === '/v1/system-designs/design-dispatch') return route.fulfill({ json: view() })
+    if (pathname === '/v1/system-designs/design-dispatch/events')
+      return route.fulfill({ json: documentEventPage(designEvents) })
+    if (pathname === '/v1/system-designs/design-dispatch/archive') {
+      archived = true
+      return route.fulfill({ json: { ...view().document, ...answer } })
+    }
+    if (pathname === '/v1/system-designs/design-dispatch/restore') {
+      archived = false
+      return route.fulfill({ json: view().document })
+    }
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/w/demo/system-design?document=design-dispatch')
+  await expect(page.getByRole('button', { name: 'Confirm version 2' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Revise' })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('button', { name: /^(new|create|add)\b/i })).toHaveCount(0)
+
+  const result = page.getByRole('status', { name: 'Archive result' })
+  const dialog = page.getByRole('dialog', { name: 'Archive Dispatch ownership' })
+  const visual = async (name: string) => {
+    const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+    if (!dir) return
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.screenshot({ path: `${dir}/${name}-${width}.png` })
+    }
+  }
+  // One archive after another, so a result never keeps the text of the last one.
+  for (const [name, body, text, ids] of [
+    [
+      'archive-unlinked',
+      { unlinked_decision_ids: ['DEC-2', 'DEC-10'] },
+      '2 active decisions with no link',
+      ['DEC-2', 'DEC-10'],
+    ],
+    ['archive-unchecked', { decision_links_unchecked: true }, 'could not check the decisions', []],
+    ['archive-clean', {}, '', []],
+  ] as const) {
+    answer = body
+    await page.getByRole('button', { name: 'Archive' }).click()
+    await dialog.getByRole('button', { name: 'Archive' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByText('This System Design document is archived.')).toBeVisible()
+    if (text) await expect(result).toContainText(text)
+    else await expect(result).toBeEmpty()
+    await expect(result.getByRole('link')).toHaveText([...ids])
+    await visual(name)
+    if (ids.length > 0) {
+      await expect(result.getByRole('link', { name: 'DEC-10' })).toHaveAttribute('href', '/w/demo/decisions/DEC-10')
+      await page.getByRole('tab', { name: 'history', exact: true }).click()
+      await expect(result).toContainText(text)
+    }
+    await page.getByRole('button', { name: 'Restore' }).click()
+    await expect(page.getByRole('button', { name: 'Archive' })).toBeVisible()
+    await expect(result).toBeEmpty()
+  }
+
+  empty = true
+  await page.goto('/w/demo/system-design')
+  await expect(page.getByText('Conveyor accepts no new design.')).toBeVisible()
+  await expect(page.getByRole('main').getByRole('button', { name: /^(new|create|add)\b/i })).toHaveCount(0)
+  await visual('design-empty')
+})
+
 test('System Design archive controls are absent without document confirmation capability', async ({ page }) => {
   await initialize(page)
   let archived = false

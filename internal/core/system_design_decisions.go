@@ -58,6 +58,26 @@ func (d Decision) BoundToTask() bool {
 	return d.AuthorKind == DecisionFactory && d.Status == DecisionProposed
 }
 
+// Linked reports whether the decision names a requirement or a code path. A
+// repository scope without a path points at no code, so it does not count.
+func (d Decision) Linked() bool {
+	return len(d.RequirementIDs) > 0 ||
+		slices.ContainsFunc(d.Governs, func(scope GovernedScope) bool { return len(scope.Paths) > 0 })
+}
+
+// UnlinkedDecisionIDs returns, in number order, each cited decision that is
+// active and not linked. A cited ID without a record is left out.
+func UnlinkedDecisionIDs(cited []string, decisions []Decision) []string {
+	var ids []string
+	for _, decision := range decisions {
+		if decision.IsActive() && !decision.Linked() && slices.Contains(cited, decision.ID) {
+			ids = append(ids, decision.ID)
+		}
+	}
+	SortDecisionIDs(ids)
+	return slices.Compact(ids)
+}
+
 // Clone returns a decision that shares no slice with d.
 func (d Decision) Clone() Decision {
 	d.RequirementIDs = slices.Clone(d.RequirementIDs)

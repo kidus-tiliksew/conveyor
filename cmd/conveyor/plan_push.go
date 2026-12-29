@@ -10,6 +10,7 @@ package main
 // calls no confirm or dismiss route (AC-3.4).
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -64,6 +65,26 @@ type planPushEntry struct {
 	// draft or of the document that the push reopens. Zero means that there is
 	// none.
 	Dismissed int
+	// Reopens marks a create-mode System Design whose only proposals were
+	// dismissed. The document exists, so its next text is a revision.
+	Reopens bool
+}
+
+// destination returns the route that the entry's document post uses, and
+// whether that route adds a version to an existing document. The pre-check and
+// the post share it, so the pre-check judges the request that push sends.
+func (entry *planPushEntry) destination() (string, bool) {
+	if entry.Item.Mode == PlanModeRevise {
+		return entry.Request.Path, true
+	}
+	if len(entry.PendingVersions) == 0 && !entry.Reopens {
+		return entry.Request.Path, false
+	}
+	serverID := cmp.Or(entry.Record.ServerID, entry.Item.ID)
+	if entry.Item.Kind == PlanKindSystemDesign {
+		return "/v1/system-designs/" + planEscape(serverID) + "/versions", true
+	}
+	return "/v1/requirements/" + planEscape(serverID) + "/versions", true
 }
 
 type planPusher struct {
@@ -232,11 +253,15 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 			if entry.Item.Mode == PlanModeCreate && len(entry.PendingVersions) > 0 {
 				continue
 			}
+			refused := len(p.refusals)
 			if err := p.checkDocument(ctx, entry.Item); err != nil {
 				return nil, err
 			}
 			if err := p.followDismissedDraft(ctx, entry); err != nil {
 				return nil, err
+			}
+			if len(p.refusals) == refused {
+				p.checkDesignCreation(entry)
 			}
 		case PlanKindTask:
 			p.checkIntakeKey(entry.Item, p.taskIntakeKey(entry))
@@ -698,20 +723,9 @@ func (p *planPusher) posted(entry *planPushEntry, record PlanPushRecord, label s
 
 // postDocument posts a requirement or System Design item.
 func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, body map[string]any) error {
-	path := entry.Request.Path
+	path, isVersionPost := entry.destination()
 	postBody := body
-	isVersionPost := entry.Item.Mode == PlanModeRevise || len(entry.PendingVersions) > 0
-	if isVersionPost && entry.Item.Mode == PlanModeCreate {
-		serverID := entry.Record.ServerID
-		if serverID == "" {
-			serverID = entry.Item.ID
-		}
-		switch entry.Item.Kind {
-		case PlanKindRequirement:
-			path = "/v1/requirements/" + planEscape(serverID) + "/versions"
-		case PlanKindSystemDesign:
-			path = "/v1/system-designs/" + planEscape(serverID) + "/versions"
-		}
+	if isVersionPost {
 		postBody = map[string]any{"content": body["content"]}
 	}
 	if p.opts.DryRun {

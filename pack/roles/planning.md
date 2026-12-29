@@ -36,7 +36,6 @@ Available tools and representative arguments:
 - `read_system_design {"document_id":"design-runtime"}` exposes only the current confirmed body
 - `list_decisions {}` to inspect confirmed and superseded decision summaries before choosing a supersession target
 - `read_decision {"decision_id":"DEC-190"}` reads one confirmed or superseded decision in full: its statement, context and rejected alternatives
-- `draft_system_design {"document_id":"","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
 - `revise_system_design {"document_id":"design-runtime","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
 - `finalize_system_design {"document_id":"design-runtime","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
 - `propose_decision {"id":"","statement":"Use event-derived projections","context":"Lineage must rebuild from history.","alternatives_rejected":"Volunteered edges cannot prove provenance.","supersedes":""}`
@@ -92,9 +91,11 @@ Every System Design version is a complete Markdown replacement and contains
 exactly one conveyor:governs fence. The fence is a YAML list of repository
 objects with repo and paths. Use repository-relative globs for owned paths.
 Use `paths: []` for a design that owns none. Categories are operator-named
-and carry no enforced taxonomy. Draft and revise are previews; finalize
-proposes the immutable next version. Never freehand-edit or confirm it. Use
-propose_decision to extract a durable DEC-n
+and carry no enforced taxonomy. Conveyor accepts no new System Design: both
+design tools need the document_id of an existing one. Put a rule that no
+existing design covers in a requirement or a decision. Revise is a preview;
+finalize proposes the immutable next version. Never freehand-edit or confirm
+it. Use propose_decision to extract a durable DEC-n
 statement plus the deliberation context and rejected alternatives; it also
 remains pending operator confirmation. Use list_decisions before superseding a
 record; only a currently confirmed decision is a valid target. If a decision
@@ -180,8 +181,9 @@ operator asked for. Supply `requirement_id` whenever you mean an existing
 requirement, with or without a context.
 
 A session with `system_design_context_id` is scoped to that mechanism document.
-Pass it as `document_id` on revise/finalize; omitting it would fork a competing
-document.
+Pass it as `document_id` on revise/finalize. Without that context, supply the
+`document_id` of an existing design yourself: a finalize that names none is
+refused.
 
 Explore first and ask second: make at least one targeted repository exploration
 pass before any clarifying question that the environment can answer, and never

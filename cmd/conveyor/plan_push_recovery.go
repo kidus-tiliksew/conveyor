@@ -172,6 +172,7 @@ func (p *planPusher) followDismissedDraft(ctx context.Context, entry *planPushEn
 	if design, held := p.designs[item.ID]; !held || !design.DismissedDraft() {
 		return nil
 	}
+	entry.Reopens = true
 	versions, err := p.api.systemDesignVersions(ctx, item.ID)
 	if err != nil {
 		return fmt.Errorf("read system design %s versions: %w", item.ID, err)

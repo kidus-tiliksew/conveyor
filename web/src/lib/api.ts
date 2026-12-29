@@ -2225,26 +2225,26 @@ export async function confirmSystemDesignVersion(
   return response.json()
 }
 
-async function setSystemDesignArchived(
+async function setSystemDesignArchived<T>(
   workspace: string,
   id: string,
   action: 'archive' | 'restore',
   supersededBy: string[] = [],
-) {
+): Promise<T> {
   const response = await fetch(workspaceURL(`/v1/system-designs/${encodeURIComponent(id)}/${action}`, workspace), {
     method: 'POST',
     headers: mutationHeaders(),
     body: action === 'archive' ? JSON.stringify({ superseded_by: supersededBy }) : undefined,
   })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-  return response.json() as Promise<import('./types').SystemDesign>
+  return response.json() as Promise<T>
 }
 
 export function archiveSystemDesign(
   workspace: string,
   id: string,
   supersededBy: string[] = [],
-): Promise<import('./types').SystemDesign> {
+): Promise<import('./types').ArchivedSystemDesign> {
   return setSystemDesignArchived(workspace, id, 'archive', supersededBy)
 }
 

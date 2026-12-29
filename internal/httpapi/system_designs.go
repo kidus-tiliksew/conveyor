@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -229,6 +230,11 @@ func validateOperatorSystemDesignMutation(input systemDesignMutation) error {
 	}
 	return nil
 }
+
+// createSystemDesign refuses a valid new design. Requirements and decisions
+// hold new rules now, and the designs that remain only take revisions. The
+// checks before the refusal stay, so a caller still learns what is wrong with
+// the request itself.
 func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 	var input systemDesignMutation
 	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
@@ -256,16 +262,12 @@ func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid system design content", http.StatusBadRequest)
 		return
 	}
-	document, version, err := s.Store.CreateSystemDesign(r.Context(), core.SystemDesign{ID: strings.TrimSpace(input.ID), Title: strings.TrimSpace(input.Title), Category: strings.TrimSpace(input.Category)}, input.version(input.ID))
-	if err != nil {
-		writeSystemDesignMutationError(w, r, "", err)
-		return
-	}
-	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
-		return notifications.SystemDesignProposalEvent(workspace, document.Title, version, actor)
+	writeJSON(w, http.StatusConflict, map[string]string{
+		"error":  "system_design_creation_disabled",
+		"detail": "Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.",
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"document": document, "version": version})
 }
+
 func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
 	var input systemDesignMutation
 	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
@@ -389,7 +391,49 @@ func (s *Server) setSystemDesignArchiveState(w http.ResponseWriter, r *http.Requ
 		writeStoreFailure(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, document)
+	if !archived {
+		writeJSON(w, http.StatusOK, document)
+		return
+	}
+	result := archivedSystemDesign{SystemDesign: document}
+	result.UnlinkedDecisionIDs, err = s.unlinkedDecisionIDs(r.Context(), document)
+	if err != nil {
+		// The archive is already stored, so a failed check must not report it
+		// as failed. The caller learns that the list is unknown, not empty.
+		log.Printf("system design %s archived, but its decision links were not checked: %v", document.ID, err)
+		result.DecisionLinksUnchecked = true
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// archivedSystemDesign is the archive answer: the document, plus advice about
+// the decisions that only this design tied to the work they govern.
+type archivedSystemDesign struct {
+	core.SystemDesign
+	UnlinkedDecisionIDs    []string `json:"unlinked_decision_ids,omitempty"`
+	DecisionLinksUnchecked bool     `json:"decision_links_unchecked,omitempty"`
+}
+
+// unlinkedDecisionIDs lists the active decisions that the design's confirmed
+// text cites and that name no requirement and no code path. It reads the
+// version itself, because the citation index drops an archived document.
+func (s *Server) unlinkedDecisionIDs(ctx context.Context, document core.SystemDesign) ([]string, error) {
+	if document.CurrentVersion < 1 {
+		return nil, nil
+	}
+	version, err := s.Store.GetSystemDesignVersion(ctx, document.ID, document.CurrentVersion)
+	if err != nil {
+		return nil, err
+	}
+	cited := core.DecisionTokens(version.Content)
+	if len(cited) == 0 {
+		return nil, nil
+	}
+	decisions, err := s.Store.ListDecisions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return core.UnlinkedDecisionIDs(cited, decisions), nil
 }
 
 func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Request) {

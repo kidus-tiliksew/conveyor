@@ -1296,6 +1296,8 @@ func goalStatement(session core.PlanningSession) string {
 	}
 	if context := strings.TrimSpace(session.SystemDesignContextID); context != "" {
 		statement += " This session was opened from System Design " + context + ". A system design finalized here revises that document — pass document_id " + context + ", never a new one."
+	} else if session.Goal == core.PlanningGoalSystemDesign || expectedFinalizeTool(session.Goal) == "" {
+		statement += " Conveyor accepts no new System Design. finalize_system_design needs the document_id of an existing design, and a rule without one belongs in a requirement or a decision."
 	}
 	if session.Promotion != nil {
 		encoded, _ := json.Marshal(session.Promotion)
@@ -1537,7 +1539,7 @@ func toolNames() []string {
 		"read_approved_spec", "read_artifact", "read_task_lineage",
 		"draft_requirement", "revise_requirement", "finalize_requirement",
 		corpus.ListSystemDesigns, corpus.ReadSystemDesign, corpus.ListDecisions, "read_decision",
-		"draft_system_design", "revise_system_design", "finalize_system_design", "propose_decision",
+		"revise_system_design", "finalize_system_design", "propose_decision",
 		"finalize_bundle",
 	}
 }
@@ -1598,7 +1600,7 @@ func planningToolTarget(name string) (any, error) {
 		return &historyArgs{}, nil
 	case "draft_requirement", "revise_requirement", "finalize_requirement":
 		return &requirementArgs{}, nil
-	case "draft_system_design", "revise_system_design", "finalize_system_design":
+	case "revise_system_design", "finalize_system_design":
 		return &systemDesignArgs{}, nil
 	case "propose_decision":
 		return &decisionArgs{}, nil
@@ -1757,9 +1759,6 @@ func validatePlanningToolArguments(call toolCall, maxBytes int) error {
 		if err := core.NormalizeSystemDesignVersion(&version); err != nil {
 			return err
 		}
-		if call.Name == "draft_system_design" && (strings.TrimSpace(args.Title) == "" || strings.TrimSpace(args.Category) == "") {
-			return fmt.Errorf("title and category are required")
-		}
 		if call.Name == "revise_system_design" && strings.TrimSpace(args.DocumentID) == "" {
 			return fmt.Errorf("document_id is required")
 		}
@@ -1904,7 +1903,7 @@ func (s *Service) executeTool(ctx context.Context, session core.PlanningSession,
 		return s.explorationTool(ctx, session, call)
 	case "draft_requirement", "revise_requirement", "finalize_requirement":
 		return s.requirementTool(ctx, session, call)
-	case "draft_system_design", "revise_system_design", "finalize_system_design":
+	case "revise_system_design", "finalize_system_design":
 		return s.systemDesignTool(ctx, session, call)
 	case "propose_decision":
 		return s.decisionTool(ctx, session, call)
@@ -2400,12 +2399,6 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 	if err := core.NormalizeSystemDesignVersion(&version); err != nil {
 		return toolExecution{}, err
 	}
-	if call.Name == "draft_system_design" {
-		if strings.TrimSpace(args.Title) == "" || strings.TrimSpace(args.Category) == "" {
-			return toolExecution{}, fmt.Errorf("title and category are required")
-		}
-		return toolExecution{Output: withSizeWarnings(map[string]any{"title": strings.TrimSpace(args.Title), "category": strings.TrimSpace(args.Category), "content": version.Content, "governs": version.Governs}, core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content})}, nil
-	}
 	if call.Name == "revise_system_design" {
 		if targetID == "" {
 			return toolExecution{}, fmt.Errorf("document_id is required")
@@ -2416,29 +2409,20 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 		}
 		return toolExecution{Output: withSizeWarnings(map[string]any{"document": document, "content": version.Content, "governs": version.Governs}, core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content})}, nil
 	}
-	var document core.SystemDesign
-	var err error
 	if targetID == "" {
-		targetID = "design-" + plannedID(session.ID)
-		title, category := strings.TrimSpace(args.Title), strings.TrimSpace(args.Category)
-		if title == "" || category == "" {
-			return toolExecution{}, fmt.Errorf("title and category are required for a new system design")
-		}
-		version.DocumentID = targetID
-		document, version, err = s.Store.CreateSystemDesign(ctx, core.SystemDesign{ID: targetID, Title: title, Category: category}, version)
-	} else {
-		document, err = s.Store.GetSystemDesign(ctx, targetID)
-		if err != nil {
-			return toolExecution{}, planningStoreError(err)
-		}
-		if title := strings.TrimSpace(args.Title); title != "" && title != document.Title {
-			return toolExecution{}, fmt.Errorf("system design title is immutable; got %q, want %q", title, document.Title)
-		}
-		if category := strings.TrimSpace(args.Category); category != "" && category != document.Category {
-			return toolExecution{}, fmt.Errorf("system design category is immutable; got %q, want %q", category, document.Category)
-		}
-		version, err = s.Store.ProposeSystemDesignVersion(ctx, version)
+		return toolExecution{}, fmt.Errorf("document_id is required: Conveyor accepts no new System Design, so name an existing one to revise or use a requirement or a decision")
 	}
+	document, err := s.Store.GetSystemDesign(ctx, targetID)
+	if err != nil {
+		return toolExecution{}, planningStoreError(err)
+	}
+	if title := strings.TrimSpace(args.Title); title != "" && title != document.Title {
+		return toolExecution{}, fmt.Errorf("system design title is immutable; got %q, want %q", title, document.Title)
+	}
+	if category := strings.TrimSpace(args.Category); category != "" && category != document.Category {
+		return toolExecution{}, fmt.Errorf("system design category is immutable; got %q, want %q", category, document.Category)
+	}
+	version, err = s.Store.ProposeSystemDesignVersion(ctx, version)
 	if err != nil {
 		return toolExecution{}, planningStoreError(err)
 	}
