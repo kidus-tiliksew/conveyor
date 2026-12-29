@@ -47,7 +47,7 @@ Codex, Cursor, and OpenCode by `conveyor repo init`, or user-globally by
 - [Planning](playbooks/conveyor-planning.md): draft and push documents from a local agent session
 - [Task filing](playbooks/conveyor-task-filing.md): file well-formed tasks and dependency chains
 - [Working a task](playbooks/conveyor-work.md): the claim, checkout, submit, review lifecycle
-- [Testing strategy](playbooks/conveyor-testing-doc.md): write the testing-strategy System Design document that reviewers judge verification against
+- [Testing strategy](playbooks/conveyor-testing-doc.md): revise an existing testing-strategy System Design, which reviewers judge verification against
 - [Authoring verification kits](playbooks/conveyor-kit.md): declare repository kits in `.conveyor/kits/manifest.yaml`
 - [Executing verification kits](playbooks/conveyor-kit-verify.md): run kits and ordinary checks under a verify claim and submit typed evidence
 - [Coordinating tasks](playbooks/conveyor-coordinate.md): keep several tasks moving with one thread per stage order, routine decisions within delegated scope, and plain-language timeline text

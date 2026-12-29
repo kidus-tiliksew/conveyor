@@ -1,15 +1,15 @@
 # The document corpus
 
-The corpus is the factory's design authority: the confirmed Requirements,
-System Design documents, and decisions that tasks are implemented and
-reviewed against. Everything else in Conveyor is machinery for getting work
-to agree with these documents, or for noticing when it doesn't.
+The corpus is the factory's design authority: the confirmed requirements and
+active decisions that tasks are implemented and reviewed against. System Design
+documents are retiring. Conveyor accepts no new ones, and each existing one
+stays active until it retires (DEC-304). Everything else in Conveyor is machinery
+for getting work to agree with these documents, or for noticing when it doesn't.
 
 That makes the corpus the center of the factory in a concrete sense. Served
 requirements become the acceptance criteria a reviewer must classify the
-delivery against. Governing designs are pinned into review context and armed
-as drift tripwires. Confirmed decisions are citable
-authority. 
+delivery against. Confirmed decisions are citable authority. The System Designs
+that remain are pinned into review context and armed as drift tripwires.
 
 When the corpus is empty, reviews have nothing
 to hold work to and the misalignment machinery has nothing to detect, and
@@ -19,13 +19,14 @@ Conveyor degrades into a task queue.
 
 Documents are either normative or informative.
 
-Normative documents can be cited, gate reviews, and arm drift: Requirements,
-System Design documents, and decisions.
+Normative documents can be cited and gate reviews: requirements, decisions, and
+the System Design documents that have not retired. Requirements and decisions
+take precedence over a System Design, and only a System Design arms drift.
 
 Informative documents are reference material: product overviews, roadmaps,
-anything uploaded as Markdown. They cannot be cited, on purpose. When a claim
-in an overview should become enforceable, an operator promotes it into a
-requirement, and Conveyor records a `derived_from` link back to the overview
+anything uploaded as Markdown. They carry no authority (DEC-304(5)) and cannot be
+cited, on purpose. When a claim in an overview should become enforceable, an
+operator promotes it into a requirement, and Conveyor records a `derived_from` link back to the overview
 when that requirement is confirmed. Informative documents never restate
 acceptance criteria (DEC-201(2)).
 
@@ -70,8 +71,17 @@ the requirement can still change.
 
 ## System Design documents
 
-A System Design document is Markdown describing a mechanism, with exactly one
-`conveyor:governs` code block declaring the code it governs:
+Conveyor rejects each new System Design (DEC-304(3)). You can still revise or
+[retire](#retiring-a-system-design) an existing one. Put each new rule in one of
+these places instead:
+
+- **A requirement** and its acceptance criteria hold new public behavior.
+- **A decision** holds a durable choice that constrains future work.
+- **Code with tests** holds implementation detail.
+
+An existing System Design document is Markdown describing a mechanism, with
+exactly one `conveyor:governs` code block declaring the code it governs. Each
+revision is a complete replacement and keeps that block:
 
 ````markdown
 ```conveyor:governs
@@ -86,8 +96,7 @@ Conveyor reads the governed paths from this code block and nowhere else;
 there is no separate scope field to fill in. That means a document cannot
 describe one scope in its text and register a different one. Paths are
 relative to the repository root, and `**` matches across directories. Each
-document also has a category; the operator names it at creation and it never
-changes.
+document also has a category, which a revision never changes.
 
 The governs block does double duty. It selects which designs are served as
 pinned authority when a task touches those paths, and it arms
@@ -95,8 +104,8 @@ pinned authority when a task touches those paths, and it arms
 a merge judgment with no drift, and any other change to the governed paths
 records drift (`component-monitor-drift`).
 
-A document that owns no code, such as a feature design (DEC-194(3)), declares
-its repository with an empty path list:
+A document that owns no code, such as an existing feature design (DEC-194(3)),
+declares its repository with an empty path list:
 
 ````markdown
 ```conveyor:governs
@@ -113,6 +122,23 @@ which pins a version as usual. The document still has exactly one code block,
 and the list must be written out: a repository entry with an absent or null
 `paths` is refused, so a misspelled key cannot empty a scope.
 
+### Retiring a System Design
+
+A System Design stays active until each of its rules has one of these outcomes
+(DEC-304(3); `req-task-authority-boundary` REQ-6):
+
+- The rule moves to an acceptance criterion of a requirement.
+- The rule moves to a decision.
+- The rule moves to code with tests.
+- The rule is retired, because nobody needs it.
+
+An operator then archives the design. Some active decisions that the design
+cites can have no link to a requirement or a code path. Conveyor lists those
+decisions in a warning, so that you can link them. The warning does not block
+the retirement (`req-task-authority-boundary` AC-6.1). The
+[planning playbook](playbooks/conveyor-planning.md#retire-a-system-design) gives
+the steps.
+
 ## The document standard
 
 [Writing requirements, designs, and decisions](writing-documents.md) is the one
@@ -123,23 +149,23 @@ lifecycle state, and a category selects no behavior.
 
 ### Categories and IDs
 
-A component design has the category `Component design` and an ID
-`component-<name>`. A feature design has the category `Feature design` and an ID
-`feature-<name>`, and it governs no path (DEC-194). The `conveyor` workspace's
-HTTP API, MCP protocol, and web dashboard documents count as platform components
-although they name specific features (DEC-201(5)).
+These conventions describe the designs that exist. They are not a reason to
+create one. An existing component design has the category `Component design` and
+an ID `component-<name>`. An existing feature design has the category
+`Feature design` and an ID `feature-<name>`, and it governs no path (DEC-194).
+The `conveyor` workspace's HTTP API, MCP protocol, and web dashboard documents
+count as platform components although they name specific features (DEC-201(5)).
 
-When a feature design closes, it is archived naming its successors
-(DEC-194(4)). Operator-side planning authors the component versions that take
-over its rules, because a task authors none (DEC-195(1)).
+A feature design retires when its change is done, as
+[Retiring a System Design](#retiring-a-system-design) describes.
 
 ### Path ownership
 
-Every source, test, build, configuration, and mechanism-documentation path is
-governed by exactly one component design (DEC-194(5)). Historical evidence
-(point-in-time measurements, incident reconciliations, retained screenshots) and
-narrative guides that restate no mechanism are governed by no document
-(DEC-194(5)).
+Two component designs never govern the same path (DEC-194(5)). A path that no
+design governs needs none, so do not widen a design to cover new code. Historical
+evidence (point-in-time measurements, incident reconciliations, retained
+screenshots) and narrative guides that restate no mechanism are governed by no
+document.
 
 ## Decisions
 
@@ -188,26 +214,32 @@ IDs, they are never recycled.
 
 ## Precedence and confirmation order
 
-When confirmed documents disagree, read requirements first, decisions second,
-and System Design documents third (`component-document-corpus` rule 1).
-Requirements hold the public contract, decisions constrain the chosen direction,
-and designs describe the mechanism within those constraints.
+When confirmed documents disagree, a requirement wins over a decision, and both
+win over an existing System Design (DEC-304(2); `component-document-corpus`
+rule 1). Requirements hold the public contract, decisions constrain the chosen
+direction, and a remaining design describes the mechanism within those
+constraints. Reference documents carry no authority.
 
 Confirm requirements before the decisions that cite them, then confirm
-decisions before the designs that cite both (DEC-201(3)). A pending document has no
-authority, so this order prevents a proposal from depending on an unconfirmed
-premise.
+decisions before the design revisions that cite both (DEC-201(3)). A pending
+document has no authority, so this order prevents a proposal from depending on an
+unconfirmed premise.
 
 ## Propose, then confirm
 
-No document changes directly. Every write is a proposed version, and a
-proposal confers no authority until an operator confirms it. This one rule is
-load-bearing enough that it shows up in several places:
+No document changes directly. A person confirms each new or changed requirement
+and each revision of an existing System Design (DEC-304(1)). Until then, the
+proposal confers no authority. This one rule is load-bearing enough that it shows
+up in several places:
 
-- A task never proposes. A session holding a work order implements confirmed
-  documents and authors no version (DEC-195); when its work would require
-  changing one, it stops at an authority-conflict checkpoint and describes the
-  conflict. Versions a task authored earlier keep that origin in history.
+- A session holding a work order authors no requirement and no System Design
+  (DEC-300(1)). When its work would require changing one, it stops at an
+  authority-conflict checkpoint and describes the conflict. A plan or
+  implementation order can record a pending factory decision, but only when the
+  task's decision mode permits that engineering choice (DEC-300(2)). That record
+  is not a document proposal: review judges it with the change, and it takes
+  effect at merge, as [Decisions](#decisions) describes. Versions a task authored
+  earlier keep that origin in history.
 - Planning sessions push proposals over REST: an operator-side agent session
   drafts the document and submits it, following the
   [planning playbook](playbooks/conveyor-planning.md).
@@ -290,7 +322,7 @@ following the [planning playbook](playbooks/conveyor-planning.md); the
 skills installed by `conveyor skills install` wrap it. The session explores the repository and
 the existing corpus, drafts the document in full, and pushes it over REST as
 a proposed version. Every push is a proposal; you confirm it from the
-pending proposals queue. The same discipline covers new documents,
+pending proposals queue. The same discipline covers new requirements,
 revisions, decisions, and promotions from reference material.
 
 ## Traceability
