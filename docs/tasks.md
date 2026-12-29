@@ -316,6 +316,42 @@ records nothing. The refusals are:
   cannot be read while checking a `branch` against configured repository base
   branches. Read the crate before you send the request again.
 
+## Decision modes
+
+A decision mode states which decisions Conveyor can make without a person. A
+person who can confirm decisions sets it on a workspace, and can set another
+one on a crate or a task.
+
+| Mode | Value | Meaning |
+| --- | --- | --- |
+| Ask | `ask` | A person confirms every decision |
+| Auto | `auto` | Conveyor can make routine engineering decisions, and a person confirms each architecture decision |
+| Product-only | `product_only` | Conveyor can make every engineering decision outside the safety stops |
+
+The task's own choice applies first, then the choice of the crate it is in now,
+then the workspace's. When nobody set one, Ask applies. An explicit Ask on a
+task or a crate holds against a parent that allows more. Nothing copies a
+parent's choice, so a changed parent or a move to another crate shows at once.
+
+A mode is a saved choice. Setting one changes no plan state, gate, risk check,
+assignee, or queue position.
+
+| Route | Request and response |
+| --- | --- |
+| `GET /v1/workspaces/{workspace_id}/decision-mode` | The mode of the workspace |
+| `GET /v1/crates/{id}/decision-mode` | The mode of the crate |
+| `GET /v1/tasks/{id}/decision-mode` | The mode of the task |
+| `PUT` on each of the same paths | `mode`, and no other field. A `mode` of `null` removes the choice of a crate or a task. A workspace always needs a mode |
+
+Each route answers `{mode, effective_mode, source}`. `mode` is the level's own
+choice or `null`. `source` is `task`, `crate`, `workspace`, or `default`. A
+read needs `view_workspace`. A change needs `confirm_documents`, and a crate's
+change also needs `create_tasks`. Only a dashboard session or a personal access
+token can make one. A Companion token, an OAuth token, and a request that names
+a work order or a session are refused, and no MCP tool reads or sets a mode.
+Each real change stores one `decision_mode.changed` event with the level, the
+old value, the new value, and the person.
+
 ## Ordering, blocking, and eligibility
 
 Three independent levers, none of which is priority:

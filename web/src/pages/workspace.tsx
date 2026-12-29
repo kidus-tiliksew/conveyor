@@ -12,6 +12,7 @@ import { CompanionsCard, useCompanionsController } from '../components/companion
 import { CompanionActDialogs } from '../components/companions/connection-actions'
 import { CompanionSecretDialog } from '../components/companions/secret-dialog'
 import { EnvironmentsPanel } from '../components/environment/environments-panel'
+import { DecisionModeSection } from '../components/settings/decision-mode'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
@@ -349,6 +350,14 @@ export function WorkspacePage() {
                 )}
               </CardContent>
             </Card>
+          )}
+
+          {/* Every member reads the mode. It saves apart from the draft below,
+              and it needs another permission. */}
+          {workspace && (
+            <div className="mb-6">
+              <DecisionModeSection workspace={workspace} level="workspace" id={workspace} />
+            </div>
           )}
 
           {draft && canManageWorkspace ? (

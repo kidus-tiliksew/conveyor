@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useWorkspaceSelection } from '../components/app-shell'
 import { useCanonicalBlueprintRedirect } from '../components/blueprint/use-blueprint-route'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
+import { DecisionModeSection } from '../components/settings/decision-mode'
 import { AttachmentsCard } from '../components/task/attachments-card'
 import { NextActionCard } from '../components/task/next-action-card'
 import { isReviewable } from '../components/task/review-panel'
@@ -271,6 +272,7 @@ function FullBody({
               context={item.task.context}
               compact
             />
+            <DecisionModeSection workspace={workspace} level="task" id={item.task.id} />
             <AttachmentsCard attachments={item.attachments ?? []} />
             {/* While a gate is open the evidence belongs with the decision, and
                 the gate card renders it there — not twice on one page. */}

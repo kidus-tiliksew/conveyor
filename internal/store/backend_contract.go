@@ -38,6 +38,7 @@ type Backend interface {
 	NotificationStore
 	ForumSubscriptionStore
 	CrateStore
+	DecisionModeStore
 	EnvironmentStore
 	FeedbackStore
 	ReportStore

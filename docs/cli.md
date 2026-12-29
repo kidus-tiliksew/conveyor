@@ -364,6 +364,7 @@ conveyor crate close <crate-id> [--json]
 conveyor crate reopen <crate-id> [--json]
 conveyor crate add <task-id> <crate-id> [--json]
 conveyor crate remove <task-id> [--json]
+conveyor crate decision-mode <crate-id> [ask|auto|product-only|inherit] [--json]
 ```
 
 A crate groups tasks for tracking and reporting. It is not authority and
@@ -386,6 +387,7 @@ server sent it (`component-crates` invariant 15; `req-crates` AC-6.3, AC-7.4).
 | `conveyor crate reopen <crate-id>` | `PATCH /v1/crates/{id}` with `state: open` | Requires `create_tasks`. |
 | `conveyor crate add <task-id> <crate-id>` | `PUT /v1/tasks/{id}/crate` | The task joins the open crate and leaves the crate it was in. Prints the task's crate. Requires `create_tasks`. |
 | `conveyor crate remove <task-id>` | `DELETE /v1/tasks/{id}/crate` | The task leaves its crate. Requires `create_tasks`. |
+| `conveyor crate decision-mode <crate-id>` | `GET` or `PUT /v1/crates/{id}/decision-mode` | Shows the crate's [decision mode](#decision-modes), or sets it when you name a mode. A change requires `confirm_documents` and `create_tasks`. |
 
 To create a task in a crate, pass `crate_id` to `POST /v1/tasks` or MCP
 `create_task`, or state `crate: <crate-id>` in a planning draft's task item.
@@ -393,6 +395,32 @@ To create a task in a crate, pass `crate_id` to `POST /v1/tasks` or MCP
 refuses an empty `crate`. `conveyor plan push` reads
 each named crate before the first task of the layer posts, and a missing or
 closed crate refuses the whole tasks layer and names the item.
+
+## Decision modes
+
+```sh
+conveyor workspace decision-mode <workspace-id> [ask|auto|product-only]
+conveyor crate decision-mode <crate-id> [ask|auto|product-only|inherit]
+conveyor task decision-mode <task-id> [ask|auto|product-only|inherit]
+```
+
+Without a mode, each command shows the mode. With a mode, it changes the
+workspace's, crate's, or task's own choice. `inherit` removes the choice of a
+crate or a task. [Decision modes](tasks.md#decision-modes) says what each mode
+means and which one applies.
+
+```text
+Decision mode of task 261229-cf7c06
+Set here: none
+In effect: auto
+Source: crate
+```
+
+`Source` is `task`, `crate`, `workspace`, or `default` when nobody set a mode.
+A change requires `confirm_documents`. An agent that holds a work order cannot
+change a mode: the command sends nothing when `CONVEYOR_WORK_ORDER_ID`,
+`CONVEYOR_SESSION_ID`, or `CONVEYOR_CLIENT_TOKEN` is set. The workspace command
+uses the ID you name and ignores `--workspace`.
 
 ## inbox
 
@@ -690,15 +718,17 @@ itself after its own task merges or closes, still from the primary checkout.
 
 ## workspace
 
-An operator archives a workspace, lists the archived ones and restores one. An
-archive hides the workspace and stops its work. It deletes nothing.
+An operator archives a workspace, lists the archived ones and restores one, or
+sets its [decision mode](#decision-modes). An archive hides the workspace and
+stops its work. It deletes nothing.
 
 | Command | What it does |
 |---|---|
-| `conveyor workspace` | Archive, list or restore workspaces. |
+| `conveyor workspace` | Archive, list or restore workspaces, or set a decision mode. |
 | `conveyor workspace archive <id>` | Check unfinished tasks and live claims. Type the exact workspace name in a terminal to archive it. |
 | `conveyor workspace archived` | List the archived workspaces you operate. |
 | `conveyor workspace restore <id>` | Restore an archived workspace. |
+| `conveyor workspace decision-mode <workspace-id> [mode]` | Show or set the decision mode of a workspace. |
 
 These commands use no default workspace and ignore --workspace. `archive` sends
 its own ID in `X-Workspace-ID`. `archived` and `restore` send no workspace, so

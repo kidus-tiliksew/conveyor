@@ -84,6 +84,8 @@ var fa2ddeReached = []struct {
 		GET /v1/tasks/{id}/findings
 		GET /v1/tasks/{id}/spec
 		GET /v1/tasks/{id}/subscription
+		GET /v1/tasks/{id}/decision-mode
+		GET /v1/workspaces/{workspace_id}/decision-mode
 		GET /v1/inbox
 		GET /v1/inbox/acts
 		GET /v1/next-actions
@@ -129,6 +131,7 @@ var fa2ddeReached = []struct {
 		GET /v1/crates/{id}/activity
 		GET /v1/crates/{id}/insight
 		GET /v1/crates/{id}/briefing
+		GET /v1/crates/{id}/decision-mode
 		GET /v1/feedback-reports
 		GET /v1/feedback-reports/{id}
 		GET /v1/environments
@@ -216,7 +219,11 @@ var fa2ddeReached = []struct {
 		POST /v1/decisions/{id}/adopt
 		POST /v1/decisions/{id}/sweep/{tier}/{document_id}/dismiss
 		POST /v1/planning-bundles/{id}/approve
-		POST /v1/planning-bundles/{id}/reject`},
+		POST /v1/planning-bundles/{id}/reject
+		PUT /v1/workspaces/{workspace_id}/decision-mode
+		PUT /v1/tasks/{id}/decision-mode`},
+	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityCreateTasks, core.CapabilityConfirmDocuments}, `
+		PUT /v1/crates/{id}/decision-mode`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityManageReferenceDocuments}, `
 		POST /v1/reference-documents
 		POST /v1/reference-documents/{id}/versions
@@ -570,8 +577,11 @@ func TestFa2ddeReach(t *testing.T) {
 			// A role that lacks the route's last capability is refused at the
 			// first one it lacks: view_workspace for a person outside the
 			// workspace, and otherwise the first capability above it.
-			refused := 1 + slices.IndexFunc(sequence, func(capability core.Capability) bool { return capability != core.CapabilityViewWorkspace })
-			requireRefused(key, fa2ddeOwner(fa2ddeRoles[sequence[len(sequence)-1]].lacks), 0, refused+1)
+			lacks := fa2ddeRoles[sequence[len(sequence)-1]].lacks
+			refused := 1 + slices.IndexFunc(sequence, func(capability core.Capability) bool {
+				return capability != core.CapabilityViewWorkspace && !core.RoleAllows(lacks, capability)
+			})
+			requireRefused(key, fa2ddeOwner(lacks), 0, refused+1)
 			// Each question counts by itself, also where one role holds all
 			// of them.
 			for question := 1; question <= len(sequence)+1; question++ {

@@ -1594,7 +1594,7 @@ func TestWorkspaceCommands(t *testing.T) {
 	f.restores("alpha", "Alpha  Ops")
 	const note = "These commands use no default workspace and ignore --workspace."
 	for path, text := range map[string]string{
-		"workspace":          "Archive, list or restore workspaces.",
+		"workspace":          "Archive, list or restore workspaces, or set a decision mode.",
 		"workspace archive":  "Check unfinished tasks and live claims. Type the exact workspace name in a terminal to archive it.",
 		"workspace archived": "List the archived workspaces you operate.",
 		"workspace restore":  "Restore an archived workspace.",

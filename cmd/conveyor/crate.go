@@ -211,7 +211,7 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 	command.AddCommand(list, show, create, edit, approvePlans,
 		stateCommand("close", "Close a crate", "closed", "Closed crate"),
 		stateCommand("reopen", "Reopen a closed crate", "open", "Reopened crate"),
-		add, remove)
+		add, remove, decisionModeCmd("crate", "crates", connect, &asJSON))
 	return command
 }
 

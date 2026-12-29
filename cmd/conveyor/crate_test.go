@@ -225,7 +225,7 @@ func TestCrateCommandsReportRouteRefusals(t *testing.T) {
 }
 
 // TestCrateCommandIsRegistered: the root command has the crate group with
-// its nine commands.
+// its ten commands.
 func TestCrateCommandIsRegistered(t *testing.T) {
 	root := newRootCmd()
 	command, _, err := root.Find([]string{"crate"})
@@ -236,7 +236,7 @@ func TestCrateCommandIsRegistered(t *testing.T) {
 	for _, sub := range command.Commands() {
 		names = append(names, sub.Name())
 	}
-	want := []string{"add", "approve-plans", "close", "create", "edit", "list", "remove", "reopen", "show"}
+	want := []string{"add", "approve-plans", "close", "create", "decision-mode", "edit", "list", "remove", "reopen", "show"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("crate commands = %v, want %v", names, want)
 	}
