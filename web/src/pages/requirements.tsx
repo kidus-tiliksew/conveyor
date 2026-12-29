@@ -256,6 +256,10 @@ export function RequirementsPage() {
       ? form
       : undefined
   const formOpen = Boolean(shownForm)
+  // Without this, Back and then Forward would open the form again, empty.
+  useEffect(() => {
+    if (form && !formOpen) setForm(undefined)
+  }, [form, formOpen])
   // The requirement that a sent proposal is about to open.
   const openingProposal = useRef<string | undefined>(undefined)
 
@@ -345,14 +349,18 @@ export function RequirementsPage() {
         <RequirementProposalDialog
           proposal={shownForm.proposal}
           onClose={() => setForm(undefined)}
-          onProposed={({ id, version, base }) => {
+          onProposed={({ id, version }) => {
             openingProposal.current = id
             setForm(undefined)
             setOpenOverview(undefined)
             void navigate({
               to: '/w/$workspaceId/requirements',
               params: { workspaceId: workspace },
-              search: { requirement: id, tab: 'changes', target: version, base },
+              // Without a base, the comparison starts from the version that is
+              // current now. Another person can confirm one while this proposal
+              // is on its way, and the old base would then hide that its text
+              // comes back out.
+              search: { requirement: id, tab: 'changes', target: version },
             })
           }}
         />

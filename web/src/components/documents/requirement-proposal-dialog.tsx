@@ -26,8 +26,6 @@ export type RequirementProposal =
 export interface ProposedRequirement {
   id: string
   version: number
-  /** The confirmed version the proposal started from, or 0 without one. */
-  base: number
 }
 
 /** The forms that propose a requirement change. None of them confirms it. */
@@ -141,7 +139,7 @@ function CreateForm({ parentId = '', onClose, onProposed }: FormProps & { parent
       content,
       parent_id: parent || undefined,
     })
-    return { id: created.requirement.id, version: created.version.version, base: 0 }
+    return { id: created.requirement.id, version: created.version.version }
   }, onProposed)
   return (
     <ProposalForm
@@ -205,7 +203,7 @@ function EditForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
   const proposal = useProposal(async () => {
     await requireUnchanged(workspace, base)
     const proposed = await proposeRequirementVersion(workspace, base.requirement.id, content)
-    return { id: base.requirement.id, version: proposed.version, base: base.version.version }
+    return { id: base.requirement.id, version: proposed.version }
   }, onProposed)
   return (
     <ProposalForm
@@ -248,7 +246,7 @@ function MoveForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
     const proposed = await proposeRequirementVersion(workspace, base.requirement.id, base.version.content, {
       parent_id: parent,
     })
-    return { id: base.requirement.id, version: proposed.version, base: base.version.version }
+    return { id: base.requirement.id, version: proposed.version }
   }, onProposed)
   return (
     <ProposalForm

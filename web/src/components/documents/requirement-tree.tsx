@@ -65,14 +65,16 @@ export function requirementAncestors(items: RequirementSummary[], id: string) {
 
 /** The requirements that can take this one as a child, by the confirmed tree. */
 export function requirementParentChoices(items: RequirementSummary[], id?: string) {
+  const below = new Map<string, string[]>()
+  for (const item of items) {
+    const parent = confirmedParent(item)
+    if (parent) below.set(parent, [...(below.get(parent) ?? []), item.requirement.id])
+  }
+  // The set grows while the loop reads it, so it ends with the whole subtree.
+  const subtree = new Set(id ? [id] : [])
+  for (const member of subtree) for (const child of below.get(member) ?? []) subtree.add(child)
   return items
-    .filter(
-      (item) =>
-        !item.requirement.archived &&
-        item.current_version &&
-        item.requirement.id !== id &&
-        !(id && requirementAncestors(items, item.requirement.id).includes(id)),
-    )
+    .filter((item) => !item.requirement.archived && item.current_version && !subtree.has(item.requirement.id))
     .sort((left, right) => left.requirement.title.localeCompare(right.requirement.title, 'en'))
 }
 

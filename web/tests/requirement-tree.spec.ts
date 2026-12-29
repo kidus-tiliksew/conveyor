@@ -43,6 +43,8 @@ class Corpus {
   readonly reads: string[] = []
   refusal?: { status: number; body: string | object }
   role = 'operator'
+  // Runs after a proposal arrives and before the server stores it.
+  beforeProposal?: () => void
 
   add(
     id: string,
@@ -122,7 +124,7 @@ class Corpus {
     return version
   }
 
-  private confirm(id: string, number: number) {
+  confirm(id: string, number: number) {
     const document = this.documents.get(id) as Document
     for (const version of document.versions) {
       if (version.version === number) version.confirmed = true
@@ -192,6 +194,7 @@ class Corpus {
         version.retired = true
         return route.fulfill({ json: version })
       }
+      if (id && body) this.beforeProposal?.()
       if (id && body) return route.fulfill({ status: 201, json: this.propose(id, body) })
     }
     this.reads.push(path)
@@ -424,7 +427,7 @@ test('a person proposes the first requirement and a child, and the server decide
       },
     },
   ])
-  await expect(page).toHaveURL(/\?requirement=req-fast-search&(?=.*tab=changes)(?=.*base=0)(?=.*target=1)/)
+  await expect(page).toHaveURL(/\?requirement=req-fast-search&(?=.*tab=changes)(?=.*target=1)/)
   await expect(navigation(page).getByRole('button', { name: /Fast search/ })).toContainText('not yet confirmed')
 
   await canvas(page).getByRole('button', { name: 'Confirm version 1' }).click()
@@ -585,6 +588,35 @@ test('a move shows both parents and changes the tree only after a person confirm
       await page.goto('/w/demo/requirements?requirement=req-review')
       await sortByName(page)
     })
+})
+
+test('a form ends with its page, and a late confirm by another person stays visible', async ({ page }) => {
+  const corpus = nestedCorpus()
+  await corpus.open(page, 'requirements?requirement=req-alerts')
+  await links(page).getByRole('link', { name: 'People' }).click()
+  await expect(canvas(page).getByRole('heading', { name: 'People', level: 2 })).toBeVisible()
+  await canvas(page).getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'Edit People' })).toBeVisible()
+  await page.goBack()
+  await expect(canvas(page).getByRole('heading', { name: 'Alerts', level: 2 })).toBeVisible()
+  await page.goForward()
+  await expect(canvas(page).getByRole('heading', { name: 'People', level: 2 })).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  // Another person confirms new text after this move passed its last check.
+  corpus.beforeProposal = () => {
+    corpus.propose('req-people', { content: storyContent('People').replace('Readers need', 'All readers need') })
+    corpus.confirm('req-people', 2)
+  }
+  await canvas(page).getByRole('button', { name: 'Move', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Move People' })
+  await dialog.getByLabel('New parent').selectOption('req-delivery')
+  await dialog.getByRole('button', { name: 'Propose move' }).click()
+  await expect(page.getByRole('heading', { name: 'Review version 3' })).toBeVisible()
+  await expect(page.getByLabel('Base version')).toHaveValue('2')
+  await expect(beside(page)).toHaveText('Parent beforeTop levelParent afterDelivery')
+  await expect(page.getByRole('region', { name: 'Version comparison' })).toContainText('1 changed section')
+  expect(corpus.confirms).toEqual([])
 })
 
 test('Revise keeps a proposed move and never sends it again after a failed confirm', async ({ page }) => {
