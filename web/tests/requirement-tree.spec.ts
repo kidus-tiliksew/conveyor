@@ -267,16 +267,19 @@ const canvas = (page: Page) => page.getByRole('region', { name: 'Requirement doc
 const links = (page: Page) => page.getByRole('region', { name: 'Place in the tree' })
 const beside = (page: Page) => page.getByRole('region', { name: 'Changes beside the text' })
 
-// Each visible title, indented by the number of lists around it.
+// Each visible title, indented by the number of lists around it. One call reads
+// the whole tree, so a render between two reads cannot mix two trees.
 function outline(page: Page) {
-  return page.locator('[data-requirement-tree] [data-requirement-title]').evaluateAll((rows) =>
-    rows.map((row) => {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('[data-requirement-tree] [data-requirement-title]')].map((row) => {
       let depth = -1
       for (let list = row.closest('ul'); list; list = list.parentElement?.closest('ul') ?? null) depth++
       return `${'  '.repeat(depth)}${row.querySelector('.truncate')?.textContent}`
     }),
   )
 }
+
+const expectOutline = (page: Page, rows: readonly string[]) => expect.poll(() => outline(page)).toEqual(rows)
 
 async function sortByName(page: Page) {
   await navigation(page).getByRole('button', { name: 'Sort requirements by' }).click()
@@ -303,7 +306,7 @@ test('the tree nests requirements, keeps search context, and opens the path to a
   await expect(tree.getByRole('button', { name: 'Review seats' })).toHaveAttribute('aria-current', 'true')
 
   await test.step('siblings sort inside their parent', async () => {
-    expect(await outline(page)).toEqual([
+    await expectOutline(page, [
       'Orphan',
       'Draft idea',
       'Old list',
@@ -315,7 +318,7 @@ test('the tree nests requirements, keeps search context, and opens the path to a
       '    Review seats',
     ])
     await sortByName(page)
-    expect(await outline(page)).toEqual(byName)
+    await expectOutline(page, byName)
     await expect(tree.getByRole('button', { name: /Draft idea/ })).toContainText('not yet confirmed')
     await expect(tree.getByRole('button', { name: /^Merge/ }).getByLabel('1 attention item')).toBeVisible()
     await expect(tree.getByRole('button', { name: /^Delivery/ }).getByLabel(/attention/)).toHaveCount(0)
@@ -324,7 +327,7 @@ test('the tree nests requirements, keeps search context, and opens the path to a
   await test.step('a search keeps the path above each match', async () => {
     const search = tree.getByRole('searchbox', { name: 'Search requirements' })
     await search.fill('seats')
-    expect(await outline(page)).toEqual(['Delivery', '  Review', '    Review seats'])
+    await expectOutline(page, ['Delivery', '  Review', '    Review seats'])
     await search.fill('nothing')
     await expect(tree.getByText('No requirements match your search.')).toBeVisible()
     await search.fill('')
@@ -339,7 +342,10 @@ test('the tree nests requirements, keeps search context, and opens the path to a
     await expect(tree.getByRole('button', { name: 'Delivery', exact: true })).toBeFocused()
     await page.keyboard.press('ArrowLeft')
     await expect(tree.getByRole('button', { name: 'Expand Delivery' })).toHaveAttribute('aria-expanded', 'false')
-    expect(await outline(page)).toEqual(byName.filter((row) => !/Merge|Review/.test(row)))
+    await expectOutline(
+      page,
+      byName.filter((row) => !/Merge|Review/.test(row)),
+    )
     await page.keyboard.press('ArrowDown')
     await expect(tree.getByRole('button', { name: /Draft idea/ })).toBeFocused()
     await tree.getByRole('button', { name: /^Alerts/ }).click()
@@ -435,7 +441,7 @@ test('a person proposes the first requirement and a child, and the server decide
   expect(corpus.writes.at(-1)?.body).toMatchObject({ id: 'req-saved-filters', parent_id: 'req-fast-search' })
   await expect(beside(page)).toHaveText('ParentFast search')
   // The draft keeps its place at the top until a person confirms it.
-  expect(await outline(page)).toEqual(expect.arrayContaining(['Saved filters', 'Fast search']))
+  await expectOutline(page, ['Fast search', 'Saved filters'])
   expect(corpus.confirms).toHaveLength(1)
 })
 
@@ -521,11 +527,12 @@ test('a move shows both parents and changes the tree only after a person confirm
       .getByRole('button', { name: /^Dismiss/ })
       .click()
     await expect(attention.getByRole('button', { name: /Confirm version/ })).toHaveCount(0)
-    expect(await outline(page)).toEqual(byName)
+    await expectOutline(page, byName)
     await page.goto('/w/demo/requirements?requirement=req-review')
     await sortByName(page)
   })
 
+  let tree: readonly string[] = byName
   for (const [parent, title, version, expected] of [
     [
       'req-people',
@@ -541,7 +548,7 @@ test('a move shows both parents and changes the tree only after a person confirm
     ],
   ] as const)
     await test.step(`a confirmed move to ${title}`, async () => {
-      const before = await outline(page)
+      await expectOutline(page, tree)
       const old = structuredClone(corpus.current(corpus.documents.get('req-review') as Document) as Version)
       corpus.writes.length = 0
       await move(parent)
@@ -556,9 +563,10 @@ test('a move shows both parents and changes the tree only after a person confirm
           body: { content: old.content, origin: 'operator', parent_id: parent },
         },
       ])
-      expect(await outline(page)).toEqual(before)
+      await expectOutline(page, tree)
       await attention.getByRole('button', { name: `Confirm version ${version}` }).click()
-      await expect.poll(() => outline(page)).toEqual(expected)
+      await expectOutline(page, expected)
+      tree = expected
       expect(corpus.confirms).toEqual([
         {
           path: `/v1/requirements/req-review/versions/${version}/confirm`,

@@ -248,9 +248,26 @@ export function RequirementsPage() {
     return () => window.removeEventListener('hashchange', follow)
   }, [])
 
+  // A form belongs to the place that opened it, so Back never leaves it open
+  // over another document.
+  const [form, setForm] = useState<{ workspace: string; selectedId?: string; proposal: RequirementProposal }>()
+  const shownForm =
+    form?.workspace === workspace && (form.selectedId === undefined || form.selectedId === selectedId)
+      ? form
+      : undefined
+  const formOpen = Boolean(shownForm)
+  // The requirement that a sent proposal is about to open.
+  const openingProposal = useRef<string | undefined>(undefined)
+
   useEffect(() => {
     if (!requirements?.length) return
-    if (requirements.some((item) => item.requirement.id === selectedId)) return
+    if (requirements.some((item) => item.requirement.id === selectedId)) {
+      openingProposal.current = undefined
+      return
+    }
+    // The first requirement of a workspace enters the list before its own
+    // address opens. The fallback must not take the place of that address.
+    if (formOpen || requirements.some((item) => item.requirement.id === openingProposal.current)) return
     const fallback = requirements.find((item) => !item.requirement.archived) ?? requirements[0]
     void navigate({
       to: '/w/$workspaceId/requirements',
@@ -258,7 +275,7 @@ export function RequirementsPage() {
       search: { requirement: fallback.requirement.id },
       replace: true,
     })
-  }, [navigate, requirements, selectedId])
+  }, [formOpen, navigate, requirements, selectedId])
   const selected = requirements?.find((item) => item.requirement.id === selectedId)
   // A deep-linked requirement renders from its detail read while the list is
   // still loading, so the list no longer gates the canvas. Once the list
@@ -281,15 +298,8 @@ export function RequirementsPage() {
     })
   }
 
-  // A form belongs to the place that opened it, so Back never leaves it open
-  // over another document.
-  const [form, setForm] = useState<{ workspace: string; selectedId?: string; proposal: RequirementProposal }>()
   const openForm = (proposal: RequirementProposal) =>
     setForm({ workspace, selectedId: proposal.kind === 'create' ? undefined : selectedId, proposal })
-  const shownForm =
-    form?.workspace === workspace && (form.selectedId === undefined || form.selectedId === selectedId)
-      ? form
-      : undefined
   const createButton = (
     <Button size="sm" onClick={() => openForm({ kind: 'create' })}>
       <Plus /> Create requirement
@@ -336,6 +346,7 @@ export function RequirementsPage() {
           proposal={shownForm.proposal}
           onClose={() => setForm(undefined)}
           onProposed={({ id, version, base }) => {
+            openingProposal.current = id
             setForm(undefined)
             setOpenOverview(undefined)
             void navigate({
