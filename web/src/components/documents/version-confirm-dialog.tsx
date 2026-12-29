@@ -5,6 +5,7 @@ import { confirmRequirementVersion, confirmSystemDesignVersion } from '../../lib
 import { errorMessage } from '../../lib/errors'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
+import { RequirementEditImpactPreview } from './requirement-edit-impact'
 import { DismissalNoteField } from './version-dismiss-dialog'
 
 type DocumentKind = 'requirement' | 'system_design'
@@ -15,6 +16,9 @@ type DocumentKind = 'requirement' | 'system_design'
 interface VersionsRead {
   expected: number
   pending: readonly { version?: number | null }[]
+  // False when the version leaves the confirmed text as it is, such as a move.
+  // A surface that does not know the text leaves it out.
+  edits?: boolean
 }
 
 // Everything one confirm sends, taken from one read when the person chose
@@ -27,6 +31,9 @@ export interface VersionConfirmTarget {
   version: number
   expected: number
   lower: number[]
+  // The version changes confirmed requirement text, so the person sees what
+  // that affects before they confirm.
+  preview: boolean
 }
 
 interface VersionConfirmRequest {
@@ -105,8 +112,9 @@ export interface VersionConfirm {
 
 /**
  * The single confirm of a requirement or design version, for every surface
- * that offers one. A confirm that dismisses earlier pending versions asks
- * first, and any other confirm is sent at once.
+ * that offers one. A confirm that dismisses earlier pending versions, or that
+ * changes confirmed requirement text, asks first. Any other confirm is sent at
+ * once.
  *
  * The caller renders `dialog` and `notice` where a failed read of the document
  * does not remove them, so a refusal is still readable after the reload.
@@ -277,8 +285,9 @@ export function useVersionConfirm({
       ...document,
       expected: answer.expected,
       lower: lowerPendingVersions(answer.pending, document.version),
+      preview: document.kind === 'requirement' && answer.expected > 0 && answer.edits !== false,
     }
-    if (target.lower.length === 0) submit(target, '', false)
+    if (target.lower.length === 0 && !target.preview) submit(target, '', false)
     else show({ name: 'ready', target })
   }
 
@@ -407,8 +416,13 @@ function VersionConfirmDialog({
   onConfirm: (note: string) => void
 }) {
   const [note, setNote] = useState('')
+  const [fresh, setFresh] = useState(!target.preview)
   return (
-    <Dialog label={`Confirm version ${target.version} of ${target.title}`} onClose={onClose}>
+    <Dialog
+      label={`Confirm version ${target.version} of ${target.title}`}
+      className={target.preview && !refusal ? 'max-w-2xl' : undefined}
+      onClose={onClose}
+    >
       <div className="border-b border-border px-5 py-4">
         <h2 className="font-semibold">
           {refusal ? `Version ${target.version} was not confirmed` : `Confirm version ${target.version}?`}
@@ -426,26 +440,41 @@ function VersionConfirmDialog({
         </div>
       ) : (
         <div className="space-y-4 px-5 py-4">
-          <div className="text-sm leading-6 text-muted">
-            <p>Confirming version {target.version} dismisses each earlier version that waits for a decision:</p>
-            <ul aria-label="Versions to dismiss" className="my-2 list-disc pl-5 font-medium text-foreground">
-              {target.lower.map((version) => (
-                <li key={version}>Version {version}</li>
-              ))}
-            </ul>
-            <p>These versions will stay in history. You can never confirm them.</p>
-          </div>
-          <DismissalNoteField
-            label="Why are you dismissing earlier versions?"
-            value={note}
-            onChange={setNote}
-            disabled={sending}
-          />
+          {target.preview && !sending && (
+            <RequirementEditImpactPreview
+              edit={{
+                workspace: target.workspace,
+                id: target.id,
+                base: target.expected,
+                candidate: { version: target.version },
+              }}
+              onFresh={setFresh}
+            />
+          )}
+          {target.lower.length > 0 && (
+            <>
+              <div className="text-sm leading-6 text-muted">
+                <p>Confirming version {target.version} dismisses each earlier version that waits for a decision:</p>
+                <ul aria-label="Versions to dismiss" className="my-2 list-disc pl-5 font-medium text-foreground">
+                  {target.lower.map((version) => (
+                    <li key={version}>Version {version}</li>
+                  ))}
+                </ul>
+                <p>These versions will stay in history. You can never confirm them.</p>
+              </div>
+              <DismissalNoteField
+                label="Why are you dismissing earlier versions?"
+                value={note}
+                onChange={setNote}
+                disabled={sending}
+              />
+            </>
+          )}
           <div className="flex justify-end gap-2">
             <Button variant="secondary" disabled={sending} onClick={onClose}>
               Cancel
             </Button>
-            <Button disabled={sending} onClick={() => onConfirm(note)}>
+            <Button disabled={sending || !fresh} onClick={() => onConfirm(note)}>
               <Check /> {sending ? 'Confirming…' : `Confirm version ${target.version}`}
             </Button>
           </div>

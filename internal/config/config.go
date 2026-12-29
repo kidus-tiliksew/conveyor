@@ -414,11 +414,17 @@ type ExecutionPolicy struct {
 	// SpecApproval is its legacy alias, read only when DefaultPlanState is
 	// absent and never stored or served (component-runtime invariant 39;
 	// req-task-plan-state AC-2.1).
-	DefaultPlanState     string `yaml:"default_plan_state,omitempty" json:"default_plan_state,omitempty"`
-	SpecApproval         *bool  `yaml:"spec_approval,omitempty" json:"spec_approval,omitempty"`
-	MergeApproval        bool   `yaml:"merge_approval" json:"merge_approval"`
-	ImplementConcurrency int    `yaml:"implement_concurrency" json:"implement_concurrency"`
-	ReviewConcurrency    int    `yaml:"review_concurrency" json:"review_concurrency"`
+	DefaultPlanState string `yaml:"default_plan_state,omitempty" json:"default_plan_state,omitempty"`
+	SpecApproval     *bool  `yaml:"spec_approval,omitempty" json:"spec_approval,omitempty"`
+	MergeApproval    bool   `yaml:"merge_approval" json:"merge_approval"`
+	// Product-only mode turns the routine plan and merge approvals off for new
+	// tasks. Each of these keys turns one back on. They are apart from the two
+	// defaults above because a stored default does not show whether a person
+	// chose it.
+	ProductOnlyPlanApproval  bool `yaml:"product_only_plan_approval,omitempty" json:"product_only_plan_approval,omitempty"`
+	ProductOnlyMergeApproval bool `yaml:"product_only_merge_approval,omitempty" json:"product_only_merge_approval,omitempty"`
+	ImplementConcurrency     int  `yaml:"implement_concurrency" json:"implement_concurrency"`
+	ReviewConcurrency        int  `yaml:"review_concurrency" json:"review_concurrency"`
 	// FirstActivityTimeout is worker child-output liveness, independent of
 	// the claim lease and fixed execution deadline (component-runtime).
 	FirstActivityTimeout     time.Duration `yaml:"-" json:"-"`
@@ -2220,6 +2226,8 @@ func (e ExecutionPolicy) mergeDefaultApplies() bool {
 	}
 	probe := e
 	probe.DefaultPlanState, probe.SpecApproval = "", nil
+	// A choice for Product-only mode says nothing about the ordinary default.
+	probe.ProductOnlyPlanApproval, probe.ProductOnlyMergeApproval = false, false
 	return probe == (ExecutionPolicy{})
 }
 

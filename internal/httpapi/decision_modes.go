@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -36,13 +38,46 @@ func (s *Server) getDecisionMode(scope store.DecisionModeScope) http.HandlerFunc
 		if !ok {
 			return
 		}
+		cfg, err := s.decisionModeConfig(r.Context(), scope)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
 		setting, err := backend.GetDecisionMode(r.Context(), decisionModeTarget(r, scope))
 		if err != nil {
 			writeDecisionModeError(w, r, scope, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, setting)
+		writeJSON(w, http.StatusOK, newDecisionModeView(scope, setting, cfg))
 	}
+}
+
+// decisionModeView is one level's setting. A workspace and a crate also state
+// what a new task there takes for each approval that its request leaves out. A
+// task states none, because it keeps the approvals it was created with.
+type decisionModeView struct {
+	store.DecisionModeSetting
+	TaskDefaults *store.TaskApprovalDefaults `json:"task_defaults,omitempty"`
+}
+
+// decisionModeConfig reads the configuration behind the defaults. A write reads
+// it first, so a failed read never hides a mode that was saved.
+func (s *Server) decisionModeConfig(ctx context.Context, scope store.DecisionModeScope) (*config.Config, error) {
+	if scope == store.DecisionModeTask || s.ConfigProvider == nil {
+		return nil, nil
+	}
+	return s.ConfigProvider(ctx)
+}
+
+// newDecisionModeView derives the defaults from the same mode that it serves,
+// so one answer never mixes two of them.
+func newDecisionModeView(scope store.DecisionModeScope, setting store.DecisionModeSetting, cfg *config.Config) decisionModeView {
+	view := decisionModeView{DecisionModeSetting: setting}
+	if scope != store.DecisionModeTask {
+		defaults := store.TaskApprovalDefaultsFor(cfg, setting.EffectiveMode)
+		view.TaskDefaults = &defaults
+	}
+	return view
 }
 
 func (s *Server) putDecisionMode(scope store.DecisionModeScope) http.HandlerFunc {
@@ -70,12 +105,17 @@ func (s *Server) putDecisionMode(scope store.DecisionModeScope) http.HandlerFunc
 		if !ok {
 			return
 		}
+		cfg, err := s.decisionModeConfig(r.Context(), scope)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
 		setting, err := backend.SetDecisionMode(r.Context(), decisionModeTarget(r, scope), mode)
 		if err != nil {
 			writeDecisionModeError(w, r, scope, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, setting)
+		writeJSON(w, http.StatusOK, newDecisionModeView(scope, setting, cfg))
 	}
 }
 

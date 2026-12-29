@@ -36,6 +36,24 @@ function sourceText(level: DecisionModeLevel, source: DecisionModeSetting['sourc
   return source === 'crate' ? 'Set on the crate of this task.' : 'Set on the workspace.'
 }
 
+// What the mode changes for approvals: only those that a new task starts with.
+function effectText(level: DecisionModeLevel, { task_defaults: defaults }: DecisionModeSetting) {
+  if (level === 'task')
+    return 'This task keeps the plan and merge approvals it was created with. A mode change does not add or remove one.'
+  if (!defaults) return 'The mode sets which approvals a new task starts with. Existing tasks keep theirs.'
+  const plan = defaults.plan_state === 'needed'
+  const merge = defaults.merge_approval
+  const start =
+    plan && merge
+      ? 'New tasks here wait for a person to approve the plan and the merge.'
+      : plan
+        ? 'New tasks here wait for a person to approve the plan, but not the merge.'
+        : merge
+          ? 'New tasks here need no plan. They wait for a person to approve the merge.'
+          : 'New tasks here need no plan, and no person has to approve the merge.'
+  return `${start} Existing tasks keep their approvals. The risk policy can still require people to approve a merge.`
+}
+
 type Props = { workspace: string; level: DecisionModeLevel; id: string }
 
 /**
@@ -93,6 +111,7 @@ function DecisionModeCard({ workspace, level, id }: Props) {
                 merges. When you allow less, you must adopt or dismiss each waiting choice that goes beyond the new
                 mode.
               </p>
+              <p className="text-xs leading-5 text-muted">{effectText(level, read.data)}</p>
               {canEdit && editing && (
                 <DecisionModeForm
                   workspace={workspace}

@@ -65,15 +65,30 @@ func (h *decisionModeHarness) state() string {
 	return out.String()
 }
 
+// withTaskDefaults adds what a workspace and a crate answer about new tasks. This
+// server has no configuration, so every mode but Product-only asks for both
+// approvals. A task's answer has no such field.
+func withTaskDefaults(path, setting string) string {
+	if strings.HasPrefix(path, "/v1/tasks/") {
+		return setting
+	}
+	defaults := `{"plan_state":"needed","merge_approval":true}`
+	if strings.Contains(setting, `"effective_mode":"product_only"`) {
+		defaults = `{"plan_state":"not_required","merge_approval":false}`
+	}
+	return strings.TrimSuffix(setting, "}") + `,"task_defaults":` + defaults + "}"
+}
+
 func TestDecisionModeRoutes(t *testing.T) {
 	t.Parallel()
 	h := newDecisionModeHarness(t)
 	viewer := h.tokens[core.WorkspaceRoleViewer]
 	for _, path := range []string{h.workspace, h.crate, h.task} {
-		h.expect(h.do(viewer, http.MethodGet, path, ""), "nothing set", `{"mode":null,"effective_mode":"ask","source":"default"}`)
+		h.expect(h.do(viewer, http.MethodGet, path, ""), "nothing set", withTaskDefaults(path, `{"mode":null,"effective_mode":"ask","source":"default"}`))
 	}
 	put := func(path, mode, want string) {
 		t.Helper()
+		want = withTaskDefaults(path, want)
 		h.expect(h.do(h.manager(), http.MethodPut, path, `{"mode":`+mode+`}`), "set "+path+" to "+mode, want)
 		h.expect(h.do(viewer, http.MethodGet, path, ""), "read after set", want)
 	}

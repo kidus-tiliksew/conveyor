@@ -197,7 +197,11 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	// No mode axis, no reservation, and no intake-time health gating:
 	// serviceability is advisory and orders queue openly (DEC-125(2), DEC-125(3);
 	// component-task-lifecycle).
-	planState, mergeApproval := resolvedIntakePolicy(req, planRequest, current)
+	defaults, err := s.intakeApprovalDefaults(ctx, req, planRequest, current)
+	if err != nil {
+		return taskCreateResult{}, err
+	}
+	planState, mergeApproval := resolvedIntakePolicy(req, planRequest, defaults)
 	if repos != nil && !contains(repos, req.Repo) {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "unknown repo " + req.Repo}
 	}
@@ -447,30 +451,40 @@ const (
 	invalidGateOverride = "invalid_agent_gate_override"
 )
 
-// resolvedIntakePolicy maps the request onto the two intake policy decisions:
-// the plan state and the merge gate (DEC-125(1); component-task-lifecycle).
-// The plan state follows component-plan-state invariant 1: a filed plan, then
-// the request's plan_state, then the legacy spec_approval, then the legacy
-// level, then execution.default_plan_state, which is needed when unset. The
-// merge gate follows component-task-lifecycle invariant 18: a legacy level
-// first, else the workspace default, and an explicit merge_approval last.
-func resolvedIntakePolicy(req createTaskReq, plan store.PlanStateRequest, current *config.Config) (core.PlanState, bool) {
-	var mergeApproval bool
-	var workspaceDefault core.PlanState
+// intakeApprovalDefaults reads what the task takes for each approval that its
+// request leaves out. The mode comes from the crate that the request names, or
+// from the workspace, and never from the caller. A failed read refuses the
+// creation, so a task never loses an approval because of it. A request that
+// states both choices needs no read.
+func (s *Server) intakeApprovalDefaults(ctx context.Context, req createTaskReq, plan store.PlanStateRequest, current *config.Config) (store.TaskApprovalDefaults, error) {
+	planStated := plan.HasPlan || plan.PlanState != nil || plan.SpecApproval != nil
+	if req.Level != "" || (planStated && req.MergeApproval != nil) {
+		return store.TaskApprovalDefaults{}, nil
+	}
+	defaults, err := store.ResolveTaskApprovalDefaults(ctx, s.Store, req.CrateID, current)
+	switch {
+	case err == nil:
+		return defaults, nil
+	case req.CrateID != "" && errors.Is(err, store.ErrNotFound):
+		return defaults, &taskCreateError{Status: http.StatusNotFound, Code: "crate_not_found", Message: (&store.CrateNotFoundError{ID: req.CrateID}).Error()}
+	}
+	return defaults, intakeStoreFailure("the decision mode cannot be read", err)
+}
+
+// resolvedIntakePolicy maps the request onto the plan state and the merge
+// approval. For the plan state, a filed plan comes first, then the request's
+// plan_state, its legacy spec_approval, its legacy level, and the default. For
+// the merge approval, merge_approval comes first, then the legacy level, and
+// the default.
+func resolvedIntakePolicy(req createTaskReq, plan store.PlanStateRequest, defaults store.TaskApprovalDefaults) (core.PlanState, bool) {
+	mergeApproval := defaults.MergeApproval
 	if req.Level != "" {
 		_, mergeApproval = core.LegacyPolicy(req.Level)
-	} else if current != nil {
-		mergeApproval = current.Execution.MergeApproval
-	} else {
-		mergeApproval = true
-	}
-	if current != nil {
-		workspaceDefault = core.PlanState(current.Execution.DefaultPlanState)
 	}
 	if req.MergeApproval != nil {
 		mergeApproval = *req.MergeApproval
 	}
-	return store.ResolveIntakePlanState(plan, workspaceDefault), mergeApproval
+	return store.ResolveIntakePlanState(plan, defaults.PlanState), mergeApproval
 }
 
 // taskIntakeRecord holds the original filing values, not later task edits.

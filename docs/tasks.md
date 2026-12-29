@@ -94,7 +94,8 @@ DEC-125(5)).
 **At intake.** A request states a plan state of `needed` or `not_required`
 only; a task reaches plan awaiting approval or planning completed at intake
 only by filing a plan. When the request states no plan state and files no
-plan, the task takes the workspace's `execution.default_plan_state` (AC-2.1).
+plan, the task takes the workspace's `execution.default_plan_state` (AC-2.1),
+or the [Product-only default](#approvals-of-new-tasks) in that mode.
 The legacy `spec_approval` request field and workspace key are aliases: `true`
 reads as `needed` and `false` as `not_required`. The workspace key supplies
 the default only when `default_plan_state` is absent, and the default is
@@ -319,10 +320,12 @@ records nothing. The refusals are:
 ## Decision modes
 
 A decision mode is a saved choice about which decisions Conveyor can make
-without a person. A person who can confirm decisions sets it on a workspace, and
-can set another one on a crate or a task.
+without a person. It also sets which approvals a new task starts with, as
+[Approvals of new tasks](#approvals-of-new-tasks) describes. A person who can
+confirm decisions sets it on a workspace, and can set another one on a crate or
+a task.
 
-| Mode | Value | What it means |
+| Mode | Value | What it means for decisions |
 | --- | --- | --- |
 | Ask | `ask` | A person confirms every decision |
 | Auto | `auto` | Conveyor can make routine engineering decisions, and a person confirms each architecture decision |
@@ -334,7 +337,31 @@ task or a crate holds against a parent that allows more. Nothing copies a
 parent's choice, so a changed parent or a move to another crate shows at once.
 
 Setting a mode changes no plan state, gate, risk check, assignee, or queue
-position.
+position of a task that exists.
+
+### Approvals of new tasks
+
+A new task takes a default for each approval that its request leaves out. The
+mode of the crate that the request names decides, or else the mode of the
+workspace.
+
+| Mode | Plan state | Merge approval |
+| --- | --- | --- |
+| Ask, Auto | `execution.default_plan_state` | `execution.merge_approval` |
+| Product-only | `not_required`, or `needed` with `execution.product_only_plan_approval` | off, or on with `execution.product_only_merge_approval` |
+
+- A value that the request states always applies. This includes a legacy
+  `level`, and a filed plan still waits for a person.
+- The task stores the result. A later mode change, a move to another crate, and
+  a keyed retry change nothing.
+- The risk policy is separate. Under `enforce`, a merge still waits for every
+  person that the policy requires.
+- When Conveyor cannot read the mode, it refuses the request and creates no
+  task.
+- A task that Conveyor takes in from a GitHub issue asks for both approvals in
+  every mode.
+
+### Choices that a task records
 
 A plan or implementation session records a choice with its submission, in the
 [`factory_decisions`](mcp.md#factory-decisions) field. The choice stays pending
@@ -347,6 +374,9 @@ the new mode of its task does not permit. The task cannot merge until a person
 adopts or dismisses each marked choice. A later wider mode does not remove the
 mark. A mode change and a crate move wait while a merge with waiting choices
 runs.
+
+### Routes
+
 | Route | Request and response |
 | --- | --- |
 | `GET /v1/workspaces/{workspace_id}/decision-mode` | The mode of the workspace |
@@ -355,7 +385,9 @@ runs.
 | `PUT` on each of the same paths | `mode`, and no other field. A `mode` of `null` removes the choice of a crate or a task. A workspace always needs a mode |
 
 Each route answers `{mode, effective_mode, source}`. `mode` is the level's own
-choice or `null`. `source` is `task`, `crate`, `workspace`, or `default`. A
+choice or `null`. `source` is `task`, `crate`, `workspace`, or `default`. The
+workspace and crate routes add `task_defaults`, which holds the `plan_state` and
+`merge_approval` that a new task there takes. A
 read needs `view_workspace`. A change needs `confirm_documents`, and a crate's
 change also needs `create_tasks`. Only a dashboard session or a personal access
 token can make one. A Companion token, an OAuth token, and a request that names

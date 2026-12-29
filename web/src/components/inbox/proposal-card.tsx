@@ -75,10 +75,15 @@ async function dismissalArchivesDocument({ workspace, tier, id }: DismissalOpeni
 
 // The versions a confirm depends on, both taken from one read. An answer
 // without them fails the read instead of confirming on a guess.
-function confirmVersions(view: RequirementView | SystemDesignView) {
+function confirmVersions(view: RequirementView | SystemDesignView, version?: number | null) {
   const document = 'requirement' in view ? view.requirement : view.document
   if (!document || !Array.isArray(view.pending_versions)) throw new Error('Could not load this document.')
-  return { expected: document.current_version ?? 0, pending: view.pending_versions }
+  const target = view.pending_versions.find((pending) => pending.version === version)
+  return {
+    expected: document.current_version ?? 0,
+    pending: view.pending_versions,
+    edits: target?.content !== view.current_version?.content,
+  }
 }
 
 // The selected pending document proposal in the Inbox's detail view
@@ -209,7 +214,7 @@ export function ProposalDetail({
       id,
       title,
       version,
-      versions: async () => confirmVersions(await readDocument(proposal, workspace)),
+      versions: async () => confirmVersions(await readDocument(proposal, workspace), version),
     })
   }
   const action = resolve.isPending ? resolve.variables?.action : undefined

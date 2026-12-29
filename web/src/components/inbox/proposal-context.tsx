@@ -5,6 +5,7 @@ import type { Decision, PendingProposal, RequirementVersion, RequirementView, Sy
 import { useWorkspaceSelection } from '../app-shell'
 import { alternativeRows } from '../decisions/decision-model'
 import { textUnchanged } from '../documents/document-review'
+import { RequirementEditImpactPreview } from '../documents/requirement-edit-impact'
 import { placementChanged, RequirementPlacementChange } from '../documents/requirement-placement'
 import { pendingSizeWarnings, SizeNote } from '../documents/size-note'
 import { DocumentComparison } from '../documents/version-diff'
@@ -75,6 +76,18 @@ function VersionChanges({ proposal, version }: { proposal: PendingProposal; vers
             after={target}
             unchanged={moved ? textUnchanged : undefined}
           />
+          {requirement && current && target.content !== current.content && (
+            <RequirementEditImpactPreview
+              className="mt-4"
+              edit={{
+                workspace,
+                id: proposal.id,
+                base: current.version,
+                candidate: { version: target.version },
+                shown: { before: current, after: target as RequirementVersion },
+              }}
+            />
+          )}
         </>
       )}
     </section>

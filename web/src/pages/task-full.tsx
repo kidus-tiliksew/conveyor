@@ -11,6 +11,7 @@ import { isReviewable } from '../components/task/review-panel'
 import { SectionHeading } from '../components/task/section-heading'
 import { TaskActivityTabs, useTaskActivityView } from '../components/task/task-activity-tabs'
 import { TaskContextCard } from '../components/task/task-context-card'
+import { TaskDecisions } from '../components/task/task-decisions'
 import { TaskAgentPrompt, TaskDependencies, TaskFacts, TaskIdentity } from '../components/task/task-header'
 import { TaskControlsPlaceholder, TaskLoadError } from '../components/task/task-load-error'
 import { TaskPlanSection } from '../components/task/task-plan-section'
@@ -253,8 +254,9 @@ function FullBody({
             <TaskDependencies key={`dependencies:${taskKey}`} item={item} variant="full" />
           </div>
         </div>
-        <div className={cn(readingMeasure, 'empty:hidden lg:col-start-1 lg:row-start-2 lg:mt-5')}>
+        <div className={cn(readingMeasure, 'space-y-5 empty:hidden lg:col-start-1 lg:row-start-2 lg:mt-5')}>
           <TaskPlanSection item={item} variant="full" />
+          <TaskDecisions taskId={item.task.id} />
         </div>
         <section
           aria-label="Task inspector"

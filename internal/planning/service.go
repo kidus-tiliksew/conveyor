@@ -2786,7 +2786,9 @@ func (s *Service) bundleTool(ctx context.Context, session core.PlanningSession, 
 	}
 	// A member never states its own plan state: the service overwrites any
 	// plan_state or spec_approval a call supplies with the workspace default,
-	// which is needed without configuration. A member plan, plan_base_commit,
+	// which is needed without configuration and follows the workspace's
+	// decision mode. The bundle keeps the defaults that the person sees, so
+	// its approval files the tasks with exactly those. A member plan, plan_base_commit,
 	// or plan_approved is an unknown field that decodeArgs refuses as
 	// malformed arguments (component-planning invariants 15 and 32).
 	for i := range bundle.Tasks {
@@ -2803,6 +2805,10 @@ func (s *Service) bundleTool(ctx context.Context, session core.PlanningSession, 
 		if !ok {
 			return toolExecution{}, fmt.Errorf("workspace default pipeline policy is unavailable")
 		}
+		defaults, err := store.ResolveTaskApprovalDefaults(ctx, s.Store, "", cfg)
+		if err != nil {
+			return toolExecution{}, &planningInfrastructureError{err: err}
+		}
 		for i := range bundle.Tasks {
 			repo, exists := cfg.Repo(bundle.Tasks[i].Repo)
 			if !exists {
@@ -2812,7 +2818,7 @@ func (s *Service) bundleTool(ctx context.Context, session core.PlanningSession, 
 				bundle.Tasks[i].BaseBranch = repo.Base
 			}
 			bundle.Tasks[i].SetupName, bundle.Tasks[i].SetupContract = "default", policy
-			bundle.Tasks[i].PlanState, bundle.Tasks[i].MergeApproval = workspaceDefaultPlanState(cfg), cfg.Execution.MergeApproval
+			bundle.Tasks[i].PlanState, bundle.Tasks[i].MergeApproval = defaults.PlanState, defaults.MergeApproval
 		}
 	}
 	created, err := s.Store.CreatePlanningBundle(ctx, bundle)
@@ -3014,16 +3020,6 @@ func (s *Service) workspaceArchived(ctx context.Context, workspace string) (bool
 		return false, nil
 	}
 	return archived, err
-}
-
-// workspaceDefaultPlanState is the plan state a bundle member takes: the
-// workspace's execution.default_plan_state, which is needed when unset
-// (component-planning invariant 32; component-runtime invariant 39).
-func workspaceDefaultPlanState(cfg *config.Config) core.PlanState {
-	if state := core.PlanState(cfg.Execution.DefaultPlanState); state == core.PlanNotRequired {
-		return state
-	}
-	return core.PlanNeeded
 }
 
 // notifyProposal routes the proposals event of a planning write that already

@@ -3049,12 +3049,16 @@ export function removeTaskFromCrate(workspace: string, taskId: string) {
 
 export type DecisionMode = 'ask' | 'auto' | 'product_only'
 export type DecisionModeLevel = 'workspace' | 'crate' | 'task'
+// What a new task takes for each approval that its request leaves out.
+export type TaskApprovalDefaults = { plan_state: 'needed' | 'not_required'; merge_approval: boolean }
 // mode is the level's own choice, or null when it sets none. The server resolves
 // the other two.
 export type DecisionModeSetting = {
   mode: DecisionMode | null
   effective_mode: DecisionMode
   source: DecisionModeLevel | 'default'
+  // A workspace and a crate serve it. A task keeps the approvals it has.
+  task_defaults?: TaskApprovalDefaults
 }
 
 function decisionModeURL(workspace: string, level: DecisionModeLevel, id: string) {

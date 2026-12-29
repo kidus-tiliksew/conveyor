@@ -128,3 +128,13 @@ export function decisionModesQueryKey(workspace: string) {
 export function decisionModeQueryKey(workspace: string, level: 'workspace' | 'crate' | 'task', id: string) {
   return [...decisionModesQueryKey(workspace), level, id] as const
 }
+
+/** One preview of a requirement edit. The key names both texts that it compares. */
+export function requirementImpactQueryKey(
+  workspace: string,
+  requirementId: string,
+  confirmed: number,
+  candidate: number | 'draft',
+) {
+  return ['requirement-impact', workspace, requirementId, confirmed, candidate] as const
+}
