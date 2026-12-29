@@ -293,6 +293,9 @@ type TaskContext struct {
 	Requirements []TaskRequirementContext `json:"requirements,omitempty"`
 	Designs      []TaskDesignContext      `json:"designs,omitempty"`
 	Proposals    []TaskContextProposal    `json:"proposals,omitempty"`
+	// DecisionScope is set only on the task of a delivered work order. No
+	// person attaches it, and no store keeps it.
+	DecisionScope *DecisionScope `json:"decision_scope,omitempty"`
 }
 
 type TaskRequirementContext struct {

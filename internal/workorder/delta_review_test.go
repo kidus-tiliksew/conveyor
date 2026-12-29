@@ -56,6 +56,8 @@ type deltaFixture struct {
 	ancestryErr   error
 	ancestryCalls int
 	failNext      bool
+	// citable is what the verdicts state about the workspace's decisions.
+	citable bool
 	// diffs and changed records every base and head the forge was asked for.
 	diffs, changed []string
 }
@@ -188,7 +190,7 @@ func (f *deltaFixture) round(t *testing.T, round int) []core.WorkOrder {
 // implement order the settled round dispatches.
 func (f *deltaFixture) bounce(t *testing.T, round int) {
 	t.Helper()
-	applicable, citable := false, false
+	applicable, citable := false, f.citable
 	for _, seat := range f.round(t, round) {
 		session := "delta-review-" + seat.ID
 		if _, err := f.service.Claim(f.ctx, seat.ID, core.WorkOrderClaim{SessionID: session, ClientToken: "token-" + seat.ID, ClaimantID: "reviewer-" + seat.ID, OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {

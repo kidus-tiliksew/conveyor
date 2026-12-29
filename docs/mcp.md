@@ -993,6 +993,42 @@ statement, with whitespace normalized and cut at 240 characters and 240 UTF-8
 bytes, ellipsis included. Superseded decisions are named with their status and
 replacement, apart from that list, and are never active authority.
 
+**Decisions that govern the task.** `task.context.decision_scope` of
+`get_work_order` lists every active decision that governs the task, also when
+no text cites it. It is apart from the claim's list above, and neither one adds
+to the other. Every stage except risk carries it:
+
+```json
+{"decision_scope": {
+  "complete": true,
+  "matches": [{"id": "DEC-12", "summary": "Keep one queue.",
+               "requirement_ids": ["req-queue"],
+               "repository": "conveyor", "governed_paths": ["internal/queue/**"],
+               "matching_paths": ["internal/queue/log.go"], "matching_path_count": 1}],
+  "omitted_decision_count": 101,
+  "decision_list_note": "Use list_decisions to find decisions. …"}}
+```
+
+- A decision matches when it names a requirement that the task serves directly,
+  or a path glob of the task's repository that covers one of the task's paths.
+  `requirement_ids` and `governed_paths` hold every reason. `matching_paths`
+  holds at most 20 paths, and `matching_path_count` counts them all.
+- The task's paths are the repository paths that its title, its body, and the
+  approved plan's Files touched section name, and every file that the recorded
+  change touches. A folder or a glob matches when some path can fit both. A
+  rename counts under both names, and a deleted file counts.
+- The recorded change always runs from the base commit of the submission to the
+  order's head. A later round that reviews only its newest commits still lists
+  the decisions of the earlier ones.
+- `complete` is `false` when Conveyor cannot read the recorded change, and
+  `incomplete_reason` says why. More decisions can then apply, so search with
+  `list_decisions`.
+- A claimed review or verification matches the requirements and decisions that
+  its claim fixed. Every other order matches the current ones. Conveyor works
+  the list out at each read and saves nothing.
+- A decision on a parent of a served requirement is not matched yet, because
+  Conveyor stores no requirement tree.
+
 **Reading further.** Use `search_documents` and the `outline` and `section_id`
 modes of `get_document` ([Design document reads](#design-document-reads)), and
 name the listed `version`. A session passes `work_order_id` and `session_id` on
