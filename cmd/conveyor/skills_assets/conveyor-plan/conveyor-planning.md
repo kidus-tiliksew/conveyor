@@ -62,9 +62,13 @@ workflow around them.
 ### Choose where a rule goes
 
 Conveyor rejects each new System Design (DEC-304(3); `req-task-authority-boundary`
-REQ-6). `conveyor plan push` refuses a design item with `mode: create` and posts
-nothing in that layer. Do not draft one, and do not ask the operator for one. Put
-each new rule in one of these places:
+REQ-6). When a design item would create a new document ID, `conveyor plan push`
+refuses the layer and posts nothing in it. `mode: create` alone does not
+guarantee that refusal: push can reopen a design draft that was dismissed before
+its first confirmation, as
+[Dismissed and changed items](#dismissed-and-changed-items) describes. Do not
+draft a new design, and do not ask the operator for one. Put each new rule in one
+of these places:
 
 - **A requirement** holds a new product promise. Give it one user story and
   criteria that someone outside the code can check.
@@ -338,8 +342,10 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
   refuses the revised item, show the operator the refusal and take the step it
   names.
 - An old System Design draft can also have been dismissed before anyone confirmed
-  it. Its ID stays usable for that same draft. That is history, not permission to
-  create a design: never use a dismissed ID to add one. Put its rules where
+  it. An item with `mode: create` and that same ID reopens the draft: push posts
+  the text as the next pending version. Never push such an item to test for a
+  refusal. Reopening is not permission to create a design, so never use a
+  dismissed ID to add a different one. Put new rules where
   [Choose where a rule goes](#choose-where-a-rule-goes) says.
 - A changed requirement or System Design item whose proposal is still pending
   goes up as the next version beside it. Confirming the newer version closes the

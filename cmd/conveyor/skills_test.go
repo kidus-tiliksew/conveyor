@@ -1345,10 +1345,12 @@ func TestPlanningGuidanceRetiresSystemDesignCreation(t *testing.T) {
 			"**When you retire a design**, list each of its rules and say where the rule lives now",
 		},
 		playbook: {
-			"`conveyor plan push` refuses a design item with `mode: create` and posts nothing in that layer.",
+			"When a design item would create a new document ID, `conveyor plan push` refuses the layer and posts nothing in it.",
+			"`mode: create` alone does not guarantee that refusal: push can reopen a design draft that was dismissed before its first confirmation",
+			"An item with `mode: create` and that same ID reopens the draft: push posts the text as the next pending version.",
 			"An empty design layer blocks nothing: push the tasks layer next.",
 			"Only a requirement or a decision can be new, and each decision item is new.",
-			"That is history, not permission to create a design",
+			"Reopening is not permission to create a design",
 			"both win over an existing System Design (DEC-304(2);",
 			"Most decisions are standard: a one-sentence summary, up to five rules, the reasons, and the rejected alternatives, in at most 500 words (DEC-303(2)).",
 			"### Revise an existing System Design",
@@ -1400,6 +1402,9 @@ func TestPlanningGuidanceRetiresSystemDesignCreation(t *testing.T) {
 		"Name it `Component design` or `Feature design`",
 		"then System Design documents, then tasks",
 		"Draft the component versions that take over",
+		// Push reopens a dismissed draft that carries this mode, so a promise
+		// that it always refuses would let a reader post a proposal by mistake.
+		"refuses a design item with `mode: create`",
 	}
 	// Each of these decisions has a confirmed successor.
 	retiredDecision := regexp.MustCompile(`\bDEC-(?:53|108|125|176|187|191|195|265|296|297)\b`)
