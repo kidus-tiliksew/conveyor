@@ -613,6 +613,16 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityProposeDocuments)).Post("/decisions", s.proposeDecision)
 			r.Get("/decisions/{id}", s.getDecision)
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/confirm", s.confirmDecision)
+			// A decision mode: each read needs view_workspace, which this group
+			// requires. Each write needs the capability that confirms a decision,
+			// because a mode states which decisions skip that act. A crate's write
+			// also needs create_tasks, as every crate change does.
+			r.Get("/workspaces/{workspace_id}/decision-mode", s.getDecisionMode(store.DecisionModeWorkspace))
+			r.Get("/crates/{id}/decision-mode", s.getDecisionMode(store.DecisionModeCrate))
+			r.Get("/tasks/{id}/decision-mode", s.getDecisionMode(store.DecisionModeTask))
+			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Put("/workspaces/{workspace_id}/decision-mode", s.putDecisionMode(store.DecisionModeWorkspace))
+			r.With(s.requireMutationCapability(core.CapabilityCreateTasks), s.requireMutationCapability(core.CapabilityConfirmDocuments)).Put("/crates/{id}/decision-mode", s.putDecisionMode(store.DecisionModeCrate))
+			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Put("/tasks/{id}/decision-mode", s.putDecisionMode(store.DecisionModeTask))
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/dismiss", s.dismissDecision)
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/adopt", s.adoptDecision)
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/sweep/{tier}/{document_id}/dismiss", s.dismissDecisionSupersessionSweep)

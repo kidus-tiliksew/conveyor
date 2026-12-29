@@ -33,6 +33,7 @@ import { pendingReadOptions, useLiveStatusRefresh } from '../components/feedback
 import { TaskRow } from '../components/insights/shared'
 import { ReplyLinkPanel } from '../components/reply/reply-link-panel'
 import { CrateReplyMessages, CrateReports } from '../components/reports/report-list'
+import { DecisionModeSection } from '../components/settings/decision-mode'
 import { TaskSheet } from '../components/task/task-sheet'
 import { Button } from '../components/ui/button'
 import { Dialog } from '../components/ui/dialog'
@@ -51,7 +52,7 @@ import {
   updateCrate,
 } from '../lib/api'
 import { taskStateLabels } from '../lib/contracts'
-import { crateActivityQueryKey, crateInsightQueryKey, crateQueryKey } from '../lib/query-keys'
+import { crateActivityQueryKey, crateInsightQueryKey, crateQueryKey, decisionModesQueryKey } from '../lib/query-keys'
 import type { CrateActivityEvent, CrateDetail, CrateInsight, CrateRequirement, CrateTask } from '../lib/types'
 import { absoluteTime, cn, relativeTime } from '../lib/utils'
 
@@ -306,6 +307,7 @@ function CrateView({ crate }: { crate: CrateDetail }) {
               {/* The crate's reply link (component-reply-links invariant 15).
                   Every viewer sees its state; acts need create_tasks. */}
               <ReplyLinkPanel crate={crate} canAct={canAct} />
+              <DecisionModeSection workspace={workspace} level="crate" id={crate.id} />
               <Requirements crate={crate} />
               <MemberTasks
                 crate={crate}
@@ -832,6 +834,7 @@ function AddTaskDialog({ crate, onClose }: { crate: CrateDetail; onClose: () => 
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['crates', workspace] })
       void queryClient.invalidateQueries({ queryKey: ['task', workspace, taskId.trim()] })
+      void queryClient.invalidateQueries({ queryKey: decisionModesQueryKey(workspace) })
       onClose()
     },
   })
@@ -932,6 +935,7 @@ function RemoveTaskDialog({ crate, task, onClose }: { crate: CrateDetail; task: 
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['crates', workspace] })
       void queryClient.invalidateQueries({ queryKey: ['task', workspace, task.id] })
+      void queryClient.invalidateQueries({ queryKey: decisionModesQueryKey(workspace) })
       onClose()
     },
   })

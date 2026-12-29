@@ -3047,6 +3047,33 @@ export function removeTaskFromCrate(workspace: string, taskId: string) {
 // people are workspace routes that need create_tasks; the server checks it
 // again.
 
+export type DecisionMode = 'ask' | 'auto' | 'product_only'
+export type DecisionModeLevel = 'workspace' | 'crate' | 'task'
+// mode is the level's own choice, or null when it sets none. The server resolves
+// the other two.
+export type DecisionModeSetting = {
+  mode: DecisionMode | null
+  effective_mode: DecisionMode
+  source: DecisionModeLevel | 'default'
+}
+
+function decisionModeURL(workspace: string, level: DecisionModeLevel, id: string) {
+  return workspaceURL(`/v1/${level}s/${encodeURIComponent(id)}/decision-mode`, workspace)
+}
+
+export function fetchDecisionMode(workspace: string, level: DecisionModeLevel, id: string, signal?: AbortSignal) {
+  return getJSON<DecisionModeSetting>(decisionModeURL(workspace, level, id), signal)
+}
+
+/** Saves a level's own choice. A null mode removes the choice of a crate or a task. */
+export function saveDecisionMode(workspace: string, level: DecisionModeLevel, id: string, mode: DecisionMode | null) {
+  return getJSON<DecisionModeSetting>(decisionModeURL(workspace, level, id), undefined, {
+    method: 'PUT',
+    headers: mutationHeaders(),
+    body: JSON.stringify({ mode }),
+  })
+}
+
 function replyLinkPath(crateId: string) {
   return `/v1/crates/${encodeURIComponent(crateId)}/reply-link`
 }

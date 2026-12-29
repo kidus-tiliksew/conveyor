@@ -119,3 +119,12 @@ export function environmentSuggestionsQueryKey(workspace: string) {
 export function taskLiveStatusQueryKey(workspace: string, taskId: string) {
   return ['task-live-status', workspace, taskId] as const
 }
+
+/** Every decision mode read of a workspace, because a parent's change reaches its crates and tasks. */
+export function decisionModesQueryKey(workspace: string) {
+  return ['decision-mode', workspace] as const
+}
+
+export function decisionModeQueryKey(workspace: string, level: 'workspace' | 'crate' | 'task', id: string) {
+  return [...decisionModesQueryKey(workspace), level, id] as const
+}

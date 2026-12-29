@@ -64,6 +64,9 @@ var workspaceNoticeEventKinds = map[string]bool{
 	// reaches the crate read (component-reply-links invariant 16).
 	CrateReplyLinkCreatedEvent: true,
 	CrateReplyLinkRevokedEvent: true,
+	// A workspace's or a crate's decision mode reaches every open page that
+	// shows the mode of one of its tasks.
+	DecisionModeChangedEvent: true,
 	// Each Forum audit event raises one notice, so an open Forum page learns
 	// of the change; a read mark writes no event and raises none
 	// (component-forum invariants 14 and 15).

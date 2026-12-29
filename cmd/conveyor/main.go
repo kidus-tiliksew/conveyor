@@ -488,6 +488,7 @@ func taskCmd() *cobra.Command {
 		taskAttachPlanCmd(),
 		taskPlanRevisionCmd(),
 		taskRiskCmd(),
+		decisionModeCmd("task", "tasks", newClient, nil),
 		taskApproveHeadCmd(),
 		taskWaiveAuthorCmd(),
 		mergeTaskCmd(),

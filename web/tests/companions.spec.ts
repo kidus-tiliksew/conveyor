@@ -188,6 +188,8 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
       const answer = companionAnswer(server, method, path, body)
       if (answer) return route.fulfill(answer)
     }
+    if (method === 'GET' && path === '/v1/workspaces/demo/decision-mode')
+      return route.fulfill({ json: { mode: null, effective_mode: 'ask', source: 'default' } })
     server.unexpected.push(`${method} ${path}`)
     return route.fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
   })

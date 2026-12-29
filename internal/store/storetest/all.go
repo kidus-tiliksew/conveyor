@@ -454,6 +454,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("WorkspaceArchive", func(t *testing.T) { runWorkspaceArchive(t, factory) })
 	run("ChangeNotices", func(t *testing.T) { RunChangeNoticeConformance(t, factory.fresh(t, nil)) })
 	run("Crates", func(t *testing.T) { runCrates(t, factory) })
+	run("DecisionModes", func(t *testing.T) { runDecisionModes(t, factory) })
 	run("Environments", func(t *testing.T) { runEnvironments(t, factory) })
 	run("ReplyLinks", func(t *testing.T) { runReplyLinks(t, factory) })
 	run("Companions", func(t *testing.T) { runCompanions(t, factory) })

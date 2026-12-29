@@ -1,7 +1,8 @@
 package main
 
 // conveyor workspace archives a workspace, lists the archived workspaces that
-// the person operates, and restores one. The server decides who can act and
+// the person operates, restores one, and shows or sets a workspace's default
+// decision mode. The server decides who can act and
 // keeps every record. An archived workspace looks missing to every ordinary
 // read, so no command here depends on a live or default workspace.
 
@@ -42,7 +43,7 @@ const (
 )
 
 func workspaceCmd() *cobra.Command {
-	command := workspaceCommand("workspace", "Archive, list or restore workspaces.", cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
+	command := workspaceCommand("workspace", "Archive, list or restore workspaces, or set a decision mode.", cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
 		return cmd.Help()
 	})
 	command.AddCommand(
@@ -55,6 +56,7 @@ func workspaceCmd() *cobra.Command {
 		workspaceCommand("restore <id>", "Restore an archived workspace.", workspaceArgs(1), func(cmd *cobra.Command, args []string) error {
 			return runWorkspaceRestore(cmd, newClient(), args[0])
 		}),
+		decisionModeCmd("workspace", "workspaces", newClient, nil),
 	)
 	return command
 }
