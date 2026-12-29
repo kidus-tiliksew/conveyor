@@ -742,19 +742,17 @@ func (c *planChecker) checkDecisionCycles() {
 // planRuleParent names the checks of a requirement's parent_id.
 const planRuleParent = "parent"
 
-var planParentPattern = regexp.MustCompile(`^req-[a-z0-9][a-z0-9-]*$`)
+// planParentPattern accepts every ID that a requirement route can name, because
+// the factory also holds requirements without the req- prefix. It refuses a
+// draft-local ID, which no requirement has.
+var planParentPattern = regexp.MustCompile(`^[^\s:/]+$`)
 
 // checkRequirementParents checks the shape of each stated parent and the links
 // that the draft states. A parent that is not in the draft can be on the server,
 // so only push checks that it exists.
 func (c *planChecker) checkRequirementParents() {
-	edges, drafted := map[string][]string{}, map[string]bool{}
+	edges := map[string][]string{}
 	var nodes []string
-	for _, item := range c.draft.Items {
-		if item.Kind == PlanKindRequirement {
-			drafted[item.ID] = true
-		}
-	}
 	for _, item := range c.draft.Items {
 		if item.Invalid != nil || item.Kind != PlanKindRequirement {
 			continue
@@ -763,8 +761,8 @@ func (c *planChecker) checkRequirementParents() {
 		if item.ParentID == nil || *item.ParentID == "" {
 			continue
 		}
-		if parent := *item.ParentID; !drafted[parent] && !planParentPattern.MatchString(parent) {
-			c.fail(item.ID, planRuleParent, "parent_id %q is not a requirement ID, such as req-billing", parent)
+		if parent := *item.ParentID; !planParentPattern.MatchString(parent) {
+			c.fail(item.ID, planRuleParent, "parent_id %q is not one requirement ID, such as req-billing", parent)
 			continue
 		}
 		edges[item.ID] = []string{*item.ParentID}

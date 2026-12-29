@@ -24,6 +24,8 @@ type planParentServer struct {
 	mu    sync.Mutex
 	posts []string
 	lose  bool
+	// beforePost runs once, after the push's checks and before its next post.
+	beforePost func()
 }
 
 func newPlanParentServer(t *testing.T) *planParentServer {
@@ -38,6 +40,10 @@ func newPlanParentServer(t *testing.T) *planParentServer {
 		if r.Method == http.MethodPost {
 			s.posts = append(s.posts, r.URL.Path)
 			lose, s.lose = s.lose, false
+			if s.beforePost != nil {
+				s.beforePost()
+				s.beforePost = nil
+			}
 		}
 		s.mu.Unlock()
 		if !lose {
@@ -155,8 +161,9 @@ func TestPlanCheckRequirementParents(t *testing.T) {
 		"stated roots":                           {map[string]string{"req-a": `parent_id: ""`, "req-b": "parent_id:"}, nil},
 		"the item itself":                        {map[string]string{"req-a": "parent_id: req-a"}, map[string]string{"req-a": "parent: parent_id names the requirement itself"}},
 		"a cycle in the draft":                   {map[string]string{"req-a": "parent_id: req-c", "req-b": "parent_id: req-a", "req-c": "parent_id: req-b"}, map[string]string{"req-a": "parent: parent_id req-c makes a cycle among req-a, req-b, req-c", "req-c": "parent: parent_id req-b makes"}},
-		"another kind of ID":                     {map[string]string{"req-a": "parent_id: component-a"}, map[string]string{"req-a": `parent: parent_id "component-a" is not a requirement ID`}},
-		"several IDs in one text":                {map[string]string{"req-a": "parent_id: req-b req-c"}, map[string]string{"req-a": "is not a requirement ID"}},
+		"an ID without the usual prefix":         {map[string]string{"req-a": "parent_id: legacy-parent"}, nil},
+		"a draft-local ID":                       {map[string]string{"req-a": "parent_id: draft:dec/a"}, map[string]string{"req-a": `parent: parent_id "draft:dec/a" is not one requirement ID`}},
+		"several IDs in one text":                {map[string]string{"req-a": "parent_id: req-b req-c"}, map[string]string{"req-a": "is not one requirement ID"}},
 		"a list":                                 {map[string]string{"req-a": "parent_id: [req-b]"}, map[string]string{"req-a": "parent_id must be one requirement ID"}},
 		"a number":                               {map[string]string{"req-a": "parent_id: 7"}, map[string]string{"req-a": "parent_id must be one requirement ID"}},
 	} {
@@ -400,4 +407,132 @@ func TestPlanPushReportsAServerThatDropsTheParent(t *testing.T) {
 		t.Fatalf("record=%+v, want the intent alone", record)
 	}
 	expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-child: AC-3.13: ", "v1 has its text but has no parent")
+}
+
+// Whole-draft confirmation takes the parents first, whatever their names.
+func TestConfirmDraftRequirementParentsFirst(t *testing.T) {
+	s := newPlanParentServer(t)
+	root := newPlanDraftDir(t)
+	writePlanParentItem(t, root, PlanModeCreate, "req-a-leaf", "parent_id: req-m-area")
+	writePlanParentItem(t, root, PlanModeCreate, "req-m-area", "parent_id: req-z-root")
+	writePlanParentItem(t, root, PlanModeCreate, "req-z-root")
+	mustPushPlan(t, root, PlanLayerRequirements)
+	if out, err := runConfirmCommand(t, "confirm", "--draft", root); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	s.want("req-a-leaf", "req-m-area", "req-m-area")
+	s.want("req-m-area", "req-z-root", "req-z-root")
+}
+
+// A drafted parent that the push does not post again is no usable parent after
+// its archive or its dismissal.
+func TestPlanPushChecksADraftedParent(t *testing.T) {
+	start := func(t *testing.T) (*planParentServer, string) {
+		t.Helper()
+		s := newPlanParentServer(t)
+		root := newPlanDraftDir(t)
+		writePlanParentItem(t, root, PlanModeCreate, "req-parent")
+		mustPushPlan(t, root, PlanLayerRequirements)
+		return s, root
+	}
+	dismiss := func(s *planParentServer) error {
+		_, _, err := s.st.DismissRequirementVersion(s.ctx, "req-parent", 1)
+		return err
+	}
+	for name, end := range map[string]func(s *planParentServer) error{
+		"archived": func(s *planParentServer) error {
+			if _, _, err := s.st.ConfirmRequirementVersion(s.ctx, "req-parent", 1); err != nil {
+				return err
+			}
+			return s.st.ArchiveRequirement(s.ctx, "req-parent", "operator", nil)
+		},
+		"dismissed": dismiss,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, root := start(t)
+			if err := end(s); err != nil {
+				t.Fatal(err)
+			}
+			s.takePosts()
+			writePlanParentItem(t, root, PlanModeCreate, "req-aaa")
+			writePlanParentItem(t, root, PlanModeCreate, "req-child", "parent_id: req-parent")
+			out, err := pushPlan(t, root, PlanLayerRequirements)
+			if err == nil {
+				t.Fatalf("push succeeded:\n%s", out)
+			}
+			expectPlanLine(t, out, "req-child: parent: ", "names parent req-parent, which is archived")
+			if posts := s.takePosts(); len(posts) != 0 {
+				t.Fatalf("a refused layer posted %v", posts)
+			}
+		})
+	}
+	t.Run("reopened by the same push", func(t *testing.T) {
+		s, root := start(t)
+		if err := dismiss(s); err != nil {
+			t.Fatal(err)
+		}
+		writePlanParentItem(t, root, PlanModeCreate, "req-parent", "parent_id:")
+		writePlanParentItem(t, root, PlanModeCreate, "req-child", "parent_id: req-parent")
+		mustPushPlan(t, root, PlanLayerRequirements)
+		s.want("req-child", "", "req-parent")
+	})
+}
+
+// Another person moves the requirement between the push's checks and its post.
+// The post keeps the new parent, and its lost answer is still found.
+func TestPlanPushRecoversAParentInheritedAfterTheCheck(t *testing.T) {
+	s := newPlanParentServer(t)
+	s.seed("req-one", "")
+	s.seed("req-two", "")
+	s.seed("req-item", "req-one")
+	root := newPlanDraftDir(t)
+	writePlanParentItem(t, root, PlanModeRevise, "req-item")
+	document, err := planRequirementContent(planParentText("req-item"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.beforePost = func() {
+		version, err := s.st.ProposeRequirementVersion(s.ctx, core.RequirementVersion{RequirementID: "req-item", Content: document.Markdown,
+			Statements: document.Statements, Origin: core.RequirementOriginOperator, ParentID: "req-two"})
+		if err == nil {
+			_, _, err = s.st.ConfirmRequirementVersion(s.ctx, "req-item", version.Version)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	s.loseNextAnswer()
+	if out, err := pushPlan(t, root, PlanLayerRequirements); err == nil {
+		t.Fatalf("the lost answer went unnoticed:\n%s", out)
+	}
+	s.want("req-item", "req-two", "req-one", "req-two", "req-two")
+	s.takePosts()
+	expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "recovered req-item:", "req-item v3")
+	if posts := s.takePosts(); len(posts) != 0 {
+		t.Fatalf("recovery posted %v", posts)
+	}
+}
+
+// A version with a recorded answer is not the lost post, so its other parent
+// does not stop the recovery of the post that followed it.
+func TestPlanPushRecoversBesideAnAnsweredMove(t *testing.T) {
+	s := newPlanParentServer(t)
+	s.seed("req-one", "")
+	s.seed("req-two", "")
+	s.seed("req-item", "req-one")
+	root := newPlanDraftDir(t)
+	writePlanParentItem(t, root, PlanModeRevise, "req-item", "parent_id: req-two")
+	mustPushPlan(t, root, PlanLayerRequirements)
+	writePlanParentItem(t, root, PlanModeRevise, "req-item", "parent_id: req-one")
+	s.loseNextAnswer()
+	if out, err := pushPlan(t, root, PlanLayerRequirements); err == nil {
+		t.Fatalf("the lost answer went unnoticed:\n%s", out)
+	}
+	s.want("req-item", "req-one", "req-one", "req-two", "req-one")
+	s.takePosts()
+	writePlanParentItem(t, root, PlanModeRevise, "req-item")
+	expectPlanLine(t, mustPushPlan(t, root, PlanLayerRequirements), "recovered req-item:", "req-item v3")
+	if posts := s.takePosts(); len(posts) != 0 {
+		t.Fatalf("recovery posted %v", posts)
+	}
 }

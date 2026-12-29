@@ -234,7 +234,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		closed    bool
 		dismissed bool
 	}
-	var versions []version
+	var versions, laterParents []version
 	current, reopenable, wantParent := 0, false, ""
 	switch item.Kind {
 	case PlanKindRequirement:
@@ -255,6 +255,9 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			// A revision that states no parent keeps the one of its base version.
 			if item.Mode == PlanModeRevise && entry.Version == item.BaseVersion {
 				wantParent = entry.ParentID
+			}
+			if entry.Confirmed && entry.Version > item.BaseVersion {
+				laterParents = append(laterParents, version{number: entry.Version, parent: entry.ParentID})
 			}
 		}
 	case PlanKindSystemDesign:
@@ -278,6 +281,18 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		wantParent = *item.ParentID
 	}
 	want := planNormalizeContent(item.Kind, content)
+	// placed reports a version in the place that the request gives. Another
+	// person can confirm a move between the push's checks and its post. A
+	// revision without a parent then took that later parent.
+	placed := func(candidate version) bool {
+		if candidate.parent == wantParent {
+			return true
+		}
+		return item.Mode == PlanModeRevise && item.ParentID == nil && record.Digest == digest &&
+			slices.ContainsFunc(laterParents, func(later version) bool {
+				return later.number < candidate.number && later.parent == candidate.parent
+			})
+	}
 	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
 	// foreign reports a version that cannot be the lost post, so its text must
 	// not lead to its adoption: a waiting version that is older than one the
@@ -312,7 +327,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 				}
 				continue
 			}
-			if planNormalizeContent(item.Kind, candidate.content) != want || candidate.parent != wantParent {
+			if planNormalizeContent(item.Kind, candidate.content) != want || !placed(candidate) {
 				continue
 			}
 			// A closed version counts, because it can be the lost post while
@@ -346,9 +361,12 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		if planNormalizeContent(item.Kind, candidate.content) != want {
 			continue
 		}
-		if candidate.parent == wantParent {
+		// A version that the record names has its answer, so it is not the lost
+		// post.
+		answered := candidate.number == record.Version || slices.Contains(record.PendingVersions, candidate.number)
+		if placed(candidate) {
 			adopted = max(adopted, candidate.number)
-		} else if waits(candidate) && candidate.number > moved.number {
+		} else if waits(candidate) && !answered && candidate.number > moved.number {
 			moved = candidate
 		}
 	}

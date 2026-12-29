@@ -64,7 +64,9 @@ version stores its own parent, and only a confirmation changes the current one.
 A proposal that states no `parent_id` keeps the current parent, and an empty
 `parent_id` makes the requirement a root. Conveyor refuses a parent that does
 not exist or is archived, and a link that makes a cycle. It checks the link
-again at confirmation, when the parent must also have a confirmed version.
+again at confirmation, when the parent must also have a confirmed version. A
+link that already holds stays valid after its parent is archived, so the text of
+the requirement can still change.
 
 ## System Design documents
 

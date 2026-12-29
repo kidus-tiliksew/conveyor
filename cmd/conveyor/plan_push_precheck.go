@@ -269,8 +269,9 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 }
 
 // checkParent refuses a requirement whose stated parent the factory cannot
-// accept, before the layer's first post. The factory checks the link again.
-func (p *planPusher) checkParent(ctx context.Context, item PlanItem) error {
+// accept, before the layer's first post. actions holds what the push does with
+// each item of the layer. The factory checks the link again.
+func (p *planPusher) checkParent(ctx context.Context, item PlanItem, actions map[string]planPushAction) error {
 	if item.ParentID == nil || *item.ParentID == "" {
 		return nil
 	}
@@ -289,7 +290,9 @@ func (p *planPusher) checkParent(ctx context.Context, item PlanItem) error {
 		// The link holds already, and the factory keeps it as it is.
 		return nil
 	}
-	if _, inDraft := drafted[parent]; !inDraft {
+	// A posted parent is created or reopened before this item. A parent that the
+	// push only reports stays as the server holds it.
+	if _, inDraft := drafted[parent]; !inDraft || actions[parent] != planActionPost {
 		held, found := requirements[parent]
 		switch {
 		case !found:
@@ -298,7 +301,7 @@ func (p *planPusher) checkParent(ctx context.Context, item PlanItem) error {
 		case held.Archived:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which is archived", parent)
 			return nil
-		case p.opts.Confirm && held.CurrentVersion == 0:
+		case p.opts.Confirm && !inDraft && held.CurrentVersion == 0:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version, so --confirm cannot confirm this item", parent)
 			return nil
 		}

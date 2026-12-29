@@ -251,9 +251,6 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 		if err := p.checkCitations(ctx, entry.Item); err != nil {
 			return nil, err
 		}
-		if err := p.checkParent(ctx, entry.Item); err != nil {
-			return nil, err
-		}
 		switch entry.Item.Kind {
 		case PlanKindRequirement, PlanKindSystemDesign:
 			if entry.Item.Mode == PlanModeCreate && len(entry.PendingVersions) > 0 {
@@ -272,6 +269,19 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 		case PlanKindTask:
 			p.checkIntakeKey(entry.Item, p.taskIntakeKey(entry))
 			if err := p.checkCrate(ctx, entry.Item); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// A parent's own action decides if the push reopens it, so this runs after
+	// every item has one.
+	actions := map[string]planPushAction{}
+	for _, entry := range entries {
+		actions[entry.Item.ID] = entry.Action
+	}
+	for _, entry := range entries {
+		if entry.Action == planActionPost {
+			if err := p.checkParent(ctx, entry.Item, actions); err != nil {
 				return nil, err
 			}
 		}

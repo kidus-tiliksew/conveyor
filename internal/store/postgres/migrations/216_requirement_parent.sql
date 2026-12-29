@@ -7,18 +7,19 @@
 -- The store checks that a parent exists and that no link makes a cycle, under
 -- the workspace's document lock. The foreign keys are a second guard against a
 -- link to a missing requirement or to one of another workspace. They are
--- checked at commit, so a workspace deletion can remove a tree in any order.
+-- checked at commit, so a workspace deletion can remove a tree in any order. NOT
+-- VALID keeps the table lock from scanning stored rows, which all are roots.
 ALTER TABLE requirements ADD COLUMN IF NOT EXISTS parent_id text;
 ALTER TABLE requirement_versions ADD COLUMN IF NOT EXISTS parent_id text;
 
 ALTER TABLE requirements DROP CONSTRAINT IF EXISTS requirements_parent_fkey;
 ALTER TABLE requirements ADD CONSTRAINT requirements_parent_fkey
   FOREIGN KEY (workspace_id, parent_id) REFERENCES requirements(workspace_id, id)
-  DEFERRABLE INITIALLY DEFERRED;
+  DEFERRABLE INITIALLY DEFERRED NOT VALID;
 ALTER TABLE requirement_versions DROP CONSTRAINT IF EXISTS requirement_versions_parent_fkey;
 ALTER TABLE requirement_versions ADD CONSTRAINT requirement_versions_parent_fkey
   FOREIGN KEY (workspace_id, parent_id) REFERENCES requirements(workspace_id, id)
-  DEFERRABLE INITIALLY DEFERRED;
+  DEFERRABLE INITIALLY DEFERRED NOT VALID;
 
 -- Migration 190 generated the activity capture functions of these tables from
 -- the columns that existed then. This regenerates them the same way, so a write
