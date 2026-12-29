@@ -14,7 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-const statedDecisionEffects = "One reader is enough.\n\n## Effects\n\n- Requirements: None. The reader keeps every promise.\n- Cost: None. The reader uses the standard library.\n- Data access: None. The same people see each file.\n- Irreversible acts: None. A later change restores the second reader."
+const statedDecisionEffects = "One reader is enough.\n\n## Effects\n\n- Requirements: None. No confirmed requirement changes for req-choice.\n- Cost: None. No money is spent for req-choice.\n- Data access: None. Nobody gains or loses access to data for req-choice.\n- Irreversible acts: None. A later commit restores the present state without loss for req-choice."
 
 func taskChoice(statement string) core.Decision {
 	return core.Decision{Kind: core.DecisionStandard, Summary: "One reader parses every file.", Statement: statement, Context: statedDecisionEffects,

@@ -15,7 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
-const statedEffects = "Fixture reasons.\n\n## Effects\n\n- Requirements: None. This summary keeps its promises.\n- Cost: None. This summary uses free tools.\n- Data access: None. The same people see the summary.\n- Irreversible acts: None. A later change restores the summary."
+const statedEffects = "Fixture reasons.\n\n## Effects\n\n- Requirements: None. No confirmed requirement changes for req-task-decisions.\n- Cost: None. No money is spent for req-task-decisions.\n- Data access: None. Nobody gains or loses access to data for req-task-decisions.\n- Irreversible acts: None. A later commit restores the present state without loss for req-task-decisions."
 
 // taskDecisionWorld judges with the stored modes and the server's own safety
 // assessment. No case binds a policy source.
@@ -45,6 +45,7 @@ func runTaskDecisions(t *testing.T, x Fixture) {
 		{"PlanSubmission", (*taskDecisionWorld).planSubmission},
 		{"VerdictCoverage", (*taskDecisionWorld).verdictCoverage},
 		{"EffectiveApprovals", (*taskDecisionWorld).effectiveApprovals},
+		{"MergeChecksEffects", (*taskDecisionWorld).mergeChecksEffects},
 		{"NarrowedModes", (*taskDecisionWorld).narrowedModes},
 		{"NarrowedByCrateMove", (*taskDecisionWorld).narrowedByCrateMove},
 		{"UnreviewedAdoption", (*taskDecisionWorld).unreviewedAdoption},
@@ -123,7 +124,7 @@ func (w *taskDecisionWorld) submissionModes(t *testing.T) {
 	unstated.Context = "Safe, trust me."
 	bought := w.choice("Use the paid tier.")
 	reached := w.choice("Stated reach.")
-	reached.Context = "## Effects\n\n- Requirements: None. The summary keeps its promises.\n- Cost: None. This summary uses free tools.\n- Data access: Guests read the list.\n- Irreversible acts: None. A later change restores the summary."
+	reached.Context = "## Effects\n\n- Requirements: None. No confirmed requirement changes for req-task-decisions.\n- Cost: None. No money is spent for req-task-decisions.\n- Data access: Guests read the list.\n- Irreversible acts: None. A later commit restores the present state without loss for req-task-decisions."
 	for name, test := range map[string]struct {
 		mode     core.DecisionMode
 		decision core.Decision
@@ -178,6 +179,7 @@ func (w *taskDecisionWorld) submissionIsAtomic(t *testing.T) {
 	requireOK(t, err)
 	missing := w.choice("Names no requirement.")
 	missing.RequirementIDs = []string{"req-does-not-exist"}
+	missing.Context = strings.ReplaceAll(statedEffects, w.requirement, "req-does-not-exist")
 	human := w.choice("Replaces a person's choice.")
 	human.Supersedes = owned.ID
 	repeated := w.choice("Said twice.")
@@ -334,6 +336,34 @@ func (w *taskDecisionWorld) verdictCoverage(t *testing.T) {
 	requireOK(t, w.perform(w.ctx, taskID, core.TaskMergeConfirm))
 	if !w.read(t, recorded[0].ID).IsActive() || w.read(t, recorded[1].ID).Status != core.DecisionDismissed {
 		t.Fatal("the merge did not settle exactly the reviewed choice")
+	}
+}
+
+// mergeChecksEffects records choices whose Effects lines describe an effect
+// after "None", as an older check could have let them in. The merge judges them
+// again and refuses until a person adopts the choice.
+func (w *taskDecisionWorld) mergeChecksEffects(t *testing.T) {
+	for name, line := range map[string][2]string{
+		"spending":   {"No money is spent for req-task-decisions.", "The summary costs 500 USD annually."},
+		"access":     {"Nobody gains or loses access to data for req-task-decisions.", "Guests can now read every summary."},
+		"unfamiliar": {"No money is spent for req-task-decisions.", "The summary stays as it is today."},
+	} {
+		decision := w.choice("Let in with " + name + ".")
+		decision.Context = strings.Replace(decision.Context, line[0], line[1], 1)
+		if decision.Context == statedEffects {
+			t.Fatalf("%s: the fixture has no line to replace", name)
+		}
+		taskID, recorded := w.record(t, decision)
+		w.setMode(t, store.DecisionModeTask, taskID, core.DecisionModeProductOnly)
+		w.approve(t, taskID)
+		requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, w.task(t, taskID)), store.ErrDecisionAuthority)
+		requireDecisionError(t, w.perform(w.ctx, taskID, core.TaskMergeConfirm), store.ErrDecisionAuthority)
+		if w.task(t, taskID).State != core.TaskApproved || w.read(t, recorded.ID).Status != core.DecisionProposed {
+			t.Fatalf("%s: a refused merge changed the task or its decision", name)
+		}
+		_, err := w.st.AdoptDecision(w.person, recorded.ID)
+		requireOK(t, err)
+		requireOK(t, w.perform(w.ctx, taskID, core.TaskMergeConfirm))
 	}
 }
 

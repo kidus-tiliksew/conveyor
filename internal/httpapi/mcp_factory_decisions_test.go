@@ -18,7 +18,7 @@ const factoryPlan = "## What changes\nOne reader.\n\n## Approach\nReuse it.\n\n#
 
 func factoryChoice(extra map[string]any) map[string]any {
 	choice := map[string]any{"kind": "standard", "summary": "One reader parses every file.", "statement": "Use one reader.", "alternatives_rejected": "Two readers.",
-		"context":         "## Effects\n\n- Requirements: None. The reader keeps every promise.\n- Cost: None. The reader uses the standard library.\n- Data access: None. The same people see each file.\n- Irreversible acts: None. A later change restores the second reader.",
+		"context":         "## Effects\n\n- Requirements: None. No confirmed requirement changes for req-choice.\n- Cost: None. No money is spent for req-choice.\n- Data access: None. Nobody gains or loses access to data for req-choice.\n- Irreversible acts: None. A later commit restores the present state without loss for req-choice.",
 		"requirement_ids": []string{"req-choice"}}
 	maps.Copy(choice, extra)
 	return choice
@@ -146,13 +146,14 @@ func TestBothSubmissionsRefuseChoiceWithoutWrites(t *testing.T) {
 	owned, err = backend.ConfirmDecision(person, owned.ID)
 	requireOKHTTP(t, err)
 	effects := factoryChoice(nil)["context"].(string)
-	stated := func(cost string) map[string]any {
-		context := strings.Replace(effects, "None. The reader uses the standard library.", cost, 1)
+	replaced := func(claim, line string) map[string]any {
+		context := strings.Replace(effects, claim, line, 1)
 		if context == effects {
-			t.Fatal("the fixture has no cost line to replace")
+			t.Fatalf("the fixture has no line %q to replace", claim)
 		}
 		return map[string]any{"context": context}
 	}
+	const cost, access = "None. No money is spent for req-choice.", "None. Nobody gains or loses access to data for req-choice."
 	const product, technical = "Effect of the choice: One reader parses every file.", "Technical choice: Use one reader. Alternatives rejected: Two readers."
 	for _, test := range []struct {
 		name   string
@@ -161,8 +162,12 @@ func TestBothSubmissionsRefuseChoiceWithoutWrites(t *testing.T) {
 		want   []string
 		absent string
 	}{
-		{"contradiction", stated("None. Use a paid subscription at $50 per month."), core.DecisionModeProductOnly, []string{"it can spend money", product}, technical},
-		{"not sure", stated("None. Not sure."), core.DecisionModeAuto, []string{"Cost", "leaves the effect open"}, ""},
+		{"contradiction", replaced(cost, "None. Use a paid subscription at $50 per month."), core.DecisionModeProductOnly, []string{"it can spend money", product}, technical},
+		{"spending after None", replaced(cost, "None. The reader costs 500 USD annually."), core.DecisionModeProductOnly, []string{"it can spend money", product}, technical},
+		{"access after None", replaced(access, "None. Guests can now read every file."), core.DecisionModeAuto, []string{"it can change who reaches data", product, technical}, ""},
+		{"not sure", replaced(cost, "None. Not sure."), core.DecisionModeAuto, []string{"Cost", "not the accepted statement"}, ""},
+		{"unfamiliar reason", replaced(cost, "None. The reader stays as it is today."), core.DecisionModeProductOnly, []string{"Cost", "not the accepted statement"}, ""},
+		{"effect outside the lines", map[string]any{"context": "The reader costs 500 USD annually.\n\n" + effects}, core.DecisionModeAuto, []string{"it can spend money"}, ""},
 		{"person's decision in Auto", map[string]any{"supersedes": owned.ID}, core.DecisionModeAuto, []string{owned.ID, product, technical}, ""},
 		{"person's decision in Product-only", map[string]any{"supersedes": owned.ID}, core.DecisionModeProductOnly, []string{owned.ID, product}, technical},
 	} {

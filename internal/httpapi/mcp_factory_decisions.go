@@ -88,7 +88,7 @@ var factoryDecisionsSchema = map[string]any{
 			"kind":                  map[string]any{"type": "string", "enum": []string{"standard", "architecture"}, "description": "standard is a routine local choice. architecture sets a structural boundary or a transition. When you cannot tell, ask a person instead."},
 			"summary":               map[string]any{"type": "string", "description": "What the choice means for the product, in plain words."},
 			"statement":             map[string]any{"type": "string"},
-			"context":               map[string]any{"type": "string", "description": "The reasons, with an Effects heading over one line each for Requirements, Cost, Data access, and Irreversible acts. Write None and a reason for each effect that is absent."},
+			"context":               map[string]any{"type": "string", "description": "The reasons, with an Effects heading over the accepted line for each of Requirements, Cost, Data access, and Irreversible acts. The work order shows the exact lines. Any other wording counts as an unknown effect."},
 			"alternatives_rejected": map[string]any{"type": "string"},
 			"requirement_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Confirmed requirement document IDs. Give at least one here or in governs."},
 			"governs": map[string]any{"type": "array", "items": map[string]any{"type": "object",

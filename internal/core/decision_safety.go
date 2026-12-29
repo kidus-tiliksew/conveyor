@@ -12,38 +12,66 @@ import (
 // leaves that effect unknown, and an unknown effect stops the decision.
 const DecisionEffectsHeading = "Effects"
 
-// DecisionEffectsExample shows an author the lines that the assessment reads.
-const DecisionEffectsExample = "## Effects\n\n- Requirements: None. <what stays true for this choice>\n- Cost: None. <what stays true for this choice>\n- Data access: None. <what stays true for this choice>\n- Irreversible acts: None. <what stays true for this choice>"
+// DecisionEffectsExample shows an author the only lines that rule an effect out.
+const DecisionEffectsExample = "## Effects\n\n- Requirements: None. No confirmed requirement changes for <links>.\n- Cost: None. No money is spent for <links>.\n- Data access: None. Nobody gains or loses access to data for <links>.\n- Irreversible acts: None. A later commit restores the present state without loss for <links>."
 
+// decisionEffects holds the one claim that rules each effect out. Free text
+// cannot do that: a list of forbidden words never shows that an effect is absent.
+// So any other wording leaves the effect unknown, however harmless it reads. The
+// claim is a statement that review can find false, and it covers every link of
+// the choice by name.
 var decisionEffects = []struct {
 	label string
 	stop  DecisionStop
+	claim *regexp.Regexp
 }{
-	{"Requirements", DecisionStopRequirement},
-	{"Cost", DecisionStopCost},
-	{"Data access", DecisionStopDataAccess},
-	{"Irreversible acts", DecisionStopIrreversible},
+	{"Requirements", DecisionStopRequirement, regexp.MustCompile(`(?i)^none\.\s+no confirmed requirement changes for\s+(.+)$`)},
+	{"Cost", DecisionStopCost, regexp.MustCompile(`(?i)^none\.\s+no money is spent for\s+(.+)$`)},
+	{"Data access", DecisionStopDataAccess, regexp.MustCompile(`(?i)^none\.\s+nobody gains or loses access to data for\s+(.+)$`)},
+	{"Irreversible acts", DecisionStopIrreversible, regexp.MustCompile(`(?i)^none\.\s+a later commit restores the present state without loss for\s+(.+)$`)},
 }
 
 var (
 	decisionHeadingLine = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$`)
 	decisionFenceLine   = regexp.MustCompile("^ {0,3}(```|~~~)")
 	decisionEffectLine  = regexp.MustCompile(`(?i)^\s*(?:[-*+]\s+)?(requirements|cost|data access|irreversible acts)\s*:\s*(.*)$`)
-	decisionNoEffect    = regexp.MustCompile(`(?i)^none(?:[.,;:]\s*(.*))?$`)
-	decisionWord        = regexp.MustCompile(`[\pL\pN]+`)
-	// decisionUnknownEffect finds a reason that admits a doubt. A doubt is an
-	// unknown effect, whatever the line claims before it.
-	decisionUnknownEffect = regexp.MustCompile(`(?i)\?|\b(?:unsure|uncertain|unclear|unknown|unverified|untested|unchecked|undecided|maybe|perhaps|probably|possibly|presumably|apparently|hopefully|likely|might|may|could|should|would|guess\w*|assum\w*|suppos\w*|believe|think|seems?|appears?|tbd|todo|n/a)\b|\bnot (?:yet |been |fully |entirely |really )*(?:sure|certain|clear|known|checked|verified|assessed|confirmed|tested|decided|looked)\b|\b(?:do not|don't|does not|did not|cannot|can not|can't) (?:know|tell|say|verify|confirm|check)\b|\bno idea\b|\bas far as\b|\bto be (?:determined|decided|checked|confirmed)\b`)
+	decisionNoEffect    = regexp.MustCompile(`(?i)^(?:none(?:[^\pL\pN].*)?)?$`)
+	decisionLinkBreak   = regexp.MustCompile(`^(?:\s*,\s*(?:and\s+)?|\s+and\s+)`)
 )
 
-// decisionCommonWords carry no evidence about one choice, so a reason that
-// shares only these with the choice says nothing about it.
-var decisionCommonWords = map[string]bool{"none": true, "this": true, "that": true, "these": true, "those": true, "with": true, "from": true, "into": true,
-	"only": true, "each": true, "every": true, "same": true, "they": true, "them": true, "have": true, "been": true, "will": true, "when": true, "then": true,
-	"than": true, "there": true, "here": true, "what": true, "which": true, "where": true, "choice": true, "decision": true, "change": true, "changes": true,
-	"nothing": true, "effect": true, "effects": true, "keep": true, "keeps": true, "stay": true, "stays": true, "used": true, "uses": true, "does": true}
+// decisionLinks are the requirements and paths that a choice governs.
+func decisionLinks(d Decision) []string {
+	links := slices.Clone(d.RequirementIDs)
+	for _, scope := range d.Governs {
+		links = append(links, scope.Paths...)
+	}
+	return links
+}
 
-const decisionReasonWords = 4
+// claimCoversLinks reports whether list names each link of the choice and
+// nothing else. A claim about less than the whole scope leaves the rest unknown.
+func claimCoversLinks(list string, links []string) bool {
+	list = strings.TrimSuffix(strings.TrimSpace(strings.ReplaceAll(list, "`", "")), ".")
+	// The longest link comes first, because one can start with another.
+	ordered := slices.Clone(links)
+	slices.SortFunc(ordered, func(a, b string) int { return len(b) - len(a) })
+	named := map[string]bool{}
+	for {
+		index := slices.IndexFunc(ordered, func(link string) bool {
+			rest, found := strings.CutPrefix(list, link)
+			return found && (rest == "" || decisionLinkBreak.MatchString(rest))
+		})
+		if index < 0 {
+			return false
+		}
+		named[ordered[index]] = true
+		if list = list[len(ordered[index]):]; list == "" {
+			break
+		}
+		list = list[len(decisionLinkBreak.FindString(list)):]
+	}
+	return !slices.ContainsFunc(links, func(link string) bool { return !named[link] })
+}
 
 // decisionStopText finds an effect in the words of the choice itself. The
 // author's own Effects lines never clear a match: a false match costs one
@@ -53,9 +81,23 @@ var decisionStopText = []struct {
 	pattern *regexp.Regexp
 }{
 	{DecisionStopRequirement, regexp.MustCompile(`(?i)\b(?:chang|revis|amend|relax|waiv|overrid|replac|drop|remov|ignor|violat|weaken|contradict)\w*\b[^.\n]{0,60}(?:\brequirements?\b|\bacceptance criteri|\bREQ-\d|\bAC-\d|\breq-[a-z0-9])`)},
-	{DecisionStopCost, regexp.MustCompile(`(?i)\b(?:purchas\w*|pa(?:id|y|ys|ying)|payments?|fees?|dollars?|euros?|charge[sd]?|subscriptions?|billing|billed|invoic\w*|licen[cs]e fees?|pricing|spend(?:ing|s)?|per[- ]month|per[- ]seat|credit cards?)\b|[$€£]\s?\d`)},
-	{DecisionStopDataAccess, regexp.MustCompile(`(?i)\b(?:access control|permissions?|privileges?|credentials?|secrets?|api keys?|passwords?|personal data|pii|authenticat\w*|authoriz\w*|authoris\w*|oauth|encrypt\w*|decrypt\w*|publicly (?:readable|accessible|visible)|public access|data access|third[- ]part(?:y|ies))\b`)},
+	{DecisionStopCost, regexp.MustCompile(`(?i)\bcosts? (?:about |around |up to )?\d|\d\s?(?:usd|eur|gbp|chf|cad|aud|jpy|inr|cents?)\b|\b(?:buys?|buying|bought|purchas\w*|pa(?:id|y|ys|ying)|payments?|fees?|dollars?|euros?|charge[sd]?|subscriptions?|billing|billed|invoic\w*|licen[cs]e fees?|pricing|spend(?:ing|s)?|per[- ]month|per[- ]seat|credit cards?)\b|[$€£]\s?\d`)},
+	{DecisionStopDataAccess, regexp.MustCompile(`(?i)\b(?:guests?|visitors?|strangers?|outsiders?|anonymous|anyone|anybody|everyone|everybody|the public|external \w+)\b[^.\n]{0,60}\b(?:read|see|view|open|access|reach|get|list|download|export|copy|write|edit|change|delete)s?\b|\b(?:access control|permissions?|privileges?|credentials?|secrets?|api keys?|passwords?|personal data|pii|authenticat\w*|authoriz\w*|authoris\w*|oauth|encrypt\w*|decrypt\w*|publicly (?:readable|accessible|visible)|public access|data access|third[- ]part(?:y|ies))\b`)},
 	{DecisionStopIrreversible, regexp.MustCompile(`(?i)\b(?:irreversibl\w*|cannot be undone|can not be undone|permanent(?:ly)?|purg\w*|destroy\w*|truncat\w* (?:the )?(?:table|data|history)|drop\w* (?:[\w-]+ ){0,4}(?:tables?|columns?|databases?|schemas?|index(?:es)?)\b|(?:hard[- ]?|bulk[- ]?)delet\w*|delet\w* (?:all|every|existing|stored|user|customer)|force[- ]push\w*|wip(?:e|es|ing) )`)},
+}
+
+// decisionMentionText finds words of the choice that touch an effect without
+// stating one. The server cannot tell what they mean, so the effect is unknown
+// until the author rewords the text or a person answers. A bare claim under
+// Effects never settles such a text.
+var decisionMentionText = []struct {
+	label   string
+	pattern *regexp.Regexp
+}{
+	{"Requirements", regexp.MustCompile(`(?i)\b(?:no longer|instead of|less than|fewer|skip\w*|without|except\w*|defer\w*|break\w*|differ\w*|new)\b[^.\n]{0,60}\b(?:requirements?|acceptance criteri\w*|promises?|REQ-\d+|AC-\d+)`)},
+	{"Cost", regexp.MustCompile(`(?i)\b(?:cost\w*|pric\w*|budget\w*|expens\w*|money|monetary|funds?|funding|free tiers?|trials?|vendors?|usd|eur|gbp|cents?)\b`)},
+	{"Data access", regexp.MustCompile(`(?i)\b(?:access\w*|expos\w*|visib\w*|leak\w*|private|confidential|sensitive|roles?|log-?ins?|sign-?ins?|shar(?:e|es|ed|ing) with)\b|\b(?:users?|people|persons?|customers?|clients?|tenants?|members?|viewers?|partners?|admins?|administrators?|teams?|contractors?)\b[^.\n]{0,60}\b(?:read|see|view|open|reach|get|download|export|copy|write|edit)s?\b`)},
+	{"Irreversible acts", regexp.MustCompile(`(?i)\b(?:delet\w*|eras\w*|overwrit\w*|discard\w*|drop(?:s|ped|ping)?|los(?:e|es|ing|t)|loss(?:es)?|forever|one-way|no way back|migrat\w*|undo\w*|undone|(?:cannot|can not|can't|never)[^.\n]{0,40}(?:restor|revert|recover|roll)\w*)\b`)},
 }
 
 // decisionStopPaths finds an effect in the code that the choice governs. Each
@@ -71,45 +113,13 @@ var decisionStopPaths = []struct {
 
 var decisionOverridePhrase = regexp.MustCompile(`(?i)\b(?:overrid|supersed|replac|revers|ignor|contradict|violat|waiv)\w*\b[^.\n]{0,60}\bDEC-[1-9][0-9]*\b`)
 
-// decisionScopeWords are the words that tie a reason to this one choice: those of
-// its summary and statement, and the names in its links.
-func decisionScopeWords(d Decision) map[string]bool {
-	texts := append([]string{d.Summary, d.Statement}, d.RequirementIDs...)
-	for _, scope := range d.Governs {
-		texts = append(texts, scope.Paths...)
-	}
-	words := map[string]bool{}
-	for _, word := range decisionWord.FindAllString(strings.ToLower(strings.Join(texts, " ")), -1) {
-		if stem := strings.TrimSuffix(word, "s"); len(word) >= 4 && !decisionCommonWords[word] && !decisionCommonWords[stem] {
-			words[stem] = true
-		}
-	}
-	return words
-}
-
-// decisionReasonGap states why a reason after "None" is no evidence that the
-// effect is absent from this choice, or returns an empty string.
-func decisionReasonGap(reason string, scope map[string]bool) string {
-	words := decisionWord.FindAllString(strings.ToLower(reason), -1)
-	switch {
-	case len(words) == 0:
-		return "gives no reason"
-	case decisionUnknownEffect.MatchString(reason):
-		return "leaves the effect open"
-	case len(words) < decisionReasonWords:
-		return "gives too short a reason"
-	case !slices.ContainsFunc(words, func(word string) bool { return scope[strings.TrimSuffix(word, "s")] }):
-		return "names nothing of this choice"
-	}
-	return ""
-}
-
 // AssessDecisionSafety looks for the effects that need a person in one factory
 // decision of a task in repository. It returns a policy with SafetyAssessed set
-// only when the author ruled out every effect with a reason about this choice and
-// the scope is one that the server can judge. A missing or unclear input leaves it unset with
-// the gap named, so an unknown effect stops the decision. The kind and the
-// caller's own claim that a choice is safe never count as evidence.
+// only when the author ruled out every effect with its accepted claim for the
+// whole scope, no other text of the choice touches an effect, and the scope is
+// one that the server can judge. Anything else leaves it unset with the gap
+// named, so an unknown effect stops the decision. The kind and a general claim
+// that a choice is safe never count as evidence.
 func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 	var policy DecisionPolicy
 	stop := func(found DecisionStop) {
@@ -118,36 +128,45 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 		}
 	}
 	stated, prose := splitDecisionEffects(d.Context)
-	scope := decisionScopeWords(d)
-	var reasons []string
+	links := decisionLinks(d)
+	gap := func(format string, args ...any) {
+		if policy.SafetyGap == "" {
+			policy.SafetyGap = fmt.Sprintf(format, args...)
+		}
+	}
+	// other holds what the author wrote in place of an accepted claim.
+	var other []string
 	for _, effect := range decisionEffects {
 		lines := stated[strings.ToLower(effect.label)]
-		if len(lines) == 0 && policy.SafetyGap == "" {
-			policy.SafetyGap = fmt.Sprintf("its context has no %q line under an %q heading", effect.label, DecisionEffectsHeading)
+		if len(lines) == 0 {
+			gap("its context has no %q line under an %q heading", effect.label, DecisionEffectsHeading)
 		}
 		for _, line := range lines {
-			none := decisionNoEffect.FindStringSubmatch(line)
-			if none == nil && line != "" {
+			claim := effect.claim.FindStringSubmatch(line)
+			switch {
+			case claim != nil && claimCoversLinks(claim[1], links):
+			case claim != nil:
+				gap("its %q line does not name exactly the requirements and paths that the decision governs", effect.label)
+				other = append(other, claim[1])
+			case decisionNoEffect.MatchString(line):
+				gap("its %q line is not the accepted statement for that effect", effect.label)
+				other = append(other, line)
+			default:
 				stop(effect.stop)
-				continue
-			}
-			reason := ""
-			if none != nil {
-				reason = none[1]
-			}
-			reasons = append(reasons, reason)
-			if gap := decisionReasonGap(reason, scope); gap != "" && policy.SafetyGap == "" {
-				policy.SafetyGap = fmt.Sprintf("its %q line %s", effect.label, gap)
 			}
 		}
 	}
 	// The rejected alternatives are not part of the choice, so their words do
-	// not count against it. A reason under Effects is part of it: one that
-	// describes an effect contradicts its own "None".
-	choice := strings.Join(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, reasons...), "\n")
+	// not count against it.
+	choice := strings.Join(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, other...), "\n")
 	for _, match := range decisionStopText {
 		if match.pattern.MatchString(choice) {
 			stop(match.stop)
+		}
+	}
+	for _, mention := range decisionMentionText {
+		if found := mention.pattern.FindString(choice); found != "" {
+			gap("its text says %q, which leaves the effect %q open", found, mention.label)
 		}
 	}
 	for _, phrase := range decisionOverridePhrase.FindAllString(choice, -1) {
@@ -159,16 +178,16 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 			}
 		}
 	}
-	if repository == "" && policy.SafetyGap == "" {
-		policy.SafetyGap = "the repository of the task is unknown"
+	if repository == "" {
+		gap("the repository of the task is unknown")
 	}
 	for _, scope := range d.Governs {
-		if scope.Repository != repository && policy.SafetyGap == "" {
-			policy.SafetyGap = fmt.Sprintf("it governs repository %q, which is not the repository of the task", scope.Repository)
+		if scope.Repository != repository {
+			gap("it governs repository %q, which is not the repository of the task", scope.Repository)
 		}
 		for _, glob := range scope.Paths {
-			if strings.ContainsAny(strings.SplitN(glob, "/", 2)[0], "*?{") && policy.SafetyGap == "" {
-				policy.SafetyGap = fmt.Sprintf("path %q is too wide to judge", glob)
+			if strings.ContainsAny(strings.SplitN(glob, "/", 2)[0], "*?{") {
+				gap("path %q is too wide to judge", glob)
 			}
 			for _, match := range decisionStopPaths {
 				if match.pattern.MatchString(glob) {

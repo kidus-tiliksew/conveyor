@@ -60,7 +60,7 @@ func refuseTaskDecision(err error, unchanged string) error {
 	const ask = "Release the order with the reason `operator checkpoint reached`, and put this question in decision_request. A person records the decision."
 	switch {
 	case errors.Is(err, store.ErrDecisionUnassessed):
-		return refuse("factory_decision_effects", "State each effect with a reason under an Effects heading in context: Requirements, Cost, Data access, and Irreversible acts. When an effect is not None, ask a person.")
+		return refuse("factory_decision_effects", "When each effect is truly absent, write the four accepted Effects lines that the work order shows, and name every requirement and path of the decision in each line. Otherwise ask a person.")
 	case errors.Is(err, store.ErrDecisionAuthority):
 		return refuse("factory_decision_person", ask)
 	case errors.Is(err, store.ErrDecisionHumanOwned):
@@ -135,8 +135,9 @@ func refuseDecisionsHere(decisions []core.Decision, code, where string) error {
 }
 
 // refuseSelfJustifiedFindings refuses a finding answered by a pending decision
-// of the same task, whatever the answer's status is. Review judges that decision with the change, so it cannot
-// settle what the review found in the change.
+// of the same task, whatever the
+// status of the answer is. Review judges that decision with the change, so it
+// cannot settle what the review found in the change.
 func (s *Service) refuseSelfJustifiedFindings(ctx context.Context, taskID string, dispositions []core.FindingDisposition) error {
 	if len(dispositions) == 0 {
 		return nil
@@ -208,14 +209,15 @@ var taskDecisionModeNotes = map[core.DecisionMode]string{
 const taskDecisionAuthorNote = `
 - Record a choice only when it binds later work. Send it in ` + "`factory_decisions`" + ` of ` + "`%s`" + `. No other tool records one.
 - State ` + "`kind`" + ` as ` + "`standard`" + ` or ` + "`architecture`" + `. When you cannot tell which one applies, stop and ask a person.
-- State each effect with a reason in ` + "`context`" + `, in this form:
+- When the choice has none of these effects, write exactly these lines in ` + "`context`" + `, in this form:
 
 ` + "```" + `
 %s
 ` + "```" + `
 
-- After None, say in at least four words what stays true for this choice. Name a path, a requirement, or another word of the choice in each reason.
-- When an effect is not None or you do not know it, record nothing and ask a person. Conveyor also looks for these effects itself, also in your reasons.
+- Replace <links> in each line with every requirement ID and every path of the decision, with commas between them.
+- Check that each line is true before you write it. Conveyor reads any other wording as an unknown effect. Put your reasons outside the Effects lines.
+- When an effect is not None or you do not know it, record nothing and ask a person. Conveyor also looks for these effects in the text and the paths of the choice.
 - ` + "`supersedes`" + ` can name only an active decision that the factory owns. A person decides about a decision that a person owns.
 - A recorded choice is a pending record, not a document version. It takes effect only when the change merges, and it lapses when the task closes without a merge.
 - Never cite a pending choice as authority, and never use it to answer a review finding.

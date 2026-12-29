@@ -1103,28 +1103,37 @@ architecture decision `target_state`, `transition_rules`, and `rollback_plan`.
 Conveyor sets the author, owner, status, and task, and refuses an item that
 names one of them.
 
-The `context` must state each effect that can need a person, with a reason:
+Four effects always need a person: a changed requirement, a cost, a change in
+who can reach data, and an act that nobody can undo. When a choice has none of
+them, its `context` must say so in these exact lines:
 
 ```markdown
 ## Effects
 
-- Requirements: None. The parser keeps every promise.
-- Cost: None. The parser uses the standard library.
-- Data access: None. The same people see the parsed files.
-- Irreversible acts: None. A later change restores the second parser.
+- Requirements: None. No confirmed requirement changes for internal/parser/**, req-parser.
+- Cost: None. No money is spent for internal/parser/**, req-parser.
+- Data access: None. Nobody gains or loses access to data for internal/parser/**, req-parser.
+- Irreversible acts: None. A later commit restores the present state without loss for internal/parser/**, req-parser.
 ```
 
-Each reason has at least four words and names something of this choice, such as
-a path, a requirement, or a word of its summary. A reason that leaves the effect
-open, such as "Not sure", counts as an unknown effect. A reason that describes an
-effect counts as that effect, whatever stands before it.
+Each line names every requirement ID and every path of the decision, and no
+other. Only these four statements rule an effect out. Any other wording counts as
+an unknown effect, also when it reads as harmless. Put the reasons for the choice
+outside these lines.
 
-Conveyor also looks for these effects in the text, in the reasons, and in the
-governed paths. It refuses a decision when an effect is present, when a line or
-its reason is missing, or when the scope is too wide to judge. A stated "None" never clears an
-effect that Conveyor finds. The refusal holds the question for a person. In
-Product-only mode the question gives the effect on the product. In the other
-modes it also gives the technical choice and the rejected alternatives.
+Conveyor also reads the rest of the choice and its governed paths. It refuses a
+decision in these cases:
+
+- An effect is present in the text or in a path.
+- The text touches an effect without a clear meaning, for example with the word
+  "price". The refusal names the word, so the agent can reword the text or ask a
+  person.
+- The scope is too wide to judge, or it is in another repository.
+
+A merge makes the same check again. The lines are a claim, not a proof, so each
+reviewer checks that they are true. A refusal that needs a person holds the
+question. In Product-only mode the question gives the effect on the product. In
+the other modes it also gives the technical choice and the rejected alternatives.
 
 The decisions commit with the submission or not at all, and one refused decision
 refuses the submission. The result lists the recorded IDs as `factory_decisions`.
