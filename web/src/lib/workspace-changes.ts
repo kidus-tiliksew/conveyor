@@ -3,7 +3,7 @@ import { nextActionsQueryKey } from '../components/inbox/use-next-actions'
 import { feedbackReportsQueryKey } from '../components/reports/query-keys'
 import { workspaceChangeStreamURL } from './api'
 import { forumStreamResources } from './forum'
-import { decisionModesQueryKey } from './query-keys'
+import { decisionModesQueryKey, decisionsQueryKey } from './query-keys'
 
 // Waits before reopening the stream, indexed by consecutive connections that
 // ended before `ready`; the last entry caps the delay at 30 seconds.
@@ -109,6 +109,8 @@ export function startWorkspaceChangeRefresh(
     refreshQueries(['task-map', workspace])
     // A workspace's or crate's mode, and a task's move, reach every page below.
     refreshQueries(decisionModesQueryKey(workspace))
+    // A task page lists the decisions of its task. Only a list on screen reads.
+    refreshQueries(decisionsQueryKey(workspace))
     // Every report list and single report (component-feedback-reports
     // invariant 27). Only a read that a page shows sends a request.
     refreshQueries(feedbackReportsQueryKey(workspace))

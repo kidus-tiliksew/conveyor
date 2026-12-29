@@ -325,3 +325,26 @@ func TestMergeDefaultIsUnchangedByThePlanStateKey(t *testing.T) {
 		}
 	}
 }
+
+// The Product-only choices are apart from the ordinary defaults: stating one
+// changes neither of those, on any load path.
+func TestProductOnlyApprovalsLeaveOrdinaryDefaults(t *testing.T) {
+	for _, execution := range []ExecutionPolicy{
+		{}, {ProductOnlyPlanApproval: true}, {ProductOnlyMergeApproval: true}, {ProductOnlyPlanApproval: true, ProductOnlyMergeApproval: true},
+	} {
+		if !execution.mergeDefaultApplies() {
+			t.Errorf("%+v turned the ordinary merge approval default off", execution)
+		}
+		if err := NormalizeDefaultPlanState(&execution); err != nil || execution.DefaultPlanState != DefaultPlanStateNeeded {
+			t.Errorf("%+v: err %v", execution, err)
+		}
+	}
+	data, err := yaml.Marshal(ExecutionPolicy{ProductOnlyMergeApproval: true})
+	if err != nil || !strings.Contains(string(data), "product_only_merge_approval: true") || strings.Contains(string(data), "product_only_plan_approval") {
+		t.Fatalf("stored %s, err %v", data, err)
+	}
+	var stored ExecutionPolicy
+	if err := yaml.Unmarshal(data, &stored); err != nil || !stored.ProductOnlyMergeApproval || stored.ProductOnlyPlanApproval {
+		t.Fatalf("read back %+v, err %v", stored, err)
+	}
+}

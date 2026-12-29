@@ -1535,6 +1535,10 @@ export interface ExecutionPolicy {
   // invariant 39; req-task-plan-state AC-2.1).
   default_plan_state: Extract<PlanState, 'needed' | 'not_required'>
   merge_approval: boolean
+  // Each keeps one approval on for new tasks in Product-only mode. Absent
+  // reads as off.
+  product_only_plan_approval?: boolean
+  product_only_merge_approval?: boolean
   // Absent on older documents; absent reads as off (DEC-43).
   verify_stage?: boolean
   implement_concurrency: number

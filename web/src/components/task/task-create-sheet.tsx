@@ -11,17 +11,18 @@ import {
   useState,
 } from 'react'
 import {
-  type CreateTaskInput,
   browserOffline,
+  type CreateTaskInput,
   createTask,
   fetchCrate,
+  fetchDecisionMode,
   fetchOpenTasks,
   fetchRequirements,
   fetchSystemDesigns,
   TaskIntakeError,
 } from '../../lib/api'
 import { planStateLabels } from '../../lib/contracts'
-import { crateQueryKey } from '../../lib/query-keys'
+import { crateQueryKey, decisionModeQueryKey } from '../../lib/query-keys'
 import { taskDescriptionWarnings } from '../../lib/task-description-warnings'
 import type { CrateDetail, PlanState } from '../../lib/types'
 import { cn, formatBytes } from '../../lib/utils'
@@ -29,12 +30,12 @@ import { useWorkspace, useWorkspaceCapability, useWorkspaceSelection } from '../
 import type { BoardSearch } from '../board/board-search'
 import { SizeNote } from '../documents/size-note'
 import {
+  beginFixTaskIntake,
   clearFixTaskIntake,
+  endFixTaskIntake,
   type FixTaskFlow,
   FixTaskPanel,
   fixTaskIntakeToSend,
-  beginFixTaskIntake,
-  endFixTaskIntake,
   sentFilesPresent,
   useFixTaskFlow,
 } from '../reports/fix-task'
@@ -51,6 +52,7 @@ const DEPENDENCY_RESULT_LIMIT = 20
 
 // The two plan states intake accepts by name (req-task-plan-state AC-2.1).
 type IntakePlanState = Extract<PlanState, 'needed' | 'not_required'>
+const mergeGateLabels = { on: 'Human approval on', off: 'Auto-merge on green' }
 const intakePlanStates: readonly IntakePlanState[] = ['needed', 'not_required']
 
 // A plan's base commit is a full commit ID: 40 lowercase hexadecimal
@@ -149,15 +151,10 @@ function TaskCreateForm({
   const [body, setBody] = useState('')
   const [repo, setRepo] = useState('')
   const [baseBranch, setBaseBranch] = useState('')
-  // Empty until the operator picks a plan state: an unchanged select sends
-  // none, so the server applies the workspace default (component-web-task-surfaces
-  // invariant 63).
+  // Empty until the operator picks a plan state. The default is its own option,
+  // so a picked state is always sent, also when the default later matches it,
+  // and an untouched select sends none and lets the server decide.
   const [chosenPlanState, setChosenPlanState] = useState<IntakePlanState | ''>('')
-  // What the select showed when the operator first changed it: the served
-  // default, or '' while the workspace read had stated none. A choice is sent
-  // whenever it differs from that value, so a state picked before the default
-  // arrived is kept even if the default later matches it.
-  const [openedOn, setOpenedOn] = useState<IntakePlanState | '' | null>(null)
   const [plan, setPlan] = useState('')
   const [planBaseCommit, setPlanBaseCommit] = useState('')
   const [approvePlan, setApprovePlan] = useState(false)
@@ -204,15 +201,21 @@ function TaskCreateForm({
       if (form.current === mine) form.current = null
     }
   }, [form, restoreRequest])
-  const defaultPlanState = workspace?.default_plan_state
-  const shownPlanState = chosenPlanState || defaultPlanState || ''
-  // A plan sends no plan state (AC-2.6). The select sends one only when the
-  // operator moved it off the value it opened on.
+  // The defaults follow the crate that the task joins, or else the workspace.
+  // The form shows none until that read answers, because a guess could promise
+  // an approval that the server leaves out.
+  const defaultsLevel = crateId ? 'crate' : 'workspace'
+  const defaultsId = crateId ?? workspaceId
+  const decisionMode = useQuery({
+    queryKey: decisionModeQueryKey(workspaceId, defaultsLevel, defaultsId),
+    queryFn: ({ signal }) => fetchDecisionMode(workspaceId, defaultsLevel, defaultsId, signal),
+    enabled: Boolean(workspaceId && defaultsId),
+  })
+  const defaults = decisionMode.isError ? undefined : decisionMode.data?.task_defaults
+  const defaultPlanState = defaults?.plan_state
+  // A plan sends no plan state (AC-2.6).
   const hasPlan = plan.trim() !== ''
-  const sentPlanState =
-    !hasPlan && chosenPlanState && chosenPlanState !== (openedOn ?? defaultPlanState ?? '')
-      ? chosenPlanState
-      : undefined
+  const sentPlanState = !hasPlan && chosenPlanState ? chosenPlanState : undefined
   const baseCommit = planBaseCommit.trim()
   const baseCommitError =
     hasPlan && baseCommit && !fullCommitID.test(baseCommit)
@@ -224,6 +227,7 @@ function TaskCreateForm({
       ? 'completed'
       : 'awaiting_approval'
     : chosenPlanState || defaultPlanState
+  const defaultLabel = crateId ? 'Crate default' : 'Workspace default'
   // Intake is the Board's `create` parameter, so closing drops it and leaves
   // whichever view the Board was showing.
   // Opened from a crate, closing returns to that crate's page.
@@ -522,20 +526,21 @@ function TaskCreateForm({
           <div className="grid gap-4 md:grid-cols-2">
             <Field
               label="Plan state"
-              hint={hasPlan ? 'A filed plan sets the plan state.' : 'Optional — new tasks take the workspace default.'}
+              hint={
+                hasPlan
+                  ? 'A filed plan sets the plan state.'
+                  : `Optional — new tasks take the ${defaultsLevel} default.`
+              }
             >
               <Select
                 aria-label="Plan state"
-                value={shownPlanState}
+                value={chosenPlanState}
                 disabled={hasPlan}
-                onChange={(event) => {
-                  if (openedOn === null) setOpenedOn(defaultPlanState ?? '')
-                  setChosenPlanState(event.target.value as IntakePlanState | '')
-                }}
+                onChange={(event) => setChosenPlanState(event.target.value as IntakePlanState | '')}
               >
-                {/* Until the read states the default, choosing it again sends
-                    no plan_state. */}
-                {!defaultPlanState && <option value="">Workspace default</option>}
+                <option value="">
+                  {defaultPlanState ? `Default · ${planStateLabels[defaultPlanState]}` : defaultLabel}
+                </option>
                 {intakePlanStates.map((state) => (
                   <option key={state} value={state}>
                     {planStateLabels[state]}
@@ -570,10 +575,16 @@ function TaskCreateForm({
 
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="Merge approval gate">
-            <Select value={mergeGate} onChange={(event) => setMergeGate(event.target.value as typeof mergeGate)}>
-              <option value="default">Workspace default</option>
-              <option value="on">Human approval on</option>
-              <option value="off">Auto-merge on green</option>
+            <Select
+              aria-label="Merge approval gate"
+              value={mergeGate}
+              onChange={(event) => setMergeGate(event.target.value as typeof mergeGate)}
+            >
+              <option value="default">
+                {defaults ? `Default · ${mergeGateLabels[defaults.merge_approval ? 'on' : 'off']}` : defaultLabel}
+              </option>
+              <option value="on">{mergeGateLabels.on}</option>
+              <option value="off">{mergeGateLabels.off}</option>
             </Select>
           </Field>
         </div>
@@ -629,8 +640,13 @@ function TaskCreateForm({
         <p className="text-xs text-muted" data-resulting-plan-state={resultingPlanState ?? 'default'}>
           {resultingPlanState
             ? `This task will start at: ${planStateLabels[resultingPlanState]}.`
-            : 'This task will start at the workspace default plan state.'}
+            : `This task will start at the ${defaultsLevel} default plan state.`}
         </p>
+        {decisionMode.isError && (
+          <p role="status" className="text-xs text-attention">
+            The default approvals did not load. The server applies them when you leave a field at its default.
+          </p>
+        )}
         <div className="flex items-center justify-between gap-3">
           <p className="text-xs text-faint">Dispatches after every attachment is stored.</p>
           <Button

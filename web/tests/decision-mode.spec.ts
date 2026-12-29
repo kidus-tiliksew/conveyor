@@ -5,8 +5,8 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
-import type { DecisionMode, DecisionModeLevel, DecisionModeSetting } from '../src/lib/api'
-import type { CrateDetail } from '../src/lib/types'
+import type { DecisionMode, DecisionModeLevel, DecisionModeSetting, TaskApprovalDefaults } from '../src/lib/api'
+import type { CrateDetail, Decision } from '../src/lib/types'
 import { withLine } from './crate-line-fixtures'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
@@ -109,6 +109,32 @@ const activity: CompleteActivity = {
 
 type Choices = Record<DecisionModeLevel, DecisionMode | null>
 
+// Product-only leaves both approvals off. The workspace of this file asks for
+// both in every other mode.
+function defaultsOf(mode: DecisionMode): TaskApprovalDefaults {
+  return mode === 'product_only'
+    ? { plan_state: 'not_required', merge_approval: false }
+    : { plan_state: 'needed', merge_approval: true }
+}
+
+function decision(id: string, fields: Partial<Decision>): Decision {
+  return {
+    id,
+    statement: `${id} states the whole rule for engineers.`,
+    context: '',
+    alternatives_rejected: '',
+    status: 'proposed',
+    origin: 'implementation_deliberation',
+    author_kind: 'factory',
+    owner_kind: 'factory',
+    lifecycle: 'pending',
+    sweep: { clean: true, entries: [] },
+    workspace: 'demo',
+    created_at: createdAt,
+    ...fields,
+  }
+}
+
 async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Partial<Choices> = {}) {
   const state = {
     choices: { workspace: null, crate: null, task: null, ...initial } as Choices,
@@ -117,6 +143,8 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
     // Holds each write until it settles, then answers with a failure if set.
     hold: undefined as Promise<void> | undefined,
     failWrites: false,
+    decisions: [] as Decision[],
+    failDecisions: false,
   }
   const served = (level: DecisionModeLevel): DecisionModeSetting => {
     const above: DecisionModeLevel[] = {
@@ -129,6 +157,7 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
       mode: state.choices[level],
       effective_mode: (source && state.choices[source]) ?? 'ask',
       source: source ?? 'default',
+      ...(level === 'task' ? {} : { task_defaults: defaultsOf((source && state.choices[source]) ?? 'ask') }),
     }
   }
   await serveNextActionsFromActivity(page)
@@ -153,6 +182,10 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
         ? route.fulfill({ status: 500, body: 'internal server error' })
         : route.fulfill({ json: served(level) })
     }
+    if (path === '/v1/decisions')
+      return state.failDecisions
+        ? route.fulfill({ status: 500, body: 'internal server error' })
+        : route.fulfill({ json: state.decisions, headers: { 'X-Conveyor-Total': String(state.decisions.length) } })
     if (path === '/v1/me') return route.fulfill({ json: callerIdentity({ id: `usr_${role}`, role }, request) })
     if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
     if (path === '/v1/workspace')
@@ -184,12 +217,14 @@ test('each page shows the served mode and its source, and a viewer gets no contr
   await page.goto(pages.workspace)
   await expect(section(page)).toContainText('Ask')
   await expect(section(page)).toContainText('Nobody set a mode, so the default applies.')
-  await expect(section(page)).toContainText('Conveyor saves this choice but does not act on it yet.')
+  await expect(section(page)).toContainText('New tasks here wait for a person to approve the plan and the merge.')
 
   state.choices.workspace = 'product_only'
   await page.goto(pages.crate)
   await expect(section(page)).toContainText('Product-only')
   await expect(section(page)).toContainText('Set on the workspace.')
+  await expect(section(page)).toContainText('New tasks here need no plan, and no person has to approve the merge.')
+  await expect(section(page)).toContainText('The risk policy can still require people to approve a merge.')
 
   state.choices.crate = 'auto'
   await page.goto(pages.task)
@@ -197,6 +232,42 @@ test('each page shows the served mode and its source, and a viewer gets no contr
   await expect(section(page)).toContainText('Set on the crate of this task.')
   await expect(section(page).getByRole('button')).toHaveCount(0)
   await expect(section(page).getByRole('radio')).toHaveCount(0)
+  await expect(section(page)).toContainText('This task keeps the plan and merge approvals it was created with.')
+})
+
+test('both task views show the decisions of the task in plain words and ask for nothing', async ({ page }) => {
+  const state = await mockServer(page, 'operator', { workspace: 'product_only' })
+  state.decisions = [
+    decision('DEC-7', { origin_task_id: taskId, summary: 'A lost payment is tried again three times.' }),
+    decision('DEC-8', { origin_task_id: 'another-task', summary: 'Another task chose this.' }),
+    decision('DEC-9', {
+      origin_task_id: taskId,
+      status: 'confirmed',
+      lifecycle: 'active',
+      summary: 'Each try has its own record.',
+    }),
+  ]
+  const list = page.getByRole('region', { name: 'Engineering decisions' })
+  for (const view of [pages.task, pages.task.replace('/full', '')]) {
+    await page.goto(view)
+    await expect(list.getByRole('listitem')).toHaveCount(2)
+    await expect(list.getByRole('listitem').first()).toContainText('Each try has its own record.In force now')
+    await expect(list).toContainText('A lost payment is tried again three times.Not in force until its task merges')
+    await expect(list).not.toContainText('Another task chose this.')
+    await expect(list.getByRole('link', { name: 'Read decision DEC-7' })).toHaveAttribute(
+      'href',
+      '/w/demo/decisions/DEC-7',
+    )
+    await expect(list.getByRole('button')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /^(Approve|Confirm|Merge)/ })).toHaveCount(0)
+  }
+
+  state.failDecisions = true
+  await page.reload()
+  await expect(list).toContainText('The decisions of this task did not load.', { timeout: 20_000 })
+  state.failDecisions = false
+  await list.getByRole('button', { name: 'Try again' }).click()
+  await expect(list.getByRole('listitem')).toHaveCount(2)
 })
 
 test('a person who can confirm decisions sets a mode once and then returns to the parent mode', async ({ page }) => {
@@ -271,7 +342,19 @@ test('a failed save keeps the confirmed mode, and a failed read offers another t
 
 // The screenshots go to the Playwright report, which CI keeps as an artifact.
 test('decision mode screenshots at 375 px and 1280 px', async ({ page }, testInfo) => {
-  await mockServer(page, 'operator', { workspace: 'auto', crate: 'product_only' })
+  const state = await mockServer(page, 'operator', { workspace: 'auto', crate: 'product_only' })
+  state.decisions = [
+    decision('DEC-7', {
+      origin_task_id: taskId,
+      summary: 'A lost payment is tried again three times, with a longer wait each time.',
+    }),
+    decision('DEC-9', {
+      origin_task_id: taskId,
+      status: 'confirmed',
+      lifecycle: 'active',
+      summary: 'Each try has its own record.',
+    }),
+  ]
   const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
   if (dir) mkdirSync(dir, { recursive: true })
   const attach = async (name: string) => {
@@ -290,6 +373,13 @@ test('decision mode screenshots at 375 px and 1280 px', async ({ page }, testInf
       await card.getByRole('radio', { name: 'Ask' }).check()
       await card.getByRole('button', { name: 'Save mode' }).scrollIntoViewIfNeeded()
       await attach(`decision-mode-${level}-${width}-edit.png`)
+      if (level === 'task') {
+        await page.getByRole('region', { name: 'Engineering decisions' }).scrollIntoViewIfNeeded()
+        await attach(`task-decisions-full-${width}.png`)
+        await page.goto(path.replace('/full', ''))
+        await page.getByRole('region', { name: 'Engineering decisions' }).scrollIntoViewIfNeeded()
+        await attach(`task-decisions-sheet-${width}.png`)
+      }
       // No part of the page is wider than the screen.
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     }

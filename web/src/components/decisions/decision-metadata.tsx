@@ -14,7 +14,8 @@ import {
 
 const partyLabels: Record<DecisionParty, string> = { human: 'a person', factory: 'the factory' }
 
-function effectLabel(decision: Decision) {
+/** What the decision does now. A recorded proposal never reads as in force. */
+export function decisionEffect(decision: Decision) {
   const lifecycle = decisionLifecycle(decision)
   if (lifecycle === 'active') return 'In force now'
   if (lifecycle === 'lapsed') return 'Not in force'
@@ -35,7 +36,7 @@ export function DecisionRowMetadata({ decision }: { decision: Decision }) {
         {author === owner ? `Written and owned by ${partyLabels[author]}` : `Written by ${partyLabels[author]}`}
       </span>
       {author !== owner && <span>Owned by {partyLabels[owner]}</span>}
-      <span>{effectLabel(decision)}</span>
+      <span>{decisionEffect(decision)}</span>
       {scope.length === 0 ? (
         <span>Names no requirement or path</span>
       ) : (
@@ -90,7 +91,7 @@ export function DecisionMetadata({ decision }: { decision: Decision }) {
         </div>
         <div className={row}>
           <dt className="text-muted">Effect</dt>
-          <dd>{effectLabel(decision)}</dd>
+          <dd>{decisionEffect(decision)}</dd>
         </div>
         <div className={row}>
           <dt className="text-muted">Governs</dt>

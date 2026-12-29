@@ -4,6 +4,7 @@ import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
 import { parkedRecoverEffect, startOverEffect } from './helpers/next-action-stub'
+import { noInsightDocuments } from './helpers/requirement-impact'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
 import { fixStatus, fixTask, report as reportFixture } from './reports-fixtures'
 
@@ -149,6 +150,8 @@ async function serve(page: Page, fixture: Fixture, onPost?: Harness['onPost']): 
         return route.fulfill({ status: document, json: { error: 'unavailable' } }).catch(() => {})
       return route.fulfill({ json: document }).catch(() => {})
     }
+    // Nothing names a requirement, unless a fixture says so above.
+    if (path.endsWith('/insights/documents')) return route.fulfill({ json: noInsightDocuments })
     if (request.method() !== 'GET') {
       harness.posts.push(request)
       if (harness.holdPosts) await harness.holdPosts
@@ -863,7 +866,11 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
   const before = harness.posts.length
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   expect(harness.posts.length).toBe(before)
+  // A requirement edit shows what it affects before its confirm is sent.
   await footer().getByRole('button', { name: 'Confirm' }).click()
+  await expect(dialog.getByRole('region', { name: 'What this edit affects' })).toBeVisible()
+  expect(harness.posts.length).toBe(before)
+  await dialog.getByRole('button', { name: 'Confirm version 3' }).click()
   await expect(decisionRows(page)).toHaveCount(4)
 
   await select(page, 'Dashboard architecture')
@@ -1846,6 +1853,8 @@ const dismissalRows: DismissalRow[] = [
       await at.answerLate(held, 1, 4)
       expect(at.sent()).toEqual([])
       await shown.check()
+      // It changes confirmed text, so its dialog shows what that affects.
+      await shown.send.click()
       await shown.expectLeft()
       shown.expectConfirms({ ifMatch: 2 })
 
@@ -1867,7 +1876,7 @@ const dismissalRows: DismissalRow[] = [
       await expect(at.page).toHaveURL(/\/w\/other\//)
       await other.answerLate(held, null, 1)
       expect(at.sent()).toHaveLength(1)
-      expect(await at.dialogs()).toEqual([])
+      expect(await at.dialogs()).toEqual(['Confirm version 3 of Operator attention'])
       for (const release of [...shown.held, ...other.held]) release()
     },
   },

@@ -2889,6 +2889,53 @@ func TestBundleMembersTakeTheWorkspaceDefaultPlanState(t *testing.T) {
 	}
 }
 
+// A bundle takes the defaults of the decision mode when it is written, and its
+// approval files exactly those, also when the mode changed in between.
+func TestBundleKeepsTheApprovalsItShowed(t *testing.T) {
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	cfg := &config.Config{Workspace: "demo", ExecutionSettings: &config.ContextualExecutionSettings{}, Execution: config.ExecutionPolicy{DefaultPlanState: "needed", MergeApproval: true}, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}
+	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	requirement, first, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-bundle-mode", Title: "Bundle"}, core.RequirementVersion{Content: "# Bundle", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Deliver a bundle."}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	person := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	mode := func(value core.DecisionMode) {
+		t.Helper()
+		if _, err := st.SetDecisionMode(person, store.DecisionModeTarget{Scope: store.DecisionModeWorkspace, ID: "demo"}, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := bundleArgs{Title: "Delivery", Documents: []core.PlanningBundleDocument{{Kind: core.PlanningBundleRequirement, ID: requirement.ID, Version: first.Version}}, Tasks: []core.PlanningBundleTask{{MemberID: "one", Title: "One", Body: "One", Repo: "conveyor"}}}
+	service := &Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	mode(core.DecisionModeProductOnly)
+	session, err := st.CreatePlanningSession(ctx, core.PlanningSession{ID: "session-bundle-mode", Title: "Planning", Goal: core.PlanningGoalBundle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.bundleTool(ctx, session, toolCall{ID: "bundle", Name: "finalize_bundle", ArgumentsJSON: jsonString(t, args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := result.Output.(map[string]any)["bundle"].(core.PlanningBundle)
+	if member := bundle.Tasks[0]; member.PlanState != core.PlanNotRequired || member.MergeApproval {
+		t.Fatalf("the bundle shows %s and %t", member.PlanState, member.MergeApproval)
+	}
+	mode(core.DecisionModeAsk)
+	approved, err := st.ApprovePlanningBundle(person, bundle.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.GetTask(ctx, approved.Tasks[0].CreatedTaskID)
+	if err != nil || task.PlanState != core.PlanNotRequired || task.MergeApproval {
+		t.Fatalf("the approval filed %+v, err %v", task, err)
+	}
+}
+
 // TestCreateSessionMarksOnlyRefusals: a refused input and a failed settings,
 // credential or repository read are refusals with their own text. A database
 // failure or an interrupted read inside one of those reads is not.

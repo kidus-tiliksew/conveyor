@@ -33,6 +33,7 @@ import {
   updateWorkspaceConfig,
 } from '../lib/api'
 import { planStateLabels } from '../lib/contracts'
+import { decisionModesQueryKey } from '../lib/query-keys'
 import { githubSlug } from '../lib/repository'
 import type {
   ConfigWarning,
@@ -237,6 +238,8 @@ export function WorkspacePage() {
     onSuccess: (receipt) => {
       queryClient.setQueryData(['workspace-config', workspace], receipt)
       void queryClient.invalidateQueries({ queryKey: ['workspace', workspace] })
+      // The approvals of new tasks come from this document and the mode.
+      void queryClient.invalidateQueries({ queryKey: decisionModesQueryKey(workspace) })
       setEdit(draftFrom(receipt.document))
       setSaved(`Recorded config.updated event ${receipt.event_id} · version ${receipt.version}`)
     },
@@ -1000,6 +1003,19 @@ function withoutLegacyPlanKey(document: WorkspaceConfigDocument): WorkspaceConfi
   return { ...document, execution: { ...execution, default_plan_state: servedDefaultPlanState(document.execution) } }
 }
 
+const productOnlyApprovals = [
+  {
+    key: 'product_only_plan_approval',
+    label: 'Plan approval',
+    hint: 'An agent writes a plan, and a person approves it before the work starts',
+  },
+  {
+    key: 'product_only_merge_approval',
+    label: 'Merge approval',
+    hint: 'A person approves the reviewed change before it merges',
+  },
+] as const
+
 function PolicyTab({
   draft,
   setDraft,
@@ -1016,6 +1032,7 @@ function PolicyTab({
   const update = (change: Partial<WorkspaceConfigDocument>) => setDraft({ ...draft, ...change })
   const updateStageTimeout = (stage: 'spec' | 'implement' | 'review', value: string) =>
     update({ stage_timeouts: { ...draft.stage_timeouts, [stage]: value } })
+  const productOnlyId = useId()
   const seatCount = draft.review.seats.length
   const laterRoundReview: LaterRoundReview = draft.later_round_review ?? 'delta'
   const refreshReview: WorkspaceRefreshReview = draft.refresh_review ?? 'delta'
@@ -1064,6 +1081,35 @@ function PolicyTab({
                 <p className="text-sm font-medium">Pause before merge</p>
                 <p className="text-xs text-faint">Require operator approval before the reviewed change lands</p>
               </div>
+            </div>
+            {/* biome-ignore lint/a11y/useSemanticElements: a fieldset resets the spacing that this column sets */}
+            <div role="group" aria-labelledby={productOnlyId} className="space-y-3 border-y border-border py-3">
+              <div>
+                <p id={productOnlyId} className="text-sm font-medium">
+                  Product-only mode
+                </p>
+                <p className="text-xs text-faint">
+                  New tasks in this decision mode skip both approvals above. Turn one on to keep it. The risk policy can
+                  still require people to approve a merge.
+                </p>
+              </div>
+              {productOnlyApprovals.map(({ key, label, hint }) => (
+                <div key={key} className="flex items-center gap-3">
+                  <Switch
+                    aria-label={`${label} in Product-only mode`}
+                    checked={draft.execution[key] ?? false}
+                    onChange={(checked) => {
+                      // Off omits the key, as the server serves it, so the draft reads as unchanged.
+                      const { [key]: _previous, ...execution } = draft.execution
+                      update({ execution: checked ? { ...execution, [key]: true } : execution })
+                    }}
+                  />
+                  <div>
+                    <p className="text-sm font-medium">{label}</p>
+                    <p className="text-xs text-faint">{hint}</p>
+                  </div>
+                </div>
+              ))}
             </div>
             <div className="flex items-center gap-3">
               <Switch

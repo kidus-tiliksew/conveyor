@@ -43,6 +43,7 @@ import {
   DocumentTreeToolbar,
 } from '../components/documents/document-tree'
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
+import { RequirementEditImpactPreview } from '../components/documents/requirement-edit-impact'
 import {
   ParentReference,
   parentChanged,
@@ -63,13 +64,13 @@ import {
 } from '../components/documents/requirement-tree'
 import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
-import { VersionDiff } from '../components/documents/version-diff'
 import {
   confirmTriggerKey,
   useVersionConfirm,
   type VersionConfirm,
   VersionConfirmNotice,
 } from '../components/documents/version-confirm-dialog'
+import { VersionDiff } from '../components/documents/version-diff'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
 import { VersionReviseDialog } from '../components/documents/version-revise-dialog'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
@@ -966,6 +967,15 @@ function RequirementDetailCanvas({
     ),
   )
   const reviewed = changesTargetVersion(reviewVersions, item.current_version, search)
+  const pendingEdit = item.pending_versions.find((version) => version.version === reviewed?.version)
+  const reviewedEdit =
+    search.tab === 'changes' &&
+    !item.requirement.archived &&
+    item.current_version &&
+    pendingEdit &&
+    pendingEdit.content !== item.current_version.content
+      ? { before: item.current_version, after: pendingEdit }
+      : undefined
   const { data: referenceDocuments = [] } = useQuery(referenceDocumentsQuery(workspace))
   const { data: systemDesigns = [] } = useQuery({
     queryKey: ['system-designs', workspace],
@@ -1295,7 +1305,11 @@ function RequirementDetailCanvas({
                     id: item.requirement.id,
                     title: item.requirement.title,
                     version: version.version,
-                    versions: { expected: item.current_version?.version ?? 0, pending: item.pending_versions },
+                    versions: {
+                      expected: item.current_version?.version ?? 0,
+                      pending: item.pending_versions,
+                      edits: version.content !== item.current_version?.content,
+                    },
                   })
                 }
               >
@@ -1486,6 +1500,19 @@ function RequirementDetailCanvas({
                       )
                     : attention
                 }
+              />
+            )}
+            {/* The comparison below shows the words. This says what they reach. */}
+            {reviewedEdit && (
+              <RequirementEditImpactPreview
+                className="mt-4"
+                edit={{
+                  workspace,
+                  id: item.requirement.id,
+                  base: reviewedEdit.before.version,
+                  candidate: { version: reviewedEdit.after.version },
+                  shown: reviewedEdit,
+                }}
               />
             )}
           </>

@@ -29,7 +29,8 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "tailwind-merge": "3.6.0",
-    "three": "^0.187.0"
+    "three": "^0.187.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.6",

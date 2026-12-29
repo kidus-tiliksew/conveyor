@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, Clock3, Link2, RotateCcw, TriangleAlert, X } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { CurrentExecutionState } from '../../lib/activity'
 import { confirmRequirementVersion, confirmSystemDesignVersion, recoverWorkOrder, resolveDecision } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
@@ -16,9 +16,11 @@ import type {
 } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { RequirementEditImpactPreview } from '../documents/requirement-edit-impact'
 import { confirmTriggerKey, useVersionConfirm, type VersionConfirmTarget } from '../documents/version-confirm-dialog'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
+import { Dialog } from '../ui/dialog'
 import { readableError } from '../ui/error-state'
 import { CheckpointProposalDiff } from './checkpoint-proposal-diff'
 import { TaskContextAttachmentDialog } from './task-context-attachment-dialog'
@@ -297,6 +299,8 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
   // Competing replacements of one decision are never picked in bulk, so a card
   // that cites a decision has no confirm and resume.
   const bulk = authorityConflict && !citesDecision ? bulkConfirmation(citedDocuments) : undefined
+  // The plan whose requirement edits the person reads before it runs.
+  const [previewing, setPreviewing] = useState<BulkConfirmation>()
   // Confirm and resume: the click's plan is frozen, confirmations run in
   // ascending version order per document with If-Match advancing from the
   // version confirmed before, and nothing calls the recovery route.
@@ -312,7 +316,10 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
         }
       }
     },
-    onMutate: () => setProjection('refreshing'),
+    onMutate: () => {
+      setPreviewing(undefined)
+      setProjection('refreshing')
+    },
     onSuccess: () => setResume('resuming'),
     onSettled: async (_data, error) => {
       const current = await refreshDocumentFamilies()
@@ -554,6 +561,20 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
       className="space-y-3 rounded-lg border border-border bg-card px-3 py-3"
     >
       {confirm.dialog}
+      {previewing && canConfirmDocuments && (
+        <BulkConfirmDialog
+          plan={previewing}
+          workspace={workspace}
+          titles={
+            new Map(citedDocuments.map((document) => [document.citations[0].document_id, documentName(document)]))
+          }
+          // A refresh that changes the versions ends this preview, because the
+          // person has not read the new ones.
+          current={bulk != null && samePlan(previewing, bulk)}
+          onClose={() => setPreviewing(undefined)}
+          onConfirm={() => confirmAll.mutate(previewing)}
+        />
+      )}
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
         <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full bg-attention-dot" />
         <div className="min-w-0 flex-1 basis-56 leading-5">
@@ -585,7 +606,11 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
             // The right is checked inside this branch, so a person without it
             // gets no Respond button for a decision that is not theirs.
             canConfirmDocuments && (
-              <Button size="sm" disabled={documentDecisionPending} onClick={() => confirmAll.mutate(bulk)}>
+              <Button
+                size="sm"
+                disabled={documentDecisionPending}
+                onClick={() => (previewedEdits(bulk).length > 0 ? setPreviewing(bulk) : confirmAll.mutate(bulk))}
+              >
                 <Check aria-hidden />
                 {confirmAll.isPending ? 'Confirming…' : confirmLabel}
               </Button>
@@ -669,6 +694,113 @@ function bulkConfirmation(documents: CitedDocument[]): BulkConfirmation | undefi
   }
   const count = steps.reduce((total, step) => total + step.versions.length, 0)
   return { count, documents: steps }
+}
+
+interface PreviewedEdit {
+  id: string
+  // The confirmed version, or 0 when the requirement has none yet.
+  confirmed: number
+  // The pending version that this act confirms just before, if any.
+  after?: number
+  version: number
+}
+
+// Every requirement edit of the plan, in the order of its confirms. Each one is
+// compared with the version that is current when its own confirm runs, because
+// a later refusal leaves the earlier versions confirmed.
+function previewedEdits(plan: BulkConfirmation): PreviewedEdit[] {
+  return plan.documents
+    .filter((step) => step.kind === 'requirement')
+    .flatMap((step) =>
+      step.versions.flatMap((version, index) =>
+        index > 0
+          ? [{ id: step.id, confirmed: step.expected, after: step.versions[index - 1], version }]
+          : step.expected > 0
+            ? [{ id: step.id, confirmed: step.expected, version }]
+            : [],
+      ),
+    )
+}
+
+const editKey = ({ id, version }: PreviewedEdit) => `${id}:${version}`
+
+function samePlan(left: BulkConfirmation, right: BulkConfirmation) {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function BulkConfirmDialog({
+  plan,
+  workspace,
+  titles,
+  current,
+  onClose,
+  onConfirm,
+}: {
+  plan: BulkConfirmation
+  workspace: string
+  titles: Map<string, string>
+  current: boolean
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  const edits = previewedEdits(plan)
+  const [fresh, setFresh] = useState<Record<string, boolean>>({})
+  const ready = current && edits.every((edit) => fresh[editKey(edit)])
+  return (
+    <Dialog label="Confirm the cited revisions" className="max-w-2xl" onClose={onClose}>
+      <div className="border-b border-border px-5 py-4">
+        <h2 className="font-semibold">Confirm the cited revisions and resume?</h2>
+        <p className="mt-1 text-sm text-muted">
+          Read what each requirement edit affects first.
+          {edits.length > 1 &&
+            ' Conveyor confirms the versions in this order and stops at the first refusal. The versions before it stay confirmed.'}
+        </p>
+      </div>
+      <div className="space-y-4 px-5 py-4">
+        {edits.map((edit) => (
+          <div key={editKey(edit)} className="min-w-0 space-y-2">
+            <p className="break-words text-sm font-medium">
+              {titles.get(edit.id) ?? edit.id} · version {edit.version}
+              <span className="font-normal text-muted">, compared with version {edit.after ?? edit.confirmed}</span>
+            </p>
+            <BulkEditPreview edit={edit} workspace={workspace} onFresh={setFresh} />
+          </div>
+        ))}
+        {!current && (
+          <p role="alert" className="text-sm text-failure">
+            The cited documents changed. Close this and review them again.
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={!ready} onClick={onConfirm}>
+            <Check aria-hidden /> Confirm and resume
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+function BulkEditPreview({
+  edit,
+  workspace,
+  onFresh,
+}: {
+  edit: PreviewedEdit
+  workspace: string
+  onFresh: Dispatch<SetStateAction<Record<string, boolean>>>
+}) {
+  const key = editKey(edit)
+  const report = useCallback((fresh: boolean) => onFresh((known) => ({ ...known, [key]: fresh })), [onFresh, key])
+  return (
+    <RequirementEditImpactPreview
+      edit={{ workspace, id: edit.id, base: edit.confirmed, after: edit.after, candidate: { version: edit.version } }}
+      onFresh={report}
+    />
+  )
 }
 
 // One cited document of an authority-conflict checkpoint. A checkpoint cites

@@ -22,9 +22,10 @@ async function mockTaskCreateAPIs(
     createDependencyError?: boolean
     candidates?: Array<Record<string, unknown>>
     role?: 'viewer' | 'executor' | 'contributor' | 'maintainer' | 'operator'
-    // The workspace's served default plan state; null serves a read that
-    // states none yet.
+    // The default plan state that the decision mode read serves; null fails
+    // that read.
     defaultPlanState?: 'needed' | 'not_required' | null
+    defaultMergeApproval?: boolean
     createRefusal?: { status: number; message: string }
     // Holds the answer to the create request until releaseCreate runs.
     holdCreate?: boolean
@@ -73,7 +74,21 @@ async function mockTaskCreateAPIs(
             { name: 'conveyor', base: 'main' },
             { name: 'api', base: 'develop' },
           ],
-          ...(options.defaultPlanState === null ? {} : { default_plan_state: options.defaultPlanState ?? 'needed' }),
+        },
+      })
+      return
+    }
+    if (url.pathname.endsWith('/decision-mode')) {
+      if (options.defaultPlanState === null) return route.fulfill({ status: 500, body: 'internal server error' })
+      await route.fulfill({
+        json: {
+          mode: null,
+          effective_mode: 'ask',
+          source: 'default',
+          task_defaults: {
+            plan_state: options.defaultPlanState ?? 'needed',
+            merge_approval: options.defaultMergeApproval ?? true,
+          },
         },
       })
       return
@@ -743,7 +758,7 @@ function submittedTask(raw: string): Record<string, unknown> {
 const intakePlan =
   '## What changes\nThe reader shows each part on its own.\n\n## Approach\nSplit the reader.\n\n## Files touched\n- web/src/reader.ts\n\n## Ordering\n1. Split.\n\n## Risks\n- None.\n\n## Done criteria\n- The reader is split.'
 
-test('an unchanged plan state select opens on the workspace default and sends no plan_state', async ({ page }) => {
+test('an unchanged plan state select shows the served default and sends no plan_state', async ({ page }) => {
   const { submitted } = await mockTaskCreateAPIs(page, { defaultPlanState: 'not_required' })
   await page.goto('/w/demo/new')
   const sheet = page.getByRole('dialog', { name: 'New task' })
@@ -752,8 +767,12 @@ test('an unchanged plan state select opens on the workspace default and sends no
   await expect(sheet.getByText(/Plan approval gate/)).toHaveCount(0)
   await expect(sheet.getByText(/Auto-approve/)).toHaveCount(0)
   const select = sheet.getByRole('combobox', { name: 'Plan state' })
-  await expect(select).toHaveValue('not_required')
-  await expect(select.locator('option')).toHaveText(['Planning needed', 'No plan required'])
+  await expect(select).toHaveValue('')
+  await expect(select.locator('option')).toHaveText([
+    'Default · No plan required',
+    'Planning needed',
+    'No plan required',
+  ])
   await expect(sheet.locator('[data-resulting-plan-state]')).toHaveText('This task will start at: No plan required.')
   await descriptionEditor(page).fill('Leave the default alone')
   await sheet.getByRole('button', { name: 'Create task' }).click()
@@ -764,6 +783,46 @@ test('an unchanged plan state select opens on the workspace default and sends no
   expect(task).not.toHaveProperty('plan')
   expect(task).not.toHaveProperty('plan_approved')
   expect(task).not.toHaveProperty('spec_approval')
+})
+
+test('the defaults follow the target, and only a stated choice is sent', async ({ page }, testInfo) => {
+  const defaults = { plan_state: 'not_required', merge_approval: false }
+  const { submitted } = await mockTaskCreateAPIs(page)
+  await page.route('**/v1/crates/crate-1', (route) =>
+    route.fulfill({ json: { id: 'crate-1', name: 'Quick fixes', state: 'open', requirements: [], tasks: [] } }),
+  )
+  await page.route('**/v1/crates/crate-1/decision-mode*', (route) =>
+    route.fulfill({
+      json: { mode: 'product_only', effective_mode: 'product_only', source: 'crate', task_defaults: defaults },
+    }),
+  )
+  await page.goto('/w/demo/?create=true&crate=crate-1')
+  const sheet = page.getByRole('dialog', { name: 'New task' })
+  const plan = sheet.getByRole('combobox', { name: 'Plan state' })
+  const merge = sheet.getByRole('combobox', { name: 'Merge approval gate' })
+  await expect(plan.locator('option').first()).toHaveText('Default · No plan required')
+  await expect(merge.locator('option').first()).toHaveText('Default · Auto-merge on green')
+  // The Playwright report carries both images for the reviewer.
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await merge.scrollIntoViewIfNeeded()
+    const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+    const name = `new-task-defaults-${width}.png`
+    const body = await page.screenshot({ animations: 'disabled', path: dir ? `${dir}/${name}` : undefined })
+    await testInfo.attach(name, { body, contentType: 'image/png' })
+  }
+  // This choice matches the workspace default below, and it still counts.
+  await plan.selectOption('needed')
+  await sheet.getByRole('button', { name: 'Create this task outside the crate' }).click()
+  await expect(plan.locator('option').first()).toHaveText('Default · Planning needed')
+  await expect(merge.locator('option').first()).toHaveText('Default · Human approval on')
+  await expect(plan).toHaveValue('needed')
+  await descriptionEditor(page).fill('Keep my choice')
+  await sheet.getByRole('button', { name: 'Create task' }).click()
+  await expect.poll(submitted).toContain('Keep my choice')
+  const task = submittedTask(submitted())
+  expect(task.plan_state).toBe('needed')
+  expect(task).not.toHaveProperty('merge_approval')
 })
 
 test('a plan disables the plan state select and is sent without plan_state', async ({ page }) => {
