@@ -318,11 +318,12 @@ records nothing. The refusals are:
 
 ## Decision modes
 
-A decision mode states which decisions Conveyor can make without a person. A
-person who can confirm decisions sets it on a workspace, and can set another
-one on a crate or a task.
+A decision mode is a saved choice about which decisions Conveyor can make
+without a person. Conveyor does not act on it yet: decisions and approvals work
+as before in every mode. A person who can confirm decisions sets it on a
+workspace, and can set another one on a crate or a task.
 
-| Mode | Value | Meaning |
+| Mode | Value | What it will mean |
 | --- | --- | --- |
 | Ask | `ask` | A person confirms every decision |
 | Auto | `auto` | Conveyor can make routine engineering decisions, and a person confirms each architecture decision |
@@ -333,8 +334,8 @@ then the workspace's. When nobody set one, Ask applies. An explicit Ask on a
 task or a crate holds against a parent that allows more. Nothing copies a
 parent's choice, so a changed parent or a move to another crate shows at once.
 
-A mode is a saved choice. Setting one changes no plan state, gate, risk check,
-assignee, or queue position.
+Setting a mode changes no plan state, gate, risk check, assignee, or queue
+position.
 
 | Route | Request and response |
 | --- | --- |

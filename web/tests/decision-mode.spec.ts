@@ -184,6 +184,7 @@ test('each page shows the served mode and its source, and a viewer gets no contr
   await page.goto(pages.workspace)
   await expect(section(page)).toContainText('Ask')
   await expect(section(page)).toContainText('Nobody set a mode, so the default applies.')
+  await expect(section(page)).toContainText('Conveyor saves this choice but does not act on it yet.')
 
   state.choices.workspace = 'product_only'
   await page.goto(pages.crate)

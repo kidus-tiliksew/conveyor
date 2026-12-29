@@ -88,6 +88,9 @@ function DecisionModeCard({ workspace, level, id }: Props) {
                   <p className="mt-1 text-xs leading-5 text-muted">{effective.text}</p>
                 )}
               </div>
+              <p className="text-xs leading-5 text-muted">
+                Conveyor saves this choice but does not act on it yet. Decisions and approvals work as before.
+              </p>
               {canEdit && editing && (
                 <DecisionModeForm
                   workspace={workspace}
@@ -172,7 +175,6 @@ function DecisionModeForm({
           )
         })}
       </fieldset>
-      <p className="text-xs leading-5 text-muted">Plan approval and merge approval stay as they are.</p>
       {save.error != null && (
         <p role="alert" className="rounded-md bg-failure-soft px-3 py-2 text-sm text-failure">
           Conveyor did not confirm the change. {save.error.message}

@@ -406,8 +406,9 @@ conveyor task decision-mode <task-id> [ask|auto|product-only|inherit]
 
 Without a mode, each command shows the mode. With a mode, it changes the
 workspace's, crate's, or task's own choice. `inherit` removes the choice of a
-crate or a task. [Decision modes](tasks.md#decision-modes) says what each mode
-means and which one applies.
+crate or a task. Conveyor saves the choice but does not act on it yet.
+[Decision modes](tasks.md#decision-modes) says what each mode means and which
+one applies.
 
 ```text
 Decision mode of task 261229-cf7c06
