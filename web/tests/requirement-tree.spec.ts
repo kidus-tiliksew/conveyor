@@ -43,6 +43,8 @@ class Corpus {
   readonly reads: string[] = []
   refusal?: { status: number; body: string | object }
   role = 'operator'
+  // While set, the list read waits for it.
+  holdList?: Promise<void>
   // Runs after a proposal arrives and before the server stores it.
   beforeProposal?: () => void
 
@@ -159,7 +161,7 @@ class Corpus {
     }
   }
 
-  private answer(route: Route) {
+  private async answer(route: Route) {
     const request = route.request()
     const url = new URL(request.url())
     const path = url.pathname
@@ -198,6 +200,7 @@ class Corpus {
       if (id && body) return route.fulfill({ status: 201, json: this.propose(id, body) })
     }
     this.reads.push(path)
+    if (path === '/v1/requirements') await this.holdList
     if (path === '/v1/requirements')
       return route.fulfill({ json: [...this.documents.values()].map((document) => this.summary(document)) })
     const [, id, part] = /^\/v1\/requirements\/([^/]+)(?:\/(versions|events))?$/.exec(path) ?? []
@@ -619,6 +622,50 @@ test('a form ends with its page, and a late confirm by another person stays visi
   expect(corpus.confirms).toEqual([])
 })
 
+test('a form sends the parent it shows, also while the list loads or loses that parent', async ({ page }) => {
+  const corpus = nestedCorpus()
+  let release = () => {}
+  corpus.holdList = new Promise((resolve) => {
+    release = resolve
+  })
+  // The page opens from its own read, before the list that holds the parents.
+  await corpus.open(page, 'requirements?requirement=req-people')
+  await canvas(page).getByRole('button', { name: 'Add child' }).click()
+  const create = page.getByRole('dialog', { name: 'Create requirement' })
+  const shown = (label: string) => page.getByRole('dialog').getByLabel(label).locator('option:checked')
+  const send = create.getByRole('button', { name: 'Propose requirement' })
+  await create.getByLabel('Title').fill('Contacts')
+  await create.getByLabel('Text').fill(storyContent('Contacts'))
+  await expect(shown('Parent')).toHaveText('req-people (loading…)')
+  await expect(send).toBeDisabled()
+  release()
+  await expect(shown('Parent')).toHaveText('People · req-people')
+  await send.click()
+  await expect(create).toHaveCount(0)
+  expect(corpus.writes.map((write) => write.body?.parent_id)).toEqual(['req-people'])
+
+  await page.goto('/w/demo/requirements?requirement=req-review')
+  await canvas(page).getByRole('button', { name: 'Move', exact: true }).click()
+  const move = page.getByRole('dialog', { name: 'Move Review' })
+  const sendMove = move.getByRole('button', { name: 'Propose move' })
+  await move.getByLabel('New parent').selectOption('req-people')
+  // The page reads the list again after a refusal, and the parent is archived.
+  const people = corpus.documents.get('req-people') as Document
+  people.requirement.archived = true
+  corpus.refusal = { status: 400, body: 'that requirement is archived' }
+  await sendMove.click()
+  await expect(shown('New parent')).toHaveText('People · req-people (unavailable)')
+  await expect(move.getByRole('status')).toHaveText('This parent is no longer available. Choose another one.')
+  await expect(sendMove).toBeDisabled()
+  corpus.refusal = undefined
+  corpus.writes.length = 0
+  await move.getByLabel('New parent').selectOption('req-merge')
+  await expect(shown('New parent')).toHaveText('Merge · req-merge')
+  await sendMove.click()
+  await expect(move).toHaveCount(0)
+  expect(corpus.writes.map((write) => write.body?.parent_id)).toEqual(['req-merge'])
+})
+
 test('Revise keeps a proposed move and never sends it again after a failed confirm', async ({ page }) => {
   const corpus = nestedCorpus()
   const replacements = [{ source_id: 'REQ-1', target_requirement_id: 'req-review' }]
@@ -689,45 +736,50 @@ test('each role sees only the acts it can use, and the Inbox names a proposed mo
 
 // The visual record for the pull request. The Playwright report carries each
 // image, and the directory named by CONVEYOR_SCREENSHOT_DIR keeps a local copy.
-for (const width of [375, 1280])
-  test(`requirement tree screenshots at ${width} px`, async ({ page }, testInfo) => {
-    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
-    await page.setViewportSize({ width, height: 900 })
-    const shot = async (name: string) => {
-      await page.evaluate(() => document.fonts.ready)
-      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
-      const file = `requirement-${name}-${width}.png`
-      const body = await page.screenshot({ path: shots ? `${shots}/${file}` : undefined, animations: 'disabled' })
-      await testInfo.attach(file, { body, contentType: 'image/png' })
-    }
-    const corpus = nestedCorpus()
-    await corpus.open(page, 'requirements?requirement=req-review')
-    await expect(links(page)).toContainText('Alerts')
-    await shot('page')
-    if (width === 375) {
-      await page.getByRole('button', { name: 'Documents' }).click()
-      await expect(navigation(page).getByRole('button', { name: 'Review seats' })).toBeVisible()
-      await shot('tree')
-      await page.getByRole('button', { name: 'Close document list' }).click()
-    }
-    for (const [button, name] of [
-      ['Edit', 'edit'],
-      ['Add child', 'create'],
-      ['Move', 'move'],
-    ]) {
-      await canvas(page).getByRole('button', { name: button, exact: true }).click()
-      await shot(name)
-      if (name !== 'move') await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
-    }
-    await page.getByRole('dialog').getByLabel('New parent').selectOption('')
-    await page.getByRole('dialog').getByRole('button', { name: 'Propose move' }).click()
-    await expect(beside(page)).toBeVisible()
-    await shot('review')
-    await canvas(page).getByRole('button', { name: 'Revise', exact: true }).click()
-    await expect(page.getByRole('dialog').getByLabel('Proposal content')).toBeVisible()
-    await shot('revise')
-    await page.goto('/w/demo/inbox')
-    if (width === 375) await page.getByText('Review', { exact: true }).first().click()
-    await expect(page.getByRole('region', { name: 'Proposed changes' }).first()).toBeVisible()
-    await shot('inbox')
-  })
+test('requirement tree screenshots at 375 px and 1280 px', async ({ context }, testInfo) => {
+  test.slow()
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const width of [375, 1280])
+    await test.step(`${width} px`, async () => {
+      const page = await context.newPage()
+      await page.setViewportSize({ width, height: 900 })
+      const shot = async (name: string) => {
+        await page.evaluate(() => document.fonts.ready)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
+        const file = `requirement-${name}-${width}.png`
+        const body = await page.screenshot({ path: shots ? `${shots}/${file}` : undefined, animations: 'disabled' })
+        await testInfo.attach(file, { body, contentType: 'image/png' })
+      }
+      const corpus = nestedCorpus()
+      await corpus.open(page, 'requirements?requirement=req-review')
+      await expect(links(page)).toContainText('Alerts')
+      await shot('page')
+      if (width === 375) {
+        await page.getByRole('button', { name: 'Documents' }).click()
+        await expect(navigation(page).getByRole('button', { name: 'Review seats' })).toBeVisible()
+        await shot('tree')
+        await page.getByRole('button', { name: 'Close document list' }).click()
+      }
+      for (const [button, name] of [
+        ['Edit', 'edit'],
+        ['Add child', 'create'],
+        ['Move', 'move'],
+      ]) {
+        await canvas(page).getByRole('button', { name: button, exact: true }).click()
+        await shot(name)
+        if (name !== 'move') await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+      }
+      await page.getByRole('dialog').getByLabel('New parent').selectOption('')
+      await page.getByRole('dialog').getByRole('button', { name: 'Propose move' }).click()
+      await expect(beside(page)).toBeVisible()
+      await shot('review')
+      await canvas(page).getByRole('button', { name: 'Revise', exact: true }).click()
+      await expect(page.getByRole('dialog').getByLabel('Proposal content')).toBeVisible()
+      await shot('revise')
+      await page.goto('/w/demo/inbox')
+      if (width === 375) await page.getByText('Review', { exact: true }).first().click()
+      await expect(page.getByRole('region', { name: 'Proposed changes' }).first()).toBeVisible()
+      await shot('inbox')
+      await page.close()
+    })
+})

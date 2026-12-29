@@ -132,6 +132,7 @@ function CreateForm({ parentId = '', onClose, onProposed }: FormProps & { parent
   const [content, setContent] = useState(() => storyTemplate(''))
   const field = useId()
   const id = chosenId ?? requirementId(title)
+  const parents = useParentChoices(parent)
   const proposal = useProposal(async () => {
     const created = await createRequirement(workspace, {
       id: id.trim(),
@@ -146,7 +147,7 @@ function CreateForm({ parentId = '', onClose, onProposed }: FormProps & { parent
       title="Create requirement"
       description="This sends a proposal. The requirement takes effect when an authorized person confirms it."
       action="Propose requirement"
-      disabled={!title.trim() || !id.trim() || !content.trim()}
+      disabled={!title.trim() || !id.trim() || !content.trim() || !parents.sendable}
       proposal={proposal}
       onClose={onClose}
     >
@@ -177,7 +178,14 @@ function CreateForm({ parentId = '', onClose, onProposed }: FormProps & { parent
         />
       </Field>
       <Field label="Parent" htmlFor={`${field}-parent`}>
-        <ParentSelect id={`${field}-parent`} value={parent} onChange={setParent} disabled={proposal.pending} top />
+        <ParentSelect
+          id={`${field}-parent`}
+          value={parent}
+          onChange={setParent}
+          disabled={proposal.pending}
+          parents={parents}
+          top
+        />
       </Field>
       <Field
         label="Text"
@@ -241,6 +249,7 @@ function MoveForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
   const [parent, setParent] = useState(unchosen)
   const field = useId()
   const current = base.version.parent_id ?? ''
+  const parents = useParentChoices(parent, base.requirement.id, current)
   const proposal = useProposal(async () => {
     await requireUnchanged(workspace, base)
     const proposed = await proposeRequirementVersion(workspace, base.requirement.id, base.version.content, {
@@ -253,7 +262,7 @@ function MoveForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
       title={`Move ${base.requirement.title}`}
       description="This proposes a new parent. The ID, the text, and the citations stay the same, and the children move too. The tree changes when an authorized person confirms the move."
       action="Propose move"
-      disabled={parent === unchosen}
+      disabled={!parents.sendable}
       proposal={proposal}
       onClose={onClose}
     >
@@ -268,8 +277,7 @@ function MoveForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
           value={parent}
           onChange={setParent}
           disabled={proposal.pending}
-          movingId={base.requirement.id}
-          currentParent={current}
+          parents={parents}
           top={current !== ''}
           placeholder
         />
@@ -278,13 +286,42 @@ function MoveForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
   )
 }
 
+/**
+ * The parents a form offers, and whether the selected one is among them. The
+ * list can still load, and a refresh can take the selected parent out of it.
+ */
+function useParentChoices(selected: string, movingId?: string, currentParent?: string) {
+  const { workspace } = useWorkspaceSelection()
+  const { data, error } = useQuery(requirementListQuery(workspace))
+  const choices = requirementParentChoices(data ?? [], movingId).filter((item) => item.requirement.id !== currentParent)
+  const missing = selected !== '' && !choices.some((item) => item.requirement.id === selected)
+  const title = data?.find((item) => item.requirement.id === selected)?.requirement.title
+  return {
+    choices,
+    // The select would show its first option for a value that it does not hold,
+    // while the form still sends the value.
+    missing:
+      missing && selected !== unchosen
+        ? `${title ? `${title} · ` : ''}${selected} (${data ? 'unavailable' : error ? 'not loaded' : 'loading…'})`
+        : undefined,
+    note:
+      !data && error
+        ? 'Could not load the requirements. Close the form and refresh the page.'
+        : missing && selected !== unchosen
+          ? data
+            ? 'This parent is no longer available. Choose another one.'
+            : 'You can send the proposal when the requirements have loaded.'
+          : undefined,
+    sendable: !missing,
+  }
+}
+
 function ParentSelect({
   id,
   value,
   onChange,
   disabled,
-  movingId,
-  currentParent,
+  parents,
   top,
   placeholder = false,
 }: {
@@ -292,28 +329,40 @@ function ParentSelect({
   value: string
   onChange: (parent: string) => void
   disabled: boolean
-  movingId?: string
-  currentParent?: string
+  parents: ReturnType<typeof useParentChoices>
   top: boolean
   placeholder?: boolean
 }) {
-  const { workspace } = useWorkspaceSelection()
-  const { data = [] } = useQuery(requirementListQuery(workspace))
-  const choices = requirementParentChoices(data, movingId).filter((item) => item.requirement.id !== currentParent)
   return (
-    <Select id={id} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
-      {placeholder && (
-        <option value={unchosen} disabled>
-          Choose a new parent
-        </option>
-      )}
-      {top && <option value="">Top level</option>}
-      {choices.map(({ requirement }) => (
-        <option key={requirement.id} value={requirement.id}>
-          {requirement.title} · {requirement.id}
-        </option>
-      ))}
-    </Select>
+    <>
+      <Select
+        id={id}
+        value={value}
+        disabled={disabled}
+        aria-describedby={`${id}-note`}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {placeholder && (
+          <option value={unchosen} disabled>
+            Choose a new parent
+          </option>
+        )}
+        {parents.missing && (
+          <option value={value} disabled>
+            {parents.missing}
+          </option>
+        )}
+        {top && <option value="">Top level</option>}
+        {parents.choices.map(({ requirement }) => (
+          <option key={requirement.id} value={requirement.id}>
+            {requirement.title} · {requirement.id}
+          </option>
+        ))}
+      </Select>
+      <p id={`${id}-note`} role="status" className="text-xs leading-5 text-muted">
+        {parents.note}
+      </p>
+    </>
   )
 }
 
