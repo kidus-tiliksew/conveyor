@@ -1,4 +1,4 @@
-# Authoring a testing-strategy System Design document
+# Revising an existing testing-strategy System Design
 
 Citation scope: the REQ, AC, DEC, and component IDs in this guidance, and its
 other requirement, design, and reference IDs, cite the Conveyor product's own
@@ -6,11 +6,18 @@ design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
 A testing-strategy System Design document tells reviewers how to judge
-verification for a defined scope. Confirmed DEC-53 makes reviewers judge
-verification adequacy against that document, and against sealed verify-stage
-evidence when a task's frozen `verify_stage` is on. Discover the repository
-first; a strategy inferred from generic testing practice is boilerplate, not
-authority.
+verification for a defined scope. Reviewers judge whether verification is enough
+against the testing-strategy designs attached to the task, and against sealed
+verify-stage evidence when a task's frozen `verify_stage` is on (DEC-268(1)).
+
+Conveyor accepts no new System Design (DEC-304(3)), so use this playbook only to
+revise a testing strategy that already exists. When a scope has none, do not
+create one. Put a durable rule for judging evidence in a decision. Keep commands,
+fixtures, and test tiers in the repository. The planning playbook's "Choose where
+a rule goes" section covers both.
+
+Discover the repository first; a strategy inferred from generic testing practice
+is boilerplate, not authority.
 
 ## Discover before writing
 
@@ -67,7 +74,7 @@ its own job record.
 
 For every gate a CI job runs, exact-head CI is the review evidence: the record
 of every `ci.yml` job on the task's pull request at the exact reviewed head
-commit (DEC-108). Implementers do not run `make validate`,
+commit (DEC-200). Implementers do not run `make validate`,
 `make test-integration`, or `make test-integration-singlestore-ci` locally to
 satisfy review. Local runs serve focused iteration, CI-failure diagnosis, and
 gates CI does not run, such as `make test-validation-docker`. A green job
@@ -82,9 +89,9 @@ database-backed behavior on their backends. Anything outside those surfaces
 remains unverified until an authenticated surface or reproducible fixture
 exists.
 
-## Use the shared design shape
+## Keep the design's shape
 
-Use the shared design shape. Treat the topics below as research questions, not
+Keep the shape of the existing design. Treat the topics below as research questions, not
 required sections. Keep commands and fixtures in the repository. State only the
 rules for judging evidence.
 
@@ -169,12 +176,12 @@ describe an unrun tier as passing.
 ## Preserve the decision boundary
 
 The document guides human and agent reviewer judgment. It is not a mechanical
-gate and must not grow an enforcement grammar. DEC-53 keeps adequacy a
+gate and must not grow an enforcement grammar. DEC-268 keeps adequacy a
 reviewer judgment and rejects a mandatory evidence gate on every submission;
 changing that posture requires a new confirmed decision, not inventive fields
 in a testing document.
 
-Use the planning playbook for short, tool-neutral designs (DEC-187; DEC-191).
-For creation, revision, proposal, and operator confirmation mechanics, follow
-the `conveyor-plan` skill's `conveyor-planning.md` playbook. Do not duplicate
-its endpoints or bypass its propose-to-confirm authority boundary.
+For revision, proposal, operator confirmation, and retirement mechanics, follow
+the `conveyor-plan` skill's `conveyor-planning.md` playbook. The advisory ceilings
+of an existing design still apply (DEC-303(5)). Do not duplicate the playbook's
+endpoints or bypass its propose-to-confirm authority boundary.
