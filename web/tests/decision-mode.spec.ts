@@ -268,11 +268,15 @@ test('a failed save keeps the confirmed mode, and a failed read offers another t
   await expect(card).toContainText('Set on this crate.')
 })
 
-test('decision mode visual check screenshots', async ({ page }) => {
-  const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
-  test.skip(!dir, 'visual check screenshots run only when CONVEYOR_VISUAL_CHECK_DIR is set')
-  mkdirSync(dir!, { recursive: true })
+// The screenshots go to the Playwright report, which CI keeps as an artifact.
+test('decision mode screenshots at 375 px and 1280 px', async ({ page }, testInfo) => {
   await mockServer(page, 'operator', { workspace: 'auto', crate: 'product_only' })
+  const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+  if (dir) mkdirSync(dir, { recursive: true })
+  const attach = async (name: string) => {
+    const body = await page.screenshot({ animations: 'disabled', ...(dir ? { path: join(dir, name) } : {}) })
+    await testInfo.attach(name, { body, contentType: 'image/png' })
+  }
   for (const [level, path] of Object.entries(pages)) {
     for (const width of [375, 1280]) {
       await page.setViewportSize({ width, height: 900 })
@@ -280,11 +284,11 @@ test('decision mode visual check screenshots', async ({ page }) => {
       const card = section(page)
       await expect(card.getByRole('button', { name: 'Change' })).toBeVisible()
       await card.scrollIntoViewIfNeeded()
-      await page.screenshot({ path: join(dir!, `decision-mode-${level}-${width}.png`), animations: 'disabled' })
+      await attach(`decision-mode-${level}-${width}.png`)
       await card.getByRole('button', { name: 'Change' }).click()
-      await card.getByRole('radio').first().check()
+      await card.getByRole('radio', { name: 'Ask' }).check()
       await card.getByRole('button', { name: 'Save mode' }).scrollIntoViewIfNeeded()
-      await page.screenshot({ path: join(dir!, `decision-mode-${level}-${width}-edit.png`), animations: 'disabled' })
+      await attach(`decision-mode-${level}-${width}-edit.png`)
       // No part of the page is wider than the screen.
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     }
