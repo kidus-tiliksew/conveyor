@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -471,7 +472,11 @@ func runRequirementParents(t *testing.T, factory RequirementFactory) {
 			t.Fatal(err)
 		}
 		for _, requirement := range served.Requirements {
-			if requirement.Archived != (requirement.ID == area) || (len(requirement.SupersededBy) == 1) != (requirement.ID == area) {
+			var successors []string
+			if requirement.ID == area {
+				successors = []string{otherChild}
+			}
+			if requirement.Archived != (requirement.ID == area) || !slices.Equal(requirement.SupersededBy, successors) {
 				t.Fatalf("delivered %+v, want only %s archived with its successor", requirement, area)
 			}
 		}
