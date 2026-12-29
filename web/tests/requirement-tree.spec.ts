@@ -647,16 +647,18 @@ test('each role sees only the acts it can use, and the Inbox names a proposed mo
     })
 })
 
-// The visual record for the pull request, kept in the task scratch directory.
+// The visual record for the pull request. The Playwright report carries each
+// image, and the directory named by CONVEYOR_SCREENSHOT_DIR keeps a local copy.
 for (const width of [375, 1280])
-  test(`requirement tree screenshots at ${width} px`, async ({ page }) => {
+  test(`requirement tree screenshots at ${width} px`, async ({ page }, testInfo) => {
     const shots = process.env.CONVEYOR_SCREENSHOT_DIR
-    test.skip(!shots, 'needs CONVEYOR_SCREENSHOT_DIR')
     await page.setViewportSize({ width, height: 900 })
     const shot = async (name: string) => {
       await page.evaluate(() => document.fonts.ready)
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
-      await page.screenshot({ path: `${shots}/requirement-${name}-${width}.png`, animations: 'disabled' })
+      const file = `requirement-${name}-${width}.png`
+      const body = await page.screenshot({ path: shots ? `${shots}/${file}` : undefined, animations: 'disabled' })
+      await testInfo.attach(file, { body, contentType: 'image/png' })
     }
     const corpus = nestedCorpus()
     await corpus.open(page, 'requirements?requirement=req-review')
