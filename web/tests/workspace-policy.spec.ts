@@ -136,7 +136,7 @@ test('the default plan state select shows the served value and saves only defaul
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  await expect(page.getByRole('switch', { name: 'Plan approval' })).toHaveCount(0)
+  await expect(page.getByRole('switch', { name: 'Plan approval', exact: true })).toHaveCount(0)
   await expect(page.getByText('Pause for plan approval')).toHaveCount(0)
   const select = page.getByRole('combobox', { name: 'Default plan state' })
   await expect(select).toHaveValue('not_required')
@@ -150,6 +150,42 @@ test('the default plan state select shows the served value and saves only defaul
   expect(execution.default_plan_state).toBe('needed')
   expect(execution).not.toHaveProperty('spec_approval')
   expect(JSON.stringify(submitted())).not.toContain('spec_approval')
+})
+
+test('each Product-only approval is off by default and saves apart from the ordinary defaults', async ({
+  page,
+}, testInfo) => {
+  const saved = await mockReviewScopeAPIs(page, document)
+  await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
+  const plan = page.getByRole('switch', { name: 'Plan approval in Product-only mode' })
+  const merge = page.getByRole('switch', { name: 'Merge approval in Product-only mode' })
+  const save = async (count: number) => {
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect.poll(() => saved().length).toBe(count)
+    return (saved()[count - 1] as { execution: Record<string, unknown> }).execution
+  }
+  await expect(plan).not.toBeChecked()
+  await expect(merge).not.toBeChecked()
+  // The Playwright report carries both images for the reviewer.
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await merge.scrollIntoViewIfNeeded()
+    const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+    const name = `product-only-approvals-${width}.png`
+    const body = await page.screenshot({ animations: 'disabled', path: dir ? `${dir}/${name}` : undefined })
+    await testInfo.attach(name, { body, contentType: 'image/png' })
+  }
+  await merge.click()
+  expect(await save(1)).toEqual({ ...document.execution, product_only_merge_approval: true })
+
+  await page.reload()
+  await openPolicyTab(page)
+  await expect(merge).toBeChecked()
+  await expect(plan).not.toBeChecked()
+  await plan.click()
+  await merge.click()
+  expect(await save(2)).toEqual({ ...document.execution, product_only_plan_approval: true })
 })
 
 test('a save after an unrelated edit keeps the served default plan state and sends no spec_approval', async ({

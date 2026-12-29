@@ -1,6 +1,8 @@
-import { expect, type Page, type Route, test } from '@playwright/test'
+import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
+import type { Decision, RequirementInsightDocuments } from '../src/lib/types'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
+import { noInsightDocuments } from './helpers/requirement-impact'
 
 const at = (minute: number) => `2026-12-20T10:${String(minute).padStart(2, '0')}:00Z`
 
@@ -42,6 +44,9 @@ class Corpus {
   readonly writes: Write[] = []
   readonly reads: string[] = []
   refusal?: { status: number; body: string | object }
+  // What names the requirements, as the insight and decision reads serve it.
+  insight: RequirementInsightDocuments | number = noInsightDocuments
+  decisions: Decision[] = []
   role = 'operator'
   failList = false
   // While set, the list read waits for it.
@@ -206,6 +211,11 @@ class Corpus {
       return route.fulfill({ status: 503, json: { message: 'The document store is busy.' } })
     if (path === '/v1/requirements')
       return route.fulfill({ json: [...this.documents.values()].map((document) => this.summary(document)) })
+    if (path.endsWith('/insights/documents'))
+      return typeof this.insight === 'number'
+        ? route.fulfill({ status: this.insight, json: { error: 'unavailable' } })
+        : route.fulfill({ json: this.insight })
+    if (path === '/v1/decisions') return route.fulfill({ json: this.decisions })
     const [, id, part] = /^\/v1\/requirements\/([^/]+)(?:\/(versions|events))?$/.exec(path) ?? []
     const document = this.documents.get(id)
     if (part === 'events')
@@ -487,6 +497,127 @@ test('an edit starts from the confirmed text and stops when that text changed', 
   ])
   await expect(page.getByRole('heading', { name: 'Review version 2' })).toBeVisible()
   await expect(beside(page)).toHaveCount(0)
+})
+
+// Three decisions that reach req-review in three ways, and one that does not.
+function linkedCorpus() {
+  const corpus = nestedCorpus()
+  const decision = (id: string, summary: string, fields: Partial<Decision> = {}): Decision => ({
+    id,
+    summary,
+    statement: `${summary} The rest of the rule is for engineers.`,
+    context: '',
+    alternatives_rejected: '',
+    status: 'confirmed',
+    origin: 'operator',
+    sweep: { clean: true, entries: [] },
+    workspace: 'demo',
+    created_at: at(1),
+    ...fields,
+  })
+  corpus.decisions = [
+    decision('DEC-1', 'Two people review each release.', { requirement_ids: ['req-review'] }),
+    decision('DEC-2', 'A reviewer reads the change on a phone.'),
+    decision('DEC-3', 'Reports use plain words.'),
+    decision('DEC-12', 'Nothing links this one.'),
+  ]
+  corpus.insight = {
+    ...noInsightDocuments,
+    decisions: [
+      {
+        id: 'DEC-2',
+        statement: 'A reviewer reads the change on a phone.',
+        context: '',
+        status: 'confirmed',
+        names_requirement: false,
+        cited_by_requirement: false,
+        citing_task_ids: ['261201-aaaaaa', '261201-bbbbbb'],
+      },
+    ],
+    acceptance_criteria: [{ id: 'AC-1.1', statement: 'The page shows review.', citing_task_ids: ['261201-aaaaaa'] }],
+  }
+  return corpus
+}
+
+const reviewEdit = storyContent('Review')
+  .replace('Readers need review.', 'Readers need review, as DEC-3 says.')
+  .replace('The page shows review.', 'The page shows each review.')
+const impactOf = (scope: Page | Locator) => scope.getByRole('region', { name: 'What this edit affects' })
+
+test('an edit shows the decisions and work it affects before anyone confirms it', async ({ page }) => {
+  const corpus = linkedCorpus()
+  await corpus.open(page, 'requirements?requirement=req-review')
+  await canvas(page).getByRole('button', { name: 'Edit', exact: true }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit Review' })
+  await expect(impactOf(edit)).toHaveCount(0)
+  await edit.getByLabel('Text').fill(reviewEdit)
+  const work = impactOf(edit).getByRole('list').last().getByRole('listitem')
+  await expect(impactOf(edit).getByRole('list').first().getByRole('listitem')).toHaveText([
+    'Two people review each release. DEC-1It governs this requirement.',
+    'Reports use plain words. DEC-3The new text starts to cite it.',
+    'A reviewer reads the change on a phone. DEC-2Possible effect. 2 tasks for this requirement cite it.',
+  ])
+  await expect(work).toHaveText([
+    'Update the behavior and tests for the changed criterion AC-1.1. Tasks that cite it: 261201-aaaaaa.',
+    'Check the behavior against DEC-3.',
+  ])
+  await expect(impactOf(edit)).toContainText('Conveyor creates no task from it')
+
+  // The list follows the draft on the screen.
+  await edit.getByLabel('Text').fill(reviewEdit.replace(/ {2}acceptance_criteria:[\s\S]*(?=```)/, ''))
+  await expect(work.first()).toHaveText(
+    'Decide what happens to the behavior and tests of the removed criterion AC-1.1. Check DEC-1, DEC-3 against its removal. Tasks that cite it: 261201-aaaaaa.',
+  )
+  await edit.getByLabel('Text').fill(reviewEdit)
+  await edit.getByRole('button', { name: 'Propose edit' }).click()
+
+  // The pending version shows the same section, and so does its confirm.
+  await expect(impactOf(canvas(page))).toContainText('Two people review each release.')
+  await canvas(page).getByRole('button', { name: 'Confirm version 2' }).click()
+  const confirm = page.getByRole('dialog', { name: 'Confirm version 2 of Review' })
+  await expect(impactOf(confirm)).toContainText('Update the behavior and tests for the changed criterion AC-1.1.')
+  expect(corpus.confirms).toEqual([])
+  await confirm.getByRole('button', { name: 'Confirm version 2' }).click()
+  await expect(confirm).toHaveCount(0)
+  // Only the proposal and its confirm were sent. Nothing filed a task.
+  expect(corpus.writes.map(({ path, ifMatch }) => [path, ifMatch])).toEqual([
+    ['/v1/requirements/req-review/versions', undefined],
+    ['/v1/requirements/req-review/versions/2/confirm', '"1"'],
+  ])
+})
+
+test('a preview that failed, is partial, or is out of date never confirms', async ({ page }) => {
+  const corpus = linkedCorpus()
+  corpus.propose('req-review', { content: reviewEdit })
+  corpus.insight = 503
+  await corpus.open(page, 'requirements?requirement=req-review&tab=changes&target=2&base=1')
+  const start = canvas(page).getByRole('button', { name: 'Confirm version 2' })
+  const confirm = page.getByRole('dialog', { name: 'Confirm version 2 of Review' })
+  const send = confirm.getByRole('button', { name: 'Confirm version 2' })
+  await start.click()
+  await expect(impactOf(confirm)).toContainText('This list is not complete')
+  await expect(impactOf(confirm)).toContainText('Two people review each release.')
+  await expect(send).toBeDisabled()
+  corpus.insight = 404
+  await impactOf(confirm).getByRole('button', { name: 'Try again' }).click()
+  await expect(impactOf(confirm)).toContainText('This list is not complete')
+  await expect(send).toBeDisabled()
+  corpus.insight = noInsightDocuments
+  corpus.decisions = []
+  await impactOf(confirm).getByRole('button', { name: 'Try again' }).click()
+  // The new text cites a decision that the workspace does not have.
+  await expect(impactOf(confirm)).toContainText('No decision has this ID.')
+  await expect(send).toBeEnabled()
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+
+  // Somebody else confirmed another version after this page read the document.
+  const document = corpus.documents.get('req-review') as Document
+  document.versions[0].version = 7
+  document.requirement.current_version = 7
+  await start.click()
+  await expect(impactOf(confirm)).toContainText('This requirement changed, so this preview does not apply.')
+  await expect(send).toBeDisabled()
+  expect(corpus.writes).toEqual([])
 })
 
 test('a move shows both parents and changes the tree only after a person confirms it', async ({ page }) => {
@@ -802,6 +933,25 @@ test('requirement tree screenshots at 375 px and 1280 px', async ({ context }, t
       if (width === 375) await page.getByText('Review', { exact: true }).first().click()
       await expect(page.getByRole('region', { name: 'Proposed changes' }).first()).toBeVisible()
       await shot('inbox')
+      const linked = linkedCorpus()
+      await linked.open(page, 'requirements?requirement=req-review')
+      const dialog = page.getByRole('dialog')
+      const impactShot = async (name: string, scope: Page | Locator) => {
+        await expect(impactOf(scope)).toContainText('Two people review each release.')
+        await impactOf(scope).evaluate((section) => section.scrollIntoView({ block: 'center' }))
+        await shot(name)
+      }
+      await canvas(page).getByRole('button', { name: 'Edit', exact: true }).click()
+      await dialog.getByLabel('Text').fill(reviewEdit)
+      await impactShot('impact-edit', dialog)
+      await dialog.getByRole('button', { name: 'Propose edit' }).click()
+      await expect(dialog).toHaveCount(0)
+      await impactShot('impact-pending', canvas(page))
+      await canvas(page).getByRole('button', { name: 'Revise', exact: true }).click()
+      await impactShot('impact-revise', dialog)
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await canvas(page).getByRole('button', { name: 'Confirm version 2' }).click()
+      await impactShot('impact-confirm', dialog)
       await page.close()
     })
 })

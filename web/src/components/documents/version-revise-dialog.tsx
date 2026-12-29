@@ -13,6 +13,7 @@ import type { RequirementMetadata } from '../../lib/types'
 import { useWorkspaceSelection } from '../app-shell'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
+import { RequirementEditImpact, useRequirementEditImpact } from './requirement-edit-impact'
 import { RequirementPlacementChange } from './requirement-placement'
 import { VersionDiff } from './version-diff'
 
@@ -91,6 +92,14 @@ function ReviseEditor({
   const [phase, setPhase] = useState('Proposing…')
   const { workspace } = useWorkspaceSelection()
   const client = useQueryClient()
+  // The first version of a requirement changes no confirmed text, and a design
+  // has no preview.
+  const reviewed = target.tier === 'requirement' && Boolean(snapshot.current)
+  const edited = reviewed && content !== snapshot.current?.content
+  const impact = useRequirementEditImpact(
+    { workspace, id: target.id, base: snapshot.current?.version ?? 0, candidate: { draft: { content } } },
+    reviewed && proposedVersion === null,
+  )
   const submit = useMutation({
     mutationFn: async () => {
       setPhase('Proposing…')
@@ -153,7 +162,7 @@ function ReviseEditor({
         className="space-y-4 p-5"
         onSubmit={(event) => {
           event.preventDefault()
-          if (!submit.isPending && proposedVersion === null) submit.mutate()
+          if (!submit.isPending && proposedVersion === null && (!edited || impact.fresh)) submit.mutate()
         }}
       >
         <label className="block text-sm font-medium">
@@ -178,6 +187,7 @@ function ReviseEditor({
             right={{ content, label: 'Edited proposal' }}
           />
         </div>
+        {edited && proposedVersion === null && <RequirementEditImpact reading={impact} workspace={workspace} />}
         <p className="text-sm text-muted">
           Submitting proposes a new version and confirms it. Earlier pending versions will be dismissed.
         </p>
@@ -204,7 +214,10 @@ function ReviseEditor({
           <Button type="button" variant="secondary" disabled={submit.isPending} onClick={onClose}>
             {proposedVersion === null ? 'Cancel' : 'Close'}
           </Button>
-          <Button type="submit" disabled={submit.isPending || proposedVersion !== null || !content.trim()}>
+          <Button
+            type="submit"
+            disabled={submit.isPending || proposedVersion !== null || !content.trim() || (edited && !impact.fresh)}
+          >
             {submit.isPending ? phase : 'Propose and confirm'}
           </Button>
         </div>

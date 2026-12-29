@@ -2,6 +2,7 @@ import { type BrowserContext, expect, type Locator, type Page, type Route, test 
 import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
+import { noInsightDocuments } from './helpers/requirement-impact'
 import { waitForSheetSettled } from './helpers/sheet'
 
 const requirement = {
@@ -1023,6 +1024,8 @@ test('requirements deep-link exact versions, render statements, diff pending int
     const url = new URL(route.request().url())
     if (url.pathname === '/v1/requirements') return route.fulfill({ json: [summarizeRequirement(view)] })
     if (url.pathname === '/v1/requirements/req-retries') return route.fulfill({ json: view })
+    if (url.pathname === '/v1/requirements/req-retries/insights/documents')
+      return route.fulfill({ json: noInsightDocuments })
     if (url.pathname === '/v1/requirements/req-retries/versions')
       return route.fulfill({ json: [confirmed, pending2, pending3] })
     if (url.pathname === '/v1/requirements/req-retries/events')
@@ -1066,6 +1069,7 @@ test('requirements deep-link exact versions, render statements, diff pending int
   const attention = page.getByRole('region', { name: 'Needs your attention' })
   await expect(attention.getByRole('button', { name: /^Confirm version/ })).toHaveCount(1)
   await attention.getByRole('button', { name: 'Confirm version 2' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirm version 2' }).click()
   await expect.poll(() => confirmedVersion).toBe(2)
   expect(ifMatch).toBe('"1"')
 })

@@ -7,6 +7,7 @@ import { useWorkspaceSelection } from '../app-shell'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
 import { Input, Select, Textarea } from '../ui/input'
+import { RequirementEditImpactPreview } from './requirement-edit-impact'
 import { ParentReference, requirementListQuery } from './requirement-placement'
 import { requirementParentChoices } from './requirement-tree'
 
@@ -236,6 +237,12 @@ function EditForm({ base, onClose, onProposed }: FormProps & { base: RevisionBas
           className="min-h-96"
         />
       </Field>
+      {/* The proposal can go without it: the person who confirms sees it again. */}
+      {content !== base.version.content && (
+        <RequirementEditImpactPreview
+          edit={{ workspace, id: base.requirement.id, base: base.version.version, candidate: { draft: { content } } }}
+        />
+      )}
     </ProposalForm>
   )
 }

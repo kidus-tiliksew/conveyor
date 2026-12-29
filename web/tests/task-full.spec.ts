@@ -28,6 +28,7 @@ import {
   startOverEffect,
 } from './helpers/next-action-stub'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
+import { noInsightDocuments } from './helpers/requirement-impact'
 import { waitForSheetSettled } from './helpers/sheet'
 
 // Task detail opens on its Timeline tab; pin it so a persisted Flow choice
@@ -5677,6 +5678,7 @@ test('an authority-conflict checkpoint states the decision request and groups se
 
   await expectDecisionStopCards(page)
   await expectSingleConfirms(page)
+  await expectRequirementResumePreview(page)
 })
 
 // The checkpoint above with several pending versions of HTTP API, whose two
@@ -5750,7 +5752,7 @@ async function routeSingleConfirms(page: Page, current: number, ...pending: numb
 }
 
 // A single Confirm on the card asks before it dismisses earlier versions of
-// the same document. Confirm and resume never asks.
+// the same document. Confirm and resume asks only about an edited requirement.
 async function expectSingleConfirms(page: Page) {
   const refusal =
     'This design changed while you were reviewing it. The latest versions are loading; review them and try again.'
@@ -5943,6 +5945,88 @@ async function expectSingleConfirms(page: Page) {
     await expect.poll(() => served.posts).toHaveLength(4)
     expect(await dialogs()).toEqual([])
   }
+}
+
+// Confirm and resume skips no preview: a cited requirement's edit shows what it
+// affects, and nothing is confirmed until that read has answered.
+async function expectRequirementResumePreview(page: Page) {
+  const text = (words: string) =>
+    `# Resume work\n\n\`\`\`conveyor:requirements\n- id: REQ-1\n  statement: ${words}\n\`\`\``
+  const version = (number: number, words: string) => ({ version: number, content: text(words), statements: [] })
+  const confirms: Array<{ path: string; ifMatch?: string }> = []
+  let insightFails = true
+  await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+    const item = activity('operator-checkpoint', false)
+    const order = item.work_orders?.[0]
+    if (!order) throw new Error('Expected the checkpoint fixture to include a work order.')
+    order.checkpoint = {
+      decision_request: 'Decide how the requirement changes.',
+      class: 'authority_conflict',
+      citations: [
+        {
+          document_id: 'req-resume',
+          document_kind: 'requirement',
+          document_title: 'Resume work',
+          cited_version: 1,
+          statement_or_section_id: 'REQ-1',
+          current_confirmed_version: 1,
+          newer_confirmed: false,
+          pending_proposals: [
+            {
+              id: 'req-resume',
+              title: 'Resume work',
+              tier: 'requirement',
+              version: 2,
+              origin_type: 'operator',
+              proposed_at: createdAt,
+            },
+          ],
+        },
+      ],
+    }
+    item.next_action = projectNextAction(item)
+    await route.fulfill({ json: item })
+  })
+  await page.route('**/v1/requirements/req-resume**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (route.request().method() === 'POST') {
+      confirms.push({ path, ifMatch: route.request().headers()['if-match'] })
+      return route.fulfill({ json: {} })
+    }
+    if (path.endsWith('/insights/documents'))
+      return insightFails ? route.fulfill({ status: 500 }) : route.fulfill({ json: noInsightDocuments })
+    return route.fulfill({
+      json: {
+        requirement: { id: 'req-resume', title: 'Resume work', current_version: 1 },
+        current_version: version(1, 'An agent resumes.'),
+        pending_versions: [version(2, 'An agent resumes at once.')],
+      },
+    })
+  })
+  await page.goto('/w/demo/tasks/operator-checkpoint/full')
+  const card = page.getByRole('region', { name: 'Checkpoint decision and recovery' })
+  await card.getByRole('button', { name: 'Confirm v2 & resume' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Confirm the cited revisions' })
+  const send = dialog.getByRole('button', { name: 'Confirm and resume' })
+  await expect(dialog).toContainText('This list is not complete')
+  await expect(send).toBeDisabled()
+  insightFails = false
+  await dialog.getByRole('button', { name: 'Try again' }).click()
+  await expect(dialog).toContainText('Update the behavior for the changed statement REQ-1.')
+  // The Playwright report carries both images for the reviewer.
+  for (const width of [375, 1280]) {
+    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+    const name = `impact-resume-${width}.png`
+    await page.setViewportSize({ width, height: 900 })
+    const body = await page.screenshot({ path: shots ? join(shots, name) : undefined, animations: 'disabled' })
+    await test.info().attach(name, { body, contentType: 'image/png' })
+  }
+  expect(confirms).toEqual([])
+  await send.click()
+  await expect(dialog).toHaveCount(0)
+  await expect
+    .poll(() => confirms)
+    .toEqual([{ path: '/v1/requirements/req-resume/versions/2/confirm', ifMatch: '"1"' }])
 }
 
 // The card separates a cited document with a pending revision from one without:

@@ -20,6 +20,7 @@ import { NextActionCard } from './next-action-card'
 import { isReviewable } from './review-panel'
 import { TaskActivityTabs, useTaskActivityView } from './task-activity-tabs'
 import { TaskContextCard } from './task-context-card'
+import { TaskDecisions } from './task-decisions'
 import { TaskAgentPrompt, TaskDependencies, TaskFacts, TaskIdentity } from './task-header'
 import { TaskControlsPlaceholder, TaskLoadError } from './task-load-error'
 import { TaskPlanSection } from './task-plan-section'
@@ -282,6 +283,7 @@ function SheetBody({
       <TaskFacts item={item} variant="sheet" columns="one" className="mt-0" />
       <TaskDependencies key={`dependencies:${taskKey}`} item={item} variant="sheet" />
       <TaskPlanSection item={item} variant="sheet" />
+      <TaskDecisions taskId={item.task.id} />
       <TaskContextCard
         key={`context:${taskKey}`}
         taskId={item.task.id}
