@@ -759,18 +759,18 @@ func TestRolePromptsEnforceOperatorAuthorityBoundary(t *testing.T) {
 
 func TestRequirementCitationContractsAreAuthorityAware(t *testing.T) {
 	t.Parallel()
-	requirements := []core.ServedRequirementContext{{ID: "req-runtime", Title: "Runtime", Version: 2, Statements: []core.RequirementStatement{{ID: "REQ-3", Statement: "Retries stop.", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-3.1", Statement: "Retry state is durable."}}}}}}
+	requirements := []core.ServedRequirementContext{{ID: "req-runtime", Title: "Runtime", Version: 2, Statements: []core.RequirementStatement{{ID: "REQ-3", Statement: "Retries stop.", UserStory: &core.RequirementUserStory{AsA: "operator", IWant: "retries to stop", SoThat: "the queue drains"}, AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-3.1", Statement: "Retry state is durable."}}}}}}
 	implement := WithRequirementCitationContract("implement", core.StageImplement, requirements)
 	review := WithRequirementCitationContract("review", core.StageReview, requirements)
 	unlinked := WithRequirementCitationContract("review", core.StageReview, nil)
 	unlinkedImplement := WithRequirementCitationContract("implement", core.StageImplement, nil)
 	commentRule := []string{"plain-English reason", "holds no requirement, acceptance-criterion, or decision ID", "`// case: <ID>`"}
-	for _, required := range append([]string{"REQ-3: Retries stop.", "AC-3.1: Retry state is durable.", "in the pull request description"}, commentRule...) {
+	for _, required := range append([]string{"REQ-3: Retries stop.", "User story: as operator, I want retries to stop, so that the queue drains", "AC-3.1: Retry state is durable.", "in the pull request description"}, commentRule...) {
 		if !strings.Contains(implement, required) {
 			t.Fatalf("implement contract missing %q: %s", required, implement)
 		}
 	}
-	for _, required := range []string{"Pinned served requirement citation authority", "req-runtime v2", "against the pinned versions above", "approved governing execution plan", "unknown_ids", "not a claim of exhaustive source parsing"} {
+	for _, required := range []string{"User story: as operator, I want retries to stop, so that the queue drains", "Pinned served requirement citation authority", "req-runtime v2", "against the pinned versions above", "approved governing execution plan", "unknown_ids", "not a claim of exhaustive source parsing"} {
 		if !strings.Contains(review, required) {
 			t.Fatalf("review contract missing %q: %s", required, review)
 		}

@@ -682,7 +682,7 @@ func (m *memory) proposeDriftAmendmentLocked(ctx context.Context, workspace, key
 	}
 	proposal.Workspace, proposal.RequirementID = workspace, requirement.ID
 	proposal.Version, proposal.CreatedAt = len(versions)+1, now
-	m.requirementVersions[requirementKey] = append(versions, proposal)
+	m.requirementVersions[requirementKey] = append(versions, proposal.Clone())
 	requirement.UpdatedAt = now
 	m.requirements[requirementKey] = requirement
 	m.monitorDrift[key] = drift
@@ -754,10 +754,13 @@ func DriftAmendmentVersion(drift monitor.Drift, current core.RequirementVersion)
 	content := strings.TrimSpace(current.Content[:index]) + "\n\n" + change + "\n\n" + current.Content[index:]
 	proposal := core.RequirementVersion{
 		RequirementID: current.RequirementID, Content: content,
-		Statements: append([]core.RequirementStatement(nil), current.Statements...),
+		Statements: current.Clone().Statements,
 		Origin:     core.RequirementOriginDriftAmendment, OriginDriftID: drift.ID,
 		// The amendment changes the text only, so the requirement keeps its place.
 		ParentID: current.ParentID,
+		// A version without the replacements would lose what the conversion
+		// recorded for the old IDs.
+		RequirementMetadata: current.RequirementMetadata.Clone(),
 	}
 	if err := NormalizeRequirementVersionDocument(&proposal); err != nil {
 		return core.RequirementVersion{}, err

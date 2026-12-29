@@ -14,13 +14,17 @@ import (
 const requirementParentMigrationVersion = 216
 
 // addRequirementParentColumns lets a test write through the current store on a
-// schema from before migration 216. The migration then finds the columns.
+// schema from before migration 216. It adds the column of migration 217 too,
+// because the store reads both. Each migration then finds its columns.
 func addRequirementParentColumns(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	for _, table := range []string{"requirements", "requirement_versions"} {
 		if _, err := pool.Exec(t.Context(), `ALTER TABLE `+table+` ADD COLUMN parent_id text`); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := pool.Exec(t.Context(), `ALTER TABLE requirement_versions ADD COLUMN IF NOT EXISTS requirement_metadata jsonb`); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -60,6 +64,10 @@ func TestRequirementParentMigrationIntegration(t *testing.T) {
 		}
 	}
 	insert("req-older-server")
+	// The store reads the column of the next migration too.
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE requirement_versions ADD COLUMN IF NOT EXISTS requirement_metadata jsonb`); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"req-old", "req-older-server"} {
 		requirement, err := st.GetRequirement(ctx, id)
 		if err != nil || requirement.ParentID != "" || requirement.CurrentVersion != 1 {

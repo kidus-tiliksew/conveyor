@@ -70,6 +70,7 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 	RunDocumentTitleConformance(t, factory)
 	t.Run("dismissed draft reuse", func(t *testing.T) { runDismissedDraftReuse(t, factory) })
 	t.Run("requirement parents", func(t *testing.T) { runRequirementParents(t, factory) })
+	t.Run("requirement metadata", func(t *testing.T) { runRequirementMetadata(t, factory) })
 
 	t.Run("requirement and system design archive lifecycle", func(t *testing.T) {
 		fixture := factory(t, requirementConformanceRepos)

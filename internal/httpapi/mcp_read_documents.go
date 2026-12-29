@@ -110,10 +110,42 @@ func (s *Server) mcpDocumentIdentity(ctx context.Context, a map[string]any) (map
 	}
 	return p, nil
 }
+
+// mcpRequirementResolution serves the local_id mode of get_document. It returns
+// the statement or criterion that the ID names and no other document text.
+func (s *Server) mcpRequirementResolution(ctx context.Context, a, p map[string]any) (map[string]any, error) {
+	if readString(a, "kind") != "requirement" {
+		return nil, fmt.Errorf("local_id needs kind requirement")
+	}
+	// An absent version reads the current one, and the resolver then refuses a
+	// requirement without a confirmed version.
+	version, explicit := selectDocumentVersion(a, p)
+	read := 0
+	if explicit {
+		read = version
+	}
+	resolution, err := store.ResolveRequirementLocalID(ctx, s.Store, readString(a, "document_id"), readString(a, "local_id"), read)
+	if err != nil {
+		return nil, mcpReadFailure(err)
+	}
+	if resolution.Archived && !readBool(a, "include_archived") {
+		return nil, fmt.Errorf("archived replacement requirement %s: explicit include_archived required", resolution.TargetRequirementID)
+	}
+	labelDocumentVersion(p, resolution.SourceVersion, explicit)
+	// The labels of the target are in the resolution. This read shows no text of
+	// the requirement that was asked, so it claims no authority for it.
+	delete(p, "active_authority")
+	p["resolution"] = resolution
+	return p, nil
+}
+
 func (s *Server) mcpDocumentRead(ctx context.Context, a map[string]any) (map[string]any, error) {
 	p, err := s.mcpDocumentIdentity(ctx, a)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := a["local_id"]; ok {
+		return s.mcpRequirementResolution(ctx, a, p)
 	}
 	version, explicit := selectDocumentVersion(a, p)
 	if version == 0 {
@@ -131,6 +163,8 @@ func (s *Server) mcpDocumentRead(ctx context.Context, a map[string]any) (map[str
 		}
 		p["content"] = v.Content
 		p["statements"] = v.Statements
+		p["format"] = v.Format
+		p["related_requirement_ids"] = append([]string{}, v.RelatedRequirementIDs...)
 		p["origin"] = v.Origin
 		p["origin_task_id"] = v.OriginTaskID
 		p["confirmed_by"] = v.ConfirmedBy

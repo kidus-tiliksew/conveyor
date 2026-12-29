@@ -955,3 +955,44 @@ func TestRenewalRefusalIdentity(t *testing.T) {
 		t.Fatalf("the owner's renewal left %+v, want a longer lease and one lease event on the live order alone", after)
 	}
 }
+
+// A citation of the current version of a converted requirement can use the old
+// number. A citation of an earlier version keeps to the text of that version.
+func TestCheckpointCitationFollowsAConversion(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	propose := func(version core.RequirementVersion) {
+		t.Helper()
+		version.RequirementID, version.Content, version.Origin = "req-converted", "# Converted", core.RequirementOriginOperator
+		var err error
+		if version.Format == "" {
+			_, version, err = st.CreateRequirement(ctx, core.Requirement{ID: version.RequirementID, Title: "Converted"}, version)
+		} else {
+			version, err = st.ProposeRequirementVersion(ctx, version)
+		}
+		if err == nil {
+			_, _, err = st.ConfirmRequirementVersion(ctx, version.RequirementID, version.Version)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	propose(core.RequirementVersion{Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "One."}, {ID: "REQ-2", Statement: "Two."}}})
+	propose(core.RequirementVersion{
+		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Both.", UserStory: &core.RequirementUserStory{AsA: "reader", IWant: "both", SoThat: "it is one"},
+			AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Both show."}}}},
+		RequirementMetadata: core.RequirementMetadata{Format: core.RequirementFormatStory, LegacyReplacements: []core.RequirementReplacement{
+			{SourceID: "REQ-1", TargetRequirementID: "req-converted"}, {SourceID: "REQ-2", TargetRequirementID: "req-converted"}}},
+	})
+	service := &Service{Store: st}
+	for _, c := range []struct {
+		version int
+		clause  string
+		known   bool
+	}{{2, "REQ-2", true}, {2, "AC-1.1", true}, {2, "REQ-3", false}, {2, "Overview", false}, {1, "REQ-2", true}, {1, "AC-1.1", false}} {
+		exists, known, err := service.checkpointCitation(ctx, core.WorkOrderAuthorityConflictCitation{DocumentID: "req-converted", CitedVersion: c.version, StatementOrSectionID: c.clause})
+		if err != nil || !exists || known != c.known {
+			t.Fatalf("v%d %s: exists=%t known=%t err=%v, want known=%t", c.version, c.clause, exists, known, err, c.known)
+		}
+	}
+}
