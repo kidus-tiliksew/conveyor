@@ -8,8 +8,9 @@ for getting work to agree with these documents, or for noticing when it doesn't.
 
 That makes the corpus the center of the factory in a concrete sense. Served
 requirements become the acceptance criteria a reviewer must classify the
-delivery against. Confirmed decisions are citable authority. The System Designs
-that remain are pinned into review context and armed as drift tripwires.
+delivery against. Confirmed decisions are citable authority. The remaining System
+Designs that govern paths are pinned into review context and armed as drift
+tripwires.
 
 When the corpus is empty, reviews have nothing
 to hold work to and the misalignment machinery has nothing to detect, and
@@ -21,7 +22,8 @@ Documents are either normative or informative.
 
 Normative documents can be cited and gate reviews: requirements, decisions, and
 the System Design documents that have not retired. Requirements and decisions
-take precedence over a System Design, and only a System Design arms drift.
+take precedence over a System Design. Only a System Design that governs paths
+arms drift.
 
 Informative documents are reference material: product overviews, roadmaps,
 anything uploaded as Markdown. They carry no authority (DEC-304(5)) and cannot be
