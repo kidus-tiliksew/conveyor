@@ -134,7 +134,7 @@ func (f *deltaFixture) sessionID() string { return fmt.Sprintf("delta-implemente
 func (f *deltaFixture) claim(t *testing.T, id string) {
 	t.Helper()
 	f.session++
-	if _, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, id, core.WorkOrderClaim{SessionID: f.sessionID(), ClientToken: "delta-token", ClaimantID: core.TaskRunClaimantID("usr-delta"), OwnerUserID: "usr-delta", Agent: "codex", Model: "implementer", Lease: time.Hour}); err != nil {
+	if _, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, id, core.WorkOrderClaim{SessionID: f.sessionID(), ClientToken: "delta-token", ClaimantID: core.TaskRunClaimantID("usr-delta"), OwnerUserID: "usr-delta", Agent: "codex", Model: "implementer", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	f.implement = id
@@ -482,12 +482,12 @@ func TestDeltaReviewStaleApprovalRecordsNoScope(t *testing.T) {
 	if !submissionMarksApprovalStale(task, order) {
 		t.Fatal("a conflict fix from the approved head did not mark the approval stale")
 	}
-	fields, err := f.service.submissionReviewScope(f.ctx, task, order, "acme/app", deltaBase, deltaHead)
+	fields, err := f.service.submissionReviewScope(f.ctx, task, order, "acme/app", deltaBase, deltaHead, false)
 	if err != nil || fields != nil {
 		t.Fatalf("stale submission fields=%v err=%v", fields, err)
 	}
 	task.ApprovalStale = true
-	if fields, err = f.service.submissionReviewScope(f.ctx, task, core.WorkOrder{}, "acme/app", deltaBase, deltaHead); err != nil || fields != nil {
+	if fields, err = f.service.submissionReviewScope(f.ctx, task, core.WorkOrder{}, "acme/app", deltaBase, deltaHead, false); err != nil || fields != nil {
 		t.Fatalf("submission while stale fields=%v err=%v", fields, err)
 	}
 	if f.ancestryCalls != 0 {

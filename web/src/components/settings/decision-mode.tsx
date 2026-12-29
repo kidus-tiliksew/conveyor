@@ -89,7 +89,9 @@ function DecisionModeCard({ workspace, level, id }: Props) {
                 )}
               </div>
               <p className="text-xs leading-5 text-muted">
-                Conveyor saves this choice but does not act on it yet. Decisions and approvals work as before.
+                Agents can record choices within this mode. Each choice waits for review and takes effect when its task
+                merges. When you allow less, you must adopt or dismiss each waiting choice that goes beyond the new
+                mode.
               </p>
               {canEdit && editing && (
                 <DecisionModeForm

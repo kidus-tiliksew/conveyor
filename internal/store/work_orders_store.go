@@ -863,6 +863,14 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			return err
 		}
 	}
+	rows := m.decisionRowsLocked(ctx)
+	pendingDecisions, err := rows.TaskPending(task.ID)
+	if err != nil {
+		return err
+	}
+	if err := ValidateDecisionCoverage(decision.DecisionCoverage, decision.Verdict, pendingDecisions); err != nil {
+		return err
+	}
 	// An enforcing task's ratings, authors, and live trust state decide the
 	// merge hold when the round settles. The memory store cannot roll back, so
 	// it reads them before its first write and a read error changes nothing
@@ -920,6 +928,9 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			// An approval of a commit that failed verification covers no later
 			// round, and it ends what the seat covered before.
 			covering = "changes_requested"
+		}
+		if err := RecordVerdictDecisions(rows, decision, covering); err != nil {
+			return err
 		}
 		switch covering {
 		case "approve":
@@ -1266,6 +1277,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 	}
 	if len(decision.Findings) > 0 {
 		payload["findings"] = decision.Findings
+	}
+	if len(decision.DecisionCoverage) > 0 {
+		payload["decision_coverage"] = decision.DecisionCoverage
 	}
 	return core.JSONPayload(payload)
 }

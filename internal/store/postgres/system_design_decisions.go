@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
@@ -81,6 +82,109 @@ func (r *decisionRows) RecomputeSweep(decision core.Decision) error {
 	return recomputeDecisionSupersessionSweepTx(r.ctx, r.tx, r.q, decision)
 }
 
+func (r *decisionRows) DecisionState(taskID string) (store.TaskDecisionState, error) {
+	return decisionStateTx(r.ctx, r.tx, taskID)
+}
+
+func (r *decisionRows) PendingFactoryOwned(taskID string) ([]core.Decision, error) {
+	return r.factory(` FOR UPDATE`, `lifecycle='pending' AND owner_kind='factory' AND ($2='' OR origin_task_id=$2)`, taskID)
+}
+
+func (r *decisionRows) RequireConfirmation(decision core.Decision, requiredBy string, at time.Time) error {
+	_, err := r.tx.Exec(r.ctx, `INSERT INTO decision_confirmations(workspace_id,task_id,decision_id,required_by,required_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, workspace(r.ctx), decision.OriginTaskID, decision.ID, requiredBy, at)
+	return err
+}
+
+func (r *decisionRows) RecordDecisionReview(review store.DecisionReview) error {
+	_, err := r.tx.Exec(r.ctx, `INSERT INTO decision_reviews(workspace_id,task_id,review_round,review_seat,head_sha,work_order_id,approved,decision_ids,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		workspace(r.ctx), review.TaskID, review.Round, review.Seat, review.HeadSHA, review.WorkOrderID, review.Approved, core.JSONPayload(review.DecisionIDs), review.At)
+	return err
+}
+
+// decisionStateReader is the store or one transaction.
+type decisionStateReader interface {
+	decisionModeReader
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func decisionStateTx(ctx context.Context, from decisionStateReader, taskID string) (store.TaskDecisionState, error) {
+	var state store.TaskDecisionState
+	var err error
+	if state.Modes, err = decisionModesTx(ctx, from, workspace(ctx), store.DecisionModeTarget{Scope: store.DecisionModeTask, ID: taskID}); err != nil {
+		return state, err
+	}
+	if err = from.QueryRow(ctx, `SELECT repo_name FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), taskID).Scan(&state.Repository); err != nil {
+		return state, notFound(err, "task %s", taskID)
+	}
+	ids := func(query string) ([]string, error) {
+		rows, err := from.Query(ctx, query, workspace(ctx), taskID)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	if state.ConfirmationRequired, err = ids(`SELECT decision_id FROM decision_confirmations WHERE workspace_id=$1 AND task_id=$2 ORDER BY decision_id`); err != nil {
+		return state, err
+	}
+	state.Reviewed, err = ids(`SELECT DISTINCT jsonb_array_elements_text(decision_ids) FROM decision_reviews WHERE workspace_id=$1 AND task_id=$2 AND approved`)
+	return state, err
+}
+
+// lockDecisionPolicyTx locks the workspace's own mode row, which it creates when
+// no person set a mode. Every writer that reads a mode to permit a decision, and
+// every writer that changes one, holds it, so neither can miss the other.
+func lockDecisionPolicyTx(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, decisionModeReserve, workspace(ctx), string(store.DecisionModeWorkspace), workspace(ctx)); err != nil {
+		return err
+	}
+	var mode pgtype.Text
+	return tx.QueryRow(ctx, decisionModeLock, workspace(ctx), string(store.DecisionModeWorkspace), workspace(ctx)).Scan(&mode)
+}
+
+// lockDecisionPolicyChangeTx also waits for each merge act that relies on the
+// present modes. It comes before every row lock of the change.
+func lockDecisionPolicyChangeTx(ctx context.Context, tx pgx.Tx) error {
+	if err := lockTaskOperationTx(ctx, tx, workspace(ctx), store.DecisionPolicyLockKey); err != nil {
+		return err
+	}
+	return lockDecisionPolicyTx(ctx, tx)
+}
+
+// recordSubmittedDecisionsTx stores the decisions of one submission with their
+// receipt. order is the row as it was before the submission changed it.
+func (s *Store) recordSubmittedDecisionsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID, headSHA string, prepared *store.PreparedTaskDecisions, order core.WorkOrder) error {
+	if prepared == nil {
+		return nil
+	}
+	if err := lockDecisionPolicyTx(ctx, tx); err != nil {
+		return err
+	}
+	recorded, err := store.RecordTaskDecisions(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, taskID, prepared, order)
+	if err != nil {
+		return err
+	}
+	return insertEvent(ctx, q, store.TaskDecisionReceiptEvent(order, headSHA, recorded))
+}
+
+// reviewedDecisionRowsTx returns the rows for a verdict on the task, and nil when
+// no decision waits for it.
+func (s *Store) reviewedDecisionRowsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string) (*decisionRows, []core.Decision, error) {
+	rows := &decisionRows{s: s, ctx: ctx, tx: tx, q: q}
+	pending, err := rows.TaskPending(taskID)
+	return rows, pending, err
+}
+
+// GetTaskDecisionState implements store.DocumentStore.
+func (s *Store) GetTaskDecisionState(ctx context.Context, taskID string) (store.TaskDecisionState, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetTaskDecisionState")
+	state, err := decisionStateTx(ctx, s.boundary, taskID)
+	if err != nil {
+		return state, err
+	}
+	state.Pending, err = s.ListTaskPendingDecisions(ctx, taskID)
+	return state, err
+}
+
 func nullDecisionTime(at time.Time) any {
 	if at.IsZero() {
 		return nil
@@ -141,7 +245,7 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 // WithDecisionReplaceLocks nests session locks, which all sit on the one
 // connection that holds the task's lock.
 func (s *Store) WithDecisionReplaceLocks(ctx context.Context, _ string, decisionIDs []string, fn func(context.Context) error) error {
-	return store.NestDecisionReplaceLocks(ctx, s.WithTaskSideEffectLock, decisionIDs, fn)
+	return store.NestDecisionLocks(ctx, s.WithTaskSideEffectLock, store.DecisionMergeLockKeys(decisionIDs), fn)
 }
 
 func (s *Store) ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error) {
@@ -165,6 +269,9 @@ func (s *Store) RecordTaskDecision(ctx context.Context, request store.TaskDecisi
 	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
 		order, err := lockedUploadOrderTx(ctx, rows.tx, request.TaskID, request.Claim.WorkOrderID)
 		if err != nil {
+			return core.Decision{}, err
+		}
+		if err = lockDecisionPolicyTx(ctx, rows.tx); err != nil {
 			return core.Decision{}, err
 		}
 		return store.RecordTaskDecision(ctx, rows, request, decision, order)
@@ -204,6 +311,9 @@ func (s *Store) settleTaskDecisionsTx(ctx context.Context, tx pgx.Tx, q *db.Quer
 	// lock. A start-over holds document rows by now, and an archive takes this
 	// lock before those rows.
 	if state == core.TaskMerged {
+		if err := lockDecisionPolicyTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
 			return err
 		}

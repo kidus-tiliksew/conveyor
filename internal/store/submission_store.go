@@ -252,6 +252,9 @@ type ImplementationSubmission struct {
 	// non-fast-forward submission (BehindBy > 0 or unknown ancestry) reopens
 	// the full review panel (AC-16.3).
 	ResetSeatCoverage bool
+	// Decisions are the pending decisions that the submitting session records.
+	// They commit with the submission or not at all.
+	Decisions *taskops.DecisionBatch
 }
 
 // SubmissionReviewSeats is a submission's admitted review seat declaration
@@ -518,6 +521,10 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	if err != nil {
 		return core.Job{}, err
 	}
+	decisions, err := PrepareTaskDecisions(ctx, nil, request.Order.TaskID, request.Decisions)
+	if err != nil {
+		return core.Job{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	order := request.Order
@@ -551,7 +558,14 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 			return core.Job{}, err
 		}
 	}
+	recordDecisions, err := planTaskDecisions(ctx, m.decisionRowsLocked(ctx), order.TaskID, decisions, m.workOrders[order.ID])
+	if err != nil {
+		return core.Job{}, err
+	}
 	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
+		return core.Job{}, err
+	}
+	if err := m.recordSubmittedDecisionsLocked(ctx, order, order.HeadSHA, recordDecisions); err != nil {
 		return core.Job{}, err
 	}
 	if len(request.FindingDispositions) > 0 {

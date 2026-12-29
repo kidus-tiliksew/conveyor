@@ -1687,8 +1687,23 @@ func (s *Store) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, i
 	if !lease.ValidFor(id) {
 		return core.Task{}, fmt.Errorf("task lifecycle mutation requires a valid taskops lease")
 	}
+	decisions, err := store.PrepareTaskDecisions(ctx, s, id, command.Decisions)
+	if err != nil {
+		return core.Task{}, err
+	}
 	var result core.Task
-	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
+	err = s.taskTx(ctx, id, func(tx *sql.Tx) error {
+		if decisions != nil {
+			// The plan's claim is still live here: its order completes after the
+			// plan version commits.
+			order, err := lockedOrderRow(ctx, tx, command.Decisions.WorkOrderID)
+			if err != nil {
+				return err
+			}
+			if err = recordSubmittedDecisionsTx(ctx, tx, id, "", decisions, order); err != nil {
+				return err
+			}
+		}
 		var applyErr error
 		result, applyErr = s.applyTaskCommandTx(ctx, tx, id, command)
 		return applyErr

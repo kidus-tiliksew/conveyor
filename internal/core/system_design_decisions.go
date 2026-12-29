@@ -289,6 +289,7 @@ const (
 	DecisionStopCost         DecisionStop = "cost"
 	DecisionStopDataAccess   DecisionStop = "data_access"
 	DecisionStopIrreversible DecisionStop = "irreversible_act"
+	DecisionStopHumanOwned   DecisionStop = "human_decision"
 )
 
 // DecisionPolicy is what trusted server code knows about one factory decision.
@@ -299,6 +300,9 @@ type DecisionPolicy struct {
 	// lists the ones that were found.
 	SafetyAssessed bool
 	Stops          []DecisionStop
+	// SafetyGap names the evidence that was missing when SafetyAssessed is
+	// false, so an author can supply it.
+	SafetyGap string
 }
 
 // Refusal states why the factory cannot make a decision of this kind, or
@@ -313,11 +317,32 @@ func (p DecisionPolicy) Refusal(kind DecisionKind) string {
 	default:
 		return "ask mode needs a person for every decision"
 	}
-	if !p.SafetyAssessed {
-		return "the decision was not checked for effects that need a person"
-	}
 	if len(p.Stops) > 0 {
-		return fmt.Sprintf("the decision needs a person because of %s", p.Stops[0])
+		reasons := make([]string, len(p.Stops))
+		for i, stop := range p.Stops {
+			if reasons[i] = decisionStopReasons[stop]; reasons[i] == "" {
+				reasons[i] = "it has the effect " + string(stop)
+			}
+		}
+		return "the decision needs a person because " + strings.Join(reasons, ", and ")
+	}
+	if !p.SafetyAssessed {
+		reason := "the decision was not checked for effects that need a person"
+		if p.SafetyGap != "" {
+			reason += ": " + p.SafetyGap
+		}
+		return reason
 	}
 	return ""
+}
+
+// ModePermits reports whether the mode alone allows a decision of this kind.
+func (m DecisionModes) ModePermits(kind DecisionKind) bool {
+	switch m.Effective() {
+	case DecisionModeAuto:
+		return kind == DecisionStandard || kind == ""
+	case DecisionModeProductOnly:
+		return true
+	}
+	return false
 }

@@ -92,7 +92,13 @@ func (s *Store) SetDecisionMode(ctx context.Context, target store.DecisionModeTa
 				return err
 			}
 		}
+		if err := lockTaskOperationTx(ctx, tx, workspaceID, store.DecisionPolicyLockKey); err != nil {
+			return err
+		}
 		if _, err := decisionModesTx(ctx, tx, workspaceID, target); err != nil {
+			return err
+		}
+		if err := lockDecisionPolicyTx(ctx, tx); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, decisionModeReserve, workspaceID, string(target.Scope), target.ID); err != nil {
@@ -112,6 +118,9 @@ func (s *Store) SetDecisionMode(ctx context.Context, target store.DecisionModeTa
 				insert = insertEvent
 			}
 			if err := insert(ctx, q, event); err != nil {
+				return err
+			}
+			if err := store.RequireNarrowedConfirmations(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, ""); err != nil {
 				return err
 			}
 		}

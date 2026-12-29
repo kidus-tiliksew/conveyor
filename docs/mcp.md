@@ -1080,13 +1080,58 @@ their embedded snapshots.
 
 | Tool | What it does |
 |---|---|
-| `submit_plan` | Submit a Markdown execution plan for a claimed plan-stage order. The plan opens with a What changes section that tells the person who approves it what will be different when the task is done, then has the Approach, Files touched, Ordering, Risks, and Done criteria headings; decomposition must be empty. A plan without What changes as its first heading, or with an empty What changes section, is refused with a message that names the section. A plan version recorded before this rule stays readable, and only a new submission must open with What changes. Optional `base_commit` is the planner checkout's `HEAD`, 40 lowercase hexadecimal characters, and the plan version records it with origin `plan_order`. Validation failures, a malformed `base_commit` included, leave the order claimed for correction and record no plan version. No submission approves a plan: the plan state moves to plan awaiting approval and the task waits at the plan approval gate for a person's decision, so the result's `approved` is always false. |
+| `submit_plan` | Submit a Markdown execution plan for a claimed plan-stage order. The plan opens with a What changes section that tells the person who approves it what will be different when the task is done, then has the Approach, Files touched, Ordering, Risks, and Done criteria headings; decomposition must be empty. A plan without What changes as its first heading, or with an empty What changes section, is refused with a message that names the section. A plan version recorded before this rule stays readable, and only a new submission must open with What changes. Optional `base_commit` is the planner checkout's `HEAD`, 40 lowercase hexadecimal characters, and the plan version records it with origin `plan_order`. Validation failures, a malformed `base_commit` included, leave the order claimed for correction and record no plan version. No submission approves a plan: the plan state moves to plan awaiting approval and the task waits at the plan approval gate for a person's decision, so the result's `approved` is always false. Optional [`factory_decisions`](#factory-decisions) records pending engineering decisions with the plan version. |
 | `upload_implementer_evidence` | Attach one optional screenshot or recording to the task as review evidence, under your own live implement claim. No submission needs one. See [Evidence from the implementer](#evidence-from-the-implementer). |
-| `submit_for_review` | End of implementation: opens or reuses the pushed branch's PR and dispatches the independent review round. A successful call ends the implementation claim, and the session continues the `conveyor-work` delivery loop. |
-| `submit_review_verdict` | Submit `approve` or `changes_requested` with a reason code, summary, feedback, requirement citations, done-criteria coverage, and a governance assessment, all validated against the pinned snapshot. A verdict states no risk tier. A risk agent rates the change. Conveyor refuses a verdict that sends `risk_tier` or `risk_reason`, whatever the value, names the field, and keeps the seat claimed. An accepted verdict records no rating and adds no seat (`req-risk-based-review` AC-5.7; `component-review` invariant 13; `component-mcp-protocol` invariant 42). |
+| `submit_for_review` | End of implementation: opens or reuses the pushed branch's PR and dispatches the independent review round. A successful call ends the implementation claim, and the session continues the `conveyor-work` delivery loop. Optional [`factory_decisions`](#factory-decisions) records pending engineering decisions with the change. |
+| `submit_review_verdict` | Submit `approve` or `changes_requested` with a reason code, summary, feedback, requirement citations, done-criteria coverage, and a governance assessment, all validated against the pinned snapshot. When the order lists `pending_decisions`, `decision_coverage` judges each one once. A verdict states no risk tier. A risk agent rates the change. Conveyor refuses a verdict that sends `risk_tier` or `risk_reason`, whatever the value, names the field, and keeps the seat claimed. An accepted verdict records no rating and adds no seat (`req-risk-based-review` AC-5.7; `component-review` invariant 13; `component-mcp-protocol` invariant 42). |
 | `submit_risk_rating` | Complete a claimed risk order with a rating of the plan version or head the order names. Arguments: `workspace_id`, `work_order_id`, `session_id`, `tier`, and `reason`. `tier` is `low`, `medium`, or `high`. `reason` is one non-blank line of at most 1000 characters that states why. Requires `claim_work` and the caller's own live claim on a risk-stage order: the session must be the one that claimed it, and its lease and execution deadline must not have passed. A missing `tier` or `reason`, a value that is not a string, an unknown tier, and a blank, multi-line, or oversized reason are refused, record nothing, and leave the order claimed for a corrected call. A call on another stage's order is refused with `work order is not a risk order`, and a call from another person's credential, another session, an expired lease, a cancelled order, or another workspace is refused with the usual claim error. An accepted call completes the order and appends one rating with source `risk_agent`, the order, the model its claim reported, and, for a head, the base and the changed paths and matched path rules stored on the order. Nothing in the rating except `tier` and `reason` comes from the call. A replay by the session that completed the order returns the recorded rating and writes nothing. The answer, first or replayed, carries `work_order_id`, `task_id`, `state`, and `rating` in the served shape of `get_task`: `covered_path_count` in place of the covered paths, and `path_count` in place of each matched rule's `paths`. The stored rating keeps both lists (`req-risk-based-review` AC-12.2; `component-work-orders` invariant 65). |
 | `await_review` | Long-poll for the round's verdict on a submitted implementation order. The implementation session calls it after submission; a verifier or reviewer it started does not. |
 | `request_plan_revision` | The repository-reality escape hatch, on any implement claim. On a task whose planning is completed, it asks to revise the approved plan that cannot be executed as written. On a task with no plan required, it asks that the task be planned and contests no plan version. Requires `claim_work`, the caller's own live implement claim, and a rationale; the order returns to the queue behind an operator gate. An approved request sets planning needed and returns the task to the plan stage; a declined one returns it to implementation and keeps its plan state. |
+
+### Factory decisions
+
+`submit_plan` and `submit_for_review` take an optional `factory_decisions` array.
+`POST /v1/work-orders/{id}/submit-for-review` takes the same field. Every other
+tool refuses it. The [decision mode](tasks.md#decision-modes) of the task says
+what a session can record. `get_work_order` gives a plan or implementation
+session that mode as `decision_mode`, with `pending_decisions`.
+
+Each item holds only the content of a decision: `kind` (`standard` or
+`architecture`), `summary`, `statement`, `context`, `alternatives_rejected`, and
+`requirement_ids` or `governs`. It can also hold `supersedes`, and for an
+architecture decision `target_state`, `transition_rules`, and `rollback_plan`.
+Conveyor sets the author, owner, status, and task, and refuses an item that
+names one of them.
+
+The `context` must state each effect that can need a person, with a reason:
+
+```markdown
+## Effects
+
+- Requirements: None. The promises stay the same.
+- Cost: None. The library is free.
+- Data access: None. The same people read the data.
+- Irreversible acts: None. A later change can remove it.
+```
+
+Conveyor also looks for these effects in the text and in the governed paths. It
+refuses a decision when an effect is present, when a line or its reason is
+missing, or when the scope is too wide to judge. A stated "None" never clears an
+effect that Conveyor finds. The refusal holds the question for a person. In
+Product-only mode the question gives the effect on the product. In the other
+modes it also gives the technical choice and the rejected alternatives.
+
+The decisions commit with the submission or not at all, and one refused decision
+refuses the submission. The result lists the recorded IDs as `factory_decisions`.
+A task holds at most 20 pending decisions, with at most 32 KiB of text together.
+A replayed submission answers the same IDs and records no other decision.
+
+Every review seat receives the complete list as `pending_decisions`. The verdict
+judges each one in `decision_coverage`, with `decision_id`, `judgment`
+(`accepted` or `rejected`), and `summary`. Conveyor refuses a verdict that leaves
+one out or names another, and an approval that rejects one. A pending decision is
+not authority: it never belongs in `cited_ids`. A submission that records a
+decision opens every seat again.
 
 ## Proposing authority
 

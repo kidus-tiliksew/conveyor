@@ -322,6 +322,10 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		return core.Job{}, err
 	}
 	order := request.Order
+	decisions, err := store.PrepareTaskDecisions(ctx, s, order.TaskID, request.Decisions)
+	if err != nil {
+		return core.Job{}, err
+	}
 	var lifecycleErr error
 	var completed core.Job
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
@@ -335,8 +339,17 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		// The order update takes the task lock first, matching claim and
 		// release ordering; any later refusal rolls the update back.
 		var err error
+		var claimed core.WorkOrder
+		if decisions != nil {
+			if claimed, err = lockedUploadOrderTx(ctx, tx, order.TaskID, order.ID); err != nil {
+				return err
+			}
+		}
 		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview)
 		if err != nil || lifecycleErr != nil {
+			return err
+		}
+		if err = s.recordSubmittedDecisionsTx(ctx, tx, q, order.TaskID, order.HeadSHA, decisions, claimed); err != nil {
 			return err
 		}
 		var current core.JobState

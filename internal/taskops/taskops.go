@@ -55,6 +55,13 @@ func ExecuteWorkOrder[T any](ctx context.Context, backend Backend, taskID string
 	return apply(TaskLease{taskID: taskID, command: string(command), seal: &leaseSeal{}})
 }
 
+// DecisionBatch holds the pending decisions that one submission records and the
+// claim that permits them. Its server caller fills it from the live claim.
+type DecisionBatch struct {
+	WorkOrderID, SessionID, ClaimantID string
+	Decisions                          []core.Decision
+}
+
 // Command is the typed task-lifecycle command envelope. Kind is restricted by
 // the canonical machine; stage fields are projections carried by the commands
 // that advance, bounce, redirect, or recover the pipeline.
@@ -86,6 +93,10 @@ type Command struct {
 	// its risk order commit together (req-task-plan-state AC-1.2;
 	// req-risk-based-review AC-4.7; component-plan-state invariant 9).
 	PlanVersion *core.SpecVersion
+	// Decisions, when set beside PlanVersion, records the pending decisions of
+	// the session that submits the plan. They commit with the version or not
+	// at all.
+	Decisions *DecisionBatch
 	// TriageProceed makes the backend choose Kind, NextStage, and
 	// RecoveryStage from core.TriageProceedStep of the plan state it reads
 	// under the task-operation lock, replacing the caller's values. A plan

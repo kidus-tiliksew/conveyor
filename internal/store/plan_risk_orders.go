@@ -203,6 +203,9 @@ func PlanRiskWorkOrderID(orders []core.RiskOrder, version int) string {
 // plan version without a move into plan awaiting approval.
 func ValidateTaskCommandPlanVersion(command taskops.Command) error {
 	if command.PlanVersion == nil {
+		if command.Decisions != nil {
+			return Refusef("only a command that records a plan version records decisions")
+		}
 		return nil
 	}
 	if command.PlanState == nil || command.PlanState.To != core.PlanAwaitingApproval {

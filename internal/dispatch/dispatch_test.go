@@ -1116,7 +1116,7 @@ func TestPlanSubmissionPreservesSpecGateLifecycleSequences(t *testing.T) {
 					if parseErr != nil {
 						t.Fatal(parseErr)
 					}
-					_, err = d.completeSpecVersion(ctx, task, legacy, "codex", "gpt")
+					_, err = d.completeSpecVersion(ctx, task, legacy, "codex", "gpt", nil)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -1228,7 +1228,7 @@ func TestPlanReviewSeatsPersistenceAndApproval(t *testing.T) {
 		if err != nil || legacy.ReviewSeats != nil {
 			t.Fatalf("legacy spec=%+v err=%v", legacy, err)
 		}
-		version, err := New(st, cfg, nil).completeSpecVersion(ctx, task, legacy, "codex", "gpt")
+		version, err := New(st, cfg, nil).completeSpecVersion(ctx, task, legacy, "codex", "gpt", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

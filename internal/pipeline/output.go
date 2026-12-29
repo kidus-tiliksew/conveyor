@@ -48,6 +48,9 @@ type Review struct {
 	DoneCriteriaCoverage    *core.DoneCriteriaAssessment        `json:"done_criteria_coverage,omitempty"`
 	GovernanceAssessment    *core.GovernanceAssessment          `json:"governance_assessment,omitempty"`
 	Findings                []core.ReviewFinding                `json:"findings,omitempty"`
+	// DecisionCoverage judges each pending decision that the order delivered.
+	// It is separate from the governance assessment, which cites only authority.
+	DecisionCoverage []core.DecisionCoverage `json:"decision_coverage,omitempty"`
 }
 
 type AcceptanceCriterion struct {

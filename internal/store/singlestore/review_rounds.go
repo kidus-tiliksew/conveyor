@@ -456,6 +456,13 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 				return err
 			}
 		}
+		decisionRows, pendingDecisions, err := reviewedDecisionRowsTx(ctx, tx, decision.TaskID)
+		if err != nil {
+			return err
+		}
+		if err := store.ValidateDecisionCoverage(decision.DecisionCoverage, decision.Verdict, pendingDecisions); err != nil {
+			return err
+		}
 		if decision.ClaimSession != "" {
 			if order.State != core.WorkOrderClaimed || order.SessionID != decision.ClaimSession || !order.LeaseExpiresAt.After(time.Now()) {
 				return store.ErrWorkOrderClaimLost
@@ -508,6 +515,9 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 				// An approval of a commit that failed verification covers no
 				// later round, and it ends what the seat covered before.
 				covering = "changes_requested"
+			}
+			if err := store.RecordVerdictDecisions(decisionRows, decision, covering); err != nil {
+				return err
 			}
 			switch covering {
 			case "approve":

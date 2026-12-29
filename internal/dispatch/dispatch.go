@@ -1644,11 +1644,17 @@ func (d *Dispatcher) ApplyExternalReviewPinned(ctx context.Context, task core.Ta
 // names the plan version and its risk order ID, empty when the version got
 // none (req-risk-based-review AC-12.6).
 func (d *Dispatcher) ApplyExternalPlan(ctx context.Context, task core.Task, job core.Job, value pipeline.StructuredPlan, agent, model string) (SubmittedPlan, error) {
+	return d.ApplyExternalPlanDecisions(ctx, task, job, value, agent, model, nil)
+}
+
+// ApplyExternalPlanDecisions is ApplyExternalPlan for a session that also
+// records pending decisions. They commit with the plan version or not at all.
+func (d *Dispatcher) ApplyExternalPlanDecisions(ctx context.Context, task core.Task, job core.Job, value pipeline.StructuredPlan, agent, model string, decisions *taskops.DecisionBatch) (SubmittedPlan, error) {
 	result, err := pipeline.ParseStructuredPlan(value)
 	if err != nil {
 		return SubmittedPlan{}, err
 	}
-	return d.completeSpecVersion(ctx, task, result, agent, model)
+	return d.completeSpecVersion(ctx, task, result, agent, model, decisions)
 }
 
 // SubmittedPlan is a recorded plan version and the ID of the risk order that
@@ -1695,7 +1701,7 @@ func CheckPlanReviewSeats(cfg *config.Config, task core.Task, seats *int) error 
 }
 
 func (d *Dispatcher) completeSpec(ctx context.Context, task core.Task, result pipeline.Spec, agent, model string) error {
-	_, err := d.completeSpecVersion(ctx, task, result, agent, model)
+	_, err := d.completeSpecVersion(ctx, task, result, agent, model, nil)
 	return err
 }
 
@@ -1711,13 +1717,13 @@ func (d *Dispatcher) completeSpec(ctx context.Context, task core.Task, result pi
 // only a person's recorded approval reaches planning completed
 // (component-work-orders invariant 56; req-task-centric-delivery AC-2.1,
 // AC-2.3; DEC-125(6)).
-func (d *Dispatcher) completeSpecVersion(ctx context.Context, task core.Task, result pipeline.Spec, agent, model string) (SubmittedPlan, error) {
+func (d *Dispatcher) completeSpecVersion(ctx context.Context, task core.Task, result pipeline.Spec, agent, model string, decisions *taskops.DecisionBatch) (SubmittedPlan, error) {
 	spec := core.SpecVersion{TaskID: task.ID, Content: result.Markdown, AcceptanceCount: len(result.Acceptance), Acceptance: core.JSONPayload(result.Acceptance), Decomposition: core.JSONPayload(result.Decomposition), Agent: agent, Model: model, ReviewSeats: result.ReviewSeats, Origin: core.PlanOriginPlanOrder}
 	if result.BaseCommit != "" {
 		commit := result.BaseCommit
 		spec.BaseCommit = &commit
 	}
-	if err := d.transitionPlanVersion(ctx, task.ID, core.TaskGateSpec, "", core.StageImplement, &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}, &spec); err != nil {
+	if _, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskGateSpec, "", core.StageImplement, &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}, &spec, 0, decisions); err != nil {
 		return SubmittedPlan{}, err
 	}
 	// The transition committed the version as the latest one, and no other
@@ -1957,6 +1963,7 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 		VerificationAssessment: result.VerificationAssessment, RequirementCitations: result.RequirementCitations, DoneCriteriaAssessment: result.DoneCriteriaCoverage, GovernanceAssessment: result.GovernanceAssessment, Reviewer: reviewer,
 		DocumentationAssessment: result.DocumentationAssessment,
 		Findings:                result.Findings,
+		DecisionCoverage:        result.DecisionCoverage,
 		ReviewerModel:           model, ReviewerSession: "distinct", SameModelAsImplementer: same,
 		ClaimSession: func() string {
 			if claimAuthorized {
@@ -2161,11 +2168,11 @@ func (d *Dispatcher) transitionPlan(ctx context.Context, taskID string, command 
 // transitionPlanVersion is transitionPlan that also records planVersion, when
 // set, in the command's transaction (taskops.Command.PlanVersion).
 func (d *Dispatcher) transitionPlanVersion(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion) error {
-	_, err := d.transitionPlanVersionOutcome(ctx, taskID, command, next, recovery, planMove, planVersion, 0)
+	_, err := d.transitionPlanVersionOutcome(ctx, taskID, command, next, recovery, planMove, planVersion, 0, nil)
 	return err
 }
 
-func (d *Dispatcher) transitionPlanVersionOutcome(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion, approvedPlanVersion int) (taskops.Outcome, error) {
+func (d *Dispatcher) transitionPlanVersionOutcome(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion, approvedPlanVersion int, decisions *taskops.DecisionBatch) (taskops.Outcome, error) {
 	task, err := d.Store.GetTask(ctx, taskID)
 	if err != nil {
 		return taskops.Outcome{}, err
@@ -2191,7 +2198,7 @@ func (d *Dispatcher) transitionPlanVersionOutcome(ctx context.Context, taskID st
 		}
 	}
 	outcome, err := taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{
-		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion, ApprovedPlanVersion: approvedPlanVersion,
+		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion, ApprovedPlanVersion: approvedPlanVersion, Decisions: decisions,
 	})
 	if err != nil {
 		return taskops.Outcome{}, err
@@ -2484,7 +2491,7 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 	// The approval recorded planning completed with the version; the
 	// command's move covers a legacy materializing approval and is a
 	// no-op otherwise (component-task-lifecycle invariant 54).
-	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version, nil)
 	if err == nil && outcome.NoOp {
 		err = planLeftGateRefusal(task.ID, spec.Version)
 	}
@@ -2605,7 +2612,7 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 			return current, false, nil
 		}
 	}
-	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version, nil)
 	if err != nil {
 		if current, getErr := d.Store.GetTask(ctx, task.ID); getErr == nil && (current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval) {
 			return current, false, nil

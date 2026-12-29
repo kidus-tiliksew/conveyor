@@ -30,6 +30,7 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		FindingDispositions    json.RawMessage `json:"finding_dispositions"`
 		DisputeEscalation      json.RawMessage `json:"dispute_escalation"`
 		DisputeRationale       string          `json:"dispute_rationale"`
+		FactoryDecisions       json.RawMessage `json:"factory_decisions"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		writeBodyDecodeError(w, err)
@@ -81,6 +82,14 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		args["dispute_escalation"] = value
+	}
+	if request.FactoryDecisions != nil {
+		value, err := submitReviewSeatsValue(request.FactoryDecisions)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args[factoryDecisionsField] = value
 	}
 	if request.DisputeRationale != "" {
 		args["dispute_rationale"] = request.DisputeRationale

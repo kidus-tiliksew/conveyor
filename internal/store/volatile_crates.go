@@ -416,6 +416,18 @@ func (m *memory) moveTaskCrate(ctx context.Context, taskID, crateID string, repo
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, false, err
 	}
+	var task core.Task
+	changed := false
+	// The new crate can narrow the task's decision mode, so the move waits for a
+	// merge that relies on the present one.
+	err := m.WithTaskSideEffectLock(ctx, DecisionPolicyLockKey, func(ctx context.Context) (err error) {
+		task, changed, err = m.moveTaskCrateUnderPolicy(ctx, taskID, crateID, repoBases)
+		return err
+	})
+	return task, changed, err
+}
+
+func (m *memory) moveTaskCrateUnderPolicy(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	workspace := workspaceOrDefault(ctx, "")
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -447,6 +459,9 @@ func (m *memory) moveTaskCrate(ctx context.Context, taskID, crateID string, repo
 		}
 		m.tasks[taskID] = task
 		m.appendEventLocked(ctx, TaskCrateMoveEventPayload(payload, CrateTime(time.Now())))
+		if err := RequireNarrowedConfirmations(ctx, m.decisionRowsLocked(ctx), taskID); err != nil {
+			return core.Task{}, false, err
+		}
 	}
 	if lifecycle, exists := m.github[task.ID]; exists {
 		copy := lifecycle

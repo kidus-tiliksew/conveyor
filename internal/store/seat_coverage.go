@@ -35,6 +35,7 @@ func FixedHeadCarryForwardPlan(events []core.Event, head string) (SubmissionCarr
 	if head == "" {
 		return SubmissionCarryForwardPlan{}, false
 	}
+	var first *SubmissionCarryForwardPlan
 	for _, event := range events {
 		if event.Kind != SubmissionComparisonEventKind {
 			continue
@@ -48,8 +49,18 @@ func FixedHeadCarryForwardPlan(events []core.Event, head string) (SubmissionCarr
 			if plan.HeadSHA == "" {
 				plan.HeadSHA = head
 			}
-			return plan, true
+			// A retry of the head can add a decision that no seat judged. Its
+			// reset ends the carried approvals of the first plan.
+			if plan.Reset {
+				return plan, true
+			}
+			if first == nil {
+				first = &plan
+			}
 		}
+	}
+	if first != nil {
+		return *first, true
 	}
 	return SubmissionCarryForwardPlan{}, false
 }

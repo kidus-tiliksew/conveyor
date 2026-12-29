@@ -319,11 +319,10 @@ records nothing. The refusals are:
 ## Decision modes
 
 A decision mode is a saved choice about which decisions Conveyor can make
-without a person. Conveyor does not act on it yet: decisions and approvals work
-as before in every mode. A person who can confirm decisions sets it on a
-workspace, and can set another one on a crate or a task.
+without a person. A person who can confirm decisions sets it on a workspace, and
+can set another one on a crate or a task.
 
-| Mode | Value | What it will mean |
+| Mode | Value | What it means |
 | --- | --- | --- |
 | Ask | `ask` | A person confirms every decision |
 | Auto | `auto` | Conveyor can make routine engineering decisions, and a person confirms each architecture decision |
@@ -337,6 +336,17 @@ parent's choice, so a changed parent or a move to another crate shows at once.
 Setting a mode changes no plan state, gate, risk check, assignee, or queue
 position.
 
+A plan or implementation session records a choice with its submission, in the
+[`factory_decisions`](mcp.md#factory-decisions) field. The choice stays pending
+through review. It takes effect when the task merges, and it lapses when the
+task closes without a merge.
+
+A mode can become narrower while a choice waits: a person sets one, removes one,
+or moves the task to another crate. Conveyor then marks each waiting choice that
+the new mode of its task does not permit. The task cannot merge until a person
+adopts or dismisses each marked choice. A later wider mode does not remove the
+mark. A mode change and a crate move wait while a merge with waiting choices
+runs.
 | Route | Request and response |
 | --- | --- |
 | `GET /v1/workspaces/{workspace_id}/decision-mode` | The mode of the workspace |

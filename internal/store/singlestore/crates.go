@@ -904,6 +904,11 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 		if err := s.lockTaskOperation(ctx, tx, ws, taskID); err != nil {
 			return err
 		}
+		// The new crate can narrow the task's decision mode, so the move waits
+		// for a merge that relies on the present one.
+		if err := s.lockDecisionPolicyChangeTx(ctx, tx); err != nil {
+			return err
+		}
 		var current sql.NullString
 		var repo, state, baseBranch string
 		if err := tx.QueryRowContext(ctx, `SELECT crate_id, repo_name, state, base_branch FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&current, &repo, &state, &baseBranch); err != nil {
@@ -939,6 +944,9 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 			if err := recordCrateMember(ctx, tx, ws, peeked.String, taskID, crateMemberLeft); err != nil {
 				return err
 			}
+		}
+		if err := store.RequireNarrowedConfirmations(ctx, &decisionRows{ctx: ctx, tx: tx}, taskID); err != nil {
+			return err
 		}
 		changed = true
 		return nil
