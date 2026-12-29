@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Archive, Check, Clock, ExternalLink, History, Layers, RotateCcw, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
 import { ArchiveDocumentDialog, type SuccessorCandidate } from '../components/documents/archive-document-dialog'
 import { type AttentionItem, AttentionSurface } from '../components/documents/attention-surface'
@@ -100,7 +100,9 @@ export function SystemDesignPage() {
   // of the design drops it. It lives here, so a change of tab keeps it, and it
   // goes away with the design that it is about.
   const [archiveAdvice, setArchiveAdvice] = useState<{ place: string; archived: ArchivedSystemDesign } | null>(null)
+  const selectedPlace = useRef(place)
   useEffect(() => {
+    selectedPlace.current = place
     setArchiveAdvice((advice) => (advice && advice.place !== place ? null : advice))
   }, [place])
   // The canvas starts anew with each view, so the confirm lives beside its
@@ -277,14 +279,12 @@ export function SystemDesignPage() {
               confirm={confirm}
               headingKey={place}
               archiveAdvice={archiveAdvice?.place === place ? archiveAdvice.archived : null}
-              onArchiveChange={(archived) =>
-                // A late answer for a design that is no longer selected must
-                // not remove the advice of the selected one.
-                setArchiveAdvice((advice) => {
-                  if (advice && advice.place !== place) return advice
-                  return archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null
-                })
-              }
+              onArchiveChange={(archived) => {
+                // A late answer belongs to the design that it was sent for. It
+                // must not touch the advice of the one selected since.
+                if (selectedPlace.current !== place) return
+                setArchiveAdvice(archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null)
+              }}
             />
           ) : selected && detail.isLoading ? (
             <div className="px-4 py-6 text-sm text-muted sm:px-8 sm:py-8">Loading document…</div>

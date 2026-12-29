@@ -571,7 +571,7 @@ func TestSystemDesignArchiveWarnsAboutUnlinkedDecisions(t *testing.T) {
 	text := func(prose string) string {
 		return "# Retired\n\n" + prose + "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```"
 	}
-	broken := errors.New("read failed")
+	broken := errors.New("read failed with Bearer abcdefghijklmnop1234567890")
 	for _, test := range []struct {
 		name string
 		// confirmed and pending are the texts of the design's versions.
@@ -646,6 +646,7 @@ func TestSystemDesignArchiveWarnsAboutUnlinkedDecisions(t *testing.T) {
 				t.Helper()
 				request := httptest.NewRequest(http.MethodPost, "/v1/system-designs/design-retired/"+action, strings.NewReader(body))
 				request.Header.Set("Authorization", "Bearer token")
+				request.Header.Set("X-Request-Id", "archive-advice-1")
 				response := httptest.NewRecorder()
 				server.Handler().ServeHTTP(response, request)
 				var answer map[string]any
@@ -668,8 +669,25 @@ func TestSystemDesignArchiveWarnsAboutUnlinkedDecisions(t *testing.T) {
 			if ids, unchecked := advice(answer); status != http.StatusConflict || len(ids) != 0 || unchecked {
 				t.Fatalf("invalid successor status=%d answer=%v", status, answer)
 			}
+			captured, restoreLog := captureCrateLog(t)
 			status, answer = call("archive", `{}`)
+			restoreLog()
 			ids, unchecked := advice(answer)
+			// A failed check leaves one line that names its request and cause,
+			// without the credential that the cause holds.
+			var lines []string
+			for _, line := range strings.Split(captured.String(), "\n") {
+				if strings.Contains(line, "without a check of its decision links") {
+					lines = append(lines, line)
+				}
+			}
+			if test.unchecked {
+				if len(lines) != 1 || !strings.Contains(lines[0], `request_id="archive-advice-1"`) || !strings.Contains(lines[0], "read failed") || strings.Contains(lines[0], "abcdefghijklmnop") {
+					t.Fatalf("log of the failed check = %q", lines)
+				}
+			} else if len(lines) != 0 {
+				t.Fatalf("log = %q, want no failed check", lines)
+			}
 			if status != http.StatusOK || !slices.Equal(ids, test.want) || unchecked != test.unchecked {
 				t.Fatalf("archive status=%d answer=%v, want IDs %v and unchecked %t", status, answer, test.want, test.unchecked)
 			}

@@ -400,7 +400,7 @@ func (s *Server) setSystemDesignArchiveState(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		// The archive is already stored, so a failed check must not report it
 		// as failed. The caller learns that the list is unknown, not empty.
-		log.Printf("httpapi: system design archived without a check of its decision links: document_id=%q error=%q", redactedLogText(document.ID), redactedErrorLogText(err))
+		log.Printf("httpapi: system design archived without a check of its decision links: request_id=%q document_id=%q error=%q", loggedRequestID(r), redactedLogText(document.ID), redactedErrorLogText(err))
 		result.DecisionLinksUnchecked = true
 	}
 	writeJSON(w, http.StatusOK, result)

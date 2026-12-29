@@ -1028,6 +1028,73 @@ test('archiving a System Design lists its unlinked decisions and offers no way t
   await visual('design-empty')
 })
 
+test('a late archive answer never touches the result of the design selected since', async ({ page }) => {
+  await initialize(page)
+  const ids = { a: 'design-a', b: 'design-b' }
+  const archived = new Set<string>()
+  const held = new Map<string, () => void>()
+  const view = (id: string) => ({
+    ...design,
+    document: { ...design.document, id, title: `Title ${id}`, archived: archived.has(id) },
+  })
+  await page.route('**/v1/**', async (route) => {
+    const handled = shell(route)
+    if (handled) return await handled
+    const { pathname } = new URL(route.request().url())
+    if (pathname === '/v1/system-designs')
+      return route.fulfill({ json: Object.values(ids).map((id) => summarizeDesign(view(id))) })
+    const [, id, action] = pathname.match(/^\/v1\/system-designs\/([^/]+)(?:\/(\w+))?$/) ?? []
+    if (id && !action) return route.fulfill({ json: view(id) })
+    if (id && action === 'archive') {
+      await new Promise<void>((release) => held.set(id, release))
+      archived.add(id)
+      return route.fulfill({
+        json: { ...view(id).document, unlinked_decision_ids: [id === ids.a ? 'DEC-1' : 'DEC-2'] },
+      })
+    }
+    return route.fulfill({ json: [] })
+  })
+  const result = page.getByRole('status', { name: 'Archive result' })
+  const heading = (id: string) => page.getByRole('heading', { name: `Title ${id}`, exact: true })
+  const startArchive = async (id: string) => {
+    await page.getByRole('button', { name: 'Archive', exact: true }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Archive', exact: true }).click()
+    await expect.poll(() => held.has(id)).toBe(true)
+  }
+  const answer = async (id: string) => {
+    const answered = page.waitForResponse((response) => response.url().includes(`/${id}/archive`))
+    // The page reads the list again once it has handled the answer.
+    const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === '/v1/system-designs')
+    held.get(id)?.()
+    await answered
+    await refreshed
+  }
+
+  for (const order of [
+    [ids.a, ids.b],
+    [ids.b, ids.a],
+  ]) {
+    archived.clear()
+    held.clear()
+    await page.goto(`/w/demo/system-design?document=${ids.b}`)
+    await expect(heading(ids.b)).toBeVisible()
+    await page.evaluate((id) => window.history.pushState({}, '', `/w/demo/system-design?document=${id}`), ids.a)
+    await expect(heading(ids.a)).toBeVisible()
+    await startArchive(ids.a)
+    // Back leaves the design while its archive still waits for an answer.
+    await page.goBack()
+    await expect(heading(ids.b)).toBeVisible()
+    await startArchive(ids.b)
+    for (const id of order) {
+      await answer(id)
+      if (archived.has(ids.b)) await expect(result.getByRole('link')).toHaveText(['DEC-2'])
+      else await expect(result).toBeEmpty()
+    }
+    await page.getByRole('tab', { name: 'changes', exact: true }).click()
+    await expect(result.getByRole('link')).toHaveText(['DEC-2'])
+  }
+})
+
 test('System Design archive controls are absent without document confirmation capability', async ({ page }) => {
   await initialize(page)
   let archived = false
