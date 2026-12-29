@@ -374,3 +374,91 @@ func TestVerifyRefreshReportsLiveAuthorityDivergence(t *testing.T) {
 		t.Fatalf("recorded refresh status = %q", recorded)
 	}
 }
+
+// A confirmed move changes the parents that a refresh compares. A verify claim
+// reports the difference and keeps its fixed versions, and an implement claim
+// sees changed authority.
+func TestRefreshComparesParentRequirements(t *testing.T) {
+	fixture := func(t *testing.T, stage core.Stage) (context.Context, *Service, store.Store, core.WorkOrder) {
+		t.Helper()
+		ctx := store.WithActor(store.WithWorkspace(t.Context(), "demo"), store.Actor{ID: store.UserActorID("owner"), Role: core.ActorUser})
+		st := store.NewMemory()
+		scopeTree(t, ctx, st, [2]string{"req-1", ""}, [2]string{"req-2", "req-1"}, [2]string{"req-3", "req-2"}, [2]string{"req-5", ""})
+		task := core.Task{ID: "parents-" + string(stage), Workspace: "demo", Repo: "app", State: core.TaskRunning, NextStage: stage, CreatedAt: time.Now().UTC()}
+		order := core.WorkOrder{ID: task.ID + "-1", JobID: task.ID + "-1", TaskID: task.ID, Stage: stage, State: core.WorkOrderQueued, CreatedAt: task.CreatedAt}
+		if stage == core.StageVerify {
+			task.SetupContract.VerifyStage = true
+			task.ReviewedHeadSHA = strings.Repeat("a", 40)
+			order.HeadSHA = task.ReviewedHeadSHA
+		}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		serveRequirement(t, ctx, st, task.ID, "req-3")
+		if _, err := storetest.CreateStageWorkOrder(ctx, st, core.Job{ID: order.JobID, TaskID: task.ID, Stage: stage, State: core.JobPending}, order); err != nil {
+			t.Fatal(err)
+		}
+		p, err := pack.Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{string(stage): {Execution: config.ExecutionMCP, TimeoutText: "1h", Timeout: time.Hour}}}}
+		s := &Service{Store: st, Pack: p, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+		claimed, err := s.Claim(ctx, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "parents-session", ClientToken: "parents-token", Lease: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ctx, s, st, claimed
+	}
+
+	t.Run("verify", func(t *testing.T) {
+		ctx, s, st, order := fixture(t, core.StageVerify)
+		if _, err := s.Get(ctx, order.ID, order.SessionID); err != nil {
+			t.Fatal(err)
+		}
+		same, err := s.RefreshContext(ctx, order.ID, order.SessionID, "")
+		if err != nil || same.ComparisonStatus != "unchanged" || len(same.AuthorityDivergence) != 0 {
+			t.Fatalf("refresh with equal parents=%+v err=%v", same, err)
+		}
+		moveScopeRequirement(t, ctx, st, "req-3", "req-5")
+		moved, err := s.RefreshContext(ctx, order.ID, order.SessionID, "")
+		want := []core.ContextAuthorityDivergence{
+			{Kind: "requirement", DocumentID: "req-1", PinnedVersion: 1, LiveVersion: 0},
+			{Kind: "requirement", DocumentID: "req-2", PinnedVersion: 1, LiveVersion: 0},
+			{Kind: "requirement", DocumentID: "req-3", PinnedVersion: 1, LiveVersion: 2},
+			{Kind: "requirement", DocumentID: "req-5", PinnedVersion: 0, LiveVersion: 1},
+		}
+		if err != nil || moved.ComparisonStatus != core.ContextAuthorityDiverged || !reflect.DeepEqual(moved.AuthorityDivergence, want) {
+			t.Fatalf("refresh after a move=%+v err=%v, want %+v", moved, err, want)
+		}
+		stored, err := st.GetWorkOrder(ctx, order.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]int{}
+		for _, requirement := range stored.ServedRequirementSnapshot {
+			got[requirement.ID] = requirement.Version
+		}
+		if !reflect.DeepEqual(got, map[string]int{"req-1": 1, "req-2": 1, "req-3": 1}) {
+			t.Fatalf("the refresh changed the fixed requirements: %v", got)
+		}
+	})
+
+	t.Run("implement", func(t *testing.T) {
+		ctx, s, st, order := fixture(t, core.StageImplement)
+		first, err := s.Get(ctx, order.ID, order.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		same, err := s.RefreshContext(ctx, order.ID, order.SessionID, first.ContextFreshness.SelectionRevision)
+		if err != nil || same.AuthorityReferenceChanged {
+			t.Fatalf("refresh with equal parents=%+v err=%v", same, err)
+		}
+		// Only the root gets a new version, so the served child stays equal.
+		moveScopeRequirement(t, ctx, st, "req-1", "req-5")
+		moved, err := s.RefreshContext(ctx, order.ID, order.SessionID, first.ContextFreshness.SelectionRevision)
+		if err != nil || !moved.AuthorityReferenceChanged {
+			t.Fatalf("refresh after a parent changed=%+v err=%v", moved, err)
+		}
+	})
+}

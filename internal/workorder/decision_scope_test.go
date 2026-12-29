@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -386,4 +387,182 @@ func TestDecisionScopeOfAClaimedVerification(t *testing.T) {
 		t.Fatalf("verification authority=%q", result.AuthoritySource)
 	}
 	requireScope(t, result.Task.Context.DecisionScope, true, original)
+}
+
+// scopeTree confirms requirements in f's store. Each entry is an ID and its
+// parent, and a parent comes before its children.
+func scopeTree(t *testing.T, ctx context.Context, st store.Store, nodes ...[2]string) {
+	t.Helper()
+	for _, node := range nodes {
+		version := core.RequirementVersion{Origin: core.RequirementOriginOperator, ParentID: node[1], Content: "# " + node[0],
+			Statements: []core.RequirementStatement{{ID: "REQ-" + node[0][len(node[0])-1:], Statement: "Rule of " + node[0] + "."}}}
+		if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: node[0], Title: node[0]}, version); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.ConfirmRequirementVersion(ctx, node[0], 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func moveScopeRequirement(t *testing.T, ctx context.Context, st store.Store, id, parent string) {
+	t.Helper()
+	current, err := st.GetRequirement(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := st.GetRequirementVersion(ctx, id, current.CurrentVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := st.ProposeRequirementVersion(ctx, core.RequirementVersion{RequirementID: id, Content: version.Content, Statements: version.Statements, Origin: core.RequirementOriginOperator, ParentID: parent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, id, moved.Version); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func serveRequirement(t *testing.T, ctx context.Context, st store.Store, taskID, id string) {
+	t.Helper()
+	if err := st.AppendEvent(ctx, core.Event{TaskID: taskID, Kind: "requirement.serves_confirmed", Payload: core.JSONPayload(map[string]any{"requirement_id": id})}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func governRequirements(ids ...string) func(*core.Decision) {
+	return func(d *core.Decision) { d.RequirementIDs = ids }
+}
+
+// requirePromptRequirements checks which requirements, at which versions, the
+// role prompt lists.
+func requirePromptRequirements(t *testing.T, result Context, present, absent []string) {
+	t.Helper()
+	for _, line := range present {
+		if strings.Count(result.RolePrompt, "\n- "+line+" ") != 1 {
+			t.Fatalf("the prompt does not list %q once:\n%s", line, result.RolePrompt)
+		}
+	}
+	for _, line := range absent {
+		if strings.Contains(result.RolePrompt, "\n- "+line+" ") {
+			t.Fatalf("the prompt lists %q", line)
+		}
+	}
+}
+
+// Every stage that delivers requirements lists the parents of a served child
+// and the decisions that govern them, with no citation in any text.
+func TestDecisionScopeIncludesParentRequirements(t *testing.T) {
+	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement} {
+		t.Run(string(stage), func(t *testing.T) {
+			f := newCrateContextFixture(t, stage)
+			human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+			scopeTree(t, human, f.st, [2]string{"req-1", ""}, [2]string{"req-2", "req-1"}, [2]string{"req-3", "req-2"}, [2]string{"req-4", "req-2"}, [2]string{"req-5", ""})
+			serveRequirement(t, f.ctx, f.st, f.task.ID, "req-3")
+			byRoot := confirmScopeDecision(t, human, f.st, governRequirements("req-1"))
+			confirmScopeDecision(t, human, f.st, governRequirements("req-4"))
+			confirmScopeDecision(t, human, f.st, governRequirements("req-5"))
+			result, _ := f.read()
+			requireScope(t, result.Task.Context.DecisionScope, true, byRoot)
+			if got := result.Task.Context.DecisionScope.OmittedDecisionCount; got != 2 {
+				t.Fatalf("omitted %d decisions, want 2", got)
+			}
+			requirePromptRequirements(t, result, []string{"req-1 v1", "req-2 v1", "req-3 v1"}, []string{"req-4 v1", "req-5 v1"})
+		})
+	}
+}
+
+// A claimed review keeps the parents and decisions that its claim fixed after a
+// confirmed move, while the implement order shows the new ones.
+func TestParentRequirementsFollowTheOrdersAuthority(t *testing.T) {
+	f := newDeltaFixture(t, "")
+	f.service.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		return scopeFileDiff("first/a.go", false), nil
+	}
+	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	scopeTree(t, human, f.st, [2]string{"req-1", ""}, [2]string{"req-2", "req-1"}, [2]string{"req-3", "req-2"}, [2]string{"req-5", ""})
+	serveRequirement(t, f.ctx, f.st, f.task.ID, "req-3")
+	byRoot := confirmScopeDecision(t, human, f.st, governRequirements("req-1"))
+	everywhere := confirmScopeDecision(t, human, f.st, func(d *core.Decision) {
+		governRequirements("req-2", "req-3", "req-5")(d)
+		governPaths("app", "first/**")(d)
+	})
+	byOther := confirmScopeDecision(t, human, f.st, governRequirements("req-5"))
+	f.mustSubmit(t)
+	seat := f.round(t, 1)[0].ID
+	read := func(id string) Context {
+		t.Helper()
+		result, err := f.service.GetVisible(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	reasons := func(result Context, want ...string) {
+		t.Helper()
+		for _, match := range result.Task.Context.DecisionScope.Matches {
+			if match.ID == everywhere {
+				if !reflect.DeepEqual(match.RequirementIDs, want) || !reflect.DeepEqual(match.GovernedPaths, []string{"first/**"}) {
+					t.Fatalf("match=%+v, want requirements %v and its path", match, want)
+				}
+				return
+			}
+		}
+		t.Fatalf("no match for %s", everywhere)
+	}
+	before := []string{"req-1 v1", "req-2 v1", "req-3 v1"}
+	for _, id := range []string{seat, f.implement} {
+		result := read(id)
+		requireScope(t, result.Task.Context.DecisionScope, true, byRoot, everywhere)
+		reasons(result, "req-2", "req-3")
+		requirePromptRequirements(t, result, before, []string{"req-5 v1"})
+	}
+
+	const session = "parents-review"
+	if _, err := f.service.Claim(f.ctx, seat, core.WorkOrderClaim{SessionID: session, ClientToken: "token", ClaimantID: "reviewer", OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := f.st.GetWorkOrder(f.ctx, seat)
+	if err != nil || len(pinned.ServedRequirementSnapshot) != 3 {
+		t.Fatalf("the claim fixed %+v err=%v, want three requirements", pinned.ServedRequirementSnapshot, err)
+	}
+	moveScopeRequirement(t, human, f.st, "req-3", "req-5")
+	replacement := confirmScopeDecision(t, human, f.st, func(d *core.Decision) {
+		d.Supersedes = byRoot
+		governRequirements("req-1")(d)
+	})
+
+	live := read(f.implement)
+	requireScope(t, live.Task.Context.DecisionScope, true, everywhere, byOther)
+	reasons(live, "req-3", "req-5")
+	requirePromptRequirements(t, live, []string{"req-3 v2", "req-5 v1"}, []string{"req-1 v1", "req-2 v1"})
+	if slices.Contains(scopeIDs(live.Task.Context.DecisionScope), replacement) {
+		t.Fatal("a decision on the earlier root still applies")
+	}
+
+	fixed := read(seat)
+	requireScope(t, fixed.Task.Context.DecisionScope, true, byRoot, everywhere)
+	reasons(fixed, "req-2", "req-3")
+	requirePromptRequirements(t, fixed, before, []string{"req-3 v2", "req-5 v1"})
+	stored, err := f.st.GetWorkOrder(f.ctx, seat)
+	if err != nil || !reflect.DeepEqual(stored.ServedRequirementSnapshot, pinned.ServedRequirementSnapshot) {
+		t.Fatalf("the move changed the fixed requirements: %+v err=%v", stored.ServedRequirementSnapshot, err)
+	}
+
+	// A verdict cites a parent's statement at the fixed versions. The new
+	// parent's statement is outside them.
+	inapplicable, citable := false, true
+	verdict := func(id string) error {
+		_, err := f.service.SubmitVerdict(f.ctx, seat, session, pipeline.Review{Verdict: "approve", ReasonCode: "approved", Summary: "The change is ready.",
+			RequirementCitations: &core.RequirementCitationAssessment{Applicable: true, CitedIDs: []string{id}, UnknownIDs: []string{}, UnservedIDs: []string{}, Conflicts: []string{}},
+			GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: &inapplicable, DecisionCitable: &citable, CitedIDs: []string{byRoot}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{}}})
+		return err
+	}
+	if err = verdict("REQ-5"); err == nil || !strings.Contains(err.Error(), "REQ-5") {
+		t.Fatalf("a citation of the new parent gave %v", err)
+	}
+	if err = verdict("REQ-1"); err != nil {
+		t.Fatal(err)
+	}
 }
