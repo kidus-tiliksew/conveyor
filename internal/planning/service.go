@@ -2529,7 +2529,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 				return toolExecution{}, fmt.Errorf("planning requirement %s already exists with different input", requirementID)
 			}
 			requirement = existing
-			if latest.Content == document.Markdown && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
+			if latest.Content == document.Markdown && latest.ParentID == existing.ParentID && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
 				version, reused = latest, true
 			} else {
 				version, err = s.Store.ProposeRequirementVersion(ctx, core.RequirementVersion{
@@ -2567,7 +2567,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		}
 		if len(versions) > 0 {
 			latest := versions[len(versions)-1]
-			if latest.Content == document.Markdown && latest.OriginSessionID == session.ID && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
+			if latest.Content == document.Markdown && latest.ParentID == requirement.ParentID && latest.OriginSessionID == session.ID && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
 				version, reused = latest, true
 			}
 		}

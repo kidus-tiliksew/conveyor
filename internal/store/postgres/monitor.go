@@ -684,9 +684,9 @@ func proposeDriftAmendmentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id, 
 	now := time.Now().UTC()
 	proposal.Workspace, proposal.Version, proposal.CreatedAt = workspace(ctx), latestVersion+1, now
 	if _, err = tx.Exec(ctx, `INSERT INTO requirement_versions
-		(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_drift_id,confirmed,created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,'',$7,false,$8)`, workspace(ctx), target,
-		proposal.Version, proposal.Content, statements, string(proposal.Origin), drift.ID, now); err != nil {
+		(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_drift_id,confirmed,created_at,parent_id)
+		VALUES ($1,$2,$3,$4,$5,$6,'',$7,false,$8,NULLIF($9,''))`, workspace(ctx), target,
+		proposal.Version, proposal.Content, statements, string(proposal.Origin), drift.ID, now, proposal.ParentID); err != nil {
 		return monitor.Drift{}, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE requirements SET updated_at=$3 WHERE workspace_id=$1 AND id=$2`, workspace(ctx), target, now); err != nil {

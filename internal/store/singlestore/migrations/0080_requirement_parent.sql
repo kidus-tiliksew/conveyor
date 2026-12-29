@@ -1,0 +1,11 @@
+-- A requirement can name one parent requirement of its workspace.
+-- requirements.parent_id is the parent of the current confirmed version, and
+-- requirement_versions.parent_id is the parent that each version gives. Both are
+-- VARCHAR(255) like requirements.id, and NULL means a root, so every row stored
+-- before this file, and every row that an older server still inserts, is a root.
+--
+-- The store checks that a parent exists and that no link makes a cycle, under
+-- the workspace's document lock. SingleStore DDL commits implicitly and has no
+-- ADD COLUMN IF NOT EXISTS, so migrate.go adds each column behind an
+-- information_schema check. An interrupted startup runs it again.
+SELECT 1;

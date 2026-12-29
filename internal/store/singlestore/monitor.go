@@ -996,7 +996,7 @@ func proposeDriftRequirement(ctx context.Context, tx *sql.Tx, ws string, d monit
 	}
 	var current core.RequirementVersion
 	var data []byte
-	err = tx.QueryRowContext(ctx, "SELECT content,statements_json,confirmed FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND version=?", ws, d.RequirementID, currentVersion.Int64).Scan(&current.Content, &data, &current.Confirmed)
+	err = tx.QueryRowContext(ctx, "SELECT content,statements_json,confirmed,COALESCE(parent_id,'') FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND version=?", ws, d.RequirementID, currentVersion.Int64).Scan(&current.Content, &data, &current.Confirmed, &current.ParentID)
 	if err != nil {
 		return translateBackendConflict(err)
 	}
@@ -1055,7 +1055,7 @@ func proposeDriftRequirement(ctx context.Context, tx *sql.Tx, ws string, d monit
 	}
 	now := time.Now().UTC()
 	proposal.Version = latest + 1
-	if _, err = writeRow(ctx, tx, rowWrite{table: "requirement_versions", operation: "INSERT", values: map[string]any{"workspace_id": ws, "requirement_id": d.RequirementID, "version": proposal.Version, "content": proposal.Content, "statements_json": data, "origin": string(proposal.Origin), "origin_drift_id": d.ID, "confirmed": false, "created_at": now}}); err != nil {
+	if _, err = writeRow(ctx, tx, rowWrite{table: "requirement_versions", operation: "INSERT", values: map[string]any{"workspace_id": ws, "requirement_id": d.RequirementID, "version": proposal.Version, "content": proposal.Content, "statements_json": data, "origin": string(proposal.Origin), "origin_drift_id": d.ID, "confirmed": false, "created_at": now, "parent_id": nullString(proposal.ParentID)}}); err != nil {
 		return translateBackendConflict(err)
 	}
 	if _, err = activityExec(ctx, tx, ws, "UPDATE requirements SET updated_at=? WHERE workspace_id=? AND id=?", now, ws, d.RequirementID); err != nil {

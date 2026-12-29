@@ -268,6 +268,59 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 	return nil
 }
 
+// checkParent refuses a requirement whose stated parent the factory cannot
+// accept, before the layer's first post. The factory checks the link again.
+func (p *planPusher) checkParent(ctx context.Context, item PlanItem) error {
+	if item.ParentID == nil || *item.ParentID == "" {
+		return nil
+	}
+	requirements, err := p.loadRequirements(ctx)
+	if err != nil {
+		return err
+	}
+	drafted := map[string]*string{}
+	for _, other := range p.draft.Items {
+		if other.Kind == PlanKindRequirement {
+			drafted[other.ID] = other.ParentID
+		}
+	}
+	parent := *item.ParentID
+	if requirements[item.ID].ParentID == parent {
+		// The link holds already, and the factory keeps it as it is.
+		return nil
+	}
+	if _, inDraft := drafted[parent]; !inDraft {
+		held, found := requirements[parent]
+		switch {
+		case !found:
+			p.refuse(item.ID, planRuleParent, "names parent %s, which the server does not hold", parent)
+			return nil
+		case held.Archived:
+			p.refuse(item.ID, planRuleParent, "names parent %s, which is archived", parent)
+			return nil
+		case p.opts.Confirm && held.CurrentVersion == 0:
+			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version, so --confirm cannot confirm this item", parent)
+			return nil
+		}
+	}
+	// The factory follows confirmed links. A push that also confirms has
+	// confirmed the draft's parents by the time it posts this item.
+	visited := map[string]bool{item.ID: true}
+	for id := parent; id != ""; {
+		if visited[id] {
+			p.refuse(item.ID, planRuleParent, "names parent %s, which makes a cycle with the confirmed requirements", parent)
+			return nil
+		}
+		visited[id] = true
+		next := requirements[id].ParentID
+		if stated := drafted[id]; p.opts.Confirm && stated != nil {
+			next = *stated
+		}
+		id = next
+	}
+	return nil
+}
+
 // planHeldTokens returns the IDs that occur in text as whole tokens.
 func planHeldTokens(text string, ids []string) []string {
 	var found []string

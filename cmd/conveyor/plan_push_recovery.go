@@ -208,12 +208,18 @@ type planDocumentRecovery struct {
 	// Ambiguous names every version that can be the lost post when the text
 	// fits more than one and at least one of them still waits.
 	Ambiguous []string
+	// Moved is a pending version with the item's text and another parent. It can
+	// be the lost post of the item before its parent changed, or the version of
+	// another person. MovedParent is its parent.
+	Moved       int
+	MovedParent string
 }
 
 // recoverDocument resolves a requirement or System Design intent record by
 // the LP-5 recovery column. A create adopts the newest version whose
 // normalized content equals the request; a 404 posts again. A revise adopts
-// the newest such version above base_version; none posts again. digest is the
+// the newest such version above base_version; none posts again. A requirement
+// version must also give the parent that the request gives. digest is the
 // item's current digest. When it differs from the digest of a post that
 // followed a dismissal, the text no longer identifies that post. A pending
 // version newer than every version the record names is then reported, because
@@ -224,11 +230,12 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	type version struct {
 		number    int
 		content   string
+		parent    string
 		closed    bool
 		dismissed bool
 	}
 	var versions []version
-	current, reopenable := 0, false
+	current, reopenable, wantParent := 0, false, ""
 	switch item.Kind {
 	case PlanKindRequirement:
 		requirement, found, err := p.api.requirement(ctx, item.ID)
@@ -244,7 +251,11 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Retired, entry.Retired})
+			versions = append(versions, version{entry.Version, entry.Content, entry.ParentID, entry.Confirmed || entry.Retired, entry.Retired})
+			// A revision that states no parent keeps the one of its base version.
+			if item.Mode == PlanModeRevise && entry.Version == item.BaseVersion {
+				wantParent = entry.ParentID
+			}
 		}
 	case PlanKindSystemDesign:
 		design, found, err := p.api.systemDesign(ctx, item.ID)
@@ -260,8 +271,11 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.Confirmed || entry.Dismissed, entry.Dismissed})
+			versions = append(versions, version{entry.Version, entry.Content, "", entry.Confirmed || entry.Dismissed, entry.Dismissed})
 		}
+	}
+	if item.ParentID != nil {
+		wantParent = *item.ParentID
 	}
 	want := planNormalizeContent(item.Kind, content)
 	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
@@ -298,7 +312,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 				}
 				continue
 			}
-			if planNormalizeContent(item.Kind, candidate.content) != want {
+			if planNormalizeContent(item.Kind, candidate.content) != want || candidate.parent != wantParent {
 				continue
 			}
 			// A closed version counts, because it can be the lost post while
@@ -324,14 +338,24 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return waits(candidate) && candidate.number < newest && !slices.Contains(named, candidate.number)
 		}
 	}
-	adopted := 0
+	adopted, moved := 0, version{}
 	for _, candidate := range versions {
 		if item.Mode == PlanModeRevise && candidate.number <= item.BaseVersion || foreign(candidate) {
 			continue
 		}
-		if candidate.number > adopted && planNormalizeContent(item.Kind, candidate.content) == want {
-			adopted = candidate.number
+		if planNormalizeContent(item.Kind, candidate.content) != want {
+			continue
 		}
+		if candidate.parent == wantParent {
+			adopted = max(adopted, candidate.number)
+		} else if waits(candidate) && candidate.number > moved.number {
+			moved = candidate
+		}
+	}
+	// An unchanged item adopts only its own move. A changed one cannot tell
+	// whether the lost post is the version with the old parent.
+	if moved.number > 0 && (adopted == 0 || record.Digest != digest) {
+		return planDocumentRecovery{Moved: moved.number, MovedParent: moved.parent}, nil
 	}
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil

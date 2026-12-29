@@ -88,7 +88,7 @@ JOIN task_specs s ON s.task_id = latest.task_id AND s.version = latest.version`,
 // so only that listed current row and the pending rows transfer one.
 const requirementVersionSummarySelect = `SELECT v.workspace_id,v.requirement_id,v.version,
 CASE WHEN v.version=q.current_version OR (NOT v.confirmed AND NOT v.retired) THEN v.content ELSE '' END,
-v.statements_json,v.origin,v.origin_session_id,v.origin_task_id,v.origin_drift_id,v.confirmed,v.confirmed_by,v.confirmed_at,v.retired,v.retired_by,v.retired_at,v.retired_by_version,v.created_at,v.derived_from,COALESCE(v.dismissal_note,'')
+v.statements_json,v.origin,v.origin_session_id,v.origin_task_id,v.origin_drift_id,v.confirmed,v.confirmed_by,v.confirmed_at,v.retired,v.retired_by,v.retired_at,v.retired_by_version,v.created_at,v.derived_from,COALESCE(v.dismissal_note,''),COALESCE(v.parent_id,'')
 FROM unnest($2::text[],$3::integer[]) AS q(id,current_version)
 JOIN requirements r ON r.workspace_id=$1 AND r.id=q.id
 JOIN requirement_versions v ON v.workspace_id=r.workspace_id AND v.requirement_id=r.id`
