@@ -128,6 +128,8 @@ func newPlanFakeFactory(t *testing.T) *planFakeFactory {
 		seeded:       map[string]bool{},
 		crates:       map[string]string{},
 	}
+	// The draft fixture creates this design.
+	f.seedDismissedDesign("feature-demo", "Demo design")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if planForbiddenRoute(r.URL.Path) {
@@ -404,11 +406,15 @@ func (f *planFakeFactory) proposeDesignVersion(w http.ResponseWriter, r *http.Re
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	content, _ := body["content"].(string)
+	if design.doc.DismissedDraft() {
+		design.doc = design.doc.WithoutArchive()
+		design.doc.Title, design.doc.Slug = core.ReopenedDraftIdentity(design.doc.ID, design.doc.Title, design.doc.Slug, content)
+	}
 	if design.doc.Archived {
 		http.Error(w, "system design is archived", http.StatusConflict)
 		return
 	}
-	content, _ := body["content"].(string)
 	version := core.SystemDesignVersion{DocumentID: design.doc.ID, Version: len(design.versions) + 1, Content: core.NormalizeSystemDesignContent(content), Origin: core.SystemDesignOriginOperator, Workspace: "demo"}
 	design.versions = append(design.versions, version)
 	f.answer(w, r, http.StatusCreated, version)
@@ -629,6 +635,17 @@ func (f *planFakeFactory) seedDesign(id, title string, current int, contents ...
 	f.designs[id], f.seeded[id] = design, true
 }
 
+// seedDismissedDesign gives the factory a design whose only proposal, version
+// 1, was dismissed. A create item can still post to such a document, so the
+// tests of a push that succeeds start from one.
+func (f *planFakeFactory) seedDismissedDesign(id, title string) {
+	f.seedDesign(id, title, 0, "# "+title+"\n\nThe dismissed text.\n")
+	f.dismissDesign(id, 1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.seeded, id)
+}
+
 func (f *planFakeFactory) postsTo(prefix string) []planFakePost {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -794,13 +811,13 @@ func TestPlanPushLayersInOrder(t *testing.T) {
 
 	mustPushPlan(t, root, PlanLayerSystemDesigns)
 	design := f.postsTo("/v1/system-designs")[0]
-	if want := []string{"id", "title", "category", "content"}; !reflect.DeepEqual(planSortedKeys(design.Body), planSorted(want)) {
+	if want := []string{"content"}; !reflect.DeepEqual(planSortedKeys(design.Body), want) {
 		t.Fatalf("system design body keys = %v", planSortedKeys(design.Body))
 	}
 	if content := design.Body["content"].(string); !strings.Contains(content, "Links: req-demo REQ-1, DEC-81.") || strings.Contains(content, "draft:") {
 		t.Fatalf("system design content = %q", content)
 	}
-	expectPlanRefusal(t, f, root, PlanLayerTasks, "feature-demo: AC-3.8:", "feature-demo v1 is pending")
+	expectPlanRefusal(t, f, root, PlanLayerTasks, "feature-demo: AC-3.8:", "feature-demo v2 is pending")
 	f.confirmAll()
 
 	out = mustPushPlan(t, root, PlanLayerTasks)
@@ -1050,7 +1067,7 @@ func TestPlanPushEarlierLayerStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := mustPushPlan(t, root, PlanLayerSystemDesigns)
-	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v1")
+	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v2")
 
 	f.setDecisionStatus(useCLI, core.DecisionDismissed)
 	if err := os.Remove(filepath.Join(root, "decisions", "use-cli.yaml")); err != nil {
@@ -1143,6 +1160,96 @@ func TestPlanPushRevisionRules(t *testing.T) {
 			expectPlanRefusal(t, f, root, layer, tc.prefix, tc.fragments...)
 		})
 	}
+
+	// A design that would be new is refused before the layer posts anything,
+	// also against a server that still accepts it. The revision beside it is
+	// valid, so only the new design holds the layer back.
+	t.Run("new system design", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		f.allowConfirmDismiss = true
+		f.seedDesign("component-rev", "Revised design", 1, planDesignText)
+		root := newPlanDraftDir(t)
+		writePlanFile(t, root, "system-designs/component-rev.md", revise(1, planDesignText+"\nMore.\n"))
+		writePlanFile(t, root, "system-designs/component-rev.base.md", planDesignText)
+		writePlanFile(t, root, "system-designs/feature-fresh.md", "---\nmode: create\ntitle: Fresh design\ncategory: Feature design\n---\n"+planDesignText)
+		for _, flags := range [][]string{nil, {"--dry-run"}, {"--confirm"}} {
+			out, err := pushPlan(t, root, PlanLayerSystemDesigns, flags...)
+			if err == nil || !strings.Contains(err.Error(), "nothing posted") {
+				t.Fatalf("push %v = %v, want a refusal\n%s", flags, err, out)
+			}
+			expectPlanLine(t, out, "feature-fresh: "+planRuleDesignCreation+":", "creates a new System Design document", "mode: revise")
+			if state := readPlanStateBytes(t, root); f.postCount() != 0 || len(f.confirmCalls) != 0 || len(state) != 0 {
+				t.Fatalf("push %v: posts %d, confirms %v, state %q; want none", flags, f.postCount(), f.confirmCalls, state)
+			}
+		}
+
+		// An older CLI can leave an intent whose post never arrived. The
+		// retry is still a creation, and it keeps the record.
+		draft := readPlanFixture(t, root)
+		intentAt := time.Now().UTC()
+		draft.State.Pushes["feature-fresh"] = PlanPushRecord{Digest: planDigests(t, root)["feature-fresh"], Phase: PlanPushIntent, IntentAt: &intentAt}
+		if err := SavePlanState(root, draft.State); err != nil {
+			t.Fatal(err)
+		}
+		before := readPlanStateBytes(t, root)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-fresh: "+planRuleDesignCreation+":", "creates a new System Design document")
+		if !bytes.Equal(before, readPlanStateBytes(t, root)) {
+			t.Fatal("the refused retry changed the state")
+		}
+
+		// The same intent whose post did arrive is recovered without a post.
+		f.seedDesign("feature-fresh", "Fresh design", 0, planDesignText)
+		out := mustPushPlan(t, root, PlanLayerSystemDesigns)
+		expectPlanLine(t, out, "recovered feature-fresh:", "feature-fresh v1")
+		expectPlanLine(t, out, "posted component-rev:", "component-rev v2 (pending)")
+	})
+
+	// The version route carries text only, so a reopened design cannot take a
+	// category, or a title that no heading states.
+	t.Run("reopened system design with a new identity", func(t *testing.T) {
+		for _, tc := range []struct{ title, category, content, want string }{
+			{"Kept design", "Component design", planDesignText, `category "Feature design"`},
+			{"Other design", "Feature design", strings.TrimPrefix(planDesignText, "# Revised design\n\n"), `title to "Other design"`},
+		} {
+			f := newPlanFakeFactory(t)
+			f.seedDismissedDesign("feature-kept", "Kept design")
+			root := newPlanDraftDir(t)
+			writePlanFile(t, root, "system-designs/feature-kept.md", "---\nmode: create\ntitle: "+tc.title+"\ncategory: "+tc.category+"\n---\n"+tc.content)
+			expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-kept: "+planRuleDesignCreation+":", tc.want)
+		}
+
+		// The heading names the reopened design, also behind blank text that
+		// the factory trims, so its slug is the one that must be free.
+		f := newPlanFakeFactory(t)
+		f.seedDismissedDesign("feature-kept", "Kept design")
+		root := newPlanDraftDir(t)
+		writePlanFile(t, root, "system-designs/feature-kept.md", "---\nmode: create\ntitle: Other design\ncategory: Feature design\n---\n \n "+planDesignText)
+		f.seedDesign("component-held", "Revised design", 1, planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-kept: AC-3.12:", `"revised-design"`, "component-held")
+		f.mu.Lock()
+		delete(f.designs, "component-held")
+		f.mu.Unlock()
+		// Another item of the layer that reopens under the same heading would
+		// fail after the first one posted.
+		f.seedDismissedDesign("feature-twin", "Twin design")
+		twin := "system-designs/feature-twin.md"
+		writePlanFile(t, root, twin, "---\nmode: create\ntitle: Twin design\ncategory: Feature design\n---\n"+planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-twin: AC-3.12:", `"revised-design"`, "feature-kept")
+		if err := os.Remove(filepath.Join(root, twin)); err != nil {
+			t.Fatal(err)
+		}
+		expectPlanLine(t, mustPushPlan(t, root, PlanLayerSystemDesigns), "posted feature-kept:", "feature-kept v2 (pending)")
+
+		// A heading that cites a draft decision is compared with the decision's
+		// server ID in it, as push sends it.
+		f = newPlanFakeFactory(t)
+		root = newPlanFixture(t)
+		writePlanFile(t, root, "system-designs/feature-demo.md", strings.Replace(planFixtureDesign, "\n# Demo design\n", "\n# Demo of draft:dec/use-cli\n", 1))
+		pushPlanThrough(t, f, root, PlanLayerSystemDesigns)
+		decision := planPushRecord(t, root, "draft:dec/use-cli").ServerID
+		f.seedDesign("component-held", "Demo of "+decision, 1, planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-demo: AC-3.12:", `"`+core.RequirementSlug("Demo of "+decision)+`"`, "component-held")
+	})
 
 	t.Run("statement under the high-water mark", func(t *testing.T) {
 		f := newPlanFakeFactory(t)
@@ -1302,7 +1409,8 @@ func TestPlanPushChangedItems(t *testing.T) {
 	})
 
 	// A created document whose only proposal was dismissed takes the revised
-	// item under the same ID and title, as its next version.
+	// item under the same ID, as its next version. A design starts from a
+	// dismissed v1, and its posts carry text only, so it states no title here.
 	dismissedCreations := []struct {
 		name, rel, first, changed, title string
 		dismiss                          func(f *planFakeFactory, number int)
@@ -1316,41 +1424,49 @@ func TestPlanPushChangedItems(t *testing.T) {
 		{"dismissed created system design", "system-designs/feature-new.md",
 			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + planDesignText,
 			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + strings.Replace(planDesignText, "The design text.", "The changed design text.", 1),
-			"New design",
-			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs"},
+			"",
+			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs/feature-new/versions"},
 		{"dismissed created system design with only a new title", "system-designs/feature-new.md",
 			"---\nmode: create\ntitle: New design\ncategory: Feature design\n---\n" + planDesignText,
 			"---\nmode: create\ntitle: Better design\ncategory: Feature design\n---\n" + planDesignText,
-			"Better design",
-			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs"},
+			"",
+			func(f *planFakeFactory, number int) { f.dismissDesign("feature-new", number) }, "/v1/system-designs/feature-new/versions"},
 	}
 	for _, tc := range dismissedCreations {
 		layer := strings.Split(tc.rel, "/")[0]
 		itemID := strings.TrimSuffix(strings.Split(tc.rel, "/")[1], ".md")
+		past := 0
+		if tc.title == "" {
+			past = 1
+		}
+		version := fmt.Sprintf("%s v%d", itemID, 2+past)
 		start := func(t *testing.T) (*planFakeFactory, string) {
 			f := newPlanFakeFactory(t)
+			if past > 0 {
+				f.seedDismissedDesign(itemID, "New design")
+			}
 			root := newPlanDraftDir(t)
 			writePlanFile(t, root, tc.rel, tc.first)
 			mustPushPlan(t, root, layer)
-			tc.dismiss(f, 1)
+			tc.dismiss(f, 1+past)
 			writePlanFile(t, root, tc.rel, tc.changed)
 			return f, root
 		}
 		reopened := func(t *testing.T, f *planFakeFactory, root string, posts int) {
 			t.Helper()
-			if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.ServerID != itemID || record.Version != 2 {
+			if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.ServerID != itemID || record.Version != 2+past {
 				t.Fatalf("record after the reopening = %+v", record)
 			}
 			sent := f.postsTo(tc.posts)
-			if len(sent) != posts || sent[len(sent)-1].Body["id"] != itemID || sent[len(sent)-1].Body["title"] != tc.title {
+			if len(sent) != posts || tc.title != "" && (sent[len(sent)-1].Body["id"] != itemID || sent[len(sent)-1].Body["title"] != tc.title) {
 				t.Fatalf("create posts = %+v, want %d with the last for %s titled %q", sent, posts, itemID, tc.title)
 			}
 			out := mustPushPlan(t, root, layer)
-			expectPlanLine(t, out, itemID+": unchanged since push", itemID+" v2", "pending")
+			expectPlanLine(t, out, itemID+": unchanged since push", version, "pending")
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			f, root := start(t)
-			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", itemID+" v2 (pending)")
+			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", version+" (pending)")
 			reopened(t, f, root, 2)
 		})
 		// The factory accepted the post and its answer was lost.
@@ -1361,7 +1477,7 @@ func TestPlanPushChangedItems(t *testing.T) {
 				t.Fatalf("push with a lost answer succeeded:\n%s", out)
 			}
 			delete(f.dropAnswer, tc.posts)
-			expectPlanLine(t, mustPushPlan(t, root, layer), "recovered "+itemID+":", itemID+" v2")
+			expectPlanLine(t, mustPushPlan(t, root, layer), "recovered "+itemID+":", version)
 			reopened(t, f, root, 2)
 		})
 		// The post never reached the factory, so the push sends it again.
@@ -1372,7 +1488,7 @@ func TestPlanPushChangedItems(t *testing.T) {
 				t.Fatalf("refused push succeeded:\n%s", out)
 			}
 			delete(f.refuse, tc.posts)
-			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", itemID+" v2 (pending)")
+			expectPlanLine(t, mustPushPlan(t, root, layer), "posted "+itemID+":", version+" (pending)")
 			reopened(t, f, root, 3)
 		})
 	}
@@ -1791,12 +1907,12 @@ func TestPlanPushRecoversAcceptedPosts(t *testing.T) {
 			approveAllPlanItems(t, root)
 			return root
 		}, func(f *planFakeFactory) int { return len(f.requirements["req-rev"].versions) }, "req-rev v2"},
-		{"system design create", PlanLayerSystemDesigns, "feature-demo", func(t *testing.T, f *planFakeFactory) string {
+		{"system design reopened", PlanLayerSystemDesigns, "feature-demo", func(t *testing.T, f *planFakeFactory) string {
 			root := newPlanFixture(t)
 			approveAllPlanItems(t, root)
 			pushPlanThrough(t, f, root, PlanLayerSystemDesigns)
 			return root
-		}, func(f *planFakeFactory) int { return len(f.designs["feature-demo"].versions) }, "feature-demo v1"},
+		}, func(f *planFakeFactory) int { return len(f.designs["feature-demo"].versions) }, "feature-demo v2"},
 		{"system design revise", PlanLayerSystemDesigns, "feature-rev", func(t *testing.T, f *planFakeFactory) string {
 			f.seedDesign("feature-rev", "Revised design", 1, planDesignText)
 			root := newPlanDraftDir(t)
@@ -1998,7 +2114,7 @@ func TestPushDesignIntentContent(t *testing.T) {
 	pushPlanThrough(t, f, root, PlanLayerSystemDesigns)
 	digest := planDigests(t, root)[itemID]
 	f.mu.Lock()
-	f.dropAnswer["/v1/system-designs"] = true
+	f.dropAnswer["/v1/system-designs/feature-demo/versions"] = true
 	f.mu.Unlock()
 	pushDesigns := func() (string, error) { return pushPlan(t, root, PlanLayerSystemDesigns) }
 
@@ -2006,14 +2122,14 @@ func TestPushDesignIntentContent(t *testing.T) {
 	if err == nil || !b275eeHasLine(out, itemID+": the post got no factory answer") {
 		t.Fatalf("push with a lost answer: %v\n%s", err, out)
 	}
-	if posts := b275eePosts(requests); !slices.Equal(posts, []string{"POST /v1/system-designs"}) {
-		t.Fatalf("POSTs of the lost create = %q, want one design create", posts)
+	if posts := b275eePosts(requests); !slices.Equal(posts, []string{"POST /v1/system-designs/feature-demo/versions"}) {
+		t.Fatalf("POSTs of the lost post = %q, want one design version", posts)
 	}
 	if record := planPushRecord(t, root, itemID); record.Phase != PlanPushIntent || record.Digest != digest {
 		t.Fatalf("record after the lost answer = %+v, want an intent with digest %s", record, digest)
 	}
-	if held := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(held) != 1 || held[0].number != 1 || !held[0].pending {
-		t.Fatalf("factory versions after the lost answer = %+v, want pending v1", held)
+	if held := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(held) != 2 || held[1].number != 2 || !held[1].pending {
+		t.Fatalf("factory versions after the lost answer = %+v, want pending v2", held)
 	}
 	intent := readPlanStateBytes(t, root)
 	created := f.postsTo("/v1/system-designs")
@@ -2021,7 +2137,7 @@ func TestPushDesignIntentContent(t *testing.T) {
 	hold := func(content string) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.designs[itemID].versions[0].Content = content
+		f.designs[itemID].versions[1].Content = content
 	}
 
 	unequal := strings.Replace(sent, "Keeps drafts local.", "Sends drafts away.", 1)
@@ -2055,16 +2171,16 @@ func TestPushDesignIntentContent(t *testing.T) {
 	hold(equal)
 	before = b275eeVersions(t, f, PlanKindSystemDesign, itemID)
 	out, requests, err = b275eeRequests(f, pushDesigns)
-	if err != nil || !b275eeHasLine(out, "recovered "+itemID+":", itemID+" v1") {
-		t.Errorf("normalized match not recovered as v1: error %v\n%s", err, out)
+	if err != nil || !b275eeHasLine(out, "recovered "+itemID+":", itemID+" v2") {
+		t.Errorf("normalized match not recovered as v2: error %v\n%s", err, out)
 	}
 	if posts := b275eePosts(requests); len(posts) != 0 {
 		t.Errorf("equal design posted again: %q", posts)
 	}
-	if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.Digest != digest || record.ServerID != itemID || record.Version != 1 {
-		t.Errorf("record after the equal retry = %+v, want posted %s v1 with digest %s", record, itemID, digest)
+	if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.Digest != digest || record.ServerID != itemID || record.Version != 2 {
+		t.Errorf("record after the equal retry = %+v, want posted %s v2 with digest %s", record, itemID, digest)
 	}
-	if after := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(after) != 1 || !slices.Equal(after, before) {
+	if after := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(after) != 2 || !slices.Equal(after, before) {
 		t.Errorf("equal retry changed the factory versions:\n%+v\nwant\n%+v", after, before)
 	}
 }
@@ -2200,6 +2316,14 @@ func TestPlanPushProposesThroughRealRoutes(t *testing.T) {
 	t.Setenv("CONVEYOR_API_TOKEN", "plan-token")
 	t.Setenv("CONVEYOR_WORKSPACE", "demo")
 
+	// The fixture's create item reopens this design, because its only proposal
+	// was dismissed.
+	if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "feature-demo", Title: "Demo design", Category: "Feature design"}, core.SystemDesignVersion{Content: planDesignText, Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.DismissSystemDesignVersion(ctx, "feature-demo", 1); err != nil {
+		t.Fatal(err)
+	}
 	root := newPlanFixture(t)
 	approveAllPlanItems(t, root)
 
@@ -2233,7 +2357,7 @@ func TestPlanPushProposesThroughRealRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(versions) != 1 || versions[0].Confirmed {
+	if len(versions) != 2 || versions[1].Confirmed || versions[1].Dismissed {
 		t.Fatalf("pushed design versions = %+v", versions)
 	}
 }
@@ -2424,7 +2548,7 @@ func TestPlanPushCitationBasedReadiness(t *testing.T) {
 
 	// draft:dec/extra-uncited is unpushed, yet feature-demo cites only req-demo and draft:dec/use-cli.
 	out := mustPushPlan(t, root, PlanLayerSystemDesigns)
-	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v1")
+	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v2")
 }
 
 // REQ-3: a posted decision that is still pending blocks the design layer only
@@ -2478,8 +2602,8 @@ func TestPushDesignPendingCitation(t *testing.T) {
 				if err != nil {
 					t.Errorf("uncited pending decision blocked design: %v\n%s", err, out)
 				}
-				if !slices.Equal(posts, []string{"POST /v1/system-designs"}) {
-					t.Errorf("design push POSTs = %q, want one design create", posts)
+				if !slices.Equal(posts, []string{"POST /v1/system-designs/feature-demo/versions"}) {
+					t.Errorf("design push POSTs = %q, want one design version", posts)
 				}
 				for _, post := range f.postsTo("/v1/system-designs") {
 					content, _ := post.Body["content"].(string)
@@ -2535,7 +2659,7 @@ func TestPlanPushConfirmAndDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push system-designs --confirm: %v\n%s", err, sdOut)
 	}
-	expectPlanLine(t, sdOut, "confirmed feature-demo:", "feature-demo v1")
+	expectPlanLine(t, sdOut, "confirmed feature-demo:", "feature-demo v2")
 	taskOut, err := pushPlan(t, root, PlanLayerTasks, "--confirm")
 	if err != nil {
 		t.Fatalf("push tasks --confirm: %v\n%s", err, taskOut)
@@ -2745,6 +2869,7 @@ func TestPlanCorpusWindow(t *testing.T) {
 		const count = 201
 		f := newPlanFakeFactory(t)
 		f.paged = true
+		delete(f.designs, "feature-demo")
 		contents, designs := make([]string, count), make([]string, count)
 		var wantRequirements, wantDesigns, wantDecisions, wantRequirementVersions, wantDesignVersions []string
 		for i := range contents {

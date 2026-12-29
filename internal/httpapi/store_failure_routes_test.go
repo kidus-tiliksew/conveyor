@@ -2649,7 +2649,6 @@ func TestStoreFailureDocumentRouteMatrix(t *testing.T) {
 		// System Designs and decisions.
 		{name: "design", method: get, path: corpusDesignPath, prepare: corpusRecords, step: "GetSystemDesign", ok: 200},
 		{name: "design drift", method: get, path: corpusDesignPath, prepare: corpusRecords, step: "ListUnresolvedDrift", ok: 200},
-		{name: "design create", method: post, path: "/v1/system-designs", body: matrixJSON(map[string]string{"id": "design-new", "title": "New", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "New")}), step: "CreateSystemDesign", ok: 201},
 		{name: "design propose", method: post, path: corpusDesignPath + "/versions", body: matrixJSON(map[string]string{"content": fmt.Sprintf(corpusDesignBody, "Matrix design")}), prepare: corpusRecords, step: "ProposeSystemDesignVersion", ok: 201},
 		{name: "design confirm", method: post, path: corpusDesignPath + "/versions/1/confirm", prepare: corpusRecords, step: "ConfirmSystemDesignVersion", ok: 200},
 		{name: "design dismiss", method: post, path: corpusDesignPath + "/versions/1/dismiss", prepare: corpusRecords, step: "DismissSystemDesignVersion", ok: 200},
@@ -2789,8 +2788,8 @@ func TestDocumentRouteRefusalsKeepTheirAnswer(t *testing.T) {
 		{"design confirm", post, "/v1/system-designs/absent/versions/1/confirm", "", nil, "ConfirmSystemDesignVersion", missing, "resource not found: system design absent"},
 		{"design dismiss", post, "/v1/system-designs/absent/versions/1/dismiss", "", nil, "DismissSystemDesignVersion", missing, "resource not found: system design absent"},
 		{"design archive", post, "/v1/system-designs/absent/archive", "{}", nil, "ArchiveSystemDesign", missing, "resource not found: system design absent"},
-		{"design ID", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "{design}", "title": "Other", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "Other")}), corpusRecords, "CreateSystemDesign", conflict, "system design id already exists: {design}"},
-		{"design slug", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "design-other", "title": "Matrix design", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "Matrix design")}), corpusRecords, "CreateSystemDesign", conflict, "system design slug already exists: matrix-design"},
+		{"design ID", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "{design}", "title": "Other", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "Other")}), corpusRecords, "", conflict, `{"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`},
+		{"design create", post, "/v1/system-designs", matrixJSON(map[string]string{"id": "design-new", "title": "New", "category": "Architecture", "content": fmt.Sprintf(corpusDesignBody, "New")}), nil, "", conflict, `{"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`},
 		{"decision", get, "/v1/decisions/DEC-9", "", nil, "GetDecision", missing, "resource not found: decision DEC-9"},
 		{"decision ID", post, "/v1/decisions", `{"id":"DEC-1","statement":"Again.","context":"Because.","alternatives_rejected":"None."}`, corpusRecords, "ProposeDecision", conflict, "decision id already exists: DEC-1"},
 		{"decision confirm", post, "/v1/decisions/DEC-9/confirm", "", nil, "ConfirmDecision", missing, "confirm decision: resource not found: decision DEC-9"},

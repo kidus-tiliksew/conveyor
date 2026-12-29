@@ -92,8 +92,11 @@ func TestNotificationHookPlanningProposals(t *testing.T) {
 			t.Fatal("requirement tool failed")
 		}
 	}
-	if _, err = service.systemDesignTool(ctx, session, toolCall{ID: "s1", Name: "propose_system_design", ArgumentsJSON: jsonString(t, map[string]any{
-		"title": "Notified design", "category": "Architecture", "content": designContentForNotification(),
+	if _, _, err = st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-notified", Title: "Notified design", Category: "Architecture"}, core.SystemDesignVersion{Content: designContentForNotification(), Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.systemDesignTool(ctx, session, toolCall{ID: "s1", Name: "finalize_system_design", ArgumentsJSON: jsonString(t, map[string]any{
+		"document_id": "design-notified", "content": designContentForNotification(),
 	})}); err != nil {
 		t.Fatalf("system design tool failed: %v", err)
 	}
@@ -104,7 +107,7 @@ func TestNotificationHookPlanningProposals(t *testing.T) {
 			decisions++
 		case strings.Contains(key, ":requirement:") && strings.HasSuffix(key, ":v1:reviewer"):
 			requirements++
-		case strings.Contains(key, ":system_design:") && strings.HasSuffix(key, ":v1:reviewer"):
+		case strings.Contains(key, ":system_design:") && strings.HasSuffix(key, ":v2:reviewer"):
 			designs++
 		}
 	}

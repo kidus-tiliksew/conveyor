@@ -22,6 +22,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/testsupport/untrustedtest"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -1740,9 +1741,8 @@ func TestPlanningDocumentToolsReturnSizeWarnings(t *testing.T) {
 				{toolCall{Name: "draft_requirement", ArgumentsJSON: requirement(map[string]any{"title": "Size"})}, []string{"title", "content", "statements"}, requirementWarnings},
 				{toolCall{Name: "revise_requirement", ArgumentsJSON: requirement(map[string]any{"requirement_id": seedRequirement.ID})}, []string{"requirement", "content", "statements"}, requirementWarnings},
 				{toolCall{Name: "finalize_requirement", ArgumentsJSON: requirement(map[string]any{"title": "Size again"})}, []string{"requirement", "version", "confirmation_required"}, requirementWarnings},
-				{toolCall{Name: "draft_system_design", ArgumentsJSON: design(map[string]any{"title": "Size", "category": "Component design"})}, []string{"title", "category", "content", "governs"}, designWarnings},
 				{toolCall{Name: "revise_system_design", ArgumentsJSON: design(map[string]any{"document_id": seedDesign.ID})}, []string{"document", "content", "governs"}, designWarnings},
-				{toolCall{Name: "finalize_system_design", ArgumentsJSON: design(map[string]any{"title": "Size again", "category": "Component design"})}, []string{"document", "version", "confirmation_required"}, designWarnings},
+				{toolCall{Name: "finalize_system_design", ArgumentsJSON: design(map[string]any{"document_id": seedDesign.ID})}, []string{"document", "version", "confirmation_required"}, designWarnings},
 				{toolCall{Name: "propose_decision", ArgumentsJSON: jsonString(t, map[string]any{"statement": decisionStatement, "context": "Serves req-size REQ-1.", "alternatives_rejected": "None."})}, []string{"decision", "confirmation_required"}, decisionWarnings},
 			}
 			for _, tool := range tools {
@@ -1787,13 +1787,11 @@ func TestPlanningDocumentToolsReturnSizeWarnings(t *testing.T) {
 			if versions, err := st.ListRequirementVersions(ctx, seedRequirement.ID); err != nil || len(versions) != 1 {
 				t.Fatalf("seed requirement versions = %d, %v; a preview stored a version", len(versions), err)
 			}
-			if versions, err := st.ListSystemDesignVersions(ctx, seedDesign.ID); err != nil || len(versions) != 1 {
-				t.Fatalf("seed design versions = %d, %v; a preview stored a version", len(versions), err)
-			}
 			if versions, err := st.ListRequirementVersions(ctx, "req-"+plannedID(session.ID)); err != nil || len(versions) != 1 || versions[0].Confirmed {
 				t.Fatalf("finalized requirement versions = %+v, %v", versions, err)
 			}
-			if versions, err := st.ListSystemDesignVersions(ctx, "design-"+plannedID(session.ID)); err != nil || len(versions) != 1 || versions[0].Confirmed {
+			// The seed holds its first version, and only the finalizer adds one.
+			if versions, err := st.ListSystemDesignVersions(ctx, seedDesign.ID); err != nil || len(versions) != 2 || versions[1].Confirmed {
 				t.Fatalf("finalized design versions = %+v, %v", versions, err)
 			}
 			if decisions, err := st.ListDecisions(ctx); err != nil || len(decisions) != 1 || decisions[0].Status != core.DecisionProposed || decisions[0].Statement != decisionStatement {
@@ -1840,8 +1838,11 @@ func TestPlanningArchitectureDecisionSizeWarnings(t *testing.T) {
 // existing limit error unchanged; a result that fits with them keeps every
 // warning.
 func TestPlanningSizeWarningsCountTowardTheResultLimit(t *testing.T) {
-	ctx, _, session := planningFixture(t, "session-261221-size-limit")
-	service := &Service{Store: store.NewMemory(), Model: "planner", Prompt: testPlanningPrompt}
+	ctx, st, session := planningFixture(t, "session-261221-size-limit")
+	service := &Service{Store: st, Model: "planner", Prompt: testPlanningPrompt}
+	if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "component-size", Title: "Size", Category: "Component design"}, core.SystemDesignVersion{Content: "# Size" + sizeTestGoverns, Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
 	steps, rules := "", ""
 	for index := 1; index <= 9; index++ {
 		steps += fmt.Sprintf("%d. Step.\n", index)
@@ -1853,7 +1854,7 @@ func TestPlanningSizeWarningsCountTowardTheResultLimit(t *testing.T) {
 	draft := func(padding int) map[string]any {
 		t.Helper()
 		content := body + "\n\n```text\n" + strings.Repeat("x", padding) + "\n```" + sizeTestGoverns
-		call := toolCall{Name: "draft_system_design", ArgumentsJSON: jsonString(t, map[string]any{"title": "Size", "category": "Component design", "content": content})}
+		call := toolCall{Name: "revise_system_design", ArgumentsJSON: jsonString(t, map[string]any{"document_id": "component-size", "content": content})}
 		execution, err := service.executeTool(ctx, session, call, "planner")
 		if err != nil {
 			t.Fatal(err)
@@ -3026,4 +3027,79 @@ type classifierAPI struct {
 
 func (api classifierAPI) ResolveCommit(context.Context, string, string) (string, error) {
 	return strings.Repeat("a", 40), api.fail("pin")
+}
+
+// Planning proposes versions of designs that exist and never makes a new one.
+// A refused call stores nothing, notifies nobody, and produces no design.
+func TestPlanningSystemDesignIsRevisionOnly(t *testing.T) {
+	ctx, st, session := planningFixture(t, "session-261228-revision-only")
+	seed := func(id string) {
+		t.Helper()
+		if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Component design"}, core.SystemDesignVersion{Content: "# " + id + sizeTestGoverns, Origin: core.SystemDesignOriginOperator}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("component-named")
+	seed("component-context")
+	jobs := &proposalJobs{}
+	service := &Service{Store: st, Model: "planner", Prompt: testPlanningPrompt, Notifier: &notifications.Router{
+		Store: proposalRouting{}, Identities: proposalRouting{}, MailEnabled: true, Enqueue: jobs.enqueue, Logf: func(string, ...any) {},
+	}}
+	stored := func() string {
+		t.Helper()
+		designs, err := st.ListSystemDesigns(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var held []string
+		for _, design := range designs {
+			versions, err := st.ListSystemDesignVersions(ctx, design.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, fmt.Sprintf("%s:%d", design.ID, len(versions)))
+		}
+		return strings.Join(held, " ")
+	}
+	for _, test := range []struct {
+		name, tool, target, context string
+		refused, held               string
+	}{
+		{"retired draft tool", "draft_system_design", "", "", "unsupported planning tool", "component-context:1 component-named:1"},
+		{"no target", "finalize_system_design", "", "", "accepts no new System Design", "component-context:1 component-named:1"},
+		{"blank target", "finalize_system_design", "  ", "", "accepts no new System Design", "component-context:1 component-named:1"},
+		{"unknown target", "finalize_system_design", "component-fresh", "", "not found", "component-context:1 component-named:1"},
+		{"unknown context", "finalize_system_design", "", "component-fresh", "not found", "component-context:1 component-named:1"},
+		{"named target", "finalize_system_design", "component-named", "", "", "component-context:1 component-named:2"},
+		{"target from the context", "finalize_system_design", "", "component-context", "", "component-context:2 component-named:2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			from := session
+			from.SystemDesignContextID = test.context
+			sent := len(jobs.keys)
+			// A stale client can still send the title and category of a new design.
+			args := map[string]any{"document_id": test.target, "content": "# Revised" + sizeTestGoverns}
+			if test.refused != "" {
+				args["title"], args["category"] = "Fresh", "Component design"
+			}
+			execution, err := service.executeTool(ctx, from, toolCall{Name: test.tool, ArgumentsJSON: jsonString(t, args)}, "planner")
+			if held := stored(); held != test.held {
+				t.Fatalf("designs = %q, want %q", held, test.held)
+			}
+			if test.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), test.refused) || execution.Produced != nil || len(jobs.keys) != sent {
+					t.Fatalf("execution=%+v err=%v emails=%d, want only a refusal with %q", execution, err, len(jobs.keys)-sent, test.refused)
+				}
+				return
+			}
+			if err != nil || execution.Produced == nil || execution.Produced.SystemDesignID != strings.TrimSpace(test.target+test.context) || len(jobs.keys) != sent+1 {
+				t.Fatalf("execution=%+v err=%v emails=%d, want one proposal", execution, err, len(jobs.keys)-sent)
+			}
+		})
+	}
+	for _, goal := range []core.PlanningSessionGoal{core.PlanningGoalSystemDesign, core.PlanningGoalOpen} {
+		if statement := goalStatement(core.PlanningSession{Goal: goal}); !strings.Contains(statement, "Conveyor accepts no new System Design") {
+			t.Errorf("goal %s does not say that designs are revision-only: %s", goal, statement)
+		}
+	}
 }

@@ -2538,6 +2538,13 @@ export interface SystemDesign {
   created_at: string
   updated_at: string
 }
+// The archive answer is the document plus advice. It lists the active decisions
+// that the design cites and that name no requirement and no code path. When the
+// server could not check them, it says so and sends no list.
+export interface ArchivedSystemDesign extends SystemDesign {
+  unlinked_decision_ids?: string[]
+  decision_links_unchecked?: boolean
+}
 export interface SystemDesignVersion {
   dismissal_note?: string
   document_id: string

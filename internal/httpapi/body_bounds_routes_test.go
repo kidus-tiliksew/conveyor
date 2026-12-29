@@ -786,7 +786,7 @@ func boundsRoutes() []boundsRoute {
 			f.requirement(true)
 			return f.request("/v1/requirements/req-bounds/versions"+demo, boundsJSON(t, map[string]string{"content": boundsRequirement + "\n\nMore."}), f.requirementRows)
 		}},
-		{key: "POST /v1/system-designs", limit: 8 << 20, status: 201, writes: []string{"design events", "design versions", "designs", "events"}, answer: []string{`"document":`, `"id":"design-fresh"`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/system-designs", limit: 8 << 20, status: 409, answer: []string{`"error":"system_design_creation_disabled"`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			return f.request("/v1/system-designs"+demo, boundsJSON(t, map[string]string{"id": "design-fresh", "title": "Fresh", "category": "Architecture", "content": boundsDesign}), f.designRows)
 		}},
@@ -1835,10 +1835,10 @@ var boundsAnswers = map[string][]string{
 		"400 invalid JSON body",
 		"400 invalid JSON body",
 		"400 system design id, title, and category are required",
-		"201",
-		"201",
-		"201",
-		"201",
+		`409 {"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`,
+		`409 {"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`,
+		`409 {"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`,
+		`409 {"detail":"Conveyor accepts no new System Design. Propose a revision of an existing design, or record the rule in a requirement or a decision.","error":"system_design_creation_disabled"}`,
 		"400 invalid JSON body",
 	},
 	"POST /v1/system-designs/{id}/versions": {
