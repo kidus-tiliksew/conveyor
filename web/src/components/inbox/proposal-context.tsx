@@ -1,9 +1,11 @@
 import { useQuery } from '@tanstack/react-query'
 import { fetchDecision, fetchRequirement, fetchSystemDesign } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
-import type { Decision, PendingProposal, RequirementView, SystemDesignView } from '../../lib/types'
+import type { Decision, PendingProposal, RequirementVersion, RequirementView, SystemDesignView } from '../../lib/types'
 import { useWorkspaceSelection } from '../app-shell'
 import { alternativeRows } from '../decisions/decision-model'
+import { textUnchanged } from '../documents/document-review'
+import { placementChanged, RequirementPlacementChange } from '../documents/requirement-placement'
 import { pendingSizeWarnings, SizeNote } from '../documents/size-note'
 import { DocumentComparison } from '../documents/version-diff'
 import { Button } from '../ui/button'
@@ -44,6 +46,12 @@ function VersionChanges({ proposal, version }: { proposal: PendingProposal; vers
   const view = data && error == null && isFetchedAfterMount ? data : undefined
   const target = (view?.pending_versions ?? []).find((candidate) => candidate.version === version)
   const current = view?.current_version
+  // A move can leave the text the same, and Confirm sits right below this.
+  const placement =
+    requirement && target
+      ? { before: current as RequirementVersion | undefined, after: target as RequirementVersion }
+      : undefined
+  const moved = placement && placementChanged(placement.before, placement.after)
   return (
     <section aria-label="Proposed changes" data-proposal-changes aria-busy={!view && error == null}>
       <h3 className="text-xs font-medium text-muted">Changes</h3>
@@ -60,10 +68,12 @@ function VersionChanges({ proposal, version }: { proposal: PendingProposal; vers
               : `No version is confirmed yet: proposed v${target.version} is shown against an empty base.`}
           </p>
           <SizeNote warnings={pendingSizeWarnings(target)} />
+          {placement && moved && <RequirementPlacementChange {...placement} className="mt-3" />}
           <DocumentComparison
             key={`${current?.version ?? 0}:${target.version}`}
             before={current ?? { content: '' }}
             after={target}
+            unchanged={moved ? textUnchanged : undefined}
           />
         </>
       )}

@@ -125,7 +125,17 @@ export function boundedLineChanges(current: string, pending: string) {
 }
 
 /** Shared review rendering; legacy editor callers above retain their contract. */
-export function DocumentComparison({ before, after }: { before: ReviewSource; after: ReviewSource }) {
+export function DocumentComparison({
+  before,
+  after,
+  // A caller that shows a change outside the text says so, because "no
+  // changes" would then be wrong.
+  unchanged = 'No changes between these versions.',
+}: {
+  before: ReviewSource
+  after: ReviewSource
+  unchanged?: string
+}) {
   const comparison = useMemo(() => compareDocuments(before, after), [before, after])
   const [mode, setMode] = useState<'inline' | 'side'>('inline')
   const [active, setActive] = useState(0)
@@ -165,9 +175,7 @@ export function DocumentComparison({ before, after }: { before: ReviewSource; af
     <section aria-label="Version comparison" className="@container mt-6 min-w-0">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted">
-          {changed.length
-            ? `${changed.length} changed ${changed.length === 1 ? 'section' : 'sections'}`
-            : 'No changes between these versions.'}
+          {changed.length ? `${changed.length} changed ${changed.length === 1 ? 'section' : 'sections'}` : unchanged}
         </p>
         {changed.length > 0 && (
           <SegmentedControl
