@@ -104,6 +104,7 @@ var fa2ddeReached = []struct {
 		GET /v1/requirements/{id}
 		GET /v1/requirements/{id}/events
 		GET /v1/requirements/{id}/versions
+		GET /v1/requirements/{id}/resolve/{localID}
 		GET /v1/requirements/{id}/checkpoint-context-candidates
 		GET /v1/requirements/{id}/insights/summary
 		GET /v1/requirements/{id}/insights/progress
