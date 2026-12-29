@@ -600,7 +600,9 @@ Keep the three headings exactly as written. The diagram is optional, and its
   choices, and Product-only mode covers every engineering choice. Review judges
   that decision with the change. It takes effect when the change merges, and
   lapses when the task closes without a merge. A session in Ask mode, or with a
-  review, verification, or risk order, records none.
+  review, verification, or risk order, records none. Any session records one
+  only through a tool that Conveyor lists for its order. When no such tool is
+  listed, it records none.
 - `supersedes` names exactly one decision, and only one confirmed decision
   can supersede a given one. Consolidating two decisions therefore takes one
   successor for each.

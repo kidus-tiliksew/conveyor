@@ -1364,6 +1364,7 @@ func TestPlanningGuidanceRetiresSystemDesignCreation(t *testing.T) {
 			"Only its plan or implementation order can record a pending engineering decision",
 			"It takes effect when the change merges, and lapses when the task closes without a merge.",
 			"A session in Ask mode, or with a review, verification, or risk order, records none.",
+			"When no such tool is listed, it records none.",
 		},
 		planSkill: {
 			"Conveyor rejects each new System Design (DEC-304(3)).",
