@@ -26,6 +26,8 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 		return core.Requirement{}, core.RequirementVersion{}, store.Refusef("requirement title is required")
 	}
 	requirement = requirement.WithoutArchive()
+	// Only a confirmation sets the current parent.
+	requirement.ParentID = ""
 	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	if err := core.ValidateRequirementOrigin(first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, store.Refuse(err)
@@ -68,14 +70,21 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	store.ResolveRequirementParent(&first, "")
 	reopening := false
 	err = s.documentTx(ctx, func(tx *sql.Tx) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		draft, exists, err := lockDraftIdentityTx(ctx, tx, "requirements", "id", requirement.ID)
 		if err != nil {
 			return err
 		}
 		if exists && !draft.dismissed {
 			return &store.RequirementExistsError{RequirementID: requirement.ID}
+		}
+		if err := store.ValidateRequirementParent(requirement.ID, first.ParentID, "", false, requirementParentLookupTx(ctx, tx)); err != nil {
+			return err
 		}
 		if held, err := releaseDraftSlugTx(ctx, tx, "requirements", requirement.Slug, requirement.ID); err != nil {
 			return err
@@ -104,8 +113,8 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 			return err
 		}
 		if _, err := documentExec(ctx, tx, `INSERT INTO requirement_versions
-			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from)
-			VALUES (?,?,?,?,?,?,?,?,?,false,?,?)`, first.Workspace, first.RequirementID, first.Version, first.Content, statements, string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom); err != nil {
+			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id)
+			VALUES (?,?,?,?,?,?,?,?,?,false,?,?,NULLIF(?,''))`, first.Workspace, first.RequirementID, first.Version, first.Content, statements, string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom, first.ParentID); err != nil {
 			return err
 		}
 		if !reopening {
@@ -397,15 +406,23 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		version.CreatedAt = time.Now().UTC()
 	}
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		// Lock the document so concurrent proposals cannot pick the same
 		// version number or race the high-water mark forward.
 		var currentVersion, highWaterMark int
-		if err := documentRow(ctx, tx, `SELECT COALESCE(current_version,0),statement_high_water_mark FROM requirements
-			 WHERE workspace_id=? AND id=? FOR UPDATE`, version.Workspace, version.RequirementID).Scan(&currentVersion, &highWaterMark); err != nil {
+		var currentParent string
+		if err := documentRow(ctx, tx, `SELECT COALESCE(current_version,0),statement_high_water_mark,COALESCE(parent_id,'') FROM requirements
+			 WHERE workspace_id=? AND id=? FOR UPDATE`, version.Workspace, version.RequirementID).Scan(&currentVersion, &highWaterMark, &currentParent); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return store.Missingf("requirement %s not found", version.RequirementID)
 			}
 			return err
+		}
+		store.ResolveRequirementParent(&version, currentParent)
+		validateParent := func() error {
+			return store.ValidateRequirementParent(version.RequirementID, version.ParentID, currentParent, false, requirementParentLookupTx(ctx, tx))
 		}
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "requirements", version.Workspace, version.RequirementID); archiveErr != nil {
 			return archiveErr
@@ -417,6 +434,9 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			if !draft.dismissed {
 				return &store.RequirementArchivedError{RequirementID: version.RequirementID}
 			}
+			if err := validateParent(); err != nil {
+				return err
+			}
 			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
 			if held, err := releaseDraftSlugTx(ctx, tx, "requirements", slug, draft.id); err != nil {
 				return err
@@ -426,6 +446,8 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			if err := reopenDraftTx(ctx, tx, "requirements", draft.id, title, slug, time.Now().UTC()); err != nil {
 				return err
 			}
+		} else if err := validateParent(); err != nil {
+			return err
 		}
 		// Every REQ-n the document has ever issued, not just its latest
 		// version's, so reinstating a statement that an unconfirmed proposal
@@ -478,7 +500,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 					rows.Close()
 					return scanErr
 				}
-				if existing.Content == version.Content {
+				if existing.Content == version.Content && existing.ParentID == version.ParentID {
 					rows.Close()
 					existing.Deduplicated = true
 					version = existing
@@ -504,8 +526,8 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			return err
 		}
 		if _, err := documentExec(ctx, tx, `INSERT INTO requirement_versions
-			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from)
-			VALUES (?,?,?,?,?,?,?,?,?,false,?,?)`, version.Workspace, version.RequirementID, version.Version, version.Content, statements, string(version.Origin), version.OriginSessionID, version.OriginTaskID, version.OriginDriftID, version.CreatedAt, derivedFrom); err != nil {
+			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id)
+			VALUES (?,?,?,?,?,?,?,?,?,false,?,?,NULLIF(?,''))`, version.Workspace, version.RequirementID, version.Version, version.Content, statements, string(version.Origin), version.OriginSessionID, version.OriginTaskID, version.OriginDriftID, version.CreatedAt, derivedFrom, version.ParentID); err != nil {
 			return err
 		}
 		if mark := core.RequirementStatementHighWaterMark(version.Statements); mark > highWaterMark {
@@ -538,14 +560,19 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 		if len(expectedCurrentVersion) > 1 {
 			return store.Refusef("at most one expected current requirement version may be supplied")
 		}
+		// Every write that can change the requirement tree takes this lock first,
+		// so two opposite moves cannot both be confirmed.
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		var currentVersion *int32
 		var highWaterMark int
 		// The previous title is read under the same row lock as the current
 		// version, so concurrent confirmations record a true rename chain
 		// (req-document-operating-surfaces AC-6.1).
-		var previousTitle string
-		if err := documentRow(ctx, tx, `SELECT current_version, statement_high_water_mark, title FROM requirements
-			 WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), requirementID).Scan(&currentVersion, &highWaterMark, &previousTitle); err != nil {
+		var previousTitle, currentParent string
+		if err := documentRow(ctx, tx, `SELECT current_version, statement_high_water_mark, title, COALESCE(parent_id,'') FROM requirements
+			 WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), requirementID).Scan(&currentVersion, &highWaterMark, &previousTitle, &currentParent); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return store.Missingf("requirement %s not found", requirementID)
 			}
@@ -595,6 +622,10 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 				SupersededBy: int(*currentVersion),
 			}
 		}
+		// Other confirmations can have changed the tree since the proposal.
+		if err := store.ValidateRequirementParent(requirementID, stored.ParentID, currentParent, true, requirementParentLookupTx(ctx, tx)); err != nil {
+			return err
+		}
 		actor := store.ActorFromContext(ctx)
 		now := time.Now().UTC()
 		retiredRows, err := documentRows(ctx, tx, `SELECT version FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND version<? AND NOT confirmed AND NOT retired FOR UPDATE`, documentWorkspace(ctx), requirementID, version)
@@ -631,8 +662,8 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 			return err
 		}
 		title, renamed := core.ConfirmedDocumentTitle(previousTitle, stored.Content)
-		if _, err := documentExec(ctx, tx, `UPDATE requirements SET current_version=?, title=?, updated_at=?
-			 WHERE workspace_id=? AND id=?`, version, title, now, documentWorkspace(ctx), requirementID); err != nil {
+		if _, err := documentExec(ctx, tx, `UPDATE requirements SET current_version=?, title=?, updated_at=?, parent_id=NULLIF(?,'')
+			 WHERE workspace_id=? AND id=?`, version, title, now, stored.ParentID, documentWorkspace(ctx), requirementID); err != nil {
 			return err
 		}
 		stored.Confirmed, stored.ConfirmedBy, stored.ConfirmedAt = true, actor.ID, now
@@ -680,7 +711,12 @@ func (s *Store) DismissRequirementVersion(ctx context.Context, requirementID str
 		dismissed   core.RequirementVersion
 	)
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
-		var err error
+		// Dismissing an only proposal archives its requirement, which a new link
+		// must not name.
+		err := lockArchiveAndDecisionsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
 		requirement, dismissed, err = dismissRequirementVersionTx(ctx, tx, requirementID, version)
 		return err
 	})
@@ -1274,9 +1310,9 @@ func (s *Store) ListPlanningSessionEvents(ctx context.Context, sessionID string)
 	return out, rows.Err()
 }
 
-const requirementSelect = `SELECT workspace_id,id,slug,title,current_version,statement_high_water_mark,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at FROM requirements`
+const requirementSelect = `SELECT workspace_id,id,slug,title,current_version,statement_high_water_mark,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at,COALESCE(parent_id,'') FROM requirements`
 
-const requirementVersionSelect = `SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,confirmed_by,confirmed_at,retired,retired_by,retired_at,retired_by_version,created_at,derived_from,COALESCE(dismissal_note,'') FROM requirement_versions`
+const requirementVersionSelect = `SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,confirmed_by,confirmed_at,retired,retired_by,retired_at,retired_by_version,created_at,derived_from,COALESCE(dismissal_note,''),COALESCE(parent_id,'') FROM requirement_versions`
 
 const planningSessionSelect = `SELECT workspace_id,id,title,status,goal,COALESCE(requirement_context_id,''),
 	COALESCE(system_design_context_id,''),COALESCE(produced_requirement_id,''),COALESCE(produced_task_id,''),COALESCE(produced_system_design_id,''),COALESCE(produced_bundle_id,''),
@@ -1289,7 +1325,7 @@ func scanRequirement(row documentScanner, id string) (core.Requirement, error) {
 	var currentVersion *int32
 	var archivedAt *time.Time
 	if err := row.Scan(&requirement.Workspace, &requirement.ID, &requirement.Slug, &requirement.Title,
-		&currentVersion, &requirement.StatementHighWaterMark, &archivedAt, &requirement.ArchivedBy, &requirement.ArchiveReason, &requirement.ArchiveNote, &requirement.SupersededBy, &requirement.CreatedAt, &requirement.UpdatedAt); err != nil {
+		&currentVersion, &requirement.StatementHighWaterMark, &archivedAt, &requirement.ArchivedBy, &requirement.ArchiveReason, &requirement.ArchiveNote, &requirement.SupersededBy, &requirement.CreatedAt, &requirement.UpdatedAt, &requirement.ParentID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return core.Requirement{}, fmt.Errorf("%w: requirement %s", store.ErrNotFound, id)
 		}
@@ -1302,6 +1338,22 @@ func scanRequirement(row documentScanner, id string) (core.Requirement, error) {
 		requirement.Archived, requirement.ArchivedAt = true, *archivedAt
 	}
 	return requirement, nil
+}
+
+// requirementParentLookupTx reads the parent check's nodes. The caller holds the
+// workspace row, which shares a partition with every requirement, so each read
+// sees the last confirmed move. It locks no row: a task's context check locks
+// several requirements in its own order, and the two could wait for each other.
+func requirementParentLookupTx(ctx context.Context, tx *sql.Tx) store.RequirementParentLookup {
+	return func(id string) (store.RequirementParentNode, error) {
+		var node store.RequirementParentNode
+		err := documentRow(ctx, tx, `SELECT COALESCE(parent_id,''),current_version IS NOT NULL,archived_at IS NOT NULL
+			FROM requirements WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id).Scan(&node.ParentID, &node.Confirmed, &node.Archived)
+		if errors.Is(err, sql.ErrNoRows) {
+			return node, store.ErrNotFound
+		}
+		return node, err
+	}
 }
 
 func getRequirementTx(ctx context.Context, tx *sql.Tx, id string) (core.Requirement, error) {
@@ -1345,7 +1397,7 @@ func scanRequirementVersionRow(row documentScanner) (core.RequirementVersion, er
 	if err := row.Scan(&stored.Workspace, &stored.RequirementID, &stored.Version, &stored.Content,
 		&statements, &origin, &stored.OriginSessionID, &stored.OriginTaskID, &stored.OriginDriftID,
 		&stored.Confirmed, &confirmedBy, &confirmedAt, &stored.Retired, &retiredBy, &retiredAt,
-		&retiredByVersion, &stored.CreatedAt, &derivedFrom, &stored.DismissalNote); err != nil {
+		&retiredByVersion, &stored.CreatedAt, &derivedFrom, &stored.DismissalNote, &stored.ParentID); err != nil {
 		return core.RequirementVersion{}, err
 	}
 	parsed, err := unmarshalRequirementStatements(statements)

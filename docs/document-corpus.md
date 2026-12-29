@@ -58,6 +58,16 @@ Operators need to recover a lost sign-in without database surgery.
 ```
 ````
 
+A requirement can name one parent requirement of its workspace in `parent_id`,
+so requirements form a tree. The parent is outside the Markdown text. Each
+version stores its own parent, and only a confirmation changes the current one.
+A proposal that states no `parent_id` keeps the current parent, and an empty
+`parent_id` makes the requirement a root. Conveyor refuses a parent that does
+not exist or is archived, and a link that makes a cycle. It checks the link
+again at confirmation, when the parent must also have a confirmed version. A
+link that already holds stays valid after its parent is archived, so the text of
+the requirement can still change.
+
 ## System Design documents
 
 A System Design document is Markdown describing a mechanism, with exactly one

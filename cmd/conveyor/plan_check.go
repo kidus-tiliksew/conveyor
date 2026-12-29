@@ -114,6 +114,7 @@ func CheckPlanDraft(ctx context.Context, draft *PlanDraft) ([]PlanDiagnostic, er
 	}
 	c.checkTaskCycles()
 	c.checkDecisionCycles()
+	c.checkRequirementParents()
 	c.checkShortDocKitPins(git)
 	sort.SliceStable(c.diagnostics, func(i, j int) bool {
 		return c.order(c.diagnostics[i].ItemID) < c.order(c.diagnostics[j].ItemID)
@@ -734,6 +735,45 @@ func (c *planChecker) checkDecisionCycles() {
 				}
 			}
 			c.fail(id, "AC-1.11", "cites %s; draft-local decision citations form a cycle among %s", strings.Join(citations, ", "), strings.Join(component, ", "))
+		}
+	}
+}
+
+// planRuleParent names the checks of a requirement's parent_id.
+const planRuleParent = "parent"
+
+// planParentPattern accepts every ID that a requirement route can name, because
+// the factory also holds requirements without the req- prefix. It refuses a
+// draft-local ID, which no requirement has.
+var planParentPattern = regexp.MustCompile(`^[^\s:/]+$`)
+
+// checkRequirementParents checks the shape of each stated parent and the links
+// that the draft states. A parent that is not in the draft can be on the server,
+// so only push checks that it exists.
+func (c *planChecker) checkRequirementParents() {
+	edges := map[string][]string{}
+	var nodes []string
+	for _, item := range c.draft.Items {
+		if item.Invalid != nil || item.Kind != PlanKindRequirement {
+			continue
+		}
+		nodes = append(nodes, item.ID)
+		if item.ParentID == nil || *item.ParentID == "" {
+			continue
+		}
+		if parent := *item.ParentID; !planParentPattern.MatchString(parent) {
+			c.fail(item.ID, planRuleParent, "parent_id %q is not one requirement ID, such as req-billing", parent)
+			continue
+		}
+		edges[item.ID] = []string{*item.ParentID}
+	}
+	for _, cycle := range planCycles(nodes, edges) {
+		for _, id := range cycle {
+			if len(cycle) == 1 {
+				c.fail(id, planRuleParent, "parent_id names the requirement itself")
+				continue
+			}
+			c.fail(id, planRuleParent, "parent_id %s makes a cycle among %s", edges[id][0], strings.Join(cycle, ", "))
 		}
 	}
 }

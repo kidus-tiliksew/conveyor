@@ -15,6 +15,7 @@ import (
 func TestDocumentDismissalArchivalMigrationIntegration(t *testing.T) {
 	st := newIdentityIntegrationStore(t, 136)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
+	addRequirementParentColumns(t, st.pool)
 	var log bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))

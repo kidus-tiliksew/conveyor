@@ -248,6 +248,31 @@ type draftConfirmItem struct {
 	record PlanPushRecord
 }
 
+// draftParentDepths counts the parents that each target has among the targets.
+// The factory confirms no child before its parent, so the smaller count goes
+// first.
+func draftParentDepths(targets []draftConfirmItem) map[string]int {
+	parents := map[string]string{}
+	for _, target := range targets {
+		parents[target.item.ID] = ""
+		if target.item.ParentID != nil {
+			parents[target.item.ID] = *target.item.ParentID
+		}
+	}
+	depths := map[string]int{}
+	for id := range parents {
+		// The count stops at the number of targets, so a cycle in an edited draft
+		// ends too.
+		for parent := parents[id]; depths[id] < len(targets); parent = parents[parent] {
+			if _, drafted := parents[parent]; !drafted {
+				break
+			}
+			depths[id]++
+		}
+	}
+	return depths
+}
+
 func runDraftConfirmOrDismiss(ctx context.Context, confirm bool, draftDir string, api *planAPI, out io.Writer) error {
 	verb := "dismiss"
 	if confirm {
@@ -291,10 +316,14 @@ func runDraftConfirmOrDismiss(ctx context.Context, confirm bool, draftDir string
 		return fmt.Errorf("%s --draft: draft has no posted push records", verb)
 	}
 
+	depths := draftParentDepths(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		ri, rj := planLayerRank(targets[i].item.Layer), planLayerRank(targets[j].item.Layer)
 		if ri != rj {
 			return ri < rj
+		}
+		if di, dj := depths[targets[i].item.ID], depths[targets[j].item.ID]; di != dj {
+			return di < dj
 		}
 		return targets[i].item.ID < targets[j].item.ID
 	})

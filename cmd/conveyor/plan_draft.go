@@ -156,6 +156,10 @@ type PlanItem struct {
 	Content  string
 	Title    string
 	Category string
+	// ParentID is the parent requirement the item states. Nil means that the
+	// item states none, so a revision keeps the confirmed parent. A pointer to
+	// "" makes the requirement a root.
+	ParentID *string
 	Decision PlanDecisionFields
 	Task     PlanTaskFields
 	// Invalid holds the first layout problem; an invalid item keeps its ID so
@@ -201,6 +205,9 @@ type planDocumentFrontMatter struct {
 	BaseVersion *int   `yaml:"base_version"`
 	Title       string `yaml:"title"`
 	Category    string `yaml:"category"`
+	// ParentID is a node so that a stated empty value, which removes the
+	// parent, stays apart from an omitted field, which keeps it.
+	ParentID yaml.Node `yaml:"parent_id"`
 }
 
 type planTaskFrontMatter struct {
@@ -445,6 +452,19 @@ func parsePlanDocumentItem(item *PlanItem, data []byte) error {
 	if item.Kind == PlanKindRequirement && (item.Title != "" || item.Category != "") {
 		return fmt.Errorf("a requirement takes its title from its H1 heading; remove title and category")
 	}
+	if fields.ParentID.Kind != 0 {
+		if item.Kind != PlanKindRequirement {
+			return fmt.Errorf("parent_id applies only to a requirement")
+		}
+		if fields.ParentID.Kind != yaml.ScalarNode || (fields.ParentID.ShortTag() != "!!str" && fields.ParentID.ShortTag() != "!!null") {
+			return fmt.Errorf("front matter: parent_id must be one requirement ID, or empty for no parent")
+		}
+		parent := ""
+		if fields.ParentID.ShortTag() == "!!str" {
+			parent = strings.TrimSpace(fields.ParentID.Value)
+		}
+		item.ParentID = &parent
+	}
 	return nil
 }
 
@@ -616,13 +636,19 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 		if err != nil {
 			return PlanItemRequest{}, fmt.Errorf("%s: requirement content: %w", item.ID, err)
 		}
-		if item.Mode == PlanModeRevise {
-			return PlanItemRequest{Method: "POST", Path: "/v1/requirements/" + item.ID + "/versions", Body: map[string]any{"content": document.Markdown}}, nil
+		path, body := "/v1/requirements/"+item.ID+"/versions", map[string]any{"content": document.Markdown}
+		if item.Mode != PlanModeRevise {
+			title, _ := core.DocumentHeadingTitle(document.Markdown)
+			path, body = "/v1/requirements", map[string]any{
+				"id": item.ID, "title": title, "content": document.Markdown, "origin": string(core.RequirementOriginOperator),
+			}
 		}
-		title, _ := core.DocumentHeadingTitle(document.Markdown)
-		return PlanItemRequest{Method: "POST", Path: "/v1/requirements", Body: map[string]any{
-			"id": item.ID, "title": title, "content": document.Markdown, "origin": string(core.RequirementOriginOperator),
-		}}, nil
+		// parent_id travels only when the item states it, so every other item
+		// keeps the request and digest it had before requirement parents.
+		if item.ParentID != nil {
+			body["parent_id"] = *item.ParentID
+		}
+		return PlanItemRequest{Method: "POST", Path: path, Body: body}, nil
 	case PlanKindSystemDesign:
 		content := core.NormalizeSystemDesignContent(item.Content)
 		if item.Mode == PlanModeRevise {

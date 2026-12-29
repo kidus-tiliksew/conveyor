@@ -113,6 +113,8 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 		return core.Requirement{}, core.RequirementVersion{}, Refusef("requirement title is required")
 	}
 	requirement = requirement.WithoutArchive()
+	// Only a confirmation sets the current parent.
+	requirement.ParentID = ""
 	requirement.Slug = core.CreatedDocumentSlug(requirement.ID, requirement.Title, requirement.Slug)
 	key := memoryScopedKey{workspace: workspace, id: requirement.ID}
 	draft, reopening := m.requirements[key]
@@ -131,6 +133,10 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	}
 	if err := NormalizeRequirementVersionDocument(&first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, Refuse(err)
+	}
+	ResolveRequirementParent(&first, "")
+	if err := ValidateRequirementParent(requirement.ID, first.ParentID, "", false, m.requirementParentLookupLocked(workspace)); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
 	}
 	now := time.Now().UTC()
 	requirement.Workspace = workspace
@@ -179,6 +185,18 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 		"statement_count": len(first.Statements),
 	})})
 	return requirement, first, nil
+}
+
+// requirementParentLookupLocked reads the parent check's nodes. The caller holds
+// the write lock.
+func (m *memory) requirementParentLookupLocked(workspace string) RequirementParentLookup {
+	return func(id string) (RequirementParentNode, error) {
+		requirement, ok := m.requirements[memoryScopedKey{workspace: workspace, id: id}]
+		if !ok {
+			return RequirementParentNode{}, ErrNotFound
+		}
+		return RequirementParentNode{ParentID: requirement.ParentID, Confirmed: requirement.CurrentVersion > 0, Archived: requirement.Archived}, nil
+	}
 }
 
 // requirementSlugHolderLocked returns the dismissed draft that must give up
@@ -411,11 +429,15 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 	if err := NormalizeRequirementVersionDocument(&version); err != nil {
 		return core.RequirementVersion{}, Refuse(err)
 	}
+	ResolveRequirementParent(&version, requirement.ParentID)
+	if err := ValidateRequirementParent(version.RequirementID, version.ParentID, requirement.ParentID, false, m.requirementParentLookupLocked(workspace)); err != nil {
+		return core.RequirementVersion{}, err
+	}
 	existing := m.requirementVersions[key]
 	if version.Origin == core.RequirementOriginImplementation {
 		for _, previous := range existing {
 			if previous.Origin == version.Origin && previous.OriginTaskID == version.OriginTaskID &&
-				!previous.Confirmed && !previous.Retired && previous.Content == version.Content {
+				!previous.Confirmed && !previous.Retired && previous.Content == version.Content && previous.ParentID == version.ParentID {
 				previous.Deduplicated = true
 				return previous, nil
 			}
@@ -528,6 +550,10 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 			SupersededBy: requirement.CurrentVersion,
 		}
 	}
+	// Other confirmations can have changed the tree since the proposal.
+	if err := ValidateRequirementParent(requirementID, confirmed.ParentID, requirement.ParentID, true, m.requirementParentLookupLocked(workspace)); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
 	actor := ActorFromContext(ctx)
 	now := time.Now().UTC()
 	for retiredIndex := range versions {
@@ -552,6 +578,7 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 	previousTitle := requirement.Title
 	title, renamed := core.ConfirmedDocumentTitle(previousTitle, confirmed.Content)
 	requirement.CurrentVersion = version
+	requirement.ParentID = confirmed.ParentID
 	requirement.Title = title
 	requirement.UpdatedAt = now
 	m.requirements[key] = requirement

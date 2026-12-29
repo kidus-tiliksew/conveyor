@@ -756,6 +756,8 @@ func DriftAmendmentVersion(drift monitor.Drift, current core.RequirementVersion)
 		RequirementID: current.RequirementID, Content: content,
 		Statements: append([]core.RequirementStatement(nil), current.Statements...),
 		Origin:     core.RequirementOriginDriftAmendment, OriginDriftID: drift.ID,
+		// The amendment changes the text only, so the requirement keeps its place.
+		ParentID: current.ParentID,
 	}
 	if err := NormalizeRequirementVersionDocument(&proposal); err != nil {
 		return core.RequirementVersion{}, err

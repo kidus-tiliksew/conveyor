@@ -273,6 +273,19 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 			}
 		}
 	}
+	// A parent's own action decides if the push reopens it, so this runs after
+	// every item has one.
+	actions := map[string]planPushAction{}
+	for _, entry := range entries {
+		actions[entry.Item.ID] = entry.Action
+	}
+	for _, entry := range entries {
+		if entry.Action == planActionPost {
+			if err := p.checkParent(ctx, entry.Item, actions); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return entries, nil
 }
 
@@ -333,6 +346,9 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 			return err
 		}
 		switch {
+		case recovery.Moved > 0:
+			entry.Action = planActionRefused
+			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer, and pending %s v%d has its text but %s, so it can be that push with a different place in the tree; confirm or dismiss v%d first, then push again", item.ID, recovery.Moved, planParentPhrase(recovery.MovedParent), recovery.Moved)
 		case recovery.Unclaimed > 0:
 			entry.Action = planActionRefused
 			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer and the item changed since, so pending %s v%d can be that push; restore the earlier text and push again to recover it, or, when v%d is not from this draft, let its owner confirm or dismiss it first", item.ID, recovery.Unclaimed, recovery.Unclaimed)
@@ -372,6 +388,10 @@ func planPushPrerequisites(entries []*planPushEntry) map[string][]string {
 	edges := map[string][]string{}
 	for _, entry := range entries {
 		cited := append(planDraftLocalCitations(planCitationText(entry.Item)), entry.Item.Task.DependsOn...)
+		// The factory refuses a child whose parent it does not hold.
+		if entry.Item.ParentID != nil {
+			cited = append(cited, *entry.Item.ParentID)
+		}
 		for _, id := range planUnique(cited) {
 			if inLayer[id] {
 				edges[entry.Item.ID] = append(edges[entry.Item.ID], id)
@@ -730,6 +750,9 @@ func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, bod
 	postBody := body
 	if isVersionPost {
 		postBody = map[string]any{"content": body["content"]}
+		if parent, stated := body["parent_id"]; stated {
+			postBody["parent_id"] = parent
+		}
 	}
 	if p.opts.DryRun {
 		return p.printDryRun(entry, path, false, postBody, "", nil)
@@ -746,8 +769,38 @@ func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, bod
 	if err != nil {
 		return fmt.Errorf("plan push: %s: the factory accepted the post but its answer is unreadable: %w; rerun push to recover it", entry.Item.ID, err)
 	}
+	if want := entry.Item.ParentID; want != nil && *want != "" {
+		// A server from before requirement parents accepts the post and drops the
+		// parent. The intent record stays, so the next push reports the version.
+		if stored := planAnswerParent(isVersionPost, answer); stored != *want {
+			return fmt.Errorf("plan push: %s: the factory stored %s v%d, but it %s instead of parent %s; dismiss v%d, upgrade the server if it is older than this command, and push again", entry.Item.ID, serverID, version, planParentPhrase(stored), *want, version)
+		}
+	}
 	record.Phase, record.ServerID, record.Version = PlanPushPosted, serverID, version
 	return p.posted(entry, record, fmt.Sprintf("%s v%d (pending)", serverID, version))
+}
+
+// planParentPhrase says which parent a version has.
+func planParentPhrase(parent string) string {
+	if parent == "" {
+		return "has no parent"
+	}
+	return "has parent " + parent
+}
+
+// planAnswerParent reads the parent of the version in a requirement answer that
+// planDocumentAnswer accepted.
+func planAnswerParent(isVersionPost bool, answer json.RawMessage) string {
+	var version core.RequirementVersion
+	if isVersionPost {
+		_ = json.Unmarshal(answer, &version)
+		return version.ParentID
+	}
+	var created struct {
+		Version core.RequirementVersion `json:"version"`
+	}
+	_ = json.Unmarshal(answer, &created)
+	return created.Version.ParentID
 }
 
 // planDocumentAnswer reads the server ID and version from a create answer

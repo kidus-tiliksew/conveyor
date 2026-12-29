@@ -142,6 +142,10 @@ type Requirement struct {
 	Title string `json:"title"`
 	// CurrentVersion is zero until an operator confirms a first version.
 	CurrentVersion int `json:"current_version,omitempty"`
+	// ParentID is the parent named by the current confirmed version. It is
+	// empty for a root and until a first version is confirmed. A pending version
+	// states its own parent, and no write takes the parent from here.
+	ParentID string `json:"parent_id,omitempty"`
 	// StatementHighWaterMark is the largest REQ-n ever used by this document.
 	// It is monotonic so a retired statement's ID is never reissued to a
 	// different statement in a later revision. It binds once a version is
@@ -169,9 +173,15 @@ type RequirementVersion struct {
 	OriginTaskID    string                 `json:"origin_task_id,omitempty"`
 	OriginDriftID   string                 `json:"origin_drift_id,omitempty"`
 	DerivedFrom     *RequirementDerivation `json:"derived_from,omitempty"`
-	Confirmed       bool                   `json:"confirmed"`
-	ConfirmedBy     string                 `json:"confirmed_by,omitempty"`
-	ConfirmedAt     time.Time              `json:"confirmed_at,omitempty"`
+	// ParentID is the parent this version gives the requirement, empty for a
+	// root. In a proposal, an empty ParentID keeps the confirmed parent unless
+	// ParentIDSet states that the empty value is meant. A stored version always
+	// holds the resulting parent and a false ParentIDSet.
+	ParentID    string    `json:"parent_id,omitempty"`
+	ParentIDSet bool      `json:"-"`
+	Confirmed   bool      `json:"confirmed"`
+	ConfirmedBy string    `json:"confirmed_by,omitempty"`
+	ConfirmedAt time.Time `json:"confirmed_at,omitempty"`
 	// Retired marks an unconfirmed proposal that a later confirmation made
 	// permanently unactionable. Content and statement identity remain intact.
 	Retired          bool      `json:"retired"`

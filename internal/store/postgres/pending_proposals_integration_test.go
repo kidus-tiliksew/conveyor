@@ -306,6 +306,7 @@ func TestTaskContextTerminalCleanupMigrationIntegration(t *testing.T) {
 	if err = migrateControlPlaneToVersion(store.WithActor(t.Context(), store.SystemActor()), pool, 107); err != nil {
 		t.Fatal(err)
 	}
+	addRequirementParentColumns(t, pool)
 	st := newStore(pool)
 	workspace := "migration-context-" + core.NewTaskID()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)

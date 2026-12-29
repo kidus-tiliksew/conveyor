@@ -387,6 +387,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == requirementParentMigrationVersion {
+			if err := s.addNullableColumns(ctx, requirementParentColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -719,6 +724,17 @@ func (s *Store) migrateDecisionMetadata(ctx context.Context) error {
 	}
 	_, err := s.db.ExecContext(ctx, `ALTER TABLE decisions ADD INDEX decisions_origin_task_lifecycle_idx (workspace_id,origin_task_key,lifecycle)`)
 	return err
+}
+
+// requirementParentMigrationVersion adds the parent columns of migration
+// 0080_requirement_parent.sql.
+const requirementParentMigrationVersion = 80
+
+// requirementParentColumns stay NULL on every row stored before them, which
+// reads as a root.
+var requirementParentColumns = []nullableColumn{
+	{"requirements", "parent_id", "VARCHAR(255) NULL"},
+	{"requirement_versions", "parent_id", "VARCHAR(255) NULL"},
 }
 
 // addNullableColumns adds each missing column behind an information_schema

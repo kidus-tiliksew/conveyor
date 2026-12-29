@@ -372,6 +372,9 @@ type requirementMutation struct {
 	OriginSessionID string                      `json:"origin_session_id"`
 	OriginTaskID    string                      `json:"origin_task_id"`
 	OriginDriftID   string                      `json:"origin_drift_id"`
+	// ParentID is nil when the body states no parent_id, which keeps the
+	// confirmed parent. An empty string makes the requirement a root.
+	ParentID *string `json:"parent_id"`
 }
 
 func validateOperatorRequirementMutation(input requirementMutation) error {
@@ -395,6 +398,9 @@ func (s *Server) operatorRequirementVersion(r *http.Request, id string, input re
 	version := core.RequirementVersion{
 		RequirementID: id, Content: document.Markdown, Statements: document.Statements,
 		Origin: core.RequirementOriginOperator, DerivedFrom: input.DerivedFrom,
+	}
+	if input.ParentID != nil {
+		version.ParentID, version.ParentIDSet = strings.TrimSpace(*input.ParentID), true
 	}
 	if input.DerivedFrom != nil {
 		validator := s.Planning

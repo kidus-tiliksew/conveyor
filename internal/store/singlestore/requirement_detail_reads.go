@@ -103,7 +103,7 @@ JOIN task_specs s ON s.workspace_id=? AND s.task_id=latest.task_id AND s.version
 // rows transfer one.
 const requirementVersionSummaryQuery = `SELECT v.workspace_id,v.requirement_id,v.version,
 CASE WHEN %[1]s OR (NOT v.confirmed AND NOT v.retired) THEN v.content ELSE '' END,
-v.statements_json,v.origin,v.origin_session_id,v.origin_task_id,v.origin_drift_id,v.confirmed,v.confirmed_by,v.confirmed_at,v.retired,v.retired_by,v.retired_at,v.retired_by_version,v.created_at,v.derived_from,COALESCE(v.dismissal_note,'')
+v.statements_json,v.origin,v.origin_session_id,v.origin_task_id,v.origin_drift_id,v.confirmed,v.confirmed_by,v.confirmed_at,v.retired,v.retired_by,v.retired_at,v.retired_by_version,v.created_at,v.derived_from,COALESCE(v.dismissal_note,''),COALESCE(v.parent_id,'')
 FROM requirement_versions v JOIN requirements r
   ON r.workspace_id=v.workspace_id AND r.id=v.requirement_id
 WHERE v.workspace_id=? AND v.requirement_id IN (%[2]s)
