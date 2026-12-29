@@ -1045,6 +1045,10 @@ test('a late archive answer never touches the result of the design selected sinc
       return route.fulfill({ json: Object.values(ids).map((id) => summarizeDesign(view(id))) })
     const [, id, action] = pathname.match(/^\/v1\/system-designs\/([^/]+)(?:\/(\w+))?$/) ?? []
     if (id && !action) return route.fulfill({ json: view(id) })
+    if (id && action === 'restore') {
+      archived.delete(id)
+      return route.fulfill({ json: view(id).document })
+    }
     if (id && action === 'archive') {
       await new Promise<void>((release) => held.set(id, release))
       archived.add(id)
@@ -1093,6 +1097,26 @@ test('a late archive answer never touches the result of the design selected sinc
     await page.getByRole('tab', { name: 'changes', exact: true }).click()
     await expect(result.getByRole('link')).toHaveText(['DEC-2'])
   }
+
+  // A tab change lets a second archive start beside a slow first one. The first
+  // answer then arrives after a restore and must not bring its advice back.
+  archived.clear()
+  held.clear()
+  await page.goto(`/w/demo/system-design?document=${ids.b}&tab=changes`)
+  await page.evaluate((id) => window.history.pushState({}, '', `/w/demo/system-design?document=${id}`), ids.b)
+  await expect(page.getByRole('tab', { name: 'document', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await startArchive(ids.b)
+  const first = held.get(ids.b)
+  held.clear()
+  await page.goBack()
+  await startArchive(ids.b)
+  await answer(ids.b)
+  await expect(result.getByRole('link')).toHaveText(['DEC-2'])
+  await page.getByRole('button', { name: 'Restore' }).click()
+  await expect(result).toBeEmpty()
+  held.set(ids.b, () => first?.())
+  await answer(ids.b)
+  await expect(result).toBeEmpty()
 })
 
 test('System Design archive controls are absent without document confirmation capability', async ({ page }) => {

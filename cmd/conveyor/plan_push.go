@@ -102,6 +102,9 @@ type planPusher struct {
 	crates map[string]planCrateRead
 	// edges are the same-layer prerequisites of each item.
 	edges map[string][]string
+	// reopenedSlugs maps the title slug of each design that the layer reopens
+	// to its item.
+	reopenedSlugs map[string]string
 	// simulated holds dry-run server IDs for items posted earlier in the
 	// same dry run, so later payloads show the replacement.
 	simulated map[string]string

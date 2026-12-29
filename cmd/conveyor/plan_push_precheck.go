@@ -433,7 +433,16 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 		// A reopened design takes its title from the heading of the text, so
 		// the factory compares that title's slug and not the item's.
 		if draft, found := designs[item.ID]; found && draft.DismissedDraft() {
-			_, slug = core.ReopenedDraftIdentity(draft.ID, draft.Title, draft.Slug, core.NormalizeSystemDesignContent(item.Content))
+			slug = p.reopenedDesignSlug(item, draft)
+			// The checks above leave out dismissed drafts, so two items of the
+			// layer that reopen under one slug are found only here.
+			if holder := p.reopenedSlugs[slug]; holder != "" {
+				p.refuse(item.ID, "AC-3.12", "reopens a System Design document with title slug %q, which %s of the same layer also takes", slug, holder)
+			}
+			if p.reopenedSlugs == nil {
+				p.reopenedSlugs = map[string]string{}
+			}
+			p.reopenedSlugs[slug] = item.ID
 		}
 	}
 	noun := planDocumentNoun(item.Kind)
@@ -449,6 +458,15 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 		}
 	}
 	return nil
+}
+
+// reopenedDesignSlug returns the slug that the factory gives to a dismissed
+// design when item reopens it. The heading can cite a draft-local ID, and the
+// factory sees the server ID that push sends in its place.
+func (p *planPusher) reopenedDesignSlug(item PlanItem, draft core.SystemDesign) string {
+	content, _ := planReplaceDraftLocal(core.NormalizeSystemDesignContent(item.Content), p.resolveDraftLocal)
+	_, slug := core.ReopenedDraftIdentity(draft.ID, draft.Title, draft.Slug, content)
+	return slug
 }
 
 // checkDesignCreation refuses a System Design post that makes a new document.

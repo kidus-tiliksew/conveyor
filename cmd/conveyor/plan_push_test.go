@@ -1229,7 +1229,26 @@ func TestPlanPushRevisionRules(t *testing.T) {
 		f.mu.Lock()
 		delete(f.designs, "component-held")
 		f.mu.Unlock()
+		// Another item of the layer that reopens under the same heading would
+		// fail after the first one posted.
+		f.seedDismissedDesign("feature-twin", "Twin design")
+		twin := "system-designs/feature-twin.md"
+		writePlanFile(t, root, twin, "---\nmode: create\ntitle: Twin design\ncategory: Feature design\n---\n"+planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-twin: AC-3.12:", `"revised-design"`, "feature-kept")
+		if err := os.Remove(filepath.Join(root, twin)); err != nil {
+			t.Fatal(err)
+		}
 		expectPlanLine(t, mustPushPlan(t, root, PlanLayerSystemDesigns), "posted feature-kept:", "feature-kept v2 (pending)")
+
+		// A heading that cites a draft decision is compared with the decision's
+		// server ID in it, as push sends it.
+		f = newPlanFakeFactory(t)
+		root = newPlanFixture(t)
+		writePlanFile(t, root, "system-designs/feature-demo.md", strings.Replace(planFixtureDesign, "\n# Demo design\n", "\n# Demo of draft:dec/use-cli\n", 1))
+		pushPlanThrough(t, f, root, PlanLayerSystemDesigns)
+		decision := planPushRecord(t, root, "draft:dec/use-cli").ServerID
+		f.seedDesign("component-held", "Demo of "+decision, 1, planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-demo: AC-3.12:", `"`+core.RequirementSlug("Demo of "+decision)+`"`, "component-held")
 	})
 
 	t.Run("statement under the high-water mark", func(t *testing.T) {

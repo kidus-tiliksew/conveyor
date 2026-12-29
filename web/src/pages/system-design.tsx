@@ -101,6 +101,9 @@ export function SystemDesignPage() {
   // goes away with the design that it is about.
   const [archiveAdvice, setArchiveAdvice] = useState<{ place: string; archived: ArchivedSystemDesign } | null>(null)
   const selectedPlace = useRef(place)
+  // A change of tab starts a new canvas while an archive can still wait, so the
+  // latest archive or restore of each design is counted here.
+  const archiveRuns = useRef(new Map<string, number>())
   useEffect(() => {
     selectedPlace.current = place
     setArchiveAdvice((advice) => (advice && advice.place !== place ? null : advice))
@@ -279,11 +282,16 @@ export function SystemDesignPage() {
               confirm={confirm}
               headingKey={place}
               archiveAdvice={archiveAdvice?.place === place ? archiveAdvice.archived : null}
-              onArchiveChange={(archived) => {
-                // A late answer belongs to the design that it was sent for. It
-                // must not touch the advice of the one selected since.
-                if (selectedPlace.current !== place) return
-                setArchiveAdvice(archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null)
+              onArchiveStart={() => {
+                const run = (archiveRuns.current.get(place) ?? 0) + 1
+                archiveRuns.current.set(place, run)
+                return (archived) => {
+                  // A late answer belongs to the act that it was sent for. It
+                  // must not touch the advice of the design selected since, or
+                  // of a later act on the same design.
+                  if (selectedPlace.current !== place || archiveRuns.current.get(place) !== run) return
+                  setArchiveAdvice(archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null)
+                }
               }}
             />
           ) : selected && detail.isLoading ? (
@@ -321,7 +329,7 @@ function DesignCanvas({
   confirm,
   headingKey,
   archiveAdvice,
-  onArchiveChange,
+  onArchiveStart,
 }: {
   search: ReviewSearch & { document?: string; session?: string }
   item: SystemDesignView
@@ -329,7 +337,8 @@ function DesignCanvas({
   confirm: VersionConfirm
   headingKey: string
   archiveAdvice: ArchivedSystemDesign | null
-  onArchiveChange: (archived: ArchivedSystemDesign | null) => void
+  // Begins one archive or restore and returns the receiver of its answer.
+  onArchiveStart: () => (archived: ArchivedSystemDesign | null) => void
 }) {
   const history = useDocumentEvents('system_design', item.document.id, search.tab === 'history')
   const client = useQueryClient()
@@ -408,9 +417,10 @@ function DesignCanvas({
       await restoreSystemDesign(workspace, item.document.id)
       return null
     },
-    onSuccess: (archived) => {
+    onMutate: () => onArchiveStart(),
+    onSuccess: (archived, _supersededBy, receive) => {
       setArchiveDialogOpen(false)
-      onArchiveChange(archived)
+      receive(archived)
     },
     onSettled: async () => {
       await Promise.all([
