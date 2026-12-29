@@ -41,11 +41,14 @@ func TestRequirementParentMigrationIntegration(t *testing.T) {
 	}
 	insert := func(id string) {
 		t.Helper()
-		if err := exec(`INSERT INTO requirements(workspace_id,id,slug,title,current_version,statement_high_water_mark) VALUES($1,$2,$2,$2,1,1)`, workspaceID, id); err != nil {
+		if err := exec(`INSERT INTO requirements(workspace_id,id,slug,title,current_version,statement_high_water_mark) VALUES($1,$2,$2,$2,NULL,1)`, workspaceID, id); err != nil {
 			t.Fatal(err)
 		}
 		if err := exec(`INSERT INTO requirement_versions(workspace_id,requirement_id,version,content,statements_json,origin,confirmed,confirmed_by,confirmed_at)
 			VALUES($1,$2,1,'# Old','[{"id":"REQ-1","statement":"Old."}]','operator',true,'user:old',now())`, workspaceID, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec(`UPDATE requirements SET current_version=1 WHERE workspace_id=$1 AND id=$2`, workspaceID, id); err != nil {
 			t.Fatal(err)
 		}
 	}

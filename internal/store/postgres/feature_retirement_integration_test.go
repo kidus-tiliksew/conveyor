@@ -160,6 +160,9 @@ func TestFeatureRetirementHistoricalUpgradeIntegration(t *testing.T) {
 	}
 
 	f.upgradeTo(t, featureDropVersion-1)
+	// The snapshots read whole rows, so both need the columns that a later
+	// migration adds.
+	addRequirementParentColumns(t, f.pool)
 	snapshot := func() map[string][]string {
 		return map[string][]string{
 			"requirements":         rowsAsJSON(t, f.ctx, f.pool, `SELECT * FROM requirements WHERE workspace_id=$1`, f.workspace),
@@ -220,6 +223,7 @@ func TestFeatureRetirementUpgradeFromPreviousHeadIntegration(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_state text NOT NULL DEFAULT 'needed', ADD COLUMN IF NOT EXISTS crate_id text`); err != nil {
 		t.Fatal(err)
 	}
+	addRequirementParentColumns(t, st.pool)
 	task := core.Task{ID: core.NewTaskID(), Workspace: workspace, Repo: "repo", Title: "Head", BaseBranch: "main", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now()}
 	task.Branch = "conveyor/task-" + task.ID
 	if err := st.CreateTask(ctx, task); err != nil {
