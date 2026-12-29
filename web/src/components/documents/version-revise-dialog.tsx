@@ -9,9 +9,11 @@ import {
   proposeSystemDesignVersion,
 } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
+import type { RequirementMetadata } from '../../lib/types'
 import { useWorkspaceSelection } from '../app-shell'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
+import { RequirementPlacementChange } from './requirement-placement'
 import { VersionDiff } from './version-diff'
 
 export type ReviseTarget = { id: string; title: string; tier: 'requirement' | 'system_design'; version: number }
@@ -50,12 +52,25 @@ export function VersionReviseDialog({ target, onClose }: { target: ReviseTarget;
   return <ReviseEditor target={target} initial={view.data} onClose={onClose} />
 }
 
-type Revision = {
+type Revision = RequirementMetadata & {
+  parent_id?: string
   version: number
   content: string
   origin: string
   origin_task_id?: string
   origin_session_id?: string
+}
+
+// The server fills an absent field from the confirmed version, not from the
+// proposal under revision. Stating each value keeps a proposed move, its links
+// and its format, also when the value is empty.
+function placementOf(pending: Revision) {
+  return {
+    parent_id: pending.parent_id ?? '',
+    format: pending.format,
+    related_requirement_ids: pending.related_requirement_ids ?? [],
+    legacy_replacements: pending.legacy_replacements ?? [],
+  }
 }
 
 function ReviseEditor({
@@ -80,7 +95,7 @@ function ReviseEditor({
     mutationFn: async () => {
       setPhase('Proposing…')
       const proposed = await (target.tier === 'requirement'
-        ? proposeRequirementVersion(workspace, target.id, content)
+        ? proposeRequirementVersion(workspace, target.id, content, placementOf(snapshot.pending))
         : proposeSystemDesignVersion(workspace, target.id, content))
       setProposedVersion(proposed.version)
       setPhase('Confirming…')
@@ -150,6 +165,9 @@ function ReviseEditor({
             readOnly={submit.isPending || proposedVersion !== null}
           />
         </label>
+        {target.tier === 'requirement' && (
+          <RequirementPlacementChange before={snapshot.current} after={snapshot.pending} />
+        )}
         <div className="max-h-80 overflow-auto rounded-lg border border-border p-3">
           <VersionDiff
             bounded

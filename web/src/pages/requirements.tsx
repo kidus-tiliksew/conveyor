@@ -12,6 +12,7 @@ import {
   History,
   ListChecks,
   Paperclip,
+  Plus,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -42,6 +43,24 @@ import {
   DocumentTreeToolbar,
 } from '../components/documents/document-tree'
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
+import {
+  ParentReference,
+  parentChanged,
+  placementChanged,
+  RequirementLinks,
+  RequirementPlacementChange,
+  requirementListQuery,
+} from '../components/documents/requirement-placement'
+import {
+  type RequirementProposal,
+  RequirementProposalDialog,
+} from '../components/documents/requirement-proposal-dialog'
+import {
+  buildRequirementTree,
+  RequirementTree,
+  requirementAncestors,
+  searchRequirementTree,
+} from '../components/documents/requirement-tree'
 import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
 import { VersionDiff } from '../components/documents/version-diff'
@@ -72,7 +91,6 @@ import {
   fetchReferenceDocuments,
   fetchReferenceDocumentVersions,
   fetchRequirement,
-  fetchRequirements,
   fetchRequirementVersions,
   fetchSystemDesigns,
   restoreRequirement,
@@ -158,16 +176,8 @@ export function RequirementsPage() {
   const navigate = useNavigate()
   const client = useQueryClient()
   const search = useSearch({ from: '/w/$workspaceId/requirements' })
-  const {
-    data: requirements,
-    isLoading,
-    error,
-  } = useQuery({
-    queryKey: ['requirements', workspace, { includeArchived: true }],
-    queryFn: () => fetchRequirements(workspace, { includeArchived: true }),
-    enabled: Boolean(workspace),
-    staleTime: 60_000,
-  })
+  const { data: requirements, isLoading, error } = useQuery(requirementListQuery(workspace))
+  const canPropose = useWorkspaceCapability('propose_documents')
   const selectedId = search.requirement ?? ''
 
   // Overviews open on the same canvas as requirements. Their selection lives
@@ -199,10 +209,31 @@ export function RequirementsPage() {
     () => (requirements ?? []).filter((item) => item.requirement.archived),
     [requirements],
   )
-  const visible = useMemo(
-    () => visibleRequirements(liveRequirements, query, sort, direction),
-    [direction, liveRequirements, query, sort],
+  const tree = useMemo(
+    () => buildRequirementTree(visibleRequirements(liveRequirements, '', sort, direction)),
+    [direction, liveRequirements, sort],
   )
+  const visible = useMemo(() => searchRequirementTree(tree, query), [query, tree])
+  // The page holds the closed branches, because the narrow drawer drops its
+  // content each time it closes.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+  const toggleBranch = (id: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  // Opening a requirement, or confirming its move, opens the path to it.
+  const selectedPath = useMemo(
+    () => requirementAncestors(liveRequirements, selectedId).join('\n'),
+    [liveRequirements, selectedId],
+  )
+  useEffect(() => {
+    const path = selectedPath.split('\n')
+    setCollapsed((current) =>
+      path.some((id) => current.has(id)) ? new Set([...current].filter((id) => !path.includes(id))) : current,
+    )
+  }, [selectedId, selectedPath])
   const visibleArchived = useMemo(
     () => visibleRequirements(archivedRequirements, query, sort, direction),
     [archivedRequirements, direction, query, sort],
@@ -217,9 +248,33 @@ export function RequirementsPage() {
     return () => window.removeEventListener('hashchange', follow)
   }, [])
 
+  // A form belongs to the place that opened it, so Back never leaves it open
+  // over another document.
+  const [form, setForm] = useState<{ workspace: string; selectedId?: string; proposal: RequirementProposal }>()
+  const shownForm =
+    form?.workspace === workspace && (form.selectedId === undefined || form.selectedId === selectedId)
+      ? form
+      : undefined
+  const formOpen = Boolean(shownForm)
+  // Without this, Back and then Forward would open the form again, empty.
   useEffect(() => {
+    if (form && !formOpen) setForm(undefined)
+  }, [form, formOpen])
+  // The last requirement that a form on this page proposed, and the selection
+  // that its address replaces.
+  const [proposed, setProposed] = useState<{ workspace: string; id: string }>()
+  const justProposed = proposed?.workspace === workspace && proposed.id === selectedId
+  const leaving = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    if (leaving.current !== selectedId) leaving.current = undefined
+    // The address of a sent proposal is still on its way, so the fallback must
+    // not take its place.
+    if (formOpen || leaving.current !== undefined) return
     if (!requirements?.length) return
-    if (requirements.some((item) => item.requirement.id === selectedId)) return
+    // The list can lack a new requirement when its refresh failed. The server
+    // already accepted its proposal, so the requirement exists.
+    if (justProposed || requirements.some((item) => item.requirement.id === selectedId)) return
     const fallback = requirements.find((item) => !item.requirement.archived) ?? requirements[0]
     void navigate({
       to: '/w/$workspaceId/requirements',
@@ -227,7 +282,7 @@ export function RequirementsPage() {
       search: { requirement: fallback.requirement.id },
       replace: true,
     })
-  }, [navigate, requirements, selectedId])
+  }, [formOpen, justProposed, navigate, requirements, selectedId])
   const selected = requirements?.find((item) => item.requirement.id === selectedId)
   // A deep-linked requirement renders from its detail read while the list is
   // still loading, so the list no longer gates the canvas. Once the list
@@ -237,7 +292,9 @@ export function RequirementsPage() {
   // an error (component-web-document-surfaces).
   const canvasShown =
     Boolean(selectedId) &&
-    (requirements ? Boolean(selected) : !openOverview && !error && Boolean(detail.data || detail.isLoading))
+    (requirements
+      ? Boolean(selected) || justProposed
+      : !openOverview && !error && Boolean(detail.data || detail.isLoading))
   const openOverviewDocument = overviews.find((document) => document.id === openOverview?.id)
 
   const selectRequirement = (requirement: string) => {
@@ -249,6 +306,14 @@ export function RequirementsPage() {
       replace: true,
     })
   }
+
+  const openForm = (proposal: RequirementProposal) =>
+    setForm({ workspace, selectedId: proposal.kind === 'create' ? undefined : selectedId, proposal })
+  const createButton = (
+    <Button size="sm" onClick={() => openForm({ kind: 'create' })}>
+      <Plus /> Create requirement
+    </Button>
+  )
 
   // Each write carries the workspace and the overview it started from, so an
   // answer that arrives after the person moved on never lands on another one.
@@ -282,7 +347,30 @@ export function RequirementsPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader title="Requirements" description="What this product should do, written down and confirmed." />
+      <PageHeader title="Requirements" description="What this product should do, written down and confirmed.">
+        {canPropose && createButton}
+      </PageHeader>
+      {shownForm && canPropose && (
+        <RequirementProposalDialog
+          proposal={shownForm.proposal}
+          onClose={() => setForm(undefined)}
+          onProposed={({ id, version }) => {
+            leaving.current = selectedId
+            setProposed({ workspace, id })
+            setForm(undefined)
+            setOpenOverview(undefined)
+            void navigate({
+              to: '/w/$workspaceId/requirements',
+              params: { workspaceId: workspace },
+              // Without a base, the comparison starts from the version that is
+              // current now. Another person can confirm one while this proposal
+              // is on its way, and the old base would then hide that its text
+              // comes back out.
+              search: { requirement: id, tab: 'changes', target: version },
+            })
+          }}
+        />
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <DocumentTree>
@@ -355,16 +443,16 @@ export function RequirementsPage() {
                 setDirection(nextDirection)
               }}
             />
-            {visible.map((item) => (
-              <DocumentTreeItem
-                key={item.requirement.id}
-                label={item.requirement.title}
-                meta={!item.current_version ? 'not yet confirmed' : undefined}
-                attentionCount={requirementAttentionCount(item)}
-                selected={!openOverview && selectedId === item.requirement.id}
-                onClick={() => selectRequirement(item.requirement.id)}
+            {visible.length > 0 && (
+              <RequirementTree
+                nodes={visible}
+                selectedId={openOverview ? '' : selectedId}
+                collapsed={collapsed}
+                onToggle={query.trim() ? undefined : toggleBranch}
+                onSelect={selectRequirement}
+                attentionCount={requirementAttentionCount}
               />
-            ))}
+            )}
             {isLoading && <DocumentTreeNote>Loading requirements…</DocumentTreeNote>}
             {!isLoading && !error && liveRequirements.length === 0 && !query && (
               <DocumentTreeNote>No active requirements.</DocumentTreeNote>
@@ -448,11 +536,17 @@ export function RequirementsPage() {
                         Requirements say what this product should do. Each one arrives as a proposed version for you to
                         read and confirm here.
                       </p>
+                      {canPropose && <div className="mt-4">{createButton}</div>}
                     </CardContent>
                   </Card>
                 )}
                 {canvasShown && (
-                  <RequirementCanvas key={selectedId} detail={detail} requirements={requirements ?? []} />
+                  <RequirementCanvas
+                    key={selectedId}
+                    detail={detail}
+                    requirements={requirements ?? []}
+                    onPropose={openForm}
+                  />
                 )}
               </>
             )}
@@ -729,9 +823,11 @@ function requirementDetailQuery(workspace: string, requirementId: string) {
 function RequirementCanvas({
   detail,
   requirements,
+  onPropose,
 }: {
   detail: UseQueryResult<RequirementView>
   requirements: RequirementSummary[]
+  onPropose: (proposal: RequirementProposal) => void
 }) {
   const { workspace } = useWorkspaceSelection()
   const reviewSearch = useSearch({ from: '/w/$workspaceId/requirements' })
@@ -798,6 +894,7 @@ function RequirementCanvas({
           headingKey={place}
           offersAttachment={attachmentOffer === view}
           onAttachmentClose={() => setAttachmentOffer(null)}
+          onPropose={onPropose}
         />
       )}
     </>
@@ -812,6 +909,7 @@ function RequirementDetailCanvas({
   headingKey,
   offersAttachment,
   onAttachmentClose,
+  onPropose,
 }: {
   item: RequirementView
   requirements: RequirementSummary[]
@@ -820,6 +918,7 @@ function RequirementDetailCanvas({
   headingKey: string
   offersAttachment: boolean
   onAttachmentClose: () => void
+  onPropose: (proposal: RequirementProposal) => void
 }) {
   const history = useDocumentEvents('requirement', item.requirement.id, search.tab === 'history')
   const { workspace } = useWorkspaceSelection()
@@ -902,6 +1001,20 @@ function RequirementDetailCanvas({
   }, [displayed, versionsLoading, search.tab])
   const [dismissTarget, setDismissTarget] = useState<RequirementVersion | null>(null)
   const canPropose = useWorkspaceCapability('propose_documents')
+  // An edit or a move starts from the text on screen, so the page offers them
+  // only while it shows the current confirmed version.
+  const changeable =
+    canPropose &&
+    !item.requirement.archived &&
+    (!search.tab || search.tab === 'document') &&
+    displayed &&
+    displayed.version === item.current_version?.version
+      ? {
+          requirement: item.requirement,
+          version: item.current_version,
+          pending: item.pending_versions.map((version) => version.version),
+        }
+      : undefined
   const [reviseTarget, setReviseTarget] = useState<RequirementVersion | null>(null)
   const [archiveDialogOpen, setArchiveDialogOpen] = useState(false)
   const dismiss = useMutation({
@@ -1125,6 +1238,20 @@ function RequirementDetailCanvas({
               {item.pending_versions.length === 1 && ` ${dismissalArchiveConsequence}`}
             </span>
           )}
+          {parentChanged(item.current_version, version) && (
+            <span className="block font-medium text-foreground">
+              {item.current_version ? (
+                <>
+                  Moves this requirement from <ParentReference id={item.current_version.parent_id} /> to{' '}
+                  <ParentReference id={version.parent_id} />.
+                </>
+              ) : (
+                <>
+                  Proposed parent: <ParentReference id={version.parent_id} />
+                </>
+              )}
+            </span>
+          )}
           {originLabels[version.origin]}
           {version.origin_task_id && ` ${version.origin_task_id}`} · {formatDate(version.created_at)}
           {!item.confirmation_eligible && (
@@ -1283,6 +1410,23 @@ function RequirementDetailCanvas({
         {/* The document's corner affordance (REQ-3): what this intent reaches
             in work, delivery, and evidence, on demand. */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {changeable && (
+            <>
+              <Button size="sm" variant="secondary" onClick={() => onPropose({ kind: 'edit', ...changeable })}>
+                Edit
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => onPropose({ kind: 'move', ...changeable })}>
+                Move
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => onPropose({ kind: 'create', parentId: item.requirement.id })}
+              >
+                Add child
+              </Button>
+            </>
+          )}
           {canConfirm && !archivedByDismissal(item.requirement) && (
             <Button
               size="sm"
@@ -1352,6 +1496,7 @@ function RequirementDetailCanvas({
               {displayed ? (
                 <>
                   <SizeNote warnings={pendingSizeWarnings(displayed)} className="mt-0 mb-4" />
+                  <RequirementLinks id={item.requirement.id} version={displayed} />
                   <RequirementDocument version={displayed} title={item.requirement.title} />
                 </>
               ) : (
@@ -1605,6 +1750,13 @@ function RequirementDetailCanvas({
             </div>
           </>
         }
+        changeBesideText={(base, target) => {
+          const before = reviewVersions.find((version) => version.version === base)
+          const after = reviewVersions.find((version) => version.version === target)
+          return after && placementChanged(before, after) ? (
+            <RequirementPlacementChange before={before} after={after} />
+          ) : null
+        }}
         loading={versionsLoading}
         documentReady={documentReady}
         error={versionsError ? errorMessage(versionsError, 'Could not load version history.') : undefined}

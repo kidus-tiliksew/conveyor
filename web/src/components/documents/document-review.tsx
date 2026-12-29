@@ -55,6 +55,8 @@ export function reviewVersionLabel(version: ReviewVersion, hasConfirmedVersion: 
   return `v${version.version}${hasConfirmedVersion ? '' : ` · ${versionState(version)}`}`
 }
 
+export const textUnchanged = 'The text is the same in both versions.'
+
 export const dismissalArchiveConsequence = 'Dismissing this version archives the document.'
 
 export function archivedByDismissal(document: { archived?: boolean; archive_reason?: string }) {
@@ -106,6 +108,7 @@ export function DocumentReview({
   canActOnPending = false,
   document,
   history,
+  changeBesideText,
   loading,
   documentReady = false,
   error,
@@ -118,6 +121,8 @@ export function DocumentReview({
   canActOnPending?: boolean
   document: ReactNode
   history: ReactNode
+  // What the two compared versions change outside their text, or null.
+  changeBesideText?: (base: number, target: number) => ReactNode
   loading?: boolean
   // The caller sets documentReady when a read other than the version list
   // already holds the version the Document view selects. Document then
@@ -141,6 +146,7 @@ export function DocumentReview({
       : (previous?.version ?? current?.version ?? 0))
   const base = versions.find((v) => v.version === baseNumber)
   const invalid = (search.target !== undefined && !target) || (tab === 'changes' && baseNumber !== 0 && !base)
+  const besideText = tab === 'changes' && target && !invalid ? changeBesideText?.(baseNumber, target.version) : null
   const tabs = ['document', 'changes', 'history'] as const
   const select = (next: ReviewSearch) => onChange({ ...search, ...next })
   // The band stays in reach only while reading a version it can act on.
@@ -254,10 +260,12 @@ export function DocumentReview({
                 )}
                 {/* Only the pending target's note shows, never the base's (DEC-188). */}
                 <SizeNote warnings={pendingSizeWarnings(target)} className="mt-3" />
+                {besideText && <div className="mt-6">{besideText}</div>}
                 <DocumentComparison
                   key={`${baseNumber}:${target?.version}`}
                   before={base ?? { content: '' }}
                   after={target ?? { content: '' }}
+                  unchanged={besideText ? textUnchanged : undefined}
                 />
               </>
             )}

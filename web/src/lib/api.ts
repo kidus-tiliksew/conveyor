@@ -38,6 +38,7 @@ import type {
   RepositoryInstallResult,
   RepositoryInstallTask,
   RequirementDerivation,
+  RequirementMetadata,
   RequirementVersion,
   RequirementView,
   Task,
@@ -1702,19 +1703,47 @@ export function fetchCheckpointContextCandidates(workspace: string, requirementI
     workspaceURL(`/v1/requirements/${encodeURIComponent(requirementId)}/checkpoint-context-candidates`, workspace),
   )
 }
-export async function proposeRequirementVersion(workspace: string, id: string, content: string) {
-  return proposeDocumentVersion<RequirementVersion>(workspace, 'requirements', id, content)
+// An absent field keeps the confirmed value. An empty parent_id moves the
+// requirement to the top level.
+export type RequirementPlacementInput = RequirementMetadata & { parent_id?: string }
+
+export async function proposeRequirementVersion(
+  workspace: string,
+  id: string,
+  content: string,
+  placement: RequirementPlacementInput = {},
+) {
+  return proposeDocumentVersion<RequirementVersion>(workspace, 'requirements', id, content, placement)
+}
+
+export async function createRequirement(
+  workspace: string,
+  input: { id: string; title: string; content: string; parent_id?: string },
+) {
+  const response = await fetch(workspaceURL('/v1/requirements', workspace), {
+    method: 'POST',
+    headers: { ...mutationHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...input, format: 'story', origin: 'operator' }),
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  return response.json() as Promise<{ requirement: RequirementView['requirement']; version: RequirementVersion }>
 }
 
 export async function proposeSystemDesignVersion(workspace: string, id: string, content: string) {
   return proposeDocumentVersion<import('./types').SystemDesignVersion>(workspace, 'system-designs', id, content)
 }
 
-async function proposeDocumentVersion<T>(workspace: string, tier: string, id: string, content: string): Promise<T> {
+async function proposeDocumentVersion<T>(
+  workspace: string,
+  tier: string,
+  id: string,
+  content: string,
+  extra: RequirementPlacementInput = {},
+): Promise<T> {
   const response = await fetch(workspaceURL(`/v1/${tier}/${encodeURIComponent(id)}/versions`, workspace), {
     method: 'POST',
     headers: { ...mutationHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, origin: 'operator' }),
+    body: JSON.stringify({ ...extra, content, origin: 'operator' }),
   })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   return response.json() as Promise<T>

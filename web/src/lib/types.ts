@@ -2290,6 +2290,9 @@ export interface Requirement {
   slug: string
   title: string
   current_version?: number
+  // The confirmed parent. It is absent for a requirement at the top level and
+  // for one with no confirmed version.
+  parent_id?: string
   statement_high_water_mark: number
   archived: boolean
   archived_by?: string
@@ -2302,7 +2305,26 @@ export interface Requirement {
   updated_at: string
 }
 
-export interface RequirementVersion {
+// What a version states beside its Markdown. In a request, an absent field
+// keeps the confirmed value, and an empty list clears it. An older server
+// sends none of these fields.
+export interface RequirementMetadata {
+  format?: 'legacy' | 'story'
+  related_requirement_ids?: string[]
+  legacy_replacements?: RequirementReplacement[]
+}
+
+export interface RequirementReplacement {
+  source_id: string
+  target_requirement_id: string
+  target_criterion_id?: string
+  target_version?: number
+}
+
+export interface RequirementVersion extends RequirementMetadata {
+  // The parent this version gives the requirement, which a pending version
+  // does not share with the document until a person confirms it.
+  parent_id?: string
   dismissal_note?: string
   requirement_id: string
   version: number
@@ -2490,6 +2512,8 @@ export type RequirementVersionSummary = Pick<
   | 'confirmed_by'
   | 'confirmed_at'
   | 'created_at'
+  | 'format'
+  | 'related_requirement_ids'
 >
 
 export interface RequirementStaleness {
