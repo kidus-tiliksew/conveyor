@@ -405,7 +405,7 @@ func (p *planPusher) checkBaseContent(item PlanItem, contents map[int]string) {
 func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) error {
 	type held struct{ id, slug string }
 	var documents []held
-	title := item.Title
+	title, slug := item.Title, ""
 	if item.Kind == PlanKindRequirement {
 		requirements, err := p.loadRequirements(ctx)
 		if err != nil {
@@ -430,9 +430,16 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 				documents = append(documents, held{id, design.Slug})
 			}
 		}
+		// A reopened design takes its title from the heading of the text, so
+		// the factory compares that title's slug and not the item's.
+		if draft, found := designs[item.ID]; found && draft.DismissedDraft() {
+			_, slug = core.ReopenedDraftIdentity(draft.ID, draft.Title, draft.Slug, core.NormalizeSystemDesignContent(item.Content))
+		}
 	}
 	noun := planDocumentNoun(item.Kind)
-	slug := core.RequirementSlug(title)
+	if slug == "" {
+		slug = core.RequirementSlug(title)
+	}
 	for _, document := range documents {
 		if document.id == item.ID {
 			p.refuse(item.ID, "AC-3.12", "creates %s %s, but the server already holds that ID", noun, item.ID)
@@ -464,7 +471,7 @@ func (p *planPusher) checkDesignCreation(entry *planPushEntry) {
 	held := p.designs[item.ID]
 	// The first heading of the text sets the title, so only a text without one
 	// loses the title that the item states.
-	if _, headed := core.DocumentHeadingTitle(item.Content); !headed && item.Title != held.Title {
+	if _, headed := core.DocumentHeadingTitle(core.NormalizeSystemDesignContent(item.Content)); !headed && item.Title != held.Title {
 		p.refuse(item.ID, planRuleDesignCreation, "reopens the dismissed System Design document %q, and a revision cannot change its title to %q unless the text starts with that heading", held.Title, item.Title)
 	}
 	if item.Category != held.Category {

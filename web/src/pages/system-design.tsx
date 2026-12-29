@@ -278,7 +278,12 @@ export function SystemDesignPage() {
               headingKey={place}
               archiveAdvice={archiveAdvice?.place === place ? archiveAdvice.archived : null}
               onArchiveChange={(archived) =>
-                setArchiveAdvice(archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null)
+                // A late answer for a design that is no longer selected must
+                // not remove the advice of the selected one.
+                setArchiveAdvice((advice) => {
+                  if (advice && advice.place !== place) return advice
+                  return archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null
+                })
               }
             />
           ) : selected && detail.isLoading ? (

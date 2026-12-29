@@ -1217,6 +1217,19 @@ func TestPlanPushRevisionRules(t *testing.T) {
 			writePlanFile(t, root, "system-designs/feature-kept.md", "---\nmode: create\ntitle: "+tc.title+"\ncategory: "+tc.category+"\n---\n"+tc.content)
 			expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-kept: "+planRuleDesignCreation+":", tc.want)
 		}
+
+		// The heading names the reopened design, also behind blank text that
+		// the factory trims, so its slug is the one that must be free.
+		f := newPlanFakeFactory(t)
+		f.seedDismissedDesign("feature-kept", "Kept design")
+		root := newPlanDraftDir(t)
+		writePlanFile(t, root, "system-designs/feature-kept.md", "---\nmode: create\ntitle: Other design\ncategory: Feature design\n---\n \n "+planDesignText)
+		f.seedDesign("component-held", "Revised design", 1, planDesignText)
+		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-kept: AC-3.12:", `"revised-design"`, "component-held")
+		f.mu.Lock()
+		delete(f.designs, "component-held")
+		f.mu.Unlock()
+		expectPlanLine(t, mustPushPlan(t, root, PlanLayerSystemDesigns), "posted feature-kept:", "feature-kept v2 (pending)")
 	})
 
 	t.Run("statement under the high-water mark", func(t *testing.T) {
