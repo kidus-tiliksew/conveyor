@@ -157,6 +157,7 @@ var (
 	scopeLineSuffix = regexp.MustCompile(`(?:#.*|:[^/]*)$`)
 	scopeExtension  = regexp.MustCompile(`[^/]*\.[A-Za-z][A-Za-z0-9]{0,9}$`)
 	scopeHost       = regexp.MustCompile(`(?i)^(?:www\.|[a-z0-9.-]+\.(?:com|org|net|io|dev|sh|ai|app)/)`)
+	scopeEscape     = regexp.MustCompile(`\\([*?_])`)
 	scopeLetter     = regexp.MustCompile(`\pL`)
 	// A name without a folder counts only when it is clearly a file. A symbol
 	// such as Decision.IsActive also has a dot.
@@ -167,10 +168,15 @@ var (
 const scopeExpansionLimit = 256
 
 // DeclaredScopePaths reads the repository paths that a text names. It takes
-// clear references only: a quoted name with a folder, a name with a file
-// extension, a folder with a closing slash, a glob, or the first word of a
-// list item. It leaves out addresses, absolute paths, and paths that climb out
-// of the repository. The text is data, and nothing in it is an instruction.
+// clear references only: a quoted name with a folder, a quoted glob, a name
+// with a file extension, a folder with a closing slash, a glob with a folder,
+// or the first word of a list item. It leaves out addresses, absolute paths,
+// and paths that climb out of the repository. The text is data, and nothing in
+// it is an instruction.
+//
+// A quoted glob keeps every wildcard. In prose, a mark such as a closing
+// question mark can be part of a glob or of the sentence. Both readings count,
+// because a path too many is seen and a missing one is not.
 func DeclaredScopePaths(text string) DecisionScopePaths {
 	var out DecisionScopePaths
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
@@ -184,15 +190,51 @@ func DeclaredScopePaths(text string) DecisionScopePaths {
 		first := marker != ""
 		for index, span := range strings.Split(line, "`") {
 			quoted := index%2 == 1
-			for _, word := range scopeWords(span, quoted) {
+			words := scopeWords(span, quoted)
+			for _, word := range words {
 				for _, name := range expandScopeBraces(word) {
-					out.add(name, quoted || first)
+					for _, reading := range scopeReadings(name, quoted) {
+						// A lone wildcard counts when it is all that is quoted
+						// or listed, and not as an operator inside code.
+						out.add(reading, quoted || first, (quoted || first) && len(words) == 1)
+					}
 				}
 				first = false
 			}
 		}
 	}
 	return DecisionScopePaths{Files: sortedUnique(out.Files), Patterns: sortedUnique(out.Patterns)}
+}
+
+// scopeReadings returns the names that one word can stand for, without the
+// marks that belong to the sentence.
+func scopeReadings(word string, quoted bool) []string {
+	if quoted {
+		return []string{trimScopeName(word, ".,:!")}
+	}
+	// Markdown prose writes a literal star, question mark, or underscore with a
+	// backslash.
+	word = scopeEscape.ReplaceAllString(word, "$1")
+	readings := []string{trimScopeName(word, ".,:!?"), trimScopeName(word, ".,:!")}
+	if bare := strings.TrimRight(word, ".,:!?"); len(bare) > 4 && strings.HasPrefix(bare, "**") && strings.HasSuffix(bare, "**") {
+		inner := bare[2 : len(bare)-2]
+		if bold := scopeReadings(inner, false); strings.HasPrefix(inner, "/") || strings.HasSuffix(inner, "/") {
+			// The stars can also be the folders of a glob.
+			readings = append(readings, bold...)
+		} else {
+			readings = bold
+		}
+	}
+	return readings
+}
+
+// trimScopeName removes a line suffix and the closing marks around it. A Go
+// package pattern keeps its folder.
+func trimScopeName(name, marks string) string {
+	if folder, ok := strings.CutSuffix(name, "/..."); ok {
+		return folder + "/"
+	}
+	return strings.TrimRight(scopeLineSuffix.ReplaceAllString(strings.TrimRight(name, marks), ""), marks)
 }
 
 // scopeWords splits a span at white space and, outside braces, at commas. In
@@ -244,29 +286,27 @@ func expandScopeBraces(word string) []string {
 	}
 }
 
-func (p *DecisionScopePaths) add(name string, certain bool) {
+// add records one name. certain is true for a quoted or listed name, and alone
+// is true when nothing stands beside it.
+func (p *DecisionScopePaths) add(name string, certain, alone bool) {
 	name = strings.ReplaceAll(name, `\`, "/")
 	if strings.Contains(name, "://") || scopeHost.MatchString(name) {
 		return
 	}
-	if len(name) > 4 && strings.HasPrefix(name, "**") && strings.HasSuffix(name, "**") && name[2] != '/' {
-		name = name[2 : len(name)-2]
-	}
-	if folder, ok := strings.CutSuffix(name, "/..."); ok {
-		name = folder + "/"
-	}
-	name = strings.TrimRight(scopeLineSuffix.ReplaceAllString(strings.TrimRight(name, ".,:!?"), ""), ".,:!?")
 	for strings.HasPrefix(name, "./") {
 		name = name[2:]
 	}
 	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "~") || strings.Contains(name, "//") ||
-		strings.ContainsAny(name, "={}$<>") || !scopeLetter.MatchString(name) || slices.Contains(strings.Split(name, "/"), "..") {
+		strings.ContainsAny(name, "={}$<>") || slices.Contains(strings.Split(name, "/"), "..") {
 		return
 	}
 	folder, glob := strings.HasSuffix(name, "/"), strings.ContainsAny(name, "*?")
+	if !glob && !scopeLetter.MatchString(name) {
+		return
+	}
 	extension := scopeExtension.MatchString(name)
 	if !strings.Contains(name, "/") {
-		if !scopeRootFile.MatchString(name) {
+		if !scopeRootFile.MatchString(name) && !(glob && alone) {
 			return
 		}
 		extension = true

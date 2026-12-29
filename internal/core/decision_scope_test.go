@@ -56,7 +56,7 @@ func TestSelectDecisionScope(t *testing.T) {
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("matches=%+v\nwant    %+v", got, test.want)
 			}
-			// DEC-2, DEC-3, DEC-4, DEC-9 and DEC-10 are active.
+			// Five of the fixture decisions are active.
 			if omitted != 5-len(test.want) {
 				t.Fatalf("omitted=%d with %d matches", omitted, len(got))
 			}
@@ -96,6 +96,12 @@ func TestDeclaredScopePaths(t *testing.T) {
 		{"list items", "- internal/store: the reads\n2. [ ] cmd/tool/main.go\n* `Makefile`", []string{"Makefile", "cmd/tool/main.go", "internal/store"}, []string{"internal/store/**"}},
 		{"folders and globs", "Edit `web/src/` and internal/core/decision*.go and `web/**` and ./internal/pack/...", nil, []string{"internal/core/decision*.go", "internal/pack/**", "web/**", "web/src/**"}},
 		{"braces", "internal/workorder/{service, delivery}.go, internal/workorder/{scope_{a,b}}.go, x/{y,z}/", []string{"internal/workorder/delivery.go", "internal/workorder/scope_a.go", "internal/workorder/scope_b.go", "internal/workorder/service.go"}, []string{"x/y/**", "x/z/**"}},
+		{"quoted wildcards stay", "`src/file?` `**` `*/*` `docs/v??` `lib/**/x?`!", nil, []string{"**", "*/*", "docs/v??", "lib/**/x?", "src/file?"}},
+		{"quoted stars are no bold text", "`**core**`", nil, []string{"**core**"}},
+		{"listed wildcards", "- src/file?\n- **\n- `*`\n- Make*", []string{"src/file"}, []string{"*", "**", "Make*", "src/file/**", "src/file?"}},
+		{"a question in prose keeps both readings", "Did src/a.go? change, or src/\\*\\*/b\\_c.go?", []string{"src/a.go"}, []string{"src/**/b_c.go", "src/**/b_c.go?", "src/a.go?"}},
+		{"a glob between stars", "Edit **/x/** now", nil, []string{"**/x/**"}},
+		{"an operator in code is no glob", "Run `SELECT * FROM t` and a * b and **bold text**.", nil, nil},
 		{"bold and links", "**internal/a.go** and [the guide](docs/guide.md)", []string{"docs/guide.md", "internal/a.go"}, nil},
 		{"dotfiles", "`.github/workflows/ci.yml` `.gitignore`", []string{".github/workflows/ci.yml", ".gitignore"}, nil},
 		{"brackets in a quoted name", "`app/(auth)/[id]/page.tsx`", []string{"app/(auth)/[id]/page.tsx"}, nil},
@@ -116,6 +122,36 @@ func TestDeclaredScopePathsBoundsBraces(t *testing.T) {
 	got := DeclaredScopePaths("a/" + strings.Repeat("{b,c}", 12) + ".go")
 	if len(got.Files) != 0 || len(got.Patterns) != 1 || !MatchGovernedPath(got.Patterns[0], "a/bcbcbcbcbcbc.go") {
 		t.Fatalf("paths=%+v", got)
+	}
+}
+
+// A pattern that a task or its plan declares decides before any change exists.
+func TestDeclaredWildcardsSelectDecisions(t *testing.T) {
+	decisions := []Decision{
+		scopeDecision("DEC-1", governs("app", "src/file1")),
+		scopeDecision("DEC-2", governs("app", "src/file12")),
+		scopeDecision("DEC-3", governs("app", "other/**")),
+	}
+	for _, test := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"one letter", "Change `src/file?`.", []string{"DEC-1"}},
+		{"every path", "Change `**`.", []string{"DEC-1", "DEC-2", "DEC-3"}},
+	} {
+		for source, paths := range map[string]DecisionScopePaths{
+			"task": DeclaredScopePaths(test.text),
+			"plan": DeclaredScopePaths(PlanFilesSection("## Files touched\n- " + test.text + "\n")),
+		} {
+			matches, _ := SelectDecisionScope(decisions, DecisionScopeSubject{Repository: "app", Paths: paths})
+			var got []string
+			for _, match := range matches {
+				got = append(got, match.ID)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Errorf("%s in the %s matched %v, want %v", test.name, source, got, test.want)
+			}
+		}
 	}
 }
 

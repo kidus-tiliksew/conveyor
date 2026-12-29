@@ -12,7 +12,9 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // scopeFileDiff is one modified file with enough lines to pass the inline
@@ -280,4 +282,108 @@ func TestDecisionScopeFollowsTheOrdersAuthority(t *testing.T) {
 		}
 		requireScope(t, result.Task.Context.DecisionScope, true, want)
 	}
+}
+
+// A refresh reviews only what moved after the approval, and its order still
+// lists the decisions of the files that the approved commit changed.
+func TestDecisionScopeCoversTheWholeChangeOnRefresh(t *testing.T) {
+	f := newDeltaFixture(t, "")
+	first := confirmScopeDecision(t, f.ctx, f.st, governPaths("app", "first/**"))
+	second := confirmScopeDecision(t, f.ctx, f.st, governPaths("app", "second/**"))
+	moved := scopeFileDiff("second/b.go", false)
+	diffs := map[string]string{
+		deltaBase + "..." + deltaJudged: scopeFileDiff("first/a.go", false),
+		deltaBase + "..." + deltaHead:   scopeFileDiff("first/a.go", false) + moved,
+		deltaJudged + "..." + deltaHead: moved,
+	}
+	var reads []string
+	f.service.ReviewDiffBetween = func(_ context.Context, _, baseline, head string) (string, error) {
+		pair := baseline + "..." + head
+		reads = append(reads, pair)
+		if diff, ok := diffs[pair]; ok {
+			return diff, nil
+		}
+		return "", fmt.Errorf("compared %s", pair)
+	}
+	f.mustSubmit(t)
+	claimReview := func(id, session string) {
+		t.Helper()
+		if _, err := f.service.Claim(f.ctx, id, core.WorkOrderClaim{SessionID: session, ClientToken: "token-" + session, ClaimantID: "reviewer", OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approved := f.round(t, 1)[0].ID
+	claimReview(approved, "scope-approve")
+	inapplicable, citable := false, true
+	if _, err := f.service.SubmitVerdict(f.ctx, approved, "scope-approve", pipeline.Review{Verdict: "approve", ReasonCode: "approved", Summary: "The change is ready.", GovernanceAssessment: &core.GovernanceAssessment{
+		DesignApplicable: &inapplicable, DecisionCitable: &citable, CitedIDs: []string{first}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := f.st.MarkTaskApprovalStale(f.ctx, f.task.ID, deltaJudged, deltaHead, config.RefreshReviewDelta, "head-changed"); err != nil || !created {
+		t.Fatalf("stale approval created=%t err=%v", created, err)
+	}
+	if _, err := taskops.New(f.st).Perform(f.ctx, f.task.ID, taskops.Command{Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	seat := f.round(t, 2)[0]
+	if seat.ReviewKind != "refresh" || seat.ReviewScope != config.RefreshReviewDelta || seat.BaselineSHA != deltaJudged || seat.HeadSHA != deltaHead {
+		t.Fatalf("refresh seat=%+v", seat)
+	}
+	claimReview(seat.ID, "scope-refresh")
+	reads = nil
+	result, err := f.service.Get(f.ctx, seat.ID, "scope-refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{deltaJudged + "..." + deltaHead, deltaBase + "..." + deltaHead}; !reflect.DeepEqual(reads, want) {
+		t.Fatalf("reads=%v, want %v", reads, want)
+	}
+	if result.Diff != moved || len(result.ChangeSummary.Files) != 1 || result.ChangeSummary.Files[0].Path != "second/b.go" {
+		t.Fatalf("refresh review shows %+v", result.ChangeSummary)
+	}
+	requireScope(t, result.Task.Context.DecisionScope, true, first, second)
+}
+
+// A claimed verification keeps the decisions that its claim fixed after a live
+// one is replaced.
+func TestDecisionScopeOfAClaimedVerification(t *testing.T) {
+	f := newDeltaFixture(t, "", func(task *core.Task) { task.SetupContract.VerifyStage = true })
+	f.service.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		return scopeFileDiff("first/a.go", false), nil
+	}
+	original := confirmScopeDecision(t, f.ctx, f.st, governPaths("app", "first/**"))
+	f.mustSubmit(t)
+	orders, err := f.st.ListTaskWorkOrders(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var verify string
+	for _, order := range orders {
+		if order.Stage == core.StageVerify {
+			verify = order.ID
+		}
+	}
+	const session = "scope-verify"
+	if _, err = f.service.Claim(f.ctx, verify, core.WorkOrderClaim{SessionID: session, ClientToken: "token", ClaimantID: "verifier", OwnerUserID: "usr-verifier", Agent: "codex", Model: "verifier", Lease: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := confirmScopeDecision(t, f.ctx, f.st, func(d *core.Decision) {
+		d.Supersedes = original
+		governPaths("app", "first/**")(d)
+	})
+	if stored, getErr := f.st.GetDecision(f.ctx, original); getErr != nil || stored.SupersededBy != replacement {
+		t.Fatalf("the original decision was not replaced: %+v err=%v", stored, getErr)
+	}
+	result, err := f.service.Get(f.ctx, verify, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AuthoritySource != "pinned" {
+		t.Fatalf("verification authority=%q", result.AuthoritySource)
+	}
+	requireScope(t, result.Task.Context.DecisionScope, true, original)
 }

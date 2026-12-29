@@ -62,7 +62,7 @@ type deltaFixture struct {
 	diffs, changed []string
 }
 
-func newDeltaFixture(t *testing.T, policy string) *deltaFixture {
+func newDeltaFixture(t *testing.T, policy string, configure ...func(*core.Task)) *deltaFixture {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	memory := store.NewMemory()
@@ -71,6 +71,9 @@ func newDeltaFixture(t *testing.T, policy string) *deltaFixture {
 	f.task = core.Task{ID: "delta-task", Workspace: "demo", Repo: "app", Title: "Delta", Branch: "conveyor/delta-task", BaseBranch: "main", PolicyVersion: 1,
 		State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(),
 		SetupContract: config.PolicyContract{MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}, LaterRoundReview: policy}}
+	for _, apply := range configure {
+		apply(&f.task)
+	}
 	if err := memory.CreateTask(ctx, f.task); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +83,7 @@ func newDeltaFixture(t *testing.T, policy string) *deltaFixture {
 		Routing: config.Routing{Stages: map[string]config.StageRoute{
 			"implement": {Execution: config.ExecutionMCP, TimeoutText: "1h"},
 			"review":    {Execution: config.ExecutionMCP, TimeoutText: "1h"},
+			"verify":    {Execution: config.ExecutionMCP, TimeoutText: "1h"},
 		}}}
 	f.dispatcher = dispatch.New(memory, f.cfg, nil)
 	f.dispatcher.DisableMemoryQueueForTest()
