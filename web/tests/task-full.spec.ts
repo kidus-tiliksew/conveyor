@@ -6758,11 +6758,13 @@ async function tabWalk(page: Page) {
                 ? 'plan'
                 : within('[aria-label="Attached context"]')
                   ? 'context'
-                  : name === 'Expand note.txt'
-                    ? 'attachments'
-                    : within('[aria-label="Activity"]')
-                      ? 'activity'
-                      : `outside: ${name || focused.tagName}`
+                  : within('[data-decision-mode]')
+                    ? 'decision mode'
+                    : name === 'Expand note.txt'
+                      ? 'attachments'
+                      : within('[aria-label="Activity"]')
+                        ? 'activity'
+                        : `outside: ${name || focused.tagName}`
       return { section, control: section === 'context' ? name.replace(/^Context.*/, 'Context') : name }
     })
     if (stop) stops.push(stop)
@@ -6849,13 +6851,23 @@ test('task detail reads in one order on both routes, and a blocked task shows it
       )
     ).map((index) => order[index]!)
     if (route) {
-      // At both widths Tab reaches the plan before context, attachments and
-      // activity. The walk starts at the last header control, and both traces
+      // At both widths Tab reaches the plan before context, the decision mode,
+      // attachments and activity. The walk starts at the last header control, and both traces
       // are read before either is checked.
       const tab = await tabWalk(page)
       expect({ dom, sections: tab.sections, controls: tab.controls }, at).toEqual({
         dom: order,
-        sections: ['identity', 'prompt', 'properties', 'dependencies', 'plan', 'context', 'attachments', 'activity'],
+        sections: [
+          'identity',
+          'prompt',
+          'properties',
+          'dependencies',
+          'plan',
+          'context',
+          'decision mode',
+          'attachments',
+          'activity',
+        ],
         controls: [
           'Task status: Blocked',
           'Show agent prompt',
