@@ -17,6 +17,9 @@ import (
 
 var planDecisionTokenPattern = regexp.MustCompile(`\bDEC-[1-9][0-9]*\b`)
 
+// planRuleDesignCreation names the confirmed criterion that ends new designs.
+const planRuleDesignCreation = "req-task-authority-boundary REQ-6"
+
 // planIntakeKeyLimit is the factory's intake key bound
 // (conveyor:internal/httpapi/task_intake.go#createTaskRecord).
 const planIntakeKeyLimit = 200
@@ -402,7 +405,7 @@ func (p *planPusher) checkBaseContent(item PlanItem, contents map[int]string) {
 func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) error {
 	type held struct{ id, slug string }
 	var documents []held
-	title := item.Title
+	title, slug := item.Title, ""
 	if item.Kind == PlanKindRequirement {
 		requirements, err := p.loadRequirements(ctx)
 		if err != nil {
@@ -427,9 +430,25 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 				documents = append(documents, held{id, design.Slug})
 			}
 		}
+		// A reopened design takes its title from the heading of the text, so
+		// the factory compares that title's slug and not the item's.
+		if draft, found := designs[item.ID]; found && draft.DismissedDraft() {
+			slug = p.reopenedDesignSlug(item, draft)
+			// The checks above leave out dismissed drafts, so two items of the
+			// layer that reopen under one slug are found only here.
+			if holder := p.reopenedSlugs[slug]; holder != "" {
+				p.refuse(item.ID, "AC-3.12", "reopens a System Design document with title slug %q, which %s of the same layer also takes", slug, holder)
+			}
+			if p.reopenedSlugs == nil {
+				p.reopenedSlugs = map[string]string{}
+			}
+			p.reopenedSlugs[slug] = item.ID
+		}
 	}
 	noun := planDocumentNoun(item.Kind)
-	slug := core.RequirementSlug(title)
+	if slug == "" {
+		slug = core.RequirementSlug(title)
+	}
 	for _, document := range documents {
 		if document.id == item.ID {
 			p.refuse(item.ID, "AC-3.12", "creates %s %s, but the server already holds that ID", noun, item.ID)
@@ -439,6 +458,43 @@ func (p *planPusher) checkCreatedDocument(ctx context.Context, item PlanItem) er
 		}
 	}
 	return nil
+}
+
+// reopenedDesignSlug returns the slug that the factory gives to a dismissed
+// design when item reopens it. The heading can cite a draft-local ID, and the
+// factory sees the server ID that push sends in its place.
+func (p *planPusher) reopenedDesignSlug(item PlanItem, draft core.SystemDesign) string {
+	content, _ := planReplaceDraftLocal(core.NormalizeSystemDesignContent(item.Content), p.resolveDraftLocal)
+	_, slug := core.ReopenedDraftIdentity(draft.ID, draft.Title, draft.Slug, content)
+	return slug
+}
+
+// checkDesignCreation refuses a System Design post that makes a new document.
+// The push refuses it here, because an older server still accepts the post and
+// a later refusal leaves half of the layer posted. A design that reopens keeps
+// its stored identity, so a title or category that the version route cannot
+// carry is refused too instead of being dropped.
+func (p *planPusher) checkDesignCreation(entry *planPushEntry) {
+	item := entry.Item
+	if item.Kind != PlanKindSystemDesign {
+		return
+	}
+	if _, isVersionPost := entry.destination(); !isVersionPost {
+		p.refuse(item.ID, planRuleDesignCreation, "creates a new System Design document, and Conveyor accepts none; revise an existing design with mode: revise, or record the rule in a requirement or a decision")
+		return
+	}
+	if !entry.Reopens {
+		return
+	}
+	held := p.designs[item.ID]
+	// The first heading of the text sets the title, so only a text without one
+	// loses the title that the item states.
+	if _, headed := core.DocumentHeadingTitle(core.NormalizeSystemDesignContent(item.Content)); !headed && item.Title != held.Title {
+		p.refuse(item.ID, planRuleDesignCreation, "reopens the dismissed System Design document %q, and a revision cannot change its title to %q unless the text starts with that heading", held.Title, item.Title)
+	}
+	if item.Category != held.Category {
+		p.refuse(item.ID, planRuleDesignCreation, "reopens a System Design document of category %q, and a revision cannot change it to %q", held.Category, item.Category)
+	}
 }
 
 func planDocumentNoun(kind PlanItemKind) string {

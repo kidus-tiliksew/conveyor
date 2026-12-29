@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Archive, Check, Clock, ExternalLink, History, Layers, RotateCcw, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
 import { ArchiveDocumentDialog, type SuccessorCandidate } from '../components/documents/archive-document-dialog'
 import { type AttentionItem, AttentionSurface } from '../components/documents/attention-surface'
@@ -34,6 +34,7 @@ import {
   type VersionConfirm,
   VersionConfirmNotice,
 } from '../components/documents/version-confirm-dialog'
+import { hasDecisionLinkAdvice, UnlinkedDecisionsNotice } from '../components/documents/unlinked-decisions-notice'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
 import { VersionReviseDialog } from '../components/documents/version-revise-dialog'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
@@ -51,7 +52,7 @@ import {
   restoreSystemDesign,
 } from '../lib/api'
 import { errorMessage } from '../lib/errors'
-import type { SystemDesignSummary, SystemDesignVersion, SystemDesignView } from '../lib/types'
+import type { ArchivedSystemDesign, SystemDesignSummary, SystemDesignVersion, SystemDesignView } from '../lib/types'
 
 const originLabels: Record<SystemDesignVersion['origin'], string> = {
   planning_session: 'Written in a planning conversation',
@@ -95,6 +96,18 @@ export function SystemDesignPage() {
   const canConfirm = useWorkspaceCapability('confirm_documents')
   const place = `system_design:${workspace}:${selected?.document.id ?? ''}`
   const canvasKey = `${workspace}:${selected?.document.id}:${search.tab}:${search.base}:${search.target}`
+  // The archive answer is the only place that carries its advice, and a refresh
+  // of the design drops it. It lives here, so a change of tab keeps it, and it
+  // goes away with the design that it is about.
+  const [archiveAdvice, setArchiveAdvice] = useState<{ place: string; archived: ArchivedSystemDesign } | null>(null)
+  const selectedPlace = useRef(place)
+  // A change of tab starts a new canvas while an archive can still wait, so the
+  // latest archive or restore of each design is counted here.
+  const archiveRuns = useRef(new Map<string, number>())
+  useEffect(() => {
+    selectedPlace.current = place
+    setArchiveAdvice((advice) => (advice && advice.place !== place ? null : advice))
+  }, [place])
   // The canvas starts anew with each view, so the confirm lives beside its
   // read and a refusal holds until that read succeeds.
   const confirm = useVersionConfirm({
@@ -268,6 +281,18 @@ export function SystemDesignPage() {
               workspace={workspace}
               confirm={confirm}
               headingKey={place}
+              archiveAdvice={archiveAdvice?.place === place ? archiveAdvice.archived : null}
+              onArchiveStart={() => {
+                const run = (archiveRuns.current.get(place) ?? 0) + 1
+                archiveRuns.current.set(place, run)
+                return (archived) => {
+                  // A late answer belongs to the act that it was sent for. It
+                  // must not touch the advice of the design selected since, or
+                  // of a later act on the same design.
+                  if (selectedPlace.current !== place || archiveRuns.current.get(place) !== run) return
+                  setArchiveAdvice(archived && hasDecisionLinkAdvice(archived) ? { place, archived } : null)
+                }
+              }}
             />
           ) : selected && detail.isLoading ? (
             <div className="px-4 py-6 text-sm text-muted sm:px-8 sm:py-8">Loading document…</div>
@@ -282,10 +307,10 @@ export function SystemDesignPage() {
                   <span className="mb-3 flex size-10 items-center justify-center rounded-full bg-primary-soft text-primary">
                     <Layers className="size-5" />
                   </span>
-                  <h2 className="text-base font-semibold">Write down how this system works</h2>
+                  <h2 className="text-base font-semibold">Read and revise existing designs</h2>
                   <p className="mt-2 max-w-md text-sm leading-6 text-muted">
-                    Each document describes one part of the system and names the code it covers. Propose a version, then
-                    confirm the one the team should follow.
+                    Each design describes one part of the system and names the code it covers. Conveyor accepts no new
+                    design. Write a new rule in a requirement or a decision.
                   </p>
                 </CardContent>
               </Card>
@@ -303,12 +328,17 @@ function DesignCanvas({
   workspace,
   confirm,
   headingKey,
+  archiveAdvice,
+  onArchiveStart,
 }: {
   search: ReviewSearch & { document?: string; session?: string }
   item: SystemDesignView
   workspace: string
   confirm: VersionConfirm
   headingKey: string
+  archiveAdvice: ArchivedSystemDesign | null
+  // Begins one archive or restore and returns the receiver of its answer.
+  onArchiveStart: () => (archived: ArchivedSystemDesign | null) => void
 }) {
   const history = useDocumentEvents('system_design', item.document.id, search.tab === 'history')
   const client = useQueryClient()
@@ -382,11 +412,16 @@ function DesignCanvas({
     },
   })
   const archive = useMutation({
-    mutationFn: (supersededBy: string[] = []) =>
-      item.document.archived
-        ? restoreSystemDesign(workspace, item.document.id)
-        : archiveSystemDesign(workspace, item.document.id, supersededBy),
-    onSuccess: () => setArchiveDialogOpen(false),
+    mutationFn: async (supersededBy: string[] = []): Promise<ArchivedSystemDesign | null> => {
+      if (!item.document.archived) return archiveSystemDesign(workspace, item.document.id, supersededBy)
+      await restoreSystemDesign(workspace, item.document.id)
+      return null
+    },
+    onMutate: () => onArchiveStart(),
+    onSuccess: (archived, _supersededBy, receive) => {
+      setArchiveDialogOpen(false)
+      receive(archived)
+    },
     onSettled: async () => {
       await Promise.all([
         client.invalidateQueries({ queryKey: ['system-designs', workspace] }),
@@ -632,6 +667,10 @@ function DesignCanvas({
         </div>
       </header>
 
+      {/* The region is there before its text, so a screen reader announces it. */}
+      <div role="status" aria-label="Archive result">
+        {archiveAdvice && <UnlinkedDecisionsNotice workspace={workspace} archived={archiveAdvice} />}
+      </div>
       {archive.error && item.document.archived && (
         <p className="mb-3 rounded-md bg-failure-soft px-3 py-2 text-xs text-failure">
           {errorMessage(

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -469,8 +470,7 @@ func TestSystemDesignOnlyProposalDismissalArchiveHTTP(t *testing.T) {
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "no confirmed version to restore to") {
 		t.Fatalf("restore=%d %s", response.Code, response.Body)
 	}
-	// A new proposal reopens the dismissed draft, by the version route and by
-	// the create route.
+	// A new proposal reopens the dismissed draft.
 	response = call(http.MethodPost, base+"/versions", `{"content":"# Second try\n\n`+"```"+`conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/drafts/**\n`+"```"+`"}`)
 	if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), `"version":2`) {
 		t.Fatalf("propose again=%d %s", response.Code, response.Body)
@@ -482,13 +482,235 @@ func TestSystemDesignOnlyProposalDismissalArchiveHTTP(t *testing.T) {
 	if response = call(http.MethodPost, base+"/versions/2/dismiss", ""); response.Code != http.StatusOK {
 		t.Fatalf("dismiss again=%d %s", response.Code, response.Body)
 	}
+	// The create route never reopens it. Only the version route does.
 	response = call(http.MethodPost, "/v1/system-designs", `{"id":"`+id+`","title":"Second try","category":"Architecture","content":"# Second try\n\n`+"```"+`conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/drafts/**\n`+"```"+`"}`)
-	var created map[string]map[string]any
-	if err = json.Unmarshal(response.Body.Bytes(), &created); response.Code != http.StatusCreated || err != nil {
-		t.Fatalf("create again=%d %s err=%v", response.Code, response.Body, err)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"error":"system_design_creation_disabled"`) {
+		t.Fatalf("create again=%d %s", response.Code, response.Body)
 	}
-	if document := created["document"]; document["id"] != id || document["archived"] != false || document["title"] != "Second try" || document["archive_reason"] != nil || created["version"]["version"] != float64(3) {
-		t.Fatalf("created=%v", created)
+	if document, getErr := st.GetSystemDesign(ctx, id); getErr != nil || !document.Archived {
+		t.Fatalf("document after the refused create=%+v err=%v", document, getErr)
+	}
+}
+
+// A valid new design is refused before any write: no document, version, event,
+// or proposal email. A request that is wrong in itself keeps its own answer.
+func TestSystemDesignCreationIsRefused(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	content := "# Fresh\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```"
+	for _, test := range []struct {
+		name  string
+		body  map[string]string
+		code  int
+		wants string
+	}{
+		{"valid", map[string]string{"id": "design-fresh", "title": "Fresh", "category": "Architecture", "content": content}, http.StatusConflict, `"error":"system_design_creation_disabled"`},
+		{"held ID", map[string]string{"id": "design-held", "title": "Fresh", "category": "Architecture", "content": content}, http.StatusConflict, `"error":"system_design_creation_disabled"`},
+		{"no title", map[string]string{"id": "design-fresh", "category": "Architecture", "content": content}, http.StatusBadRequest, "title"},
+		{"unsafe ID", map[string]string{"id": "bad/id", "title": "Fresh", "category": "Architecture", "content": content}, http.StatusBadRequest, "id"},
+		{"no governs block", map[string]string{"id": "design-fresh", "title": "Fresh", "category": "Architecture", "content": "# Fresh"}, http.StatusBadRequest, "invalid system design content"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := store.NewMemory()
+			if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-held", Title: "Held", Category: "Architecture"}, core.SystemDesignVersion{Content: content, Origin: core.SystemDesignOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			server := NewServer(st)
+			server.Workspace, server.BearerToken = "demo", "token"
+			wire, err := json.Marshal(test.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/v1/system-designs", strings.NewReader(string(wire)))
+			request.Header.Set("Authorization", "Bearer token")
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, request)
+			if response.Code != test.code || !strings.Contains(response.Body.String(), test.wants) {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			designs, err := st.ListSystemDesigns(ctx, true)
+			if err != nil || len(designs) != 1 {
+				t.Fatalf("designs=%+v err=%v, want only the held one", designs, err)
+			}
+			versions, err := st.ListSystemDesignVersions(ctx, "design-held")
+			if err != nil || len(versions) != 1 {
+				t.Fatalf("held versions=%+v err=%v", versions, err)
+			}
+			if _, err = st.GetSystemDesign(ctx, "design-fresh"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("read of the refused design: %v", err)
+			}
+		})
+	}
+}
+
+// decisionReadFault fails one of the reads behind the archive advice.
+type decisionReadFault struct {
+	store.Store
+	version, decisions error
+}
+
+func (s *decisionReadFault) GetSystemDesignVersion(ctx context.Context, id string, version int) (core.SystemDesignVersion, error) {
+	if s.version != nil {
+		return core.SystemDesignVersion{}, s.version
+	}
+	return s.Store.GetSystemDesignVersion(ctx, id, version)
+}
+
+func (s *decisionReadFault) ListDecisions(ctx context.Context) ([]core.Decision, error) {
+	if s.decisions != nil {
+		return nil, s.decisions
+	}
+	return s.Store.ListDecisions(ctx)
+}
+
+// Archiving a design warns about the active decisions that its confirmed text
+// cites and that name no requirement and no code path. The warning never stops
+// the archive, and a failed check says so instead of showing an empty list.
+// case: AC-6.1
+func TestSystemDesignArchiveWarnsAboutUnlinkedDecisions(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	text := func(prose string) string {
+		return "# Retired\n\n" + prose + "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```"
+	}
+	broken := errors.New("read failed with Bearer abcdefghijklmnop1234567890")
+	for _, test := range []struct {
+		name string
+		// confirmed and pending are the texts of the design's versions.
+		confirmed, pending string
+		fault              decisionReadFault
+		want               []string
+		unchecked          bool
+	}{
+		{name: "sorted, repeated and mixed", confirmed: "Follows DEC-10, DEC-2, DEC-10, DEC-3, DEC-4, DEC-5, DEC-6, DEC-7 and DEC-99.", want: []string{"DEC-2", "DEC-10"}},
+		{name: "similar number", confirmed: "Follows DEC-100 and DEC-1x.", want: nil},
+		{name: "requirement link alone", confirmed: "Follows DEC-3.", want: nil},
+		{name: "code path alone", confirmed: "Follows DEC-4.", want: nil},
+		{name: "no citation", confirmed: "Follows nothing.", want: nil},
+		{name: "pending text", confirmed: "Follows DEC-2.", pending: "Follows DEC-10.", want: []string{"DEC-2"}},
+		{name: "no confirmed version", pending: "Follows DEC-2.", want: nil},
+		{name: "failed version read", confirmed: "Follows DEC-2.", fault: decisionReadFault{version: broken}, unchecked: true},
+		{name: "failed decision read", confirmed: "Follows DEC-2.", fault: decisionReadFault{decisions: broken}, unchecked: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := store.NewMemory()
+			if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-link", Title: "Link"}, core.RequirementVersion{Content: "# Link", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Link."}}, Origin: core.RequirementOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := st.ConfirmRequirementVersion(ctx, "req-link", 1); err != nil {
+				t.Fatal(err)
+			}
+			propose := func(ctx context.Context, decision core.Decision, confirm bool) {
+				t.Helper()
+				decision.Statement, decision.Context, decision.AlternativesRejected, decision.Origin = "Choose "+decision.ID+".", "Because.", "None.", core.DecisionOriginOperator
+				if len(decision.RequirementIDs) > 0 || len(decision.Governs) > 0 {
+					decision.Summary = "Choose."
+				}
+				if _, err := st.ProposeDecision(ctx, decision); err != nil {
+					t.Fatal(err)
+				}
+				if confirm {
+					if _, err := st.ConfirmDecision(ctx, decision.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			propose(ctx, core.Decision{ID: "DEC-1"}, true)
+			propose(ctx, core.Decision{ID: "DEC-2"}, true)
+			propose(ctx, core.Decision{ID: "DEC-3", RequirementIDs: []string{"req-link"}}, true)
+			propose(ctx, core.Decision{ID: "DEC-4", Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/**"}}}}, true)
+			propose(ctx, core.Decision{ID: "DEC-5"}, false)
+			propose(ctx, core.Decision{ID: "DEC-6"}, true)
+			propose(ctx, core.Decision{ID: "DEC-8", Supersedes: "DEC-6"}, true)
+			propose(ctx, core.Decision{ID: "DEC-10"}, true)
+			// DEC-7 is active only in another workspace.
+			propose(store.WithWorkspace(ctx, "other"), core.Decision{ID: "DEC-7"}, true)
+
+			first := cmp.Or(test.confirmed, test.pending)
+			if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-retired", Title: "Retired", Category: "Architecture"}, core.SystemDesignVersion{Content: text(first), Origin: core.SystemDesignOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			if test.confirmed != "" {
+				if _, _, err := st.ConfirmSystemDesignVersion(ctx, "design-retired", 1); err != nil {
+					t.Fatal(err)
+				}
+				if test.pending != "" {
+					if _, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: "design-retired", Content: text(test.pending), Origin: core.SystemDesignOriginOperator}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fault := test.fault
+			fault.Store = st
+			server := NewServer(&fault)
+			server.Workspace, server.BearerToken = "demo", "token"
+			call := func(action, body string) (int, map[string]any) {
+				t.Helper()
+				request := httptest.NewRequest(http.MethodPost, "/v1/system-designs/design-retired/"+action, strings.NewReader(body))
+				request.Header.Set("Authorization", "Bearer token")
+				request.Header.Set("X-Request-Id", "archive-advice-1")
+				response := httptest.NewRecorder()
+				server.Handler().ServeHTTP(response, request)
+				var answer map[string]any
+				if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+					t.Fatalf("%s status=%d body=%s: %v", action, response.Code, response.Body.String(), err)
+				}
+				return response.Code, answer
+			}
+			advice := func(answer map[string]any) (ids []string, unchecked bool) {
+				if listed, held := answer["unlinked_decision_ids"].([]any); held {
+					for _, id := range listed {
+						ids = append(ids, id.(string))
+					}
+				}
+				return ids, answer["decision_links_unchecked"] != nil
+			}
+
+			// A refused archive gives no advice, because nothing was archived.
+			status, answer := call("archive", `{"superseded_by":["design-retired"]}`)
+			if ids, unchecked := advice(answer); status != http.StatusConflict || len(ids) != 0 || unchecked {
+				t.Fatalf("invalid successor status=%d answer=%v", status, answer)
+			}
+			captured, restoreLog := captureCrateLog(t)
+			status, answer = call("archive", `{}`)
+			restoreLog()
+			ids, unchecked := advice(answer)
+			// A failed check leaves one line that names its request and cause,
+			// without the credential that the cause holds.
+			var lines []string
+			for _, line := range strings.Split(captured.String(), "\n") {
+				if strings.Contains(line, "without a check of its decision links") {
+					lines = append(lines, line)
+				}
+			}
+			if test.unchecked {
+				if len(lines) != 1 || !strings.Contains(lines[0], `request_id="archive-advice-1"`) || !strings.Contains(lines[0], "read failed") || strings.Contains(lines[0], "abcdefghijklmnop") {
+					t.Fatalf("log of the failed check = %q", lines)
+				}
+			} else if len(lines) != 0 {
+				t.Fatalf("log = %q, want no failed check", lines)
+			}
+			if status != http.StatusOK || !slices.Equal(ids, test.want) || unchecked != test.unchecked {
+				t.Fatalf("archive status=%d answer=%v, want IDs %v and unchecked %t", status, answer, test.want, test.unchecked)
+			}
+			// The document stays flat beside the advice.
+			if answer["id"] != "design-retired" || answer["archived"] != true || answer["title"] == nil || answer["SystemDesign"] != nil {
+				t.Fatalf("archive answer=%v", answer)
+			}
+			if _, held := answer["unlinked_decision_ids"]; held != (len(test.want) > 0) {
+				t.Fatalf("archive answer=%v, want the list only when it has an ID", answer)
+			}
+			if document, err := st.GetSystemDesign(ctx, "design-retired"); err != nil || !document.Archived {
+				t.Fatalf("document after the archive=%+v err=%v", document, err)
+			}
+			if decision, err := st.GetDecision(ctx, "DEC-2"); err != nil || !decision.IsActive() || decision.Linked() {
+				t.Fatalf("the archive changed DEC-2: %+v err=%v", decision, err)
+			}
+			if test.confirmed != "" {
+				status, answer = call("restore", "")
+				if ids, unchecked := advice(answer); status != http.StatusOK || answer["archived"] != false || len(ids) != 0 || unchecked {
+					t.Fatalf("restore status=%d answer=%v", status, answer)
+				}
+			}
+		})
 	}
 }
 

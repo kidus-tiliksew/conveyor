@@ -198,7 +198,7 @@ func TestConfirmDraftLayerOrderStrictBindingAndResume(t *testing.T) {
 	wantOrder := []string{
 		"requirement:req-demo:v1",
 		"decision:" + decID,
-		"system-design:feature-demo:v1",
+		"system-design:feature-demo:v2",
 	}
 	if len(f.confirmCalls) != len(wantOrder) {
 		t.Fatalf("confirmCalls = %v, want %v", f.confirmCalls, wantOrder)
@@ -268,13 +268,21 @@ func TestDraftDismissRecordedBinding(t *testing.T) {
 			zuluFile := tc.layer + "/" + zulu + ".md"
 			writePlanFile(t, root, tc.layer+"/"+alpha+".md", tc.create("Alpha document")+tc.text("Alpha document", "Alpha prose."))
 			writePlanFile(t, root, zuluFile, tc.create("Zulu document")+tc.text("Zulu document", "Zulu prose."))
+			// A create item can only reopen a design, so each design starts
+			// from a dismissed v1.
+			first := 1
+			if tc.kind == PlanKindSystemDesign {
+				first = 2
+				f.seedDismissedDesign(alpha, "Alpha document")
+				f.seedDismissedDesign(zulu, "Zulu document")
+			}
 			mustPushPlan(t, root, tc.layer)
 			for _, id := range []string{alpha, zulu} {
-				if record := planPushRecord(t, root, id); record.Phase != PlanPushPosted || record.ServerID != id || record.Version != 1 {
-					t.Fatalf("%s record = %+v, want posted v1", id, record)
+				if record := planPushRecord(t, root, id); record.Phase != PlanPushPosted || record.ServerID != id || record.Version != first {
+					t.Fatalf("%s record = %+v, want posted v%d", id, record, first)
 				}
-				if held := b275eeVersions(t, f, tc.kind, id); len(held) != 1 || !held[0].pending {
-					t.Fatalf("%s factory versions = %+v, want pending v1", id, held)
+				if held := b275eeVersions(t, f, tc.kind, id); len(held) != first || !held[first-1].pending {
+					t.Fatalf("%s factory versions = %+v, want pending v%d", id, held, first)
 				}
 			}
 
@@ -304,7 +312,7 @@ func TestDraftDismissRecordedBinding(t *testing.T) {
 			if err != nil {
 				t.Errorf("dismiss the restored draft: %v\n%s", err, out)
 			}
-			if posts, want := b275eePosts(requests), []string{dismissPost(alpha, 1), dismissPost(zulu, 1)}; !slices.Equal(posts, want) {
+			if posts, want := b275eePosts(requests), []string{dismissPost(alpha, first), dismissPost(zulu, first)}; !slices.Equal(posts, want) {
 				t.Errorf("restored draft POSTs = %q, want %q", posts, want)
 			}
 			firstRead := func(id string) int {
@@ -313,7 +321,7 @@ func TestDraftDismissRecordedBinding(t *testing.T) {
 				})
 			}
 			alphaRead, zuluRead := firstRead(alpha), firstRead(zulu)
-			if alphaRead < 0 || zuluRead < alphaRead || slices.Index(requests, dismissPost(alpha, 1)) < alphaRead || slices.Index(requests, dismissPost(zulu, 1)) < zuluRead {
+			if alphaRead < 0 || zuluRead < alphaRead || slices.Index(requests, dismissPost(alpha, first)) < alphaRead || slices.Index(requests, dismissPost(zulu, first)) < zuluRead {
 				t.Errorf("restored draft requests = %q, want each state read before its dismissal, %s first", requests, alpha)
 			}
 		})

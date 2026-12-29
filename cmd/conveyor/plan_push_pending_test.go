@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,9 @@ type earlierPendingDraft struct {
 	root, layer, id   string
 	header, base      string
 	createPath, label string
+	// past counts the dismissed versions that the factory held before this
+	// draft. The helpers number versions from the draft's own first one.
+	past int
 }
 
 const earlierPendingRevise = "---\nmode: revise\nbase_version: 1\n---\n"
@@ -43,7 +48,10 @@ func newEarlierPendingDraft(t *testing.T, kind PlanItemKind, create bool) *earli
 		d.layer, d.id, d.createPath, d.label = PlanLayerSystemDesigns, "feature-kept", "/v1/system-designs", "system-design"
 		d.base = planDesignText
 		if create {
+			// A create item can only reopen a design, never make a new one.
 			d.header = "---\nmode: create\ntitle: Revised design\ncategory: Feature design\n---\n"
+			f.seedDismissedDesign(d.id, "Revised design")
+			d.past = 1
 		} else {
 			f.seedDesign(d.id, "Revised design", 1, d.base)
 		}
@@ -67,10 +75,11 @@ func (d *earlierPendingDraft) write(word string) {
 func (d *earlierPendingDraft) push(word string, version int) {
 	d.t.Helper()
 	d.write(word)
-	expectPlanLine(d.t, mustPushPlan(d.t, d.root, d.layer), "posted "+d.id+":", fmt.Sprintf("%s v%d (pending)", d.id, version))
+	expectPlanLine(d.t, mustPushPlan(d.t, d.root, d.layer), "posted "+d.id+":", fmt.Sprintf("%s v%d (pending)", d.id, version+d.past))
 }
 
 func (d *earlierPendingDraft) dismiss(version int) {
+	version += d.past
 	if d.layer == PlanLayerRequirements {
 		d.f.dismissRequirement(d.id, version)
 	} else {
@@ -106,10 +115,19 @@ func (d *earlierPendingDraft) pending() []int {
 	var numbers []int
 	for _, version := range b275eeVersions(d.t, d.f, kind, d.id) {
 		if version.pending {
-			numbers = append(numbers, version.number)
+			numbers = append(numbers, version.number-d.past)
 		}
 	}
 	return numbers
+}
+
+// shift turns the draft's version numbers into those of the factory.
+func (d *earlierPendingDraft) shift(versions []int) []int {
+	var shifted []int
+	for _, version := range versions {
+		shifted = append(shifted, version+d.past)
+	}
+	return shifted
 }
 
 // expectRecord lets the test go on, so a drop after it also shows what a wrong
@@ -117,6 +135,7 @@ func (d *earlierPendingDraft) pending() []int {
 func (d *earlierPendingDraft) expectRecord(version int, earlier ...int) {
 	d.t.Helper()
 	record := planPushRecord(d.t, d.root, d.id)
+	version, earlier = version+d.past, d.shift(earlier)
 	if record.Phase != PlanPushPosted || record.Version != version || !slices.Equal(record.PendingVersions, earlier) {
 		d.t.Errorf("record = %+v, want posted v%d with earlier pending versions %v", record, version, earlier)
 	}
@@ -150,7 +169,7 @@ func (d *earlierPendingDraft) refusePost(word string, earlier ...int) {
 	if out, err := pushPlan(d.t, d.root, d.layer); err == nil || !strings.Contains(out, "refused text") {
 		d.t.Fatalf("push = %v, want the factory's refusal\n%s", err, out)
 	}
-	if record := planPushRecord(d.t, d.root, d.id); record.Phase != PlanPushIntent || !slices.Equal(record.PendingVersions, earlier) {
+	if record := planPushRecord(d.t, d.root, d.id); record.Phase != PlanPushIntent || !slices.Equal(record.PendingVersions, d.shift(earlier)) {
 		d.t.Fatalf("record after the refusal = %+v, want an intent that keeps %v", record, earlier)
 	}
 	d.f.mu.Lock()
@@ -162,7 +181,7 @@ func (d *earlierPendingDraft) refusePost(word string, earlier ...int) {
 // be the lost post.
 func (d *earlierPendingDraft) expectLost(word string, lost int) {
 	d.t.Helper()
-	d.expectStop(word, []string{fmt.Sprintf("pending %s v%d can be that push", d.id, lost), "restore the earlier text", "let its owner"})
+	d.expectStop(word, []string{fmt.Sprintf("pending %s v%d can be that push", d.id, lost+d.past), "restore the earlier text", "let its owner"})
 	if !slices.Contains(d.pending(), lost) {
 		d.t.Fatalf("v%d does not wait any more", lost)
 	}
@@ -172,6 +191,10 @@ func (d *earlierPendingDraft) expectLost(word string, lost int) {
 // text.
 func (d *earlierPendingDraft) expectAmbiguous(word, versions string) {
 	d.t.Helper()
+	versions = regexp.MustCompile(`v\d+`).ReplaceAllStringFunc(versions, func(version string) string {
+		number, _ := strconv.Atoi(version[1:])
+		return fmt.Sprintf("v%d", number+d.past)
+	})
 	d.expectStop(word, []string{d.id + " " + versions + " all have its text", "must be confirmed or dismissed by its owner"})
 }
 
@@ -197,7 +220,7 @@ func (d *earlierPendingDraft) recover(word string, version int) {
 	d.t.Helper()
 	d.write(word)
 	posts := d.f.postCount()
-	expectPlanLine(d.t, mustPushPlan(d.t, d.root, d.layer), "recovered "+d.id+":", fmt.Sprintf("%s v%d;", d.id, version))
+	expectPlanLine(d.t, mustPushPlan(d.t, d.root, d.layer), "recovered "+d.id+":", fmt.Sprintf("%s v%d;", d.id, version+d.past))
 	if d.f.postCount() != posts {
 		d.t.Fatal("the recovery posted again")
 	}
@@ -235,7 +258,7 @@ func (d *earlierPendingDraft) drop(left []int, dismissed ...int) {
 	}
 	var want []string
 	for _, version := range dismissed {
-		want = append(want, fmt.Sprintf("%s:%s:v%d", d.label, d.id, version))
+		want = append(want, fmt.Sprintf("%s:%s:v%d", d.label, d.id, version+d.past))
 	}
 	if !slices.Equal(d.f.dismissCalls, want) {
 		d.t.Fatalf("dismissals = %v, want %v", d.f.dismissCalls, want)
@@ -290,8 +313,9 @@ func TestPlanPushKeepsEarlierPendingVersions(t *testing.T) {
 					versions++
 				}
 			}
-			if creates != 1 || versions != 2 {
-				t.Fatalf("posts = %d creates and %d versions, want 1 and 2", creates, versions)
+			// The first post of a design goes to the document it reopens.
+			if creates != 1-d.past || versions != 2+d.past {
+				t.Fatalf("posts = %d creates and %d versions, want %d and %d", creates, versions, 1-d.past, 2+d.past)
 			}
 			d.drop(nil, 1, 3)
 		})
@@ -458,7 +482,7 @@ func TestPlanPushAfterDismissalKeepsLostPost(t *testing.T) {
 			answer     any
 		}{
 			{"failed read", "500", http.StatusInternalServerError, "read failed"},
-			{"incomplete version list", "holds no version v2", http.StatusOK, []any{}},
+			{"incomplete version list", "holds no version v", http.StatusOK, []any{}},
 		} {
 			for _, word := range []string{"changed", "lost"} {
 				t.Run(failure.name+" with the text "+word, func(t *testing.T) {
