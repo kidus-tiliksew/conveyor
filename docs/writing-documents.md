@@ -19,9 +19,9 @@ A document holds only what a person wants to be asked about before it changes.
 | Document | It says | Length ceiling |
 | --- | --- | --- |
 | Requirement | One user story: who wants what and why, with criteria that prove it | 600 words |
-| System Design | How the parts fit, and the few rules that hold across files | 600 words, 8 steps, 10 rules |
 | Standard decision | One durable choice, why you made it, and what you rejected | 500 words, 5 rules |
 | Architecture decision | A structural choice, with its target state, transition rules, and rollback plan | 800 words, 5 rules |
+| Existing System Design | How the parts fit, and the few rules that hold across files, until it retires | 600 words, 8 steps, 10 rules |
 
 An older requirement that still holds several statements keeps a ceiling of 7
 statements as well as its 600 words. The 800 words of an architecture decision
@@ -30,13 +30,19 @@ leave out diagram source.
 Internal routes, schema fields, tables, and tuning limits live in code. Edge
 cases live in tests. Write each rule in one document only.
 
+Requirements and the decisions in effect are the authority. Where an existing
+System Design disagrees with one of them, the requirement or decision wins.
+Reference documents, such as product overviews, only give context.
+
 ## Split, don't squeeze
 
 The ceilings are advice, not targets, and no document is refused for its length.
 A length warning asks whether the document does too much. Answer it in one of
 these ways:
 
-- Split a broad document into two, each with its own purpose.
+- Split a broad requirement or decision into two, each with its own purpose.
+- Move rules out of a broad System Design into requirements, decisions, or code
+  with tests. You can't split it, because Conveyor accepts no new System Design.
 - Move implementation detail to code, and edge cases to tests.
 - Leave the text alone when it is clear and every part belongs.
 
@@ -80,20 +86,32 @@ version is confirmed, never reuse its REQ or AC IDs, even after you delete them.
 Some confirmed requirements hold several statements from before this shape. They
 stay valid, and you can revise one without converting it.
 
-## System Designs
+## Existing System Designs
 
-Open with one or two sentences of purpose and the `Links:` line. "How it works"
-numbers the steps that show how the parts fit. "Rules" numbers what must stay
-true across files, so that a review can cite one. End with one governed paths
-block that lists directories rather than single files. Leave out function
+System Designs are retiring, and Conveyor accepts no new ones. Each existing
+design stays active until every rule in it has a new home or is dropped on
+purpose. Until then you can read and revise it. After that, a person archives it.
+
+Put a new rule where it belongs instead:
+
+| New rule | Where it goes |
+| --- | --- |
+| An export holds every row that the person can see | An acceptance criterion |
+| Only the report service builds reports | A standard decision |
+| Reports move to their own store, over several tasks | An architecture decision |
+| An export tries three times before it fails | Code, with a test |
+
+**When you revise a design**, keep its shape. Open with one or two sentences of
+purpose and the `Links:` line. "How it works" numbers the steps that show how the
+parts fit. "Rules" numbers what must stay true across files, so that a review can
+cite one. End with one governed paths block that lists directories rather than
+single files, or an empty list when the design owns no code. Leave out function
 descriptions, test lists, task IDs, and removed features.
 
-- A **component design** covers a part that lasts beyond any one feature: one
-  capability from storage to screen, or a platform service whose rules the other
-  parts follow. It owns its code, and each path has exactly one.
-- A **feature design** plans one change that spans several tasks or components.
-  It governs no code. Its last task moves the lasting rules into the components,
-  and then the design is archived. File that task with the others.
+**When you retire a design**, list each of its rules and say where the rule lives
+now: an acceptance criterion, a decision, or code with tests. If you drop a rule
+on purpose, say so. Archive the design only when no rule is left without an
+answer.
 
 ## Decisions
 
@@ -123,8 +141,7 @@ and any other code block do.
 | New behavior that users will see | A requirement first |
 | A choice that will bind future work | A standard decision |
 | A structural change that takes several tasks or is hard to reverse | An architecture decision |
-| A change to a component's rule or public surface | A new version of its design |
-| A change with many tasks in many components | A feature design |
+| A change to a rule that an existing System Design states | A new version of that design, or the rule's new home |
 
 A task never changes the document it implements. Change and confirm the document
 first, then file the task.

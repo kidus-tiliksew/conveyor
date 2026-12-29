@@ -1,6 +1,6 @@
 ---
 name: conveyor-testing-doc
-description: Create or revise a testing-strategy System Design document for a project or repository scope by discovering its real verification surfaces, evidence boundaries, and known gaps first. Use when the operator asks to write or revise a project's or repository's testing strategy, or a task needs a testing-strategy System Design document.
+description: Revise an existing testing-strategy System Design for a project or repository scope by discovering its real verification surfaces, evidence boundaries, and known gaps first. Use when the operator asks to revise a testing strategy that already exists as a System Design. It creates none, because Conveyor accepts no new System Designs; to record a new rule for judging evidence, use conveyor-plan.
 ---
 
 # Conveyor testing-strategy documents
@@ -13,7 +13,9 @@ working factory's own confirmed corpus, as the delivered contract directs.
 Read and follow
 [docs/playbooks/conveyor-testing-doc.md](../../../docs/playbooks/conveyor-testing-doc.md)
 — it is the canonical, tool-neutral method for discovery, testing taxonomy,
-verification judgment, evidence, known gaps, and governed scope.
+verification judgment, evidence, known gaps, and governed scope. It applies only
+to a testing strategy that already exists, because Conveyor accepts no new System
+Design (DEC-304(3)).
 
 Non-negotiables, restated: every push is a **proposal**; the operator confirms.
 Never perform operator-only acts or fabricate lineage, origins, verification,

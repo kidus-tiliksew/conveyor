@@ -1283,7 +1283,7 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 			"Size and wording alone never block work (DEC-188).",
 			"Give a new requirement one statement that holds one `user_story`.",
 			"Use an architecture decision for a structural change that takes several tasks or is hard to reverse (DEC-303(3)).",
-			"Every requirement carries externally verifiable acceptance criteria for the behaviors that prove its capability (DEC-297(1)).",
+			"Every requirement carries externally verifiable acceptance criteria for the behaviors that prove its capability (DEC-301(2)).",
 		},
 		role: {
 			"Write every requirement, design and decision by the writing guide below. It is the one source for what a document holds, its shape, its length and its prose.",
@@ -1316,6 +1316,110 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 				if strings.Contains(copied.text, retired) {
 					t.Errorf("%s still carries %q", copied.label, retired)
 				}
+			}
+		}
+	}
+}
+
+// Conveyor rejects each new System Design, so guidance that still offered one
+// would send an agent into a refusal after the operator settled the draft. Each
+// shipped copy says where a new rule goes instead, and keeps the steps for
+// revising and retiring the designs that remain.
+func TestPlanningGuidanceRetiresSystemDesignCreation(t *testing.T) {
+	t.Parallel()
+	const (
+		guide           = "docs/writing-documents.md"
+		playbook        = "docs/playbooks/conveyor-planning.md"
+		planSkill       = ".claude/skills/conveyor-plan/SKILL.md"
+		testingSkill    = ".claude/skills/conveyor-testing-doc/SKILL.md"
+		testingPlaybook = "docs/playbooks/conveyor-testing-doc.md"
+	)
+	required := map[string][]string{
+		guide: {
+			"System Designs are retiring, and Conveyor accepts no new ones.",
+			"Where an existing System Design disagrees with one of them, the requirement or decision wins.",
+			"| Existing System Design | How the parts fit, and the few rules that hold across files, until it retires | 600 words, 8 steps, 10 rules |",
+			"| A structural change that takes several tasks or is hard to reverse | An architecture decision |",
+			"| Only the report service builds reports | A standard decision |",
+			"**When you revise a design**, keep its shape.",
+			"**When you retire a design**, list each of its rules and say where the rule lives now",
+		},
+		playbook: {
+			"`conveyor plan push` refuses a design item with `mode: create` and posts nothing in that layer.",
+			"An empty design layer blocks nothing: push the tasks layer next.",
+			"Only a requirement or a decision can be new, and each decision item is new.",
+			"That is history, not permission to create a design",
+			"both win over an existing System Design (DEC-304(2);",
+			"Most decisions are standard: a one-sentence summary, up to five rules, the reasons, and the rejected alternatives, in at most 500 words (DEC-303(2)).",
+			"### Revise an existing System Design",
+			"Set `mode: revise`, and set `base_version` to that confirmed version.",
+			"each version is a complete replacement. Keep every rule that you do not mean to change.",
+			"Its ceilings are advice: 600 words, 8 steps, and 10 rules (DEC-303(5)).",
+			"A design that owns no code writes `paths: []` for its repository.",
+			"### Retire a System Design",
+			"Record one destination for each rule",
+			"A rule with no recorded destination keeps the design active.",
+			"The warning blocks nothing",
+			"Archiving is their act.",
+			"Only its plan or implementation order can record a pending engineering decision",
+			"It takes effect when the change merges, and lapses when the task closes without a merge.",
+			"A session in Ask mode, or with a review, verification, or risk order, records none.",
+		},
+		planSkill: {
+			"Conveyor rejects each new System Design (DEC-304(3)).",
+			"You can still revise or retire an existing System Design, as the playbook describes.",
+		},
+		testingSkill: {
+			"description: Revise an existing testing-strategy System Design",
+			"It creates none, because Conveyor accepts no new System Designs",
+		},
+		testingPlaybook: {
+			"# Revising an existing testing-strategy System Design",
+			"When a scope has none, do not create one.",
+			"Put a durable rule for judging evidence in a decision.",
+			"## Discover before writing",
+			"## Be honest about gaps",
+		},
+	}
+	// Only the exact retired advice is listed: a ban on every mention would also
+	// refuse the revision steps and the history that must stay.
+	retired := []string{
+		"| A feature design |",
+		"A new version of its design",
+		"File that task with the others",
+		"write or revise any document tier",
+		"Create or revise a testing-strategy",
+		"or a task needs a testing-strategy System Design document",
+		"# Authoring a testing-strategy",
+		"For creation, revision, proposal",
+		"when to write each one",
+		"created requirement or System Design document",
+		"is governed by exactly one component design",
+		"Category is operator-named and immutable after creation",
+		"Name it `Component design` or `Feature design`",
+		"then System Design documents, then tasks",
+		"Draft the component versions that take over",
+	}
+	// Each of these decisions has a confirmed successor.
+	retiredDecision := regexp.MustCompile(`\bDEC-(?:53|108|125|176|187|191|195|265|296|297)\b`)
+	for source, fragments := range required {
+		copies := guidanceCopies(t, source)
+		if len(copies) != 2 {
+			t.Errorf("%s has %d copies, want the source and the embedded one", source, len(copies))
+		}
+		for _, copied := range copies {
+			for _, fragment := range fragments {
+				if !strings.Contains(copied.text, fragment) {
+					t.Errorf("%s lacks %q", copied.label, fragment)
+				}
+			}
+			for _, fragment := range retired {
+				if strings.Contains(copied.text, fragment) {
+					t.Errorf("%s still carries %q", copied.label, fragment)
+				}
+			}
+			if found := retiredDecision.FindAllString(copied.text, -1); len(found) > 0 {
+				t.Errorf("%s cites retired decisions %v", copied.label, found)
 			}
 		}
 	}

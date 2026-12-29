@@ -1,6 +1,6 @@
 ---
 name: conveyor-plan
-description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), System Design documents, DEC-n decision records, task items, and product-overview uploads — through a local draft that `conveyor plan` checks and pushes directly as proposals once the design is settled, with operator approval only for task execution plan files and the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise any document tier, promote an overview claim into a requirement, or record a decision, without using the in-product planning chat. For testing-strategy documents, use conveyor-testing-doc.
+description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), standard and architecture decisions (DEC-n), revisions of existing System Designs, task items, and product-overview uploads — through a local draft that `conveyor plan` checks and pushes directly as proposals once the design is settled, with operator approval only for task execution plan files and the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise a requirement, record a decision, revise or retire an existing System Design, or promote an overview claim into a requirement, without using the in-product planning chat. It creates no System Design, because Conveyor accepts no new ones. To revise an existing testing-strategy design, use conveyor-testing-doc.
 ---
 
 # Conveyor local planning
@@ -13,7 +13,13 @@ working factory's own confirmed corpus, as the delivered contract directs.
 Read and follow [docs/playbooks/conveyor-planning.md](../../../docs/playbooks/conveyor-planning.md)
 — it is the canonical, tool-neutral playbook (draft flow, fence formats,
 ID discipline, promotion). It links to `writing-documents.md`, the one guide to
-writing requirements, System Designs, and decisions. Read both before you draft.
+writing requirements and decisions, and to revising existing System Designs. Read
+both before you draft.
+
+Conveyor rejects each new System Design (DEC-304(3)). Put a new product promise in
+a requirement and a durable choice in a standard decision. Put a structural change
+that takes several tasks or is hard to reverse in an architecture decision. You
+can still revise or retire an existing System Design, as the playbook describes.
 
 Non-negotiables, restated: every draft item reaches the factory only through
 `conveyor plan push`, never a proposal or task-creation endpoint. Before you
@@ -37,9 +43,9 @@ items from a draft (omitting item IDs drops every item in the draft, dismisses
 all pending proposals, and deletes local draft files). Offer confirm or dismiss as message text, never
 through a question tool that blocks the turn. No
 operator-only acts (gate approvals, drift resolution). No fabricated lineage
-or origins. The confirmed factory document corpus — requirements with
-REQ-n/AC-n.m statements, System Design documents, and DEC-n decisions — is
-the authority; do not direct new work to amend or cite a repository-resident
+or origins. Confirmed requirements with REQ-n/AC-n.m statements and the DEC-n
+decisions in effect are the authority. They win over an existing System Design,
+which stays active until it retires. Do not direct new work to amend or cite a repository-resident
 specification.
 
 Write each task item for people, not for agents. State what changes, why it
