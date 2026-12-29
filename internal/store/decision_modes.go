@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
@@ -151,4 +152,57 @@ func DecisionModeEvent(target DecisionModeTarget, old, next core.DecisionMode) c
 		event.TaskID = target.ID
 	}
 	return event
+}
+
+// TaskApprovalDefaults is what a new task takes for each routine approval that
+// its request leaves out.
+type TaskApprovalDefaults struct {
+	PlanState     core.PlanState `json:"plan_state"`
+	MergeApproval bool           `json:"merge_approval"`
+}
+
+// TaskApprovalDefaultsFor gives the defaults under one effective mode.
+// Product-only leaves both approvals off unless the workspace turned one on.
+// Every other mode keeps the workspace's ordinary defaults, and a server
+// without configuration asks for both approvals.
+func TaskApprovalDefaultsFor(cfg *config.Config, mode core.DecisionMode) TaskApprovalDefaults {
+	if mode == core.DecisionModeProductOnly {
+		defaults := TaskApprovalDefaults{PlanState: core.PlanNotRequired}
+		if cfg != nil {
+			defaults.MergeApproval = cfg.Execution.ProductOnlyMergeApproval
+			if cfg.Execution.ProductOnlyPlanApproval {
+				defaults.PlanState = core.PlanNeeded
+			}
+		}
+		return defaults
+	}
+	defaults := TaskApprovalDefaults{PlanState: core.PlanNeeded, MergeApproval: true}
+	if cfg != nil {
+		defaults.MergeApproval = cfg.Execution.MergeApproval
+		if state := core.PlanState(cfg.Execution.DefaultPlanState); state == core.PlanNotRequired {
+			defaults.PlanState = state
+		}
+	}
+	return defaults
+}
+
+// ResolveTaskApprovalDefaults reads the mode that a new task of the bound
+// workspace takes, from its crate when it names one, and gives its defaults. A
+// failed read is an error, so it never turns an approval off or on. A backend
+// that holds no modes has only the ordinary defaults.
+func ResolveTaskApprovalDefaults(ctx context.Context, backend any, crateID string, cfg *config.Config) (TaskApprovalDefaults, error) {
+	modes, ok := backend.(DecisionModeStore)
+	workspace, bound := WorkspaceFromContext(ctx)
+	if !ok || !bound || workspace == "" {
+		return TaskApprovalDefaultsFor(cfg, core.DecisionModeAsk), nil
+	}
+	target := DecisionModeTarget{Scope: DecisionModeWorkspace, ID: workspace}
+	if crateID != "" {
+		target = DecisionModeTarget{Scope: DecisionModeCrate, ID: crateID}
+	}
+	setting, err := modes.GetDecisionMode(ctx, target)
+	if err != nil {
+		return TaskApprovalDefaults{}, err
+	}
+	return TaskApprovalDefaultsFor(cfg, setting.EffectiveMode), nil
 }

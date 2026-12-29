@@ -47,6 +47,8 @@ execution:
                                  # spec_approval supplies the default only when this is absent;
                                  # both keys with different meanings are rejected
   merge_approval: true           # workspace default for the merge gate
+  product_only_plan_approval: false   # in Product-only mode, new tasks need a plan and its approval
+  product_only_merge_approval: false  # in Product-only mode, new tasks wait at the merge gate
   verify_stage: false            # workspace default for the kit verify stage
   implement_concurrency: 1
   verify_concurrency: 1
