@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
-const statedEffects = "Fixture reasons.\n\n## Effects\n\n- Requirements: None. The promises stay.\n- Cost: None. Nothing is bought.\n- Data access: None. The same readers stay.\n- Irreversible acts: None. A later change can restore it."
+const statedEffects = "Fixture reasons.\n\n## Effects\n\n- Requirements: None. This summary keeps its promises.\n- Cost: None. This summary uses free tools.\n- Data access: None. The same people see the summary.\n- Irreversible acts: None. A later change restores the summary."
 
 // taskDecisionWorld judges with the stored modes and the server's own safety
 // assessment. No case binds a policy source.
@@ -43,6 +44,7 @@ func runTaskDecisions(t *testing.T, x Fixture) {
 		{"SubmissionIsAtomic", (*taskDecisionWorld).submissionIsAtomic},
 		{"PlanSubmission", (*taskDecisionWorld).planSubmission},
 		{"VerdictCoverage", (*taskDecisionWorld).verdictCoverage},
+		{"EffectiveApprovals", (*taskDecisionWorld).effectiveApprovals},
 		{"NarrowedModes", (*taskDecisionWorld).narrowedModes},
 		{"NarrowedByCrateMove", (*taskDecisionWorld).narrowedByCrateMove},
 		{"UnreviewedAdoption", (*taskDecisionWorld).unreviewedAdoption},
@@ -121,7 +123,7 @@ func (w *taskDecisionWorld) submissionModes(t *testing.T) {
 	unstated.Context = "Safe, trust me."
 	bought := w.choice("Use the paid tier.")
 	reached := w.choice("Stated reach.")
-	reached.Context = "## Effects\n\n- Requirements: None. Same promises.\n- Cost: None. Free tool.\n- Data access: Guests read the list.\n- Irreversible acts: None. It reverts."
+	reached.Context = "## Effects\n\n- Requirements: None. The summary keeps its promises.\n- Cost: None. This summary uses free tools.\n- Data access: Guests read the list.\n- Irreversible acts: None. A later change restores the summary."
 	for name, test := range map[string]struct {
 		mode     core.DecisionMode
 		decision core.Decision
@@ -235,6 +237,25 @@ func (w *taskDecisionWorld) submissionIsAtomic(t *testing.T) {
 	if pending[0].ID != first.ID || pending[1].Supersedes != prior.ID || !w.read(t, prior.ID).IsActive() {
 		t.Fatalf("pending=%+v", pending)
 	}
+
+	// A reused choice counts once toward the size of the pending set.
+	sized := func(statement string, size int) core.Decision {
+		decision := w.choice(statement)
+		decision.AlternativesRejected = strings.Repeat("x", size)
+		return decision
+	}
+	large := sized("Large and recorded before.", store.MaxTaskDecisionText/2+1024)
+	order, request = w.claim(t, core.StageImplement)
+	w.setMode(t, store.DecisionModeTask, order.TaskID, core.DecisionModeAuto)
+	request.Decision = large
+	_, err = w.st.RecordTaskDecision(w.ctx, request)
+	requireOK(t, err)
+	if err = w.submit(w.ctx, order, request.Claim, large, sized("Too much beside it.", store.MaxTaskDecisionText/2)); !errors.Is(err, store.ErrDecisionInvalid) {
+		t.Fatalf("a batch over the limit: %v", err)
+	}
+	w.pending(t, order.TaskID, 1)
+	requireOK(t, w.submit(w.ctx, order, request.Claim, large, sized("Small beside it.", 1024)))
+	w.pending(t, order.TaskID, 2)
 }
 
 func (w *taskDecisionWorld) planSubmission(t *testing.T) {
@@ -313,6 +334,93 @@ func (w *taskDecisionWorld) verdictCoverage(t *testing.T) {
 	requireOK(t, w.perform(w.ctx, taskID, core.TaskMergeConfirm))
 	if !w.read(t, recorded[0].ID).IsActive() || w.read(t, recorded[1].ID).Status != core.DecisionDismissed {
 		t.Fatal("the merge did not settle exactly the reviewed choice")
+	}
+}
+
+// openSeats opens a round of two seats on the task. carried names a seat whose
+// earlier approval the round keeps, so only the other seat gets an order.
+func (w *taskDecisionWorld) openSeats(t *testing.T, taskID string, round int, carried ...core.CarriedSeatApproval) []core.WorkOrder {
+	t.Helper()
+	jobs, orders := seatMembers(taskID, round, 2)
+	for _, seat := range carried {
+		jobs = slices.DeleteFunc(jobs, func(job core.Job) bool { return job.ID == orders[seat.SeatIndex-1].ID })
+		orders = slices.DeleteFunc(orders, func(order core.WorkOrder) bool { return order.ReviewSeat == seat.SeatIndex })
+	}
+	requireOK(t, createSeatRound(w.x, taskID, store.ReviewRoundSeatResolution{SeatCount: 2, Source: store.ReviewSeatSourceMinimum, MinimumSeatCount: 2, FloorSeatCount: 2, CarriedSeats: carried}, jobs, orders))
+	return orders
+}
+
+func (w *taskDecisionWorld) answer(t *testing.T, order core.WorkOrder, verdict string, judgment core.DecisionJudgment) {
+	t.Helper()
+	decision := ffDecision(order, verdict, ffClaim(t, w.x, order))
+	decision.DecisionCoverage = w.coverage(t, order.TaskID, judgment)
+	requireOK(t, ffAccept(w.x, decision))
+}
+
+// effectiveApprovals shows that one approval of a failed round is no evidence
+// for a merge, even when the task reaches the approved state, and that the same
+// approval counts once a later round carries it.
+func (w *taskDecisionWorld) effectiveApprovals(t *testing.T) {
+	twoSeats := func() (core.WorkOrder, store.ClaimBinding) {
+		task := newAggregateTask(t, w.x, core.StageImplement)
+		task.ID = fixtureTaskID()
+		task.Branch = "conveyor/task-" + task.ID
+		task.SetupContract.Review.Seats = make([]config.ReviewSeat, 2)
+		requireOK(t, w.st.CreateTask(w.ctx, task))
+		job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+		_, err := CreateStageWorkOrder(w.ctx, w.st, job, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: job.Stage, State: core.WorkOrderQueued, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt})
+		requireOK(t, err)
+		claim := store.ClaimBinding{WorkOrderID: job.ID, SessionID: job.ID + "-session", ClaimantID: "run:decider"}
+		order, err := ClaimWorkOrder(w.ctx, w.st, job.ID, core.WorkOrderClaim{ClaimantID: claim.ClaimantID, OwnerUserID: "decider", SessionID: claim.SessionID, ClientToken: claim.SessionID + "-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+		requireOK(t, err)
+		return order, claim
+	}
+	order, claim := twoSeats()
+	taskID := order.TaskID
+	w.setMode(t, store.DecisionModeTask, taskID, core.DecisionModeAuto)
+	requireOK(t, w.submit(w.ctx, order, claim, w.choice("Judged by one seat.")))
+	recorded := w.pending(t, taskID, 1)[0]
+	first := w.openSeats(t, taskID, 1)
+	w.answer(t, first[0], "approve", core.DecisionAccepted)
+	w.answer(t, first[1], "changes_requested", core.DecisionRejected)
+
+	requireUnreviewed := func(label string, command core.TaskCommand) {
+		t.Helper()
+		state, err := w.st.GetTaskDecisionState(w.ctx, taskID)
+		requireOK(t, err)
+		if len(state.Reviewed) != 0 {
+			t.Fatalf("%s: one old approval counts as a review: %v", label, state.Reviewed)
+		}
+		requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, w.task(t, taskID)), store.ErrDecisionReview)
+		requireDecisionError(t, w.perform(w.ctx, taskID, command), store.ErrDecisionReview)
+		if w.task(t, taskID).State == core.TaskMerged || w.read(t, recorded.ID).Status != core.DecisionProposed {
+			t.Fatalf("%s: a refused merge changed the task or its decision", label)
+		}
+	}
+	requireUnreviewed("failed round", core.TaskMergeRecover)
+
+	carried := core.CarriedSeatApproval{SeatIndex: 1, ApprovedHeadSHA: seatFixtureHead, CarriedFromRound: 1, ReviewWorkOrderID: first[0].ID}
+	second := w.openSeats(t, taskID, 2, carried)
+	requireUnreviewed("open round", core.TaskMergeRecover)
+	// The task is approved without a verdict of the open seat, as a recovery
+	// that trusts older evidence would leave it.
+	recovered, recoveredClaim := twoSeats()
+	w.setMode(t, store.DecisionModeTask, recovered.TaskID, core.DecisionModeAuto)
+	requireOK(t, w.submit(w.ctx, recovered, recoveredClaim, w.choice("Recovered on old evidence.")))
+	w.answer(t, w.openSeats(t, recovered.TaskID, 1)[0], "approve", core.DecisionAccepted)
+	requireOK(t, w.perform(w.ctx, recovered.TaskID, core.TaskReviewAccept))
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, w.task(t, recovered.TaskID)), store.ErrDecisionReview)
+	requireDecisionError(t, w.perform(w.ctx, recovered.TaskID, core.TaskMergeConfirm), store.ErrDecisionReview)
+
+	w.answer(t, second[0], "approve", core.DecisionAccepted)
+	state, err := w.st.GetTaskDecisionState(w.ctx, taskID)
+	requireOK(t, err)
+	if !slices.Equal(state.Reviewed, []string{recorded.ID}) {
+		t.Fatalf("the carried approval does not count: %v", state.Reviewed)
+	}
+	requireOK(t, w.perform(w.ctx, taskID, core.TaskMergeConfirm))
+	if !w.read(t, recorded.ID).IsActive() {
+		t.Fatal("the reviewed choice did not take effect")
 	}
 }
 

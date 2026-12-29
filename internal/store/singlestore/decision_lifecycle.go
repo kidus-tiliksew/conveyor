@@ -123,18 +123,37 @@ func (r *decisionRows) DecisionState(taskID string) (store.TaskDecisionState, er
 	if state.ConfirmationRequired, err = texts(`SELECT decision_id FROM decision_confirmations WHERE workspace_id=? AND task_id=? ORDER BY decision_id`); err != nil {
 		return state, err
 	}
-	reviews, err := texts(`SELECT decision_ids FROM decision_reviews WHERE workspace_id=? AND task_id=? AND approved=TRUE`)
+	reviews, err := decisionReviewsTx(r.ctx, r.tx, taskID)
+	if err != nil || len(reviews) == 0 {
+		return state, err
+	}
+	rounds, err := reviewRoundSeatsTx(r.ctx, r.tx, taskID)
 	if err != nil {
 		return state, err
 	}
-	for _, review := range reviews {
-		var ids []string
-		if err = json.Unmarshal([]byte(review), &ids); err != nil {
-			return state, fmt.Errorf("decode the decisions that a review of task %s judged: %w", taskID, err)
-		}
-		state.Reviewed = append(state.Reviewed, ids...)
-	}
+	state.Reviewed = store.EffectiveDecisionReviews(rounds, reviews)
 	return state, nil
+}
+
+func decisionReviewsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]store.DecisionReview, error) {
+	rows, err := documentRows(ctx, tx, `SELECT review_round,review_seat,head_sha,work_order_id,approved,decision_ids FROM decision_reviews WHERE workspace_id=? AND task_id=?`, documentWorkspace(ctx), taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var reviews []store.DecisionReview
+	for rows.Next() {
+		var review store.DecisionReview
+		var ids string
+		if err = rows.Scan(&review.Round, &review.Seat, &review.HeadSHA, &review.WorkOrderID, &review.Approved, &ids); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(ids), &review.DecisionIDs); err != nil {
+			return nil, fmt.Errorf("decode the decisions that a review of task %s judged: %w", taskID, err)
+		}
+		reviews = append(reviews, review)
+	}
+	return reviews, rows.Err()
 }
 
 func (r *decisionRows) PendingFactoryOwned(taskID string) ([]core.Decision, error) {

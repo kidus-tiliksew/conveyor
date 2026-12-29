@@ -14,9 +14,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
+const factoryPlan = "## What changes\nOne reader.\n\n## Approach\nReuse it.\n\n## Files touched\n- internal/a.go\n\n## Ordering\n1. Move.\n\n## Risks\n- None.\n\n## Done criteria\n- One reader stays."
+
 func factoryChoice(extra map[string]any) map[string]any {
 	choice := map[string]any{"kind": "standard", "summary": "One reader parses every file.", "statement": "Use one reader.", "alternatives_rejected": "Two readers.",
-		"context":         "## Effects\n\n- Requirements: None. The promises stay.\n- Cost: None. Nothing is bought.\n- Data access: None. The same readers stay.\n- Irreversible acts: None. A change restores it.",
+		"context":         "## Effects\n\n- Requirements: None. The reader keeps every promise.\n- Cost: None. The reader uses the standard library.\n- Data access: None. The same people see each file.\n- Irreversible acts: None. A later change restores the second reader.",
 		"requirement_ids": []string{"req-choice"}}
 	maps.Copy(choice, extra)
 	return choice
@@ -121,7 +123,7 @@ func TestFactoryDecisionsThroughBothSubmissionPaths(t *testing.T) {
 	planned := h.claim(t, core.StageSpec, "owner", time.Hour, time.Hour)
 	setMode(planned.task, core.DecisionModeAuto)
 	text := mcpToolText(t, h.handler, evidenceOwner, "submit_plan", map[string]any{"workspace_id": "demo", "work_order_id": planned.id, "session_id": planned.session, "decomposition": []any{},
-		"markdown":          "## What changes\nOne reader.\n\n## Approach\nReuse it.\n\n## Files touched\n- internal/a.go\n\n## Ordering\n1. Move.\n\n## Risks\n- None.\n\n## Done criteria\n- One reader stays.",
+		"markdown":          factoryPlan,
 		"factory_decisions": []any{factoryChoice(map[string]any{"statement": "Plan for one reader."})}})
 	if !strings.Contains(text, `"lifecycle":"pending"`) {
 		t.Fatalf("plan result=%s", text)
@@ -129,5 +131,72 @@ func TestFactoryDecisionsThroughBothSubmissionPaths(t *testing.T) {
 	pending, err := h.st.ListTaskPendingDecisions(h.ctx, planned.task)
 	if err != nil || len(pending) != 1 || pending[0].AuthorKind != core.DecisionFactory || pending[0].OriginTaskID != planned.task {
 		t.Fatalf("pending=%+v err=%v", pending, err)
+	}
+}
+
+// Both submissions refuse a choice whose stated effects are no evidence, and a
+// choice that replaces a decision a person owns. The refusal holds the question
+// in the terms of the task's mode, and nothing is written.
+func TestBothSubmissionsRefuseChoiceWithoutWrites(t *testing.T) {
+	h, setMode := newFactoryDecisionHarness(t)
+	backend := h.st.(store.Backend)
+	person := store.WithActor(h.ctx, store.Actor{ID: "user:owner", Role: core.ActorUser})
+	owned, err := backend.ProposeDecision(person, core.Decision{Statement: "Keep two readers.", Context: "Asked.", AlternativesRejected: "One.", Origin: core.DecisionOriginOperator})
+	requireOKHTTP(t, err)
+	owned, err = backend.ConfirmDecision(person, owned.ID)
+	requireOKHTTP(t, err)
+	effects := factoryChoice(nil)["context"].(string)
+	stated := func(cost string) map[string]any {
+		context := strings.Replace(effects, "None. The reader uses the standard library.", cost, 1)
+		if context == effects {
+			t.Fatal("the fixture has no cost line to replace")
+		}
+		return map[string]any{"context": context}
+	}
+	const product, technical = "Effect of the choice: One reader parses every file.", "Technical choice: Use one reader. Alternatives rejected: Two readers."
+	for _, test := range []struct {
+		name   string
+		extra  map[string]any
+		mode   core.DecisionMode
+		want   []string
+		absent string
+	}{
+		{"contradiction", stated("None. Use a paid subscription at $50 per month."), core.DecisionModeProductOnly, []string{"it can spend money", product}, technical},
+		{"not sure", stated("None. Not sure."), core.DecisionModeAuto, []string{"Cost", "leaves the effect open"}, ""},
+		{"person's decision in Auto", map[string]any{"supersedes": owned.ID}, core.DecisionModeAuto, []string{owned.ID, product, technical}, ""},
+		{"person's decision in Product-only", map[string]any{"supersedes": owned.ID}, core.DecisionModeProductOnly, []string{owned.ID, product}, technical},
+	} {
+		for _, stage := range []core.Stage{core.StageSpec, core.StageImplement} {
+			t.Run(test.name+" "+string(stage), func(t *testing.T) {
+				order := h.claim(t, stage, "owner", time.Hour, time.Hour)
+				setMode(order.task, test.mode)
+				args := map[string]any{"workspace_id": "demo", "work_order_id": order.id, "session_id": order.session, "factory_decisions": []any{factoryChoice(test.extra)}}
+				tool := "submit_for_review"
+				if stage == core.StageSpec {
+					tool = "submit_plan"
+					args["markdown"], args["decomposition"] = factoryPlan, []any{}
+				} else {
+					args["head_sha"] = evidenceHead
+				}
+				text, isError := mcpToolCall(t, h.handler, evidenceOwner, tool, args)
+				if !isError || (test.absent != "" && strings.Contains(text, test.absent)) {
+					t.Fatalf("error=%t text=%s", isError, text)
+				}
+				for _, want := range test.want {
+					if !strings.Contains(text, want) {
+						t.Errorf("refusal %q lacks %q", text, want)
+					}
+				}
+				h.requireNoDecision(t, order.task)
+				stored, err := h.st.GetWorkOrder(h.ctx, order.id)
+				_, planned, planErr := h.st.GetLatestSpecVersion(h.ctx, order.task)
+				if err != nil || planErr != nil || stored.State != core.WorkOrderClaimed || planned {
+					t.Fatalf("order=%s plan recorded=%t err=%v %v", stored.State, planned, err, planErr)
+				}
+			})
+		}
+	}
+	if kept, err := backend.GetDecision(h.ctx, owned.ID); err != nil || !kept.IsActive() {
+		t.Fatalf("the person's decision=%+v err=%v", kept, err)
 	}
 }

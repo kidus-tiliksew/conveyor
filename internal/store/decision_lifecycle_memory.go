@@ -98,11 +98,7 @@ func (r *memoryDecisionRows) DecisionState(taskID string) (TaskDecisionState, er
 			state.ConfirmationRequired = append(state.ConfirmationRequired, decision.ID)
 		}
 	}
-	for _, review := range r.m.decisionReviews[memoryScopedKey{workspace: r.workspace, id: taskID}] {
-		if review.Approved {
-			state.Reviewed = append(state.Reviewed, review.DecisionIDs...)
-		}
-	}
+	state.Reviewed = EffectiveDecisionReviews(r.m.reviewRoundSeatsLocked(r.workspace, taskID), r.m.decisionReviews[memoryScopedKey{workspace: r.workspace, id: taskID}])
 	return state, nil
 }
 

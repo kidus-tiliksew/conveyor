@@ -14,7 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-const statedDecisionEffects = "One reader is enough.\n\n## Effects\n\n- Requirements: None. The promises stay.\n- Cost: None. Nothing is bought.\n- Data access: None. The same readers stay.\n- Irreversible acts: None. A later change restores it."
+const statedDecisionEffects = "One reader is enough.\n\n## Effects\n\n- Requirements: None. The reader keeps every promise.\n- Cost: None. The reader uses the standard library.\n- Data access: None. The same people see each file.\n- Irreversible acts: None. A later change restores the second reader."
 
 func taskChoice(statement string) core.Decision {
 	return core.Decision{Kind: core.DecisionStandard, Summary: "One reader parses every file.", Statement: statement, Context: statedDecisionEffects,
@@ -270,15 +270,31 @@ func TestPendingDecisionCannotAnswerFinding(t *testing.T) {
 	if err != nil || len(findings) == 0 {
 		t.Fatalf("findings=%v err=%v", findings, err)
 	}
-	var dispositions []core.FindingDisposition
-	for _, finding := range findings {
-		dispositions = append(dispositions, core.FindingDisposition{FindingID: finding.FindingID, Status: core.FindingDispositionWontFix, Rationale: "Settled by " + id + "."})
-	}
-	var refusal *core.Refusal
-	if _, err = f.service.SubmitForReviewWithOptions(f.ctx, f.implement, f.sessionID(), f.head, SubmissionOptions{FindingDispositions: dispositions}); !errors.As(err, &refusal) || refusal.Code != "finding_pending_decision" {
-		t.Fatalf("a finding answered by its own pending decision: %v", err)
-	}
-	if order, err := backend.GetWorkOrder(f.ctx, f.implement); err != nil || order.State != core.WorkOrderClaimed {
-		t.Fatalf("order=%s err=%v", order.State, err)
+	for name, answer := range map[string]core.FindingDisposition{
+		"wont_fix rationale": {Status: core.FindingDispositionWontFix, Rationale: "Settled by " + id + "."},
+		"fixed evidence":     {Status: core.FindingDispositionFixed, CommitSHA: f.head, Evidence: "Settled by " + id + "."},
+		"fixed rationale":    {Status: core.FindingDispositionFixed, CommitSHA: f.head, Evidence: "The commit.", Rationale: "See " + id + "."},
+	} {
+		var dispositions []core.FindingDisposition
+		for _, finding := range findings {
+			answer.FindingID = finding.FindingID
+			dispositions = append(dispositions, answer)
+		}
+		var refusal *core.Refusal
+		if _, err = f.service.SubmitForReviewWithOptions(f.ctx, f.implement, f.sessionID(), f.head, SubmissionOptions{FindingDispositions: dispositions}); !errors.As(err, &refusal) || refusal.Code != "finding_pending_decision" {
+			t.Fatalf("%s: a finding answered by its own pending decision: %v", name, err)
+		}
+		if order, err := backend.GetWorkOrder(f.ctx, f.implement); err != nil || order.State != core.WorkOrderClaimed {
+			t.Fatalf("%s: order=%s err=%v", name, order.State, err)
+		}
+		after, err := f.st.ListTaskFindings(f.ctx, f.task.ID)
+		if err != nil || len(after) != len(findings) {
+			t.Fatalf("%s: findings=%d err=%v", name, len(after), err)
+		}
+		for _, finding := range after {
+			if finding.Status != core.FindingLedgerOpen {
+				t.Fatalf("%s: finding %s is %s", name, finding.FindingID, finding.Status)
+			}
+		}
 	}
 }

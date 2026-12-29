@@ -135,7 +135,7 @@ func refuseDecisionsHere(decisions []core.Decision, code, where string) error {
 }
 
 // refuseSelfJustifiedFindings refuses a finding answered by a pending decision
-// of the same task. Review judges that decision with the change, so it cannot
+// of the same task, whatever the answer's status is. Review judges that decision with the change, so it cannot
 // settle what the review found in the change.
 func (s *Service) refuseSelfJustifiedFindings(ctx context.Context, taskID string, dispositions []core.FindingDisposition) error {
 	if len(dispositions) == 0 {
@@ -146,9 +146,6 @@ func (s *Service) refuseSelfJustifiedFindings(ctx context.Context, taskID string
 		return err
 	}
 	for _, disposition := range dispositions {
-		if disposition.Status == core.FindingDispositionFixed {
-			continue
-		}
 		for _, decision := range pending {
 			if core.ContainsDecisionToken(disposition.Rationale+"\n"+disposition.Evidence, decision.ID) {
 				return refuseChange(store.Refusef("finding %s cannot rest on %s, which is a pending decision of this task", disposition.FindingID, decision.ID),
@@ -217,7 +214,8 @@ const taskDecisionAuthorNote = `
 %s
 ` + "```" + `
 
-- When an effect is not None or you do not know it, record nothing and ask a person. Conveyor also looks for these effects itself.
+- After None, say in at least four words what stays true for this choice. Name a path, a requirement, or another word of the choice in each reason.
+- When an effect is not None or you do not know it, record nothing and ask a person. Conveyor also looks for these effects itself, also in your reasons.
 - ` + "`supersedes`" + ` can name only an active decision that the factory owns. A person decides about a decision that a person owns.
 - A recorded choice is a pending record, not a document version. It takes effect only when the change merges, and it lapses when the task closes without a merge.
 - Never cite a pending choice as authority, and never use it to answer a review finding.

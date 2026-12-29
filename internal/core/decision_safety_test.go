@@ -8,9 +8,10 @@ import (
 
 func TestAssessDecisionSafety(t *testing.T) {
 	effects := func(change ...string) string {
-		text := "Reasons.\n\n## Effects\n\n- Requirements: None. The promises stay.\n- Cost: None. Nothing is bought.\n- Data access: None. The same readers stay.\n- Irreversible acts: None. A later change restores it.\n"
+		text := "Reasons.\n\n## Effects\n\n- Requirements: None. The reader keeps every promise.\n- Cost: None. The reader uses the standard library.\n- Data access: None. The same people see each file.\n- Irreversible acts: None. A later change restores the second reader.\n"
 		return strings.NewReplacer(change...).Replace(text)
 	}
+	cost := func(line string) string { return effects("None. The reader uses the standard library.", line) }
 	decision := func(change func(*Decision)) Decision {
 		d := Decision{Summary: "One reader parses every file.", Statement: "Use one reader.", Context: effects(), AlternativesRejected: "Buy a paid parser.",
 			Governs: []GovernedScope{{Repository: "app", Paths: []string{"internal/reader/**"}}}}
@@ -32,11 +33,18 @@ func TestAssessDecisionSafety(t *testing.T) {
 		"clear":                       {decision: decision(nil)},
 		"requirement link only":       {decision: decision(func(d *Decision) { d.Governs, d.RequirementIDs = nil, []string{"req-a"} })},
 		"no effects":                  {decision: context("It is safe."), gap: true},
-		"one effect missing":          {decision: context(effects("- Cost: None. Nothing is bought.\n", "")), gap: true},
-		"none without a reason":       {decision: context(effects("None. Nothing is bought.", "None.")), gap: true},
+		"one effect missing":          {decision: context(effects("- Cost: None. The reader uses the standard library.\n", "")), gap: true},
+		"none without a reason":       {decision: context(effects("None. The reader uses the standard library.", "None.")), gap: true},
 		"effects outside the heading": {decision: context(strings.Replace(effects(), "## Effects", "Effects", 1)), gap: true},
 		"effects inside a fence":      {decision: context("```\n" + effects() + "```\n"), gap: true},
-		"stated cost":                 {decision: context(effects("None. Nothing is bought.", "Ten dollars each month.")), stops: []DecisionStop{DecisionStopCost}},
+		"stated cost":                 {decision: context(effects("None. The reader uses the standard library.", "Ten dollars each month.")), stops: []DecisionStop{DecisionStopCost}},
+		"reason contradicts none":     {decision: context(cost("None. Use a paid subscription for the reader at $50 per month.")), stops: []DecisionStop{DecisionStopCost}},
+		"reason names another effect": {decision: context(cost("None. The reader permanently deletes old files.")), stops: []DecisionStop{DecisionStopIrreversible}},
+		"not sure":                    {decision: context(cost("None. Not sure.")), gap: true},
+		"doubt in a long reason":      {decision: context(cost("None. The reader is probably free for this file.")), gap: true},
+		"not checked":                 {decision: context(cost("None. The price of the reader was not checked.")), gap: true},
+		"too short":                   {decision: context(cost("None. Free reader.")), gap: true},
+		"about no choice":             {decision: context(cost("None. Everything here is free of money.")), gap: true},
 		"text contradicts the line":   {decision: text("Use the paid tier."), stops: []DecisionStop{DecisionStopCost}},
 		"requirement change":          {decision: text("Relax the retention requirement."), stops: []DecisionStop{DecisionStopRequirement}},
 		"access":                      {decision: text("Give guests read permissions."), stops: []DecisionStop{DecisionStopDataAccess}},

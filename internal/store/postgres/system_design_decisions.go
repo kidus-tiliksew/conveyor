@@ -101,13 +101,7 @@ func (r *decisionRows) RecordDecisionReview(review store.DecisionReview) error {
 	return err
 }
 
-// decisionStateReader is the store or one transaction.
-type decisionStateReader interface {
-	decisionModeReader
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}
-
-func decisionStateTx(ctx context.Context, from decisionStateReader, taskID string) (store.TaskDecisionState, error) {
+func decisionStateTx(ctx context.Context, from boundaryQuerier, taskID string) (store.TaskDecisionState, error) {
 	var state store.TaskDecisionState
 	var err error
 	if state.Modes, err = decisionModesTx(ctx, from, workspace(ctx), store.DecisionModeTarget{Scope: store.DecisionModeTask, ID: taskID}); err != nil {
@@ -126,8 +120,24 @@ func decisionStateTx(ctx context.Context, from decisionStateReader, taskID strin
 	if state.ConfirmationRequired, err = ids(`SELECT decision_id FROM decision_confirmations WHERE workspace_id=$1 AND task_id=$2 ORDER BY decision_id`); err != nil {
 		return state, err
 	}
-	state.Reviewed, err = ids(`SELECT DISTINCT jsonb_array_elements_text(decision_ids) FROM decision_reviews WHERE workspace_id=$1 AND task_id=$2 AND approved`)
-	return state, err
+	rows, err := from.Query(ctx, `SELECT review_round,review_seat,head_sha,work_order_id,approved,decision_ids FROM decision_reviews WHERE workspace_id=$1 AND task_id=$2`, workspace(ctx), taskID)
+	if err != nil {
+		return state, err
+	}
+	reviews, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.DecisionReview, error) {
+		var review store.DecisionReview
+		err := row.Scan(&review.Round, &review.Seat, &review.HeadSHA, &review.WorkOrderID, &review.Approved, &review.DecisionIDs)
+		return review, err
+	})
+	if err != nil || len(reviews) == 0 {
+		return state, err
+	}
+	rounds, err := reviewRoundSeatsTx(ctx, from, workspace(ctx), taskID)
+	if err != nil {
+		return state, err
+	}
+	state.Reviewed = store.EffectiveDecisionReviews(rounds, reviews)
+	return state, nil
 }
 
 // lockDecisionPolicyTx locks the workspace's own mode row, which it creates when

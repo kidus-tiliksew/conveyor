@@ -163,7 +163,8 @@ type TaskDecisionState struct {
 	// ConfirmationRequired names the decisions whose permission a person
 	// narrowed. A later wider mode does not remove a name.
 	ConfirmationRequired []string
-	// Reviewed names the decisions that an approving verdict judged.
+	// Reviewed names the decisions that every effective approval judged, as
+	// EffectiveDecisionReviews reads them.
 	Reviewed []string
 	// Pending is filled only by Store.GetTaskDecisionState.
 	Pending []core.Decision
@@ -227,10 +228,23 @@ func PreflightTaskDecisions(ctx context.Context, st interface {
 			return err
 		}
 		if err = factoryReplacementRefusal(prior); err != nil {
-			return err
+			return state.replacementQuestion(ctx, taskID, decision, err)
 		}
 	}
 	return nil
+}
+
+// replacementQuestion adds the mode's question to the refusal of a decision
+// that would replace one a person owns. Another error passes unchanged.
+func (state TaskDecisionState) replacementQuestion(ctx context.Context, taskID string, decision core.Decision, refusal error) error {
+	if !errors.Is(refusal, ErrDecisionHumanOwned) {
+		return refusal
+	}
+	policy, err := state.policyFor(ctx, taskID, decision)
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w. %s", refusal, policy.Question(decision))
 }
 
 // TaskDecisionRequest records a decision that a session made for its task.
@@ -606,8 +620,11 @@ func planTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, pr
 		return func() ([]core.Decision, error) { return recorded, nil }, nil
 	}
 	size := 0
-	for _, decision := range slices.Concat(pending, recorded) {
+	for _, decision := range pending {
 		size += decisionSize(decision)
+	}
+	for _, i := range fresh {
+		size += decisionSize(recorded[i])
 	}
 	if len(pending)+len(fresh) > MaxTaskDecisions || size > MaxTaskDecisionText {
 		return nil, fmt.Errorf("%w: the pending decisions of one task are at most %d and hold at most %d bytes", ErrDecisionInvalid, MaxTaskDecisions, MaxTaskDecisionText)
@@ -618,14 +635,8 @@ func planTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, pr
 		return nil, err
 	}
 	for _, i := range fresh {
-		if err = checkFactoryDecision(rows, recorded[i]); errors.Is(err, ErrDecisionHumanOwned) {
-			policy, policyErr := state.policyFor(ctx, taskID, recorded[i])
-			if policyErr != nil {
-				return nil, policyErr
-			}
-			return nil, fmt.Errorf("%w. %s", err, policy.Question(recorded[i]))
-		} else if err != nil {
-			return nil, err
+		if err = checkFactoryDecision(rows, recorded[i]); err != nil {
+			return nil, state.replacementQuestion(ctx, taskID, recorded[i], err)
 		}
 	}
 	return func() ([]core.Decision, error) {
@@ -853,8 +864,12 @@ func pendingDecisionRefusal(ctx context.Context, taskID string, state TaskDecisi
 		if err != nil {
 			return false, nil, err
 		}
-		if err = factoryReplacementRefusal(prior); err != nil {
-			return false, fmt.Errorf("decision %s must be dismissed before the merge: %w", decision.ID, err), nil
+		if refusal = factoryReplacementRefusal(prior); refusal != nil {
+			refusal = state.replacementQuestion(ctx, taskID, decision, refusal)
+			if !IsTaskDecisionRefusal(refusal) {
+				return false, nil, refusal
+			}
+			return false, fmt.Errorf("decision %s must be dismissed before the merge: %w", decision.ID, refusal), nil
 		}
 	}
 	if decision.OwnerKind != core.DecisionFactory {
@@ -937,6 +952,65 @@ func ValidateDecisionCoverage(coverage []core.DecisionCoverage, verdict string, 
 		return refuseCoverage("decision_coverage_unknown", "Read the order again, and judge only its pending decisions.", "review decision_coverage names %s, which is not a pending decision of this task", id)
 	}
 	return nil
+}
+
+// EffectiveDecisionReviews returns the decisions that every approval of the
+// task's latest review round judged. A seat answers with its own verdict in that
+// round, or with the earlier verdict whose approval the round carried. An
+// approval of an older round that the latest one did not carry counts for
+// nothing, and so does a round in which a seat asked for changes or gave no
+// evidence.
+func EffectiveDecisionReviews(rounds []ReviewRoundSeats, reviews []DecisionReview) []string {
+	if len(rounds) == 0 {
+		return nil
+	}
+	latest := rounds[0]
+	for _, round := range rounds {
+		if round.ReviewRound > latest.ReviewRound {
+			latest = round
+		}
+	}
+	bySeat := map[int]DecisionReview{}
+	head := ""
+	for _, review := range reviews {
+		if review.Round != latest.ReviewRound {
+			continue
+		}
+		if head == "" {
+			head = review.HeadSHA
+		}
+		if !review.Approved || review.HeadSHA == "" || review.HeadSHA != head {
+			return nil
+		}
+		bySeat[review.Seat] = review
+	}
+	for _, carried := range latest.CarriedSeats {
+		index := slices.IndexFunc(reviews, func(review DecisionReview) bool {
+			return review.Approved && review.Seat == carried.SeatIndex && review.WorkOrderID == carried.ReviewWorkOrderID && review.HeadSHA == carried.ApprovedHeadSHA
+		})
+		if index >= 0 {
+			bySeat[carried.SeatIndex] = reviews[index]
+		}
+	}
+	for seat := 1; seat <= latest.SeatCount; seat++ {
+		if _, answered := bySeat[seat]; !answered {
+			return nil
+		}
+	}
+	judged, seats := map[string]int{}, len(bySeat)
+	for _, review := range bySeat {
+		for _, id := range review.DecisionIDs {
+			judged[id]++
+		}
+	}
+	var ids []string
+	for id, count := range judged {
+		if count == seats {
+			ids = append(ids, id)
+		}
+	}
+	core.SortDecisionIDs(ids)
+	return ids
 }
 
 // decisionReviewOf is the stored form of a verdict's coverage. covering is the

@@ -1108,15 +1108,20 @@ The `context` must state each effect that can need a person, with a reason:
 ```markdown
 ## Effects
 
-- Requirements: None. The promises stay the same.
-- Cost: None. The library is free.
-- Data access: None. The same people read the data.
-- Irreversible acts: None. A later change can remove it.
+- Requirements: None. The parser keeps every promise.
+- Cost: None. The parser uses the standard library.
+- Data access: None. The same people see the parsed files.
+- Irreversible acts: None. A later change restores the second parser.
 ```
 
-Conveyor also looks for these effects in the text and in the governed paths. It
-refuses a decision when an effect is present, when a line or its reason is
-missing, or when the scope is too wide to judge. A stated "None" never clears an
+Each reason has at least four words and names something of this choice, such as
+a path, a requirement, or a word of its summary. A reason that leaves the effect
+open, such as "Not sure", counts as an unknown effect. A reason that describes an
+effect counts as that effect, whatever stands before it.
+
+Conveyor also looks for these effects in the text, in the reasons, and in the
+governed paths. It refuses a decision when an effect is present, when a line or
+its reason is missing, or when the scope is too wide to judge. A stated "None" never clears an
 effect that Conveyor finds. The refusal holds the question for a person. In
 Product-only mode the question gives the effect on the product. In the other
 modes it also gives the technical choice and the rejected alternatives.
