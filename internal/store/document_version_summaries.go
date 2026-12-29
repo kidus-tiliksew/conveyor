@@ -78,7 +78,7 @@ func (m *memory) ListRequirementVersionSummaries(ctx context.Context, selections
 			if version.Version != selection.CurrentVersion && (version.Confirmed || version.Retired) {
 				version.Content = ""
 			}
-			summaries = append(summaries, version)
+			summaries = append(summaries, version.Clone())
 		}
 		out[id] = summaries
 	}

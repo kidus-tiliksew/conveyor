@@ -138,6 +138,13 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	if err := ValidateRequirementParent(requirement.ID, first.ParentID, "", false, m.requirementParentLookupLocked(workspace)); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	first.RequirementID = requirement.ID
+	if err := ResolveRequirementMetadata(&first, RequirementMetadataState{}); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	if err := ValidateRequirementMetadata(&first, RequirementMetadataState{}, false, m.requirementMetadataLookupLocked(workspace)); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
 	now := time.Now().UTC()
 	requirement.Workspace = workspace
 	// current_version stays zero: a new document is visibly pending, never
@@ -156,7 +163,6 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	}
 
 	first.Workspace = workspace
-	first.RequirementID = requirement.ID
 	first.Version = len(m.requirementVersions[key]) + 1
 	first.Confirmed = false
 	first.ConfirmedBy = ""
@@ -172,7 +178,7 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 
 	m.releaseRequirementSlugLocked(slugHolder)
 	m.requirements[key] = requirement
-	m.requirementVersions[key] = append(m.requirementVersions[key], first)
+	m.requirementVersions[key] = append(m.requirementVersions[key], first.Clone())
 	if !reopening {
 		m.appendEventLocked(ctx, core.Event{Kind: "requirement.created", Payload: core.JSONPayload(map[string]any{
 			"workspace_id": workspace, "requirement_id": requirement.ID,
@@ -196,6 +202,24 @@ func (m *memory) requirementParentLookupLocked(workspace string) RequirementPare
 			return RequirementParentNode{}, ErrNotFound
 		}
 		return RequirementParentNode{ParentID: requirement.ParentID, Confirmed: requirement.CurrentVersion > 0, Archived: requirement.Archived}, nil
+	}
+}
+
+// requirementMetadataLookupLocked reads the metadata check's nodes. The caller
+// holds the write lock.
+func (m *memory) requirementMetadataLookupLocked(workspace string) RequirementMetadataLookup {
+	return func(id string) (RequirementMetadataNode, error) {
+		key := memoryScopedKey{workspace: workspace, id: id}
+		requirement, ok := m.requirements[key]
+		if !ok {
+			return RequirementMetadataNode{}, ErrNotFound
+		}
+		node := RequirementMetadataNode{ParentID: requirement.ParentID, Archived: requirement.Archived, CurrentVersion: requirement.CurrentVersion}
+		if versions := m.requirementVersions[key]; node.CurrentVersion > 0 && node.CurrentVersion <= len(versions) {
+			current := versions[node.CurrentVersion-1]
+			node.Format, node.Statements = current.Format, current.Statements
+		}
+		return node, nil
 	}
 }
 
@@ -434,10 +458,18 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 		return core.RequirementVersion{}, err
 	}
 	existing := m.requirementVersions[key]
+	metadataState := RequirementMetadataStateOf(existing)
+	if err := ResolveRequirementMetadata(&version, metadataState); err != nil {
+		return core.RequirementVersion{}, err
+	}
+	if err := ValidateRequirementMetadata(&version, metadataState, false, m.requirementMetadataLookupLocked(workspace)); err != nil {
+		return core.RequirementVersion{}, err
+	}
 	if version.Origin == core.RequirementOriginImplementation {
 		for _, previous := range existing {
 			if previous.Origin == version.Origin && previous.OriginTaskID == version.OriginTaskID &&
-				!previous.Confirmed && !previous.Retired && previous.Content == version.Content && previous.ParentID == version.ParentID {
+				!previous.Confirmed && !previous.Retired && previous.Content == version.Content && previous.ParentID == version.ParentID && previous.RequirementMetadata.Equal(version.RequirementMetadata) {
+				previous = previous.Clone()
 				previous.Deduplicated = true
 				return previous, nil
 			}
@@ -484,7 +516,7 @@ func (m *memory) ProposeRequirementVersion(ctx context.Context, version core.Req
 	if version.CreatedAt.IsZero() {
 		version.CreatedAt = now
 	}
-	m.requirementVersions[key] = append(existing, version)
+	m.requirementVersions[key] = append(existing, version.Clone())
 	if mark := core.RequirementStatementHighWaterMark(version.Statements); mark > requirement.StatementHighWaterMark {
 		requirement.StatementHighWaterMark = mark
 	}
@@ -527,7 +559,7 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 		return core.Requirement{}, core.RequirementVersion{}, Missingf("requirement %s has no version %d", requirementID, version)
 	}
 	index := version - 1
-	confirmed := versions[index]
+	confirmed := versions[index].Clone()
 	if confirmed.Confirmed && version == requirement.CurrentVersion {
 		return requirement, confirmed, nil
 	}
@@ -554,6 +586,11 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 	if err := ValidateRequirementParent(requirementID, confirmed.ParentID, requirement.ParentID, true, m.requirementParentLookupLocked(workspace)); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	// Other confirmations can also have converted this requirement or changed a
+	// requirement that this version names.
+	if err := ValidateRequirementMetadata(&confirmed, RequirementMetadataStateOf(versions), true, m.requirementMetadataLookupLocked(workspace)); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
 	actor := ActorFromContext(ctx)
 	now := time.Now().UTC()
 	for retiredIndex := range versions {
@@ -572,7 +609,7 @@ func (m *memory) ConfirmRequirementVersion(ctx context.Context, requirementID st
 	confirmed.Confirmed = true
 	confirmed.ConfirmedBy = actor.ID
 	confirmed.ConfirmedAt = now
-	versions[index] = confirmed
+	versions[index] = confirmed.Clone()
 	m.requirementVersions[key] = versions
 	previousConfirmedVersion := requirement.CurrentVersion
 	previousTitle := requirement.Title
@@ -623,7 +660,7 @@ func (m *memory) dismissRequirementVersionLocked(ctx context.Context, requiremen
 	if version < 1 || version > len(versions) {
 		return core.Requirement{}, core.RequirementVersion{}, fmt.Errorf("%w: requirement %s has no version %d", ErrNotFound, requirementID, version)
 	}
-	dismissed := versions[version-1]
+	dismissed := versions[version-1].Clone()
 	if dismissed.Confirmed {
 		return core.Requirement{}, core.RequirementVersion{}, &RequirementVersionDismissalConflict{RequirementID: requirementID, Requested: version, Current: requirement.CurrentVersion, Reason: VersionDismissalConfirmed}
 	}
@@ -640,7 +677,7 @@ func (m *memory) dismissRequirementVersionLocked(ctx context.Context, requiremen
 	actor, now := ActorFromContext(ctx), time.Now().UTC()
 	dismissed.DismissalNote = DocumentDismissalNote(ctx)
 	dismissed.Retired, dismissed.RetiredBy, dismissed.RetiredAt, dismissed.RetiredByVersion = true, actor.ID, now, 0
-	versions[version-1] = dismissed
+	versions[version-1] = dismissed.Clone()
 	m.requirementVersions[key] = versions
 	requirement.UpdatedAt = now
 	m.requirements[key] = requirement
@@ -674,7 +711,7 @@ func (m *memory) GetRequirementVersion(ctx context.Context, requirementID string
 	if version < 1 || version > len(versions) {
 		return core.RequirementVersion{}, fmt.Errorf("%w: requirement %s has no version %d", ErrNotFound, requirementID, version)
 	}
-	return versions[version-1], nil
+	return versions[version-1].Clone(), nil
 }
 
 func (m *memory) ListRequirementVersions(ctx context.Context, requirementID string) ([]core.RequirementVersion, error) {
@@ -682,7 +719,9 @@ func (m *memory) ListRequirementVersions(ctx context.Context, requirementID stri
 	defer m.mu.RUnlock()
 	stored := m.requirementVersions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: requirementID}]
 	out := make([]core.RequirementVersion, len(stored))
-	copy(out, stored)
+	for i, version := range stored {
+		out[i] = version.Clone()
+	}
 	return out, nil
 }
 
@@ -694,6 +733,9 @@ func (m *memory) ListRequirementVersionPage(ctx context.Context, requirementID s
 	defer m.mu.RUnlock()
 	stored := m.requirementVersions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: requirementID}]
 	window, total := memoryVersionWindow(page, stored)
+	for i := range window {
+		window[i] = window[i].Clone()
+	}
 	return window, total, nil
 }
 

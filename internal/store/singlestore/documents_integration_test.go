@@ -428,7 +428,7 @@ func corpusWindowConnector(badScan, failed string) *monitorPageConnector {
 			case "reference_documents":
 				rows[i] = []driver.Value{id, id, int64(1), nil, at, at}
 			case "requirement_versions":
-				rows[i] = []driver.Value{"demo", "parent", n, id, []byte("[]"), text, text, text, text, false, text, nil, false, text, nil, nil, at, nil, text, text}
+				rows[i] = []driver.Value{"demo", "parent", n, id, []byte("[]"), text, text, text, text, false, text, nil, false, text, nil, nil, at, nil, text, text, nil}
 			case "system_design_versions":
 				rows[i] = []driver.Value{"demo", "parent", n, id, []byte("[]"), text, text, text, false, text, nil, false, text, nil, at, text}
 			case "reference_document_versions":

@@ -1,7 +1,9 @@
 package pipeline
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 
@@ -66,6 +68,29 @@ func ParseRequirementDocument(output string) (RequirementDocument, error) {
 		return RequirementDocument{}, fmt.Errorf("requirement document requires prose alongside its requirements block")
 	}
 	return RequirementDocument{Markdown: markdown, Statements: statements}, nil
+}
+
+// ValidateRequirementStoryBlock checks the whole machine block of a story
+// document. ParseRequirementDocument decodes only the first YAML document of the
+// block and skips fields that it does not know, and stored legacy documents
+// depend on that. A story document has no such history. Text that the decoder
+// skips would stay in the Markdown and never reach an agent.
+func ValidateRequirementStoryBlock(markdown string) error {
+	blocks := fences(strings.TrimSpace(markdown), "requirements")
+	if len(blocks) != 1 {
+		return fmt.Errorf("a story requirement needs exactly one conveyor:requirements block; found %d", len(blocks))
+	}
+	decoder := yaml.NewDecoder(strings.NewReader(blocks[0]))
+	decoder.KnownFields(true)
+	var statements []RequirementStatement
+	if err := decoder.Decode(&statements); err != nil {
+		return fmt.Errorf("requirements block: %w", err)
+	}
+	var rest yaml.Node
+	if err := decoder.Decode(&rest); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("the requirements block of a story requirement holds one YAML list; remove everything after the first list")
+	}
+	return nil
 }
 
 // Scan the submitted lines before trimming so errors retain their source line

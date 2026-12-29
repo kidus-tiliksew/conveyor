@@ -74,7 +74,10 @@ func validateDocumentPartialArgs(args map[string]any) error {
 	_, version := args["version"]
 	_, snapshot := args["snapshot"]
 	_, offset := args["offset"]
+	_, localID := args["local_id"]
 	switch {
+	case localID:
+		return fmt.Errorf("local_id returns one statement or criterion and cannot be combined with an outline or section read")
 	case outline && section:
 		return fmt.Errorf("outline and section_id are mutually exclusive: read the outline first, then each section by its section_id")
 	case byteOffsetSupplied && !section:

@@ -235,7 +235,7 @@ func (q *corpusWindowQuerier) Query(ctx context.Context, sql string, args ...any
 		case "reference_documents":
 			return []any{id, id, 1, none, at, at}
 		case "requirement_versions":
-			return []any{"demo", "parent", n, id, []byte(`[]`), text, text, text, text, false, text, none, false, text, none, nil, at, []byte(nil), text, text}
+			return []any{"demo", "parent", n, id, []byte(`[]`), text, text, text, text, false, text, none, false, text, none, nil, at, []byte(nil), text, text, []byte(nil)}
 		case "system_design_versions":
 			return []any{"demo", "parent", n, id, []byte(`[]`), text, text, text, false, text, none, false, text, none, at, text}
 		case "reference_document_versions":

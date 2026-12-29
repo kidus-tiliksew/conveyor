@@ -74,6 +74,10 @@ type requirementVersionSummary struct {
 	ConfirmedBy   string                 `json:"confirmed_by,omitempty"`
 	ConfirmedAt   time.Time              `json:"confirmed_at,omitempty"`
 	CreatedAt     time.Time              `json:"created_at"`
+	// The links are references for navigation. The replacements of old IDs stay
+	// on the detail and version reads.
+	Format                core.RequirementFormat `json:"format"`
+	RelatedRequirementIDs []string               `json:"related_requirement_ids,omitempty"`
 }
 
 type requirementStaleness struct {
@@ -166,6 +170,9 @@ func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
 				ConfirmedBy:   view.CurrentVersion.ConfirmedBy,
 				ConfirmedAt:   view.CurrentVersion.ConfirmedAt,
 				CreatedAt:     view.CurrentVersion.CreatedAt,
+
+				Format:                view.CurrentVersion.Format,
+				RelatedRequirementIDs: view.CurrentVersion.RelatedRequirementIDs,
 			}
 		}
 		summaries = append(summaries, requirementSummary{
@@ -290,6 +297,27 @@ func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request)
 	writeCorpusPage(w, r, page, versions, total, err)
 }
 
+// resolveRequirementLocalID answers what a statement or criterion ID of one
+// requirement names now, after a conversion too. An optional version reads that
+// version alone.
+func (s *Server) resolveRequirementLocalID(w http.ResponseWriter, r *http.Request) {
+	version := 0
+	if value := r.URL.Query().Get("version"); value != "" {
+		var err error
+		if version, err = strconv.Atoi(value); err != nil || version < 1 {
+			http.Error(w, "requirement version must be a positive integer", http.StatusBadRequest)
+			return
+		}
+	}
+	resolution, err := store.ResolveRequirementLocalID(r.Context(), s.Store, chi.URLParam(r, "id"), chi.URLParam(r, "localID"), version)
+	if err != nil {
+		writeClassifiedStoreError(w, r, err,
+			refuseNamed(store.ErrNotFound, http.StatusNotFound), refuseNamed(store.ErrRefusal, http.StatusBadRequest))
+		return
+	}
+	writeJSON(w, http.StatusOK, resolution)
+}
+
 func (s *Server) acknowledgeRequirementStaleness(w http.ResponseWriter, r *http.Request) {
 	requirementID, signalID := chi.URLParam(r, "id"), chi.URLParam(r, "signal")
 	delivery, err := s.currentRequirementDelivery(r, requirementID, signalID, false)
@@ -375,6 +403,9 @@ type requirementMutation struct {
 	// ParentID is nil when the body states no parent_id, which keeps the
 	// confirmed parent. An empty string makes the requirement a root.
 	ParentID *string `json:"parent_id"`
+	// An absent or null field keeps the confirmed value, and an empty list
+	// clears the links. A sent target_version is ignored.
+	core.RequirementMetadata
 }
 
 func validateOperatorRequirementMutation(input requirementMutation) error {
@@ -398,6 +429,7 @@ func (s *Server) operatorRequirementVersion(r *http.Request, id string, input re
 	version := core.RequirementVersion{
 		RequirementID: id, Content: document.Markdown, Statements: document.Statements,
 		Origin: core.RequirementOriginOperator, DerivedFrom: input.DerivedFrom,
+		RequirementMetadata: input.RequirementMetadata,
 	}
 	if input.ParentID != nil {
 		version.ParentID, version.ParentIDSet = strings.TrimSpace(*input.ParentID), true

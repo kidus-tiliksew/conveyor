@@ -392,6 +392,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == requirementMetadataMigrationVersion {
+			if err := s.addNullableColumns(ctx, requirementMetadataColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -736,6 +741,14 @@ var requirementParentColumns = []nullableColumn{
 	{"requirements", "parent_id", "VARCHAR(255) NULL"},
 	{"requirement_versions", "parent_id", "VARCHAR(255) NULL"},
 }
+
+// requirementMetadataMigrationVersion adds the column of migration
+// 0081_requirement_metadata.sql.
+const requirementMetadataMigrationVersion = 81
+
+// requirementMetadataColumn stays NULL on every row stored before it, which
+// reads as a legacy version without links.
+var requirementMetadataColumn = nullableColumn{"requirement_versions", "requirement_metadata", "LONGTEXT NULL"}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

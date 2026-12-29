@@ -578,6 +578,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/requirements/{id}", s.getRequirement)
 			r.Get("/requirements/{id}/events", s.listRequirementEventPage)
 			r.Get("/requirements/{id}/versions", s.listRequirementVersions)
+			r.Get("/requirements/{id}/resolve/{localID}", s.resolveRequirementLocalID)
 			r.Get("/requirements/{id}/checkpoint-context-candidates", s.listCheckpointContextCandidates)
 			// Requirement insights (feature-requirement-insights RI-6; DEC-87
 			// (6)): reads need view_workspace, generation needs create_tasks.

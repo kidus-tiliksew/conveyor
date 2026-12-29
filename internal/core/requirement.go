@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,8 +15,8 @@ import (
 // Requirements are living intent documents (component-document-corpus).
 // A requirement is versioned and confirmed, never gated: every revision — chat
 // edit or drift amendment — creates a version an operator confirms, and the
-// approval gate stays on legacy blueprints. The corpus is flat; there is no
-// hierarchy to curate.
+// approval gate stays on legacy blueprints. Requirements form a tree through the
+// one parent that each confirmed version can name.
 
 var (
 	requirementStatementIDPattern = regexp.MustCompile(`^REQ-[1-9][0-9]*$`)
@@ -63,6 +64,96 @@ func (o RequirementOrigin) Valid() bool {
 	return o == RequirementOriginChat || o == RequirementOriginDriftAmendment ||
 		o == RequirementOriginFeatureMigration || o == RequirementOriginOperator ||
 		o == RequirementOriginImplementation
+}
+
+// RequirementFormat says which shape a requirement version promises to have.
+type RequirementFormat string
+
+const (
+	// RequirementFormatLegacy is a list of statements whose stories and criteria
+	// are optional. A version without a stated format is legacy.
+	RequirementFormatLegacy RequirementFormat = "legacy"
+	// RequirementFormatStory is one statement that carries one user story and at
+	// least one acceptance criterion.
+	RequirementFormatStory RequirementFormat = "story"
+)
+
+// RequirementReplacement says what took the place of one statement or criterion
+// of the legacy versions of a requirement. The requirement that stores the entry
+// owns SourceID, because statement numbers repeat across requirements.
+type RequirementReplacement struct {
+	SourceID            string `json:"source_id"`
+	TargetRequirementID string `json:"target_requirement_id"`
+	// TargetCriterionID is set exactly when SourceID is a criterion.
+	TargetCriterionID string `json:"target_criterion_id,omitempty"`
+	// TargetVersion is the version of the target when the entry was confirmed. A
+	// later version can drop the criterion, and this one still shows it. The
+	// store sets it at confirmation and ignores a proposed value.
+	TargetVersion int `json:"target_version,omitempty"`
+}
+
+// SameTarget reports whether two entries replace one ID with the same text.
+func (r RequirementReplacement) SameTarget(other RequirementReplacement) bool {
+	r.TargetVersion, other.TargetVersion = 0, 0
+	return r == other
+}
+
+// RequirementMetadata is what a version states beside its Markdown. In a
+// proposal, an empty Format and a nil list keep the value of the confirmed
+// version, and an empty list that is not nil clears it. A stored version holds
+// the result, with nil for an empty list.
+type RequirementMetadata struct {
+	Format                RequirementFormat        `json:"format,omitempty"`
+	RelatedRequirementIDs []string                 `json:"related_requirement_ids,omitempty"`
+	LegacyReplacements    []RequirementReplacement `json:"legacy_replacements,omitempty"`
+}
+
+// Clone copies the lists, so a caller cannot change a stored version.
+func (m RequirementMetadata) Clone() RequirementMetadata {
+	m.RelatedRequirementIDs = slices.Clone(m.RelatedRequirementIDs)
+	m.LegacyReplacements = slices.Clone(m.LegacyReplacements)
+	return m
+}
+
+// Equal compares two stored values.
+func (m RequirementMetadata) Equal(other RequirementMetadata) bool {
+	return m.Format == other.Format && slices.Equal(m.RelatedRequirementIDs, other.RelatedRequirementIDs) &&
+		slices.Equal(m.LegacyReplacements, other.LegacyReplacements)
+}
+
+// Replacement returns the entry for one old ID.
+func (m RequirementMetadata) Replacement(sourceID string) (RequirementReplacement, bool) {
+	for _, entry := range m.LegacyReplacements {
+		if entry.SourceID == sourceID {
+			return entry, true
+		}
+	}
+	return RequirementReplacement{}, false
+}
+
+// RequirementResolution answers what one statement or criterion ID of a
+// requirement names. It is a lookup result: it gives no authority to a task.
+type RequirementResolution struct {
+	// RequirementID, LocalID and SourceVersion are the ID that was looked up and
+	// the version of its requirement that answered.
+	RequirementID string `json:"requirement_id"`
+	LocalID       string `json:"local_id"`
+	SourceVersion int    `json:"source_version"`
+	// Replaced reports that a confirmed replacement answered, not the text of
+	// the requirement that was asked.
+	Replaced            bool   `json:"replaced"`
+	TargetRequirementID string `json:"target_requirement_id"`
+	TargetTitle         string `json:"target_title"`
+	TargetVersion       int    `json:"target_version"`
+	// Statement is the target when LocalID is a statement, and Criterion is the
+	// target when LocalID is a criterion.
+	Statement *RequirementStatement `json:"statement,omitempty"`
+	Criterion *AcceptanceCriterion  `json:"criterion,omitempty"`
+	// Confirmed, Historical, Archived and ActiveAuthority label the target.
+	Confirmed       bool `json:"confirmed"`
+	Historical      bool `json:"historical"`
+	Archived        bool `json:"archived"`
+	ActiveAuthority bool `json:"active_authority"`
 }
 
 // RequirementStatement is one enumerable statement carrying a stable ID that
@@ -177,8 +268,9 @@ type RequirementVersion struct {
 	// root. In a proposal, an empty ParentID keeps the confirmed parent unless
 	// ParentIDSet states that the empty value is meant. A stored version always
 	// holds the resulting parent and a false ParentIDSet.
-	ParentID    string    `json:"parent_id,omitempty"`
-	ParentIDSet bool      `json:"-"`
+	ParentID    string `json:"parent_id,omitempty"`
+	ParentIDSet bool   `json:"-"`
+	RequirementMetadata
 	Confirmed   bool      `json:"confirmed"`
 	ConfirmedBy string    `json:"confirmed_by,omitempty"`
 	ConfirmedAt time.Time `json:"confirmed_at,omitempty"`
@@ -207,6 +299,24 @@ type RequirementStalenessAcknowledgment struct {
 	AcknowledgedThrough time.Time `json:"acknowledged_through"`
 	AcknowledgedBy      string    `json:"acknowledged_by"`
 	AcknowledgedAt      time.Time `json:"acknowledged_at"`
+}
+
+// Clone copies every nested value of the version.
+func (v RequirementVersion) Clone() RequirementVersion {
+	v.Statements = slices.Clone(v.Statements)
+	for i := range v.Statements {
+		if story := v.Statements[i].UserStory; story != nil {
+			copied := *story
+			v.Statements[i].UserStory = &copied
+		}
+		v.Statements[i].AcceptanceCriteria = slices.Clone(v.Statements[i].AcceptanceCriteria)
+	}
+	if v.DerivedFrom != nil {
+		copied := *v.DerivedFrom
+		v.DerivedFrom = &copied
+	}
+	v.RequirementMetadata = v.RequirementMetadata.Clone()
+	return v
 }
 
 // RequirementDerivation retains version-scoped informative provenance without
@@ -499,6 +609,23 @@ func ValidateRequirementStatements(statements []RequirementStatement) error {
 	return nil
 }
 
+// ValidateRequirementStory checks the shape that the story format adds to
+// ValidateRequirementStatements. The one statement carries the story, so its
+// number and text stay citable. No check can prove that a criterion states a
+// result that people can observe. Review judges that.
+func ValidateRequirementStory(statements []RequirementStatement) error {
+	if len(statements) != 1 {
+		return fmt.Errorf("a story requirement needs exactly one statement with one user_story; found %d statements", len(statements))
+	}
+	if statements[0].UserStory == nil {
+		return fmt.Errorf("a story requirement needs a user_story with as_a, i_want, and so_that on %s", statements[0].ID)
+	}
+	if len(statements[0].AcceptanceCriteria) == 0 {
+		return fmt.Errorf("a story requirement needs at least one acceptance criterion on %s", statements[0].ID)
+	}
+	return ValidateRequirementStatements(statements)
+}
+
 // ValidateRequirementRevision enforces REQ-n stability across revisions
 // against the document's monotonic high-water mark. A carried-over ID may be
 // reworded — that is what revising intent means — but an ID that was never
@@ -617,6 +744,9 @@ func ConfirmableRequirementVersion(version RequirementVersion) error {
 	}
 	if len(version.Statements) == 0 {
 		return fmt.Errorf("requirement version %d has no REQ-n statements to confirm", version.Version)
+	}
+	if version.Format == RequirementFormatStory {
+		return ValidateRequirementStory(version.Statements)
 	}
 	return ValidateRequirementStatements(version.Statements)
 }

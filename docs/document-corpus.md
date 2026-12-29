@@ -71,6 +71,57 @@ again at confirmation, when the parent must also have a confirmed version. A
 link that already holds stays valid after its parent is archived, so the text of
 the requirement can still change.
 
+### The story format
+
+Each version has a `format`. A version without one is `legacy`, and the rules
+above are all that apply to it. A version in the `story` format has exactly one
+statement in its code block. That statement carries the complete `user_story` and
+at least one acceptance criterion. The block holds one YAML list with only the
+fields shown above. Conveyor refuses any other `story` proposal. Conveyor cannot check that a criterion states one result that people can
+observe, so a reviewer does.
+
+These fields are outside the Markdown text, beside `parent_id`, on
+`POST /v1/requirements` and `POST /v1/requirements/{id}/versions`:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `legacy` or `story`. A confirmed `story` requirement cannot return to `legacy`. |
+| `related_requirement_ids` | Requirements elsewhere in the tree, as references. Two requirements can name each other. |
+| `legacy_replacements` | What replaced each old statement and criterion, in a `story` version only. |
+
+A proposal that leaves out a field, or sends `null`, keeps the confirmed value. An
+empty list removes the links. A new link needs a requirement that is not archived,
+and confirmation also needs that requirement to have a confirmed version. A link
+adds nothing to a task. A task receives a related requirement only when the task
+names it.
+
+### Old statement numbers after a conversion
+
+The first confirmed `story` version of a legacy requirement converts it. That
+version needs one `legacy_replacements` entry for each statement and criterion of
+every confirmed legacy version, also for a number that stays in use. A number
+that only a draft used has no entry:
+
+```json
+{"source_id": "AC-2.1", "target_requirement_id": "req-export", "target_criterion_id": "AC-1.1"}
+```
+
+A statement is replaced by a requirement, and a criterion by a criterion. The
+target is the converted requirement itself or a confirmed `story` requirement
+below it in the tree. Later versions keep every entry. Such a version can give an
+entry another target but cannot remove it. Confirmation records the version of
+each new target in `target_version`.
+
+`GET /v1/requirements/{id}/resolve/{localID}` answers what an old number names
+now. The original requirement ID is part of the question, because numbers repeat
+across requirements. The answer gives the target requirement, its version, the
+statement or criterion, and whether the target is active authority. A
+confirmed replacement answers before a new statement with the same number. When a
+later version dropped the criterion, the answer shows the recorded version and is
+not active authority. `?version=N` reads only that version of the original
+requirement, so a later conversion does not change its answer. Agents use
+`local_id` on the MCP tool `get_document` for the same lookup.
+
 ## System Design documents
 
 Conveyor rejects each new System Design (DEC-304(3)). You can still revise or

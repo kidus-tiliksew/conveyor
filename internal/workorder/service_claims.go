@@ -333,6 +333,15 @@ func (s *Service) checkpointCitation(ctx context.Context, citation core.WorkOrde
 		if clause == "" {
 			return true, true, nil
 		}
+		if version == requirement.CurrentVersion {
+			// The old number of a converted requirement still names a clause. An
+			// earlier cited version keeps its own text and never follows it.
+			_, resolveErr := store.ResolveRequirementLocalID(ctx, s.Store, requirement.ID, clause, 0)
+			if resolveErr == nil || errors.Is(resolveErr, store.ErrNotFound) || errors.Is(resolveErr, store.ErrRefusal) {
+				return true, resolveErr == nil, nil
+			}
+			return false, false, resolveErr
+		}
 		for _, statement := range revision.Statements {
 			if statement.ID == clause {
 				return true, true, nil

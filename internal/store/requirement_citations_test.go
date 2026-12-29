@@ -95,7 +95,11 @@ func (s *requirementTree) GetRequirement(_ context.Context, id string) (core.Req
 }
 
 func (s *requirementTree) GetRequirementVersion(_ context.Context, id string, version int) (core.RequirementVersion, error) {
-	return core.RequirementVersion{RequirementID: id, Version: version, Confirmed: !s.unconfirmed[id], ParentID: s.parents[id]}, nil
+	// Every version also names requirements that do not exist, beside its parent.
+	// A delivery that followed one of them would fail each case.
+	return core.RequirementVersion{RequirementID: id, Version: version, Confirmed: !s.unconfirmed[id], ParentID: s.parents[id],
+		RequirementMetadata: core.RequirementMetadata{Format: core.RequirementFormatStory, RelatedRequirementIDs: []string{"related-to-" + id},
+			LegacyReplacements: []core.RequirementReplacement{{SourceID: "REQ-1", TargetRequirementID: "replacement-of-" + id, TargetVersion: 1}}}}, nil
 }
 
 func TestServedRequirementParents(t *testing.T) {

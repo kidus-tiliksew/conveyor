@@ -159,6 +159,9 @@ func WithRequirementCitationContract(role string, stage core.Stage, requirements
 		}
 		for _, statement := range requirement.Statements {
 			fmt.Fprintf(&contract, "  - %s: %s\n", statement.ID, statement.Statement)
+			if story := statement.UserStory; story != nil {
+				fmt.Fprintf(&contract, "    - User story: as %s, I want %s, so that %s\n", story.AsA, story.IWant, story.SoThat)
+			}
 			for _, criterion := range statement.AcceptanceCriteria {
 				fmt.Fprintf(&contract, "    - %s: %s\n", criterion.ID, criterion.Statement)
 			}

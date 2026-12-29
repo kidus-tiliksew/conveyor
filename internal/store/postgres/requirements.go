@@ -73,6 +73,13 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
 	store.ResolveRequirementParent(&first, "")
+	if err = store.ResolveRequirementMetadata(&first, store.RequirementMetadataState{}); err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	metadata, err := store.EncodeRequirementMetadata(first.RequirementMetadata)
+	if err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
 	reopening := false
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
@@ -86,6 +93,9 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 			return &store.RequirementExistsError{RequirementID: requirement.ID}
 		}
 		if err := store.ValidateRequirementParent(requirement.ID, first.ParentID, "", false, requirementParentLookupTx(ctx, tx)); err != nil {
+			return err
+		}
+		if err := store.ValidateRequirementMetadata(&first, store.RequirementMetadataState{}, false, requirementMetadataLookupTx(ctx, tx)); err != nil {
 			return err
 		}
 		if reopening = exists; reopening {
@@ -121,10 +131,10 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO requirement_versions
-			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,NULLIF($12,''))`,
+			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id,requirement_metadata)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,NULLIF($12,''),$13)`,
 			first.Workspace, first.RequirementID, first.Version, first.Content, statements,
-			string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom, first.ParentID); err != nil {
+			string(first.Origin), first.OriginSessionID, first.OriginTaskID, first.OriginDriftID, first.CreatedAt, derivedFrom, first.ParentID, metadata); err != nil {
 			return err
 		}
 		if !reopening {
@@ -449,8 +459,18 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			return err
 		}
 		store.ResolveRequirementParent(&version, currentParent)
-		validateParent := func() error {
-			return store.ValidateRequirementParent(version.RequirementID, version.ParentID, currentParent, false, requirementParentLookupTx(ctx, tx))
+		metadataState, err := requirementMetadataStateTx(ctx, tx, version.RequirementID)
+		if err != nil {
+			return err
+		}
+		if err := store.ResolveRequirementMetadata(&version, metadataState); err != nil {
+			return err
+		}
+		validateLinks := func() error {
+			if err := store.ValidateRequirementParent(version.RequirementID, version.ParentID, currentParent, false, requirementParentLookupTx(ctx, tx)); err != nil {
+				return err
+			}
+			return store.ValidateRequirementMetadata(&version, metadataState, false, requirementMetadataLookupTx(ctx, tx))
 		}
 		if archived, archiveErr := documentArchivedTx(ctx, tx, "requirements", version.Workspace, version.RequirementID); archiveErr != nil {
 			return archiveErr
@@ -462,14 +482,14 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 			if !draft.dismissed {
 				return &store.RequirementArchivedError{RequirementID: version.RequirementID}
 			}
-			if err := validateParent(); err != nil {
+			if err := validateLinks(); err != nil {
 				return err
 			}
 			title, slug := core.ReopenedDraftIdentity(draft.id, draft.title, draft.slug, version.Content)
 			if err := reopenDraftTx(ctx, tx, "requirements", draft.id, title, slug, time.Now().UTC()); err != nil {
 				return err
 			}
-		} else if err := validateParent(); err != nil {
+		} else if err := validateLinks(); err != nil {
 			return err
 		}
 		// Every REQ-n the document has ever issued, not just its latest
@@ -507,7 +527,7 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 					rows.Close()
 					return scanErr
 				}
-				if existing.Content == version.Content && existing.ParentID == version.ParentID {
+				if existing.Content == version.Content && existing.ParentID == version.ParentID && existing.RequirementMetadata.Equal(version.RequirementMetadata) {
 					rows.Close()
 					existing.Deduplicated = true
 					version = existing
@@ -532,11 +552,15 @@ func (s *Store) ProposeRequirementVersion(ctx context.Context, version core.Requ
 		if err != nil {
 			return err
 		}
+		metadata, err := store.EncodeRequirementMetadata(version.RequirementMetadata)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO requirement_versions
-			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,NULLIF($12,''))`,
+			(workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,created_at,derived_from,parent_id,requirement_metadata)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,NULLIF($12,''),$13)`,
 			version.Workspace, version.RequirementID, version.Version, version.Content, statements,
-			string(version.Origin), version.OriginSessionID, version.OriginTaskID, version.OriginDriftID, version.CreatedAt, derivedFrom, version.ParentID); err != nil {
+			string(version.Origin), version.OriginSessionID, version.OriginTaskID, version.OriginDriftID, version.CreatedAt, derivedFrom, version.ParentID, metadata); err != nil {
 			return err
 		}
 		if mark := core.RequirementStatementHighWaterMark(version.Statements); mark > highWaterMark {
@@ -640,6 +664,19 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 		if err := store.ValidateRequirementParent(requirementID, stored.ParentID, currentParent, true, requirementParentLookupTx(ctx, tx)); err != nil {
 			return err
 		}
+		// They can also have converted this requirement or changed a requirement
+		// that this version names.
+		metadataState, err := requirementMetadataStateTx(ctx, tx, requirementID)
+		if err != nil {
+			return err
+		}
+		if err := store.ValidateRequirementMetadata(&stored, metadataState, true, requirementMetadataLookupTx(ctx, tx)); err != nil {
+			return err
+		}
+		metadata, err := store.EncodeRequirementMetadata(stored.RequirementMetadata)
+		if err != nil {
+			return err
+		}
 		actor := store.ActorFromContext(ctx)
 		now := time.Now().UTC()
 		retiredRows, err := tx.Query(ctx, `UPDATE requirement_versions
@@ -673,9 +710,9 @@ func (s *Store) ConfirmRequirementVersion(ctx context.Context, requirementID str
 			}
 		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE requirement_versions SET confirmed=true, confirmed_by=$4, confirmed_at=$5
+			`UPDATE requirement_versions SET confirmed=true, confirmed_by=$4, confirmed_at=$5, requirement_metadata=$6
 			 WHERE workspace_id=$1 AND requirement_id=$2 AND version=$3`,
-			workspace(ctx), requirementID, version, actor.ID, now); err != nil {
+			workspace(ctx), requirementID, version, actor.ID, now, metadata); err != nil {
 			return err
 		}
 		title, renamed := core.ConfirmedDocumentTitle(previousTitle, stored.Content)
@@ -1310,7 +1347,7 @@ func (s *Store) ListPlanningSessionEvents(ctx context.Context, sessionID string)
 
 const requirementSelect = `SELECT workspace_id,id,slug,title,current_version,statement_high_water_mark,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at,COALESCE(parent_id,'') FROM requirements`
 
-const requirementVersionSelect = `SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,confirmed_by,confirmed_at,retired,retired_by,retired_at,retired_by_version,created_at,derived_from,COALESCE(dismissal_note,''),COALESCE(parent_id,'') FROM requirement_versions`
+const requirementVersionSelect = `SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,confirmed_by,confirmed_at,retired,retired_by,retired_at,retired_by_version,created_at,derived_from,COALESCE(dismissal_note,''),COALESCE(parent_id,''),requirement_metadata FROM requirement_versions`
 
 const planningSessionSelect = `SELECT workspace_id,id,title,status,goal,COALESCE(requirement_context_id,''),
 	COALESCE(system_design_context_id,''),COALESCE(produced_requirement_id,''),COALESCE(produced_task_id,''),COALESCE(produced_system_design_id,''),COALESCE(produced_bundle_id,''),
@@ -1351,6 +1388,58 @@ func requirementParentLookupTx(ctx context.Context, tx pgx.Tx) store.Requirement
 		}
 		return node, err
 	}
+}
+
+// requirementMetadataLookupTx reads the metadata check's nodes under the
+// workspace's document lock, which every confirmation and archive also takes.
+func requirementMetadataLookupTx(ctx context.Context, tx pgx.Tx) store.RequirementMetadataLookup {
+	return func(id string) (store.RequirementMetadataNode, error) {
+		var node store.RequirementMetadataNode
+		var statements, metadata []byte
+		err := tx.QueryRow(ctx, `SELECT COALESCE(r.parent_id,''),r.archived_at IS NOT NULL,COALESCE(r.current_version,0),v.statements_json,v.requirement_metadata
+			FROM requirements r LEFT JOIN requirement_versions v
+			  ON v.workspace_id=r.workspace_id AND v.requirement_id=r.id AND v.version=r.current_version
+			WHERE r.workspace_id=$1 AND r.id=$2`, workspace(ctx), id).Scan(&node.ParentID, &node.Archived, &node.CurrentVersion, &statements, &metadata)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return node, store.ErrNotFound
+		}
+		if err != nil || node.CurrentVersion == 0 {
+			return node, err
+		}
+		if node.Statements, err = unmarshalRequirementStatements(statements); err != nil {
+			return node, err
+		}
+		decoded, err := store.DecodeRequirementMetadata(metadata)
+		node.Format = decoded.Format
+		return node, err
+	}
+}
+
+// requirementMetadataStateTx reads what the confirmed versions fix for the next
+// one, without their Markdown.
+func requirementMetadataStateTx(ctx context.Context, tx pgx.Tx, requirementID string) (store.RequirementMetadataState, error) {
+	rows, err := tx.Query(ctx, `SELECT version,statements_json,requirement_metadata FROM requirement_versions
+		WHERE workspace_id=$1 AND requirement_id=$2 AND confirmed ORDER BY version`, workspace(ctx), requirementID)
+	if err != nil {
+		return store.RequirementMetadataState{}, err
+	}
+	defer rows.Close()
+	var versions []core.RequirementVersion
+	for rows.Next() {
+		version := core.RequirementVersion{Confirmed: true}
+		var statements, metadata []byte
+		if err = rows.Scan(&version.Version, &statements, &metadata); err != nil {
+			return store.RequirementMetadataState{}, err
+		}
+		if version.Statements, err = unmarshalRequirementStatements(statements); err != nil {
+			return store.RequirementMetadataState{}, err
+		}
+		if version.RequirementMetadata, err = store.DecodeRequirementMetadata(metadata); err != nil {
+			return store.RequirementMetadataState{}, err
+		}
+		versions = append(versions, version)
+	}
+	return store.RequirementMetadataStateOf(versions), rows.Err()
 }
 
 func getRequirementTx(ctx context.Context, tx pgx.Tx, id string) (core.Requirement, error) {
@@ -1399,11 +1488,11 @@ func scanRequirementVersionRow(row pgx.Row) (core.RequirementVersion, error) {
 	var retiredBy string
 	var retiredAt *time.Time
 	var retiredByVersion *int32
-	var derivedFrom []byte
+	var derivedFrom, metadata []byte
 	if err := row.Scan(&stored.Workspace, &stored.RequirementID, &stored.Version, &stored.Content,
 		&statements, &origin, &stored.OriginSessionID, &stored.OriginTaskID, &stored.OriginDriftID,
 		&stored.Confirmed, &confirmedBy, &confirmedAt, &stored.Retired, &retiredBy, &retiredAt,
-		&retiredByVersion, &stored.CreatedAt, &derivedFrom, &stored.DismissalNote, &stored.ParentID); err != nil {
+		&retiredByVersion, &stored.CreatedAt, &derivedFrom, &stored.DismissalNote, &stored.ParentID, &metadata); err != nil {
 		return core.RequirementVersion{}, err
 	}
 	parsed, err := unmarshalRequirementStatements(statements)
@@ -1411,6 +1500,9 @@ func scanRequirementVersionRow(row pgx.Row) (core.RequirementVersion, error) {
 		return core.RequirementVersion{}, err
 	}
 	stored.Statements = parsed
+	if stored.RequirementMetadata, err = store.DecodeRequirementMetadata(metadata); err != nil {
+		return core.RequirementVersion{}, err
+	}
 	stored.Origin = core.RequirementOrigin(origin)
 	if len(derivedFrom) > 0 && string(derivedFrom) != "null" {
 		var derivation core.RequirementDerivation
