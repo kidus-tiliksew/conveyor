@@ -134,6 +134,31 @@ func refuseDecisionsHere(decisions []core.Decision, code, where string) error {
 	return refuseChange(store.Refusef("factory_decisions are refused on %s", where), code, core.RefusalThisAgent, "Omit factory_decisions on "+where+".", core.RefusalUnchangedChange)
 }
 
+// refuseSelfJustifiedFindings refuses a finding answered by a pending decision
+// of the same task. Review judges that decision with the change, so it cannot
+// settle what the review found in the change.
+func (s *Service) refuseSelfJustifiedFindings(ctx context.Context, taskID string, dispositions []core.FindingDisposition) error {
+	if len(dispositions) == 0 {
+		return nil
+	}
+	pending, err := s.Store.ListTaskPendingDecisions(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	for _, disposition := range dispositions {
+		if disposition.Status == core.FindingDispositionFixed {
+			continue
+		}
+		for _, decision := range pending {
+			if core.ContainsDecisionToken(disposition.Rationale+"\n"+disposition.Evidence, decision.ID) {
+				return refuseChange(store.Refusef("finding %s cannot rest on %s, which is a pending decision of this task", disposition.FindingID, decision.ID),
+					"finding_pending_decision", core.RefusalThisAgent, "Fix finding "+disposition.FindingID+", or answer it without the pending decision.", core.RefusalUnchangedChange)
+			}
+		}
+	}
+	return nil
+}
+
 // deliverTaskDecisions adds the task's own decisions to a plan, implementation
 // or review contract. They are change material: they stay out of the governance
 // lists and of every citation.

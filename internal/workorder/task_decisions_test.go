@@ -243,3 +243,42 @@ func TestNewDecisionReopensApprovedSeat(t *testing.T) {
 		})
 	}
 }
+
+// A pending choice of the task cannot answer a finding on the task's change.
+func TestPendingDecisionCannotAnswerFinding(t *testing.T) {
+	f, backend := newDecisionFixture(t, core.DecisionModeAuto)
+	result, err := f.submitDecisions(taskChoice("Keep the reader as it is."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result["factory_decisions"].([]recordedDecision)[0].ID
+	if err = f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, seat := range f.round(t, 1) {
+		coverage := core.DecisionCoverage{DecisionID: id, Judgment: core.DecisionRejected, Summary: "The reader is wrong."}
+		if _, err = f.service.SubmitVerdict(f.ctx, seat.ID, f.claimSeat(t, seat), decisionVerdict("changes_requested", coverage)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.claim(t, f.task.ID+"-implement-2")
+	f.head = "decision-answer-head"
+	findings, err := f.st.ListTaskFindings(f.ctx, f.task.ID)
+	if err != nil || len(findings) == 0 {
+		t.Fatalf("findings=%v err=%v", findings, err)
+	}
+	var dispositions []core.FindingDisposition
+	for _, finding := range findings {
+		dispositions = append(dispositions, core.FindingDisposition{FindingID: finding.FindingID, Status: core.FindingDispositionWontFix, Rationale: "Settled by " + id + "."})
+	}
+	var refusal *core.Refusal
+	if _, err = f.service.SubmitForReviewWithOptions(f.ctx, f.implement, f.sessionID(), f.head, SubmissionOptions{FindingDispositions: dispositions}); !errors.As(err, &refusal) || refusal.Code != "finding_pending_decision" {
+		t.Fatalf("a finding answered by its own pending decision: %v", err)
+	}
+	if order, err := backend.GetWorkOrder(f.ctx, f.implement); err != nil || order.State != core.WorkOrderClaimed {
+		t.Fatalf("order=%s err=%v", order.State, err)
+	}
+}

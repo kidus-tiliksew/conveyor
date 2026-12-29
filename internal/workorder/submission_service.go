@@ -177,6 +177,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err != nil {
 		return nil, store.Refuse(err)
 	}
+	if err = s.refuseSelfJustifiedFindings(ctx, task.ID, findingDispositions); err != nil {
+		return nil, err
+	}
 	// A refresh already dispatched for this exact conflict-fix head owns the
 	// review; the order and its own job complete once without repeating any
 	// PR, context, stale-approval, stage, or dispatch effect.

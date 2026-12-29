@@ -295,6 +295,9 @@ func (m *volatileMemory) ActivateInitialDecision(ctx context.Context, decision c
 }
 
 func (m *volatileMemory) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
 	if command.Decisions != nil {
 		if _, err := PrepareTaskDecisions(ctx, m, id, command.Decisions); err != nil {
 			return core.Task{}, err
@@ -304,6 +307,9 @@ func (m *volatileMemory) ApplyTaskCommand(ctx context.Context, lease taskops.Tas
 }
 
 func (m *volatileMemory) SubmitImplementationCommand(ctx context.Context, lease taskops.TaskLease, request ImplementationSubmission) (core.Job, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Job{}, err
+	}
 	if request.Decisions != nil {
 		if _, err := PrepareTaskDecisions(ctx, m, request.Order.TaskID, request.Decisions); err != nil {
 			return core.Job{}, err
