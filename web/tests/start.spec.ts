@@ -139,6 +139,11 @@ test('Add area waits for the agent to read the code, then asks what must stay', 
   await expect(heading(page, 'What must stay as it is now?')).toBeVisible()
   await expect(page.getByText('Customers read the menu.')).toBeVisible()
   await page.getByLabel('Or use your own words').fill('The menu stays public.')
+  // The draft does not hold this question yet, and its text is still protected.
+  await page.getByRole('button', { name: 'Decision mode: Not set' }).click()
+  await expect(page.getByText('Your answer to "What must stay as it is now?" is not saved.')).toBeVisible()
+  await page.getByRole('button', { name: 'Open it' }).click()
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('The menu stays public.')
   await next(page).click()
   await expect(heading(page, 'What do you want to add or change?')).toBeVisible()
   await expect(outline(page).getByRole('region', { name: 'What must stay' })).toContainText('The menu stays public.')
@@ -237,28 +242,61 @@ test('each stop of the dial saves only a proposal, and Build can still keep the 
   }
   expect(server.writes.every((write) => write.method === 'PUT' && !write.path.endsWith('/build'))).toBe(true)
 
-  // A narrower mode sets the agent's waiting question aside for the agent to check.
-  server.add('int_ask', agentState({ proposed_mode: { mode: 'ask', scope: 'crate' } }))
-  await page.goto('/w/demo/start?interview=int_ask')
-  await page.getByLabel('Or use your own words').fill('Half an answer')
-  await page.getByRole('button', { name: 'Decision mode: Ask' }).click()
-  await page.getByText('Product-only', { exact: true }).click()
-  await next(page).click()
-  await expect(page.getByText(/Never ask a stack, schema, or architecture question/)).toBeVisible()
-  await expect(heading(page, 'What do you want to do next?')).toBeVisible()
-  expect(server.state('int_ask')).toMatchObject({
-    proposed_mode: { mode: 'product_only', scope: 'crate' },
-    current_question_id: null,
-  })
-  // The typed text stays, but nothing here offers or names the question again.
-  await expect(page.getByText('Half an answer')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Open it' })).toHaveCount(0)
-  await expect(page.getByText('Can a customer change an order after they pay?')).toHaveCount(0)
-  // The agent finds the question permitted and asks it again, with the text still there.
-  const asked = server.state('int_ask')
-  server.add('int_ask', { ...asked, current_question_id: 'q-change' }, 9)
-  await page.getByRole('button', { name: 'Show what the agent saved' }).click()
-  await expect(page.getByLabel('Or use your own words')).toHaveValue('Half an answer')
+  // A narrower mode sets the agent's waiting question aside for the agent to
+  // check. The agent can then remove it or ask it again, and the text stays.
+  const technical = 'Can a customer change an order after they pay?'
+  for (const then of ['removed', 'answered alike', 'asked again']) {
+    server.add('int_ask', agentState({ proposed_mode: { mode: 'ask', scope: 'crate' } }))
+    await page.goto('/w/demo/start?interview=int_ask')
+    await page.getByLabel('Or use your own words').fill('Half an answer')
+    await page.getByRole('button', { name: 'Decision mode: Ask' }).click()
+    await page.getByText('Product-only', { exact: true }).click()
+    await next(page).click()
+    await expect(page.getByText(/Never ask a stack, schema, or architecture question/)).toBeVisible()
+    await expect(heading(page, 'What do you want to do next?')).toBeVisible()
+    const saved = server.state('int_ask')
+    expect(saved).toMatchObject({
+      proposed_mode: { mode: 'product_only', scope: 'crate' },
+      current_question_id: null,
+    })
+    // Nothing here offers or names the question.
+    await expect(page.getByText('Half an answer')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Open it' })).toHaveCount(0)
+    await expect(page.getByText(technical)).toHaveCount(0)
+
+    const writes = server.writes.length
+    const refresh = page.getByRole('button', { name: 'Show what the agent saved' })
+    if (then === 'asked again') {
+      server.add('int_ask', { ...saved, current_question_id: 'q-change' }, 9)
+      await refresh.click()
+      await expect(page.getByLabel('Or use your own words')).toHaveValue('Half an answer')
+      continue
+    }
+    const review = page.getByRole('button', { name: 'Review and build' })
+    if (then === 'answered alike') {
+      const answer = { choice_id: null, text: 'Half an answer' }
+      const questions = saved.questions.map((item) =>
+        item.id === 'q-change' ? { ...item, status: 'answered' as const, answer } : item,
+      )
+      server.add('int_ask', { ...saved, questions }, 9)
+      await refresh.click()
+      await expect(page.getByRole('button', { name: 'Drop it' })).toHaveCount(0)
+      await expect(review).toBeEnabled()
+      continue
+    }
+    server.add('int_ask', { ...saved, questions: saved.questions.filter((item) => item.id !== 'q-change') }, 9)
+    await refresh.click()
+    await expect(page.getByText(/for a question that your agent removed/)).toBeVisible()
+    await expect(page.getByText('Half an answer')).toBeVisible()
+    await expect(page.getByText(technical)).toHaveCount(0)
+    await expect(review).toBeDisabled()
+    await page.getByRole('button', { name: 'Drop it' }).click()
+    await expect(page.getByText('Half an answer')).toHaveCount(0)
+    await expect(refresh).toBeEnabled()
+    await review.click()
+    await expect(heading(page, 'Here is what Build will create')).toBeVisible()
+    expect(server.writes).toHaveLength(writes)
+  }
 })
 
 test('a refused save keeps the text, and a conflict waits for the person', async ({ page }) => {
@@ -641,6 +679,12 @@ for (const [size, viewport] of Object.entries({
     await next(page).click()
     await expect(page.getByText(/waits for your agent. It is not saved/)).toBeVisible()
     await shot('10b-text-waits')
+    const waiting = server.state('int_agent')
+    server.add('int_agent', { ...waiting, questions: waiting.questions.slice(0, 2) }, 8)
+    await page.getByRole('button', { name: 'Show what the agent saved' }).click()
+    await expect(page.getByText(/question that your agent removed/)).toBeVisible()
+    await page.getByRole('button', { name: 'Drop it' }).scrollIntoViewIfNeeded()
+    await shot('10b2-question-removed')
     await page.getByRole('button', { name: 'Drop it' }).click()
     await page.getByRole('button', { name: 'Review and build' }).click()
     await page.getByLabel('Repository', { exact: true }).selectOption('shop')

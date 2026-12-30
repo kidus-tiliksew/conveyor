@@ -14,7 +14,11 @@ type Unsaved = {
 export type Busy = 'saving' | 'locked' | false
 
 export const outlineKey = 'outline'
-export const questionKey = (id: string) => `question:${id}`
+const questionPrefix = 'question:'
+export const questionKey = (id: string) => `${questionPrefix}${id}`
+/** The question that a key names, or undefined for the text of another form. */
+export const keyedQuestion = (key: string) =>
+  key.startsWith(questionPrefix) ? key.slice(questionPrefix.length) : undefined
 
 const UnsavedContext = createContext<Unsaved>({ entries: [], report: () => {} })
 

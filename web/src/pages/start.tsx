@@ -14,7 +14,14 @@ import { ModeDial } from '../components/workspace/start/mode-dial'
 import { QuestionPanel, StepHeading, type TypedAnswers } from '../components/workspace/start/question-panel'
 import { RepositoryField } from '../components/workspace/start/repository-field'
 import { ResumeInterviews } from '../components/workspace/start/resume-list'
-import { type Busy, outlineKey, questionKey, UnsavedProvider, useUnsaved } from '../components/workspace/start/unsaved'
+import {
+  type Busy,
+  keyedQuestion,
+  outlineKey,
+  questionKey,
+  UnsavedProvider,
+  useUnsaved,
+} from '../components/workspace/start/unsaved'
 import {
   type InterviewDraft,
   type SaveProblem,
@@ -37,7 +44,7 @@ import {
   scopeText,
   setAsideCount,
 } from '../lib/interview'
-import type { InterviewProjectKind, InterviewRecord, InterviewState } from '../lib/types'
+import type { InterviewProjectKind, InterviewQuestion, InterviewRecord, InterviewState } from '../lib/types'
 import { cn } from '../lib/utils'
 
 export type StartSearch = { interview?: string; area?: boolean }
@@ -236,6 +243,14 @@ function StartInterview({
     return () => controller.abort()
   }, [canBuild, finish, resumed, workspace])
 
+  // Text that the draft now holds as the answer, also from the agent, needs no protection.
+  useEffect(() => {
+    for (const { key, text } of unsaved) {
+      const question = record?.state.questions.find((item) => item.id === keyedQuestion(key))
+      if (question && answerText(question) === text) forgetAnswer(question.id)
+    }
+  }, [forgetAnswer, record, unsaved])
+
   // The review and its accepted decisions go when the person loses a right to
   // build. A later right starts a new review.
   const reviewing = view === 'review' && canBuild
@@ -345,15 +360,20 @@ function StartInterview({
   const state = record?.state ?? emptyInterview(kind)
   const mode = state.proposed_mode
   const open = view === 'mode' ? undefined : (openQuestion(state, revisit) ?? currentQuestion(state))
-  // Text for a question that is not on the screen. The page offers to open the
-  // question only while the draft lets a person answer it here. The decision mode
-  // can forbid a question that was set aside, so only the text shows for that one.
-  const typedAnswers = state.questions.flatMap((item) => {
-    const entry = item.id === open?.id ? undefined : unsaved.find(({ key }) => key === questionKey(item.id))
-    return entry ? [{ key: entry.key, id: item.id, text: entry.text, item }] : []
-  })
-  const closedAnswers = typedAnswers.filter(({ id }) => openQuestion(state, id))
-  const waitingAnswers = typedAnswers.filter(({ id }) => !openQuestion(state, id))
+  // Text for a question that is not on the screen. The list follows the text and
+  // not the draft, because an agent can remove a question, and its text must
+  // still show. The page offers to open a question only while a person can answer
+  // it here. The decision mode can forbid any other one, so only the text shows.
+  const closedAnswers: { id: string; question: InterviewQuestion }[] = []
+  const waitingAnswers: { id: string; text: string; removed: boolean }[] = []
+  for (const { key, text } of unsaved) {
+    const id = keyedQuestion(key)
+    if (id === undefined || id === open?.id) continue
+    const question = openQuestion(state, id)
+    if (!question) waitingAnswers.push({ id, text, removed: !state.questions.some((item) => item.id === id) })
+    // The effect above drops this text next.
+    else if (answerText(question) !== text) closedAnswers.push({ id, question })
+  }
   const openEditor = (next: Editing) => {
     setView('interview')
     setEditing(next)
@@ -474,30 +494,34 @@ function StartInterview({
         <div className="mx-auto grid max-w-6xl gap-x-16 gap-y-8 px-4 py-8 sm:px-6 lg:grid-cols-2 lg:py-14">
           <div ref={step} className={cn('min-w-0 space-y-6', outlineOpen && 'max-lg:hidden')}>
             {notices}
-            {waitingAnswers.map(({ key, id, text }) => (
-              <div key={key} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
-                <p>You entered this text for a question that now waits for your agent. It is not saved.</p>
+            {waitingAnswers.map(({ id, text, removed }) => (
+              <div key={id} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
+                <p>
+                  {removed
+                    ? 'You entered this text for a question that your agent removed. It is not saved.'
+                    : 'You entered this text for a question that now waits for your agent. It is not saved.'}
+                </p>
                 <p className="mt-1 whitespace-pre-wrap text-muted wrap-anywhere">{text}</p>
                 <Button variant="secondary" size="sm" className="mt-2" onClick={() => forgetAnswer(id)}>
                   Drop it
                 </Button>
               </div>
             ))}
-            {closedAnswers.map(({ key, item }) => (
-              <div key={key} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
-                <p className="wrap-anywhere">Your answer to "{item.text}" is not saved.</p>
+            {closedAnswers.map(({ id, question }) => (
+              <div key={id} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
+                <p className="wrap-anywhere">Your answer to "{question.text}" is not saved.</p>
                 <div className="mt-2 flex gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => {
                       setView('interview')
-                      setRevisit(item.id)
+                      setRevisit(id)
                     }}
                   >
                     Open it
                   </Button>
-                  <Button variant="ghost" size="sm" onClick={() => forgetAnswer(item.id)}>
+                  <Button variant="ghost" size="sm" onClick={() => forgetAnswer(id)}>
                     Drop it
                   </Button>
                 </div>

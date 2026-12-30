@@ -176,9 +176,9 @@ export function currentQuestion(state: InterviewState): InterviewQuestion | unde
 
 /** A question that this page can open: the current one, or one with an answer or a skip. */
 export function openQuestion(state: InterviewState, id: string | undefined) {
-  return state.questions.find(
-    (item) => item.id === id && (item.status !== 'pending' || item.id === state.current_question_id),
-  )
+  const current = currentQuestion(state)
+  if (current?.id === id) return current
+  return state.questions.find((item) => item.id === id && item.status !== 'pending')
 }
 
 export function setAsideCount(state: InterviewState) {
