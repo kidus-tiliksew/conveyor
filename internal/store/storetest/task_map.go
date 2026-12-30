@@ -758,6 +758,9 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 			t.Fatalf("empty=%+v foreign=%+v", empty, foreign)
 		}
 	})
+	t.Run("agent review evidence equals the full-history selection", func(t *testing.T) {
+		runAgentReviewEvidence(t, x, ctx, newTask)
+	})
 	t.Run("open dependents read only the neighborhood", func(t *testing.T) {
 		blocker := newTask("dependents blocker", "conveyor", core.TaskRunning)
 		other := newTask("dependents other blocker", "conveyor", core.TaskRunning)

@@ -155,6 +155,10 @@ type Input struct {
 	// selects the gate's catalogue wording and is never interpolated into it
 	// (component-next-action invariant 18).
 	GateSource string
+	// AgentReviews counts the agent approvals of an enforcing task at a
+	// review-sourced review_bounce_limit gate, and is zero for every other
+	// task. A short count withholds Approve there.
+	AgentReviews core.AgentReviewCount
 }
 
 // Disposition is one entry of a verify order's disposition set. A client

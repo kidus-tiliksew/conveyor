@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -221,6 +223,109 @@ func TestApproveAtStageSourcedBounceLimit(t *testing.T) {
 				t.Fatalf("next action after the refusal=%+v err=%v, want redirect and reject still offered", again.Choices, err)
 			}
 		})
+	}
+}
+
+// limitedReviewTask is an enforcing task that review sent back until the bounce
+// limit. Its latest round rejected the reviewed head although one seat approved.
+func limitedReviewTask(t *testing.T, ctx context.Context, st store.Store, id string, mergeApproval bool) core.Task {
+	t.Helper()
+	requireOKHTTP(t, st.CreateTask(ctx, core.Task{ID: id, Workspace: "demo", Repo: "conveyor", PolicyVersion: 1, State: core.TaskRunning, NextStage: core.StageReview,
+		ReviewedHeadSHA: "reviewed-head", MergeApproval: mergeApproval, CreatedAt: time.Now(),
+		SetupContract: config.PolicyContract{MaxBounces: 3, Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}}}))
+	job := core.Job{ID: id + "-1", TaskID: id, Stage: core.StageReview, State: core.JobDone}
+	requireOKHTTP(t, st.CreateJob(ctx, job))
+	for _, event := range []core.Event{
+		{Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{"review_round": 3, "verdict": "changes_requested", "reviewed_commit_sha": "reviewed-head",
+			"reviews": []map[string]any{{"review_seat": 1, "verdict": "approve", "reviewed_commit_sha": "reviewed-head"}, {"review_seat": 2, "verdict": "changes_requested", "reviewed_commit_sha": "reviewed-head"}}})},
+		{Kind: "pipeline.bounce_limit", Payload: core.JSONPayload(map[string]any{"count": 3, "window": 3, "max_bounces": 3})},
+	} {
+		event.TaskID, event.JobID = id, job.ID
+		requireOKHTTP(t, st.AppendEvent(ctx, event))
+	}
+	outcome, err := taskops.New(st).Perform(ctx, id, taskops.Command{Kind: core.TaskStageBounceLimit, RecoveryStage: core.StageImplement, ProjectStages: true})
+	requireOKHTTP(t, err)
+	return outcome.Task
+}
+
+// At the review bounce limit, an enforcing task without an agent approval
+// refuses Approve with the code and sentence that its next action states, and
+// writes nothing. The two choices that remain do what they say.
+func TestApproveNeedsAgentApprovalAtBounceLimit(t *testing.T) {
+	for _, mergeApproval := range []bool{false, true} {
+		for action, want := range map[string]core.TaskState{"redirect": core.TaskQueued, "reject": core.TaskClosed} {
+			t.Run(fmt.Sprintf("merge gate %t then %s", mergeApproval, action), func(t *testing.T) {
+				ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+				st := store.NewMemory()
+				task := limitedReviewTask(t, ctx, st, "limit", mergeApproval)
+				d := dispatch.New(st, &config.Config{Workspace: "demo"}, nil)
+				server := NewServer(st)
+				server.Workspace, server.BearerToken = "demo", "token"
+				server.OnIntervention = d.HandleIntervention
+				post := func(body string) *httptest.ResponseRecorder {
+					response := httptest.NewRecorder()
+					server.Handler().ServeHTTP(response, authenticatedSpecApprovalRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/review", body))
+					return response
+				}
+				before, _ := st.ListEvents(ctx, task.ID)
+				response := post(`{"action":"approve","reason_code":"approved"}`)
+				var body map[string]string
+				if response.Code != http.StatusConflict || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+					t.Fatalf("status=%d body=%s, want 409", response.Code, response.Body.String())
+				}
+				next, err := store.ReadNextAction(ctx, st, task.ID, store.NextActionOptions{})
+				requireOKHTTP(t, err)
+				if len(next.Details.Refusals) != 1 || body["error"] != core.AgentApprovalNeededCode || body["error"] != next.Details.Refusals[0].Code || body["message"] != next.Details.Refusals[0].Text {
+					t.Fatalf("body=%v refusals=%+v, want one refusal on both", body, next.Details.Refusals)
+				}
+				current, err := st.GetTask(ctx, task.ID)
+				requireOKHTTP(t, err)
+				after, _ := st.ListEvents(ctx, task.ID)
+				interventions, _ := st.ListInterventions(ctx, task.ID)
+				orders, _ := st.ListWorkOrdersForTasks(ctx, []string{task.ID})
+				if current.State != core.TaskAwaiting || current.GateKind != core.GateKindReviewBounceLimit || current.ApprovedHeadSHA != "" || len(after) != len(before) || len(interventions) != 0 || len(orders) != 0 {
+					t.Fatalf("a refused approve left task=%+v events=%d->%d interventions=%v orders=%v", current, len(before), len(after), interventions, orders)
+				}
+				if response = post(`{"action":"` + action + `","reason_code":"operator-action","comment":"Fix the finding."}`); response.Code != http.StatusAccepted {
+					t.Fatalf("%s status=%d body=%s", action, response.Code, response.Body.String())
+				}
+				current, err = st.GetTask(ctx, task.ID)
+				requireOKHTTP(t, err)
+				if current.State != want || (action == "redirect" && current.NextStage != core.StageImplement) {
+					t.Fatalf("after %s task=%+v, want %s", action, current, want)
+				}
+			})
+		}
+	}
+}
+
+// A refusal that only the dispatcher finds, because the state moved after the
+// route's own check, answers with the same conflict and records nothing.
+func TestApproveRefusedUnderTheTaskLockAnswersTheSameConflict(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	task := limitedReviewTask(t, ctx, st, "moved", false)
+	requireOKHTTP(t, st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{"review_round": 4, "verdict": "approve", "approved_head_sha": "reviewed-head",
+		"reviews": []map[string]any{{"review_seat": 1, "verdict": "approve", "reviewed_commit_sha": "reviewed-head"}}})}))
+	d := dispatch.New(st, &config.Config{Workspace: "demo"}, nil)
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	server.OnIntervention = func(ctx context.Context, task core.Task, job core.Job, intervention core.Intervention) error {
+		// One agent approval meets the low tier. The raise to high needs two.
+		if _, err := st.RaiseTaskRiskTier(ctx, core.RiskRating{TaskID: task.ID, Tier: riskpolicy.TierHigh, Reason: "wider effect", ActorID: "user:operator"}, store.RiskSeatSettings{}); err != nil {
+			return err
+		}
+		return d.HandleIntervention(ctx, task, job, intervention)
+	}
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, authenticatedSpecApprovalRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/review", `{"action":"approve","reason_code":"approved"}`))
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"`+core.AgentApprovalNeededCode+`"`) || !strings.Contains(response.Body.String(), core.AgentApprovalNeededRefusal) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	current, err := st.GetTask(ctx, task.ID)
+	interventions, _ := st.ListInterventions(ctx, task.ID)
+	if err != nil || current.State != core.TaskAwaiting || current.ApprovedHeadSHA != "" || len(interventions) != 0 {
+		t.Fatalf("task=%+v interventions=%v err=%v, want it at its gate", current, interventions, err)
 	}
 }
 

@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -13,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -28,6 +31,8 @@ type countingStore struct {
 	mu    sync.Mutex
 	calls map[string]int
 	args  map[string][][]string
+	// evidenceErr fails the agent review evidence read when it is set.
+	evidenceErr error
 }
 
 func newCountingStore(inner store.Store) *countingStore {
@@ -117,6 +122,19 @@ func (c *countingStore) ListNextActionEvents(ctx context.Context, ids []string) 
 func (c *countingStore) ListNextActionHistory(ctx context.Context, ids []string) (map[string]store.NextActionHistory, error) {
 	c.count("ListNextActionHistory", ids)
 	return c.Store.ListNextActionHistory(ctx, ids)
+}
+
+func (c *countingStore) ListAgentReviewEvidence(ctx context.Context, ids []string) (map[string][]core.Event, error) {
+	c.count("ListAgentReviewEvidence", ids)
+	if c.evidenceErr != nil {
+		return nil, c.evidenceErr
+	}
+	return c.Store.ListAgentReviewEvidence(ctx, ids)
+}
+
+func (c *countingStore) ListRiskRatingsForTasks(ctx context.Context, ids []string) (map[string][]core.RiskRating, error) {
+	c.count("ListRiskRatingsForTasks", ids)
+	return c.Store.ListRiskRatingsForTasks(ctx, ids)
 }
 
 func (c *countingStore) ListLatestSpecVersionNumbers(ctx context.Context, ids []string) (map[string]int, error) {
@@ -1009,4 +1027,62 @@ type failingDecisionStore struct{ store.Store }
 
 func (failingDecisionStore) ListCitedDecisions(context.Context, []string) (map[string]core.Decision, error) {
 	return nil, fmt.Errorf("decision read failed")
+}
+
+// Only enforcing tasks at a review-sourced bounce limit cost the two agent
+// review reads, one of each for the whole batch. A failed read fails the
+// projection and the route's predicate instead of offering Approve, and a
+// compact read, which states no choice, issues neither.
+func TestAgentReviewReadsAreBatchedAndNeverGuessed(t *testing.T) {
+	f := newBatchFixture(t)
+	enforce := &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
+	add := func(name string, policy *riskpolicy.Policy, gate core.GateKind, source string) string {
+		f.seq++
+		id := fmt.Sprintf("%s-%04d", name, f.seq)
+		task := core.Task{ID: id, Workspace: f.workspace, Title: id, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskAwaiting, GateKind: gate, ReviewedHeadSHA: "head", CreatedAt: f.now, SetupContract: config.PolicyContract{Risk: policy}}
+		if err := f.st.CreateTask(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		f.event(t, id, "pipeline.bounce_limit", f.now, core.JSONPayload(map[string]any{"source": source, "window": 3}))
+		f.requested = append(f.requested, task)
+		return id
+	}
+	var want []string
+	for range 5 {
+		want = append(want, add("limit", enforce, core.GateKindReviewBounceLimit, core.ReviewOutputInvalidSource))
+	}
+	add("record", &riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: riskpolicy.DefaultTable()}, core.GateKindReviewBounceLimit, core.ReviewOutputInvalidSource)
+	add("none", nil, core.GateKindReviewBounceLimit, core.ReviewOutputInvalidSource)
+	add("planning", enforce, core.GateKindReviewBounceLimit, "spec.output_invalid")
+	add("failure", enforce, core.GateKindJobFailure, "")
+
+	counter := newCountingStore(f.st)
+	got, err := store.ReadNextActions(f.ctx, counter, f.requested, store.NextActionOptions{Now: f.now, Capabilities: batchCapabilities})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ListAgentReviewEvidence", "ListRiskRatingsForTasks"} {
+		if !reflect.DeepEqual(counter.args[name], [][]string{want}) {
+			t.Fatalf("%s selections=%v, want one of %v", name, counter.args[name], want)
+		}
+	}
+	for _, id := range want {
+		if refusals := got[id].Details.Refusals; len(refusals) != 1 || refusals[0].Code != core.AgentApprovalNeededCode {
+			t.Fatalf("task %s refusals=%+v", id, refusals)
+		}
+	}
+	counter.reset()
+	if _, err = store.ReadNextActions(f.ctx, counter, f.requested, store.NextActionOptions{Now: f.now, CompactOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := counter.reset(); calls["ListAgentReviewEvidence"] != 0 || calls["ListRiskRatingsForTasks"] != 0 {
+		t.Fatalf("a compact read counted agent reviews: %v", calls)
+	}
+	counter.evidenceErr = errors.New("evidence unread")
+	if _, err = store.ReadNextActions(f.ctx, counter, f.requested, store.NextActionOptions{Now: f.now}); !errors.Is(err, counter.evidenceErr) {
+		t.Fatalf("projection err=%v, want the read's error", err)
+	}
+	if err = store.ApproveRefusal(f.ctx, counter, f.requested[0]); !errors.Is(err, counter.evidenceErr) {
+		t.Fatalf("route err=%v, want the read's error", err)
+	}
 }

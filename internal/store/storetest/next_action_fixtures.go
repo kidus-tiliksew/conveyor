@@ -89,6 +89,7 @@ func runNextActionReadFixtures(t *testing.T, st store.Store, ctx context.Context
 	}
 	requireApproveOffered(t, st, ctx, bounceID, got)
 	runGateSourceFixtures(t, st, ctx, workspace, now, read)
+	runAgentReviewFixtures(t, st, ctx, workspace, now, read)
 
 	claimedID := orderTask(t, st, ctx, workspace, core.WorkOrder{})
 	if _, err := For(st).ClaimWorkOrder(ctx, "order-"+claimedID, core.WorkOrderClaim{SessionID: "session", ClientToken: "token", ClaimantID: "agent", Lease: time.Minute, ExecutionTimeout: time.Hour}); err != nil {
@@ -238,7 +239,7 @@ func requireApproveWithheld(t *testing.T, st store.Store, ctx context.Context, i
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UnreviewedApproveRefusal(ctx, st, before); !errors.Is(err, store.ErrApproveWithoutReview) {
+	if err := store.ApproveRefusal(ctx, st, before); !errors.Is(err, store.ErrApproveWithoutReview) {
 		t.Fatalf("task %s route refusal=%v, want ErrApproveWithoutReview", id, err)
 	}
 	after, err := st.GetTask(ctx, id)
@@ -258,7 +259,7 @@ func requireApproveOffered(t *testing.T, st store.Store, ctx context.Context, id
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UnreviewedApproveRefusal(ctx, st, task); err != nil {
+	if err := store.ApproveRefusal(ctx, st, task); err != nil {
 		t.Fatalf("task %s route refusal=%v, want the approve admitted", id, err)
 	}
 }

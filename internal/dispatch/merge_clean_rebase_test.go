@@ -701,7 +701,7 @@ func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
 		{"malformed evidence", []core.Event{round("x1", "approve", 1), malformed}, "x1", 0},
 		{"empty head", []core.Event{round("", "approve", 1)}, "", 0},
 	} {
-		if got := approvingAgentReviewsAt(tc.events, tc.head); got != tc.want {
+		if got := store.ApprovingAgentReviewsAt(tc.events, tc.head); got != tc.want {
 			t.Errorf("%s: reviews at %q = %d, want %d", tc.name, tc.head, got, tc.want)
 		}
 	}
@@ -732,8 +732,8 @@ func TestApprovingAgentReviewsAtCarriedSeats(t *testing.T) {
 			{SeatIndex: 1, ApprovedHeadSHA: h1, CarriedFromRound: 1},
 		},
 	)
-	if got := approvingAgentReviewsAt([]core.Event{ev}, h2); got != 2 {
-		t.Fatalf("approvingAgentReviewsAt with 1 carried + 1 new = %d, want 2", got)
+	if got := store.ApprovingAgentReviewsAt([]core.Event{ev}, h2); got != 2 {
+		t.Fatalf("ApprovingAgentReviewsAt with 1 carried + 1 new = %d, want 2", got)
 	}
 
 	// Verify EvaluatePolicyAtHead counts the carried seat toward High-tier AgentReviews: 2.

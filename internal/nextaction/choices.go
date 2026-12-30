@@ -643,10 +643,9 @@ func selectChoices(in Input, specs []ChoiceSpec, order *core.WorkOrder) ([]Choic
 // refusal code when it answers one. Empty text admits the choice.
 func refuseChoice(in Input, spec ChoiceSpec, order *core.WorkOrder) (string, string) {
 	if spec.ID == "approve" {
-		// The review route refuses an approve at a gate no review reached
-		// with the same predicate (component-next-action invariant 7).
-		if text := core.NextActionUnreviewedApproveRefusal(in.Task, in.GateSource); text != "" {
-			return text, core.ApproveWithoutReviewCode
+		// The review route refuses the same approve with the same predicate.
+		if text, code := core.NextActionApproveRefusal(in.Task, in.GateSource, in.AgentReviews); text != "" {
+			return text, code
 		}
 	}
 	if spec.ID == "merge" || spec.ID == "approve" {

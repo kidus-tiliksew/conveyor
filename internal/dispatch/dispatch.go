@@ -2366,10 +2366,11 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 				_, transitionErr := core.TransitionTask(current.State, core.TaskInterventionApproveReview)
 				return transitionErr
 			}
-			// An approve at a gate no review reached is refused before any
-			// write, so the task stays at its gate (component-next-action
-			// invariant 7; req-operator-next-action AC-1.4).
-			if err := store.UnreviewedApproveRefusal(lockedCtx, d.Store, current); err != nil {
+			// An approve that no review supports, or that leaves enforced risk
+			// rules short of agent approvals, is refused before any write, so
+			// the task stays at its gate. The state is read again here because
+			// a rating or a review can land after the route's own check.
+			if err := store.ApproveRefusal(lockedCtx, d.Store, current); err != nil {
 				return err
 			}
 			head := current.ReviewedHeadSHA

@@ -442,6 +442,7 @@ type TaskHead struct {
 // assembler so a list projection issues a fixed number of queries
 // (feature-operator-next-action, Input loading; component-persistence).
 type NextActionInputStore interface {
+	AgentReviewEvidenceStore
 	// ListNextActionEvents returns each requested task's events of
 	// NextActionEventKinds in (at, id) order. Tasks without one are absent.
 	ListNextActionEvents(ctx context.Context, taskIDs []string) (map[string][]core.Event, error)
