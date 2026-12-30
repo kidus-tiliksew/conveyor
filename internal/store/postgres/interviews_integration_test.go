@@ -26,6 +26,12 @@ func TestInterviewsMigrationIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A save also reads the receipts of the Build, which the next migration adds.
+	for range 2 {
+		if err := migrateControlPlaneToVersion(ctx, st.pool, interviewsMigrationVersion+1); err != nil {
+			t.Fatal(err)
+		}
+	}
 	created, err := st.CreateInterview(ctx, storetest.FullInterviewState())
 	if err != nil {
 		t.Fatal(err)

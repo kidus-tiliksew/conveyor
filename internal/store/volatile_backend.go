@@ -47,6 +47,8 @@ type volatileMemory struct {
 	feedbackReportState feedbackReportState
 	// interviews holds the requirement interviews under the memory mutex.
 	interviews map[memoryScopedKey]memoryInterview
+	// interviewBuilds holds the receipt of each built interview.
+	interviewBuilds map[memoryScopedKey]InterviewBuildReceipt
 	// companions holds the Companion tables under the memory mutex
 	// (component-companions).
 	companions companionState

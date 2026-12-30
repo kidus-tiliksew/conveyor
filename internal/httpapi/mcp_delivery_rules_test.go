@@ -193,6 +193,9 @@ var fa2ddeReached = []struct {
 		GET /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/review-rounds/{round}/summaries`},
+	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityConfirmDocuments, core.CapabilityCreateTasks}, `
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/build
+		POST /v1/workspaces/{workspace_id}/interviews/{id}/build`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityRequestChanges}, `
 		POST /v1/tasks/{id}/request-changes`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityProposeDocuments}, `
@@ -543,8 +546,17 @@ func TestFa2ddeReach(t *testing.T) {
 	router := newFa2ddeRouter(t)
 	guards := router.fa2ddeGuards(t)
 	routes := slices.Sorted(maps.Keys(guards))
+	// The role must hold every guard of the route. The last one alone can name a
+	// lower role than an earlier one needs.
 	holder := func(key string) string {
-		return fa2ddeOwner(fa2ddeRoles[guards[key][len(guards[key])-1]].holds)
+		for _, capability := range guards[key] {
+			role := fa2ddeRoles[capability].holds
+			if !slices.ContainsFunc(guards[key], func(guard core.Capability) bool { return !core.RoleAllows(role, guard) }) {
+				return fa2ddeOwner(role)
+			}
+		}
+		t.Fatalf("no role of the table holds every guard of %s", key)
+		return ""
 	}
 
 	t.Run("allow", func(t *testing.T) {

@@ -70,50 +70,58 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		return store.Crate{}, err
 	}
 	workspaceID := workspace(ctx)
-	crate := store.Crate{
-		ID: store.NewCrateID(), Workspace: workspaceID, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
-		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
-	}
-	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		if _, err := validateTaskContextTx(ctx, tx, workspaceID, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
-			return err
-		}
-		crate.Branch = input.Branch
-		if input.Branch != nil || input.AutoBranch {
-			if err := lockCrateBranches(ctx, tx, workspaceID); err != nil {
-				return err
-			}
-		}
-		if input.AutoBranch && input.Branch == nil {
-			// The collision read runs after the lock as a new READ
-			// COMMITTED statement, so it sees every branch a competitor
-			// committed (req-crates AC-7.5; component-crates invariant 43).
-			taken, err := crateBranchesTx(ctx, tx, workspaceID)
-			if err != nil {
-				return err
-			}
-			if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO crates (workspace_id, id, name, target_date, state, created_by, created_at, branch)
-VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6, $7)`, workspaceID, crate.ID, crate.Name, crate.TargetDate, crate.CreatedBy, crate.CreatedAt, crate.Branch); err != nil {
-			return err
-		}
-		if err := replaceCrateRequirementsTx(ctx, tx, workspaceID, crate.ID, crate.RequirementIDs); err != nil {
-			return err
-		}
-		_, err := insertWorkspaceEventRow(ctx, q, db.InsertWorkspaceEventParams{
-			WorkspaceID: workspaceID, Kind: store.CrateCreatedEvent, ActorID: actor.ID, ActorRole: string(actor.Role),
-			PayloadJson: store.CrateCreatedPayload(crate), At: timestamp(crate.CreatedAt),
-		})
-		return err
-	})
+	crate := newCrate(actor, workspaceID, input)
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error { return createCrateTx(ctx, tx, q, actor, input, &crate) })
 	if err != nil {
 		return store.Crate{}, err
 	}
 	store.ApplyCrateCounts(&crate, nil)
 	return crate, nil
+}
+
+func newCrate(actor store.Actor, workspaceID string, input store.CrateInput) store.Crate {
+	return store.Crate{
+		ID: store.NewCrateID(), Workspace: workspaceID, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
+		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
+	}
+}
+
+// createCrateTx stores a crate from newCrate and sets its branch.
+func createCrateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, actor store.Actor, input store.CrateInput, crate *store.Crate) error {
+	workspaceID := crate.Workspace
+	if _, err := validateTaskContextTx(ctx, tx, workspaceID, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
+		return err
+	}
+	crate.Branch = input.Branch
+	if input.Branch != nil || input.AutoBranch {
+		if err := lockCrateBranches(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+	}
+	if input.AutoBranch && input.Branch == nil {
+		// The collision read runs after the lock as a new READ
+		// COMMITTED statement, so it sees every branch a competitor
+		// committed.
+		taken, err := crateBranchesTx(ctx, tx, workspaceID)
+		if err != nil {
+			return err
+		}
+		if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO crates (workspace_id, id, name, target_date, state, created_by, created_at, branch)
+VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6, $7)`, workspaceID, crate.ID, crate.Name, crate.TargetDate, crate.CreatedBy, crate.CreatedAt, crate.Branch); err != nil {
+		return err
+	}
+	if err := replaceCrateRequirementsTx(ctx, tx, workspaceID, crate.ID, crate.RequirementIDs); err != nil {
+		return err
+	}
+	_, err := insertWorkspaceEventRow(ctx, q, db.InsertWorkspaceEventParams{
+		WorkspaceID: workspaceID, Kind: store.CrateCreatedEvent, ActorID: actor.ID, ActorRole: string(actor.Role),
+		PayloadJson: store.CrateCreatedPayload(*crate), At: timestamp(crate.CreatedAt),
+	})
+	return err
 }
 
 // lockCrateBranches takes the transaction advisory lock that serializes

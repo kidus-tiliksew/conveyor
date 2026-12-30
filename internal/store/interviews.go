@@ -60,7 +60,8 @@ type InterviewStore interface {
 	GetInterview(context.Context, string) (core.Interview, error)
 	// SaveInterview replaces the whole state when the stored revision is still
 	// the expected one, and returns the committed snapshot. It returns
-	// ErrInterviewConflict for a stale revision and never retries over it.
+	// ErrInterviewConflict for a stale revision and never retries over it. It
+	// returns ErrInterviewBuilt after a Build, which nothing can undo.
 	SaveInterview(ctx context.Context, id string, expectedRevision int64, state core.InterviewState) (core.Interview, error)
 }
 
@@ -70,7 +71,26 @@ type InterviewWrite struct {
 	Workspace string
 	Stored    []byte
 	State     core.InterviewState
+	Authors   map[string]core.DecisionParty
 	At        time.Time
+
+	writer core.DecisionParty
+}
+
+type interviewAgentKey struct{}
+
+// WithInterviewAgent marks that an agent, not the person whose credential it
+// uses, writes the interview text of this call.
+func WithInterviewAgent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interviewAgentKey{}, true)
+}
+
+// over names the authors of the decisions that this write saves over previous.
+func (w *InterviewWrite) over(previous core.Interview) error {
+	w.Authors = core.AttributeDecisions(previous, w.State, w.writer)
+	var err error
+	w.Stored, err = core.EncodeStoredInterview(w.State, w.Authors)
+	return err
 }
 
 // PrepareInterviewWrite checks the actor, the workspace and the state before a
@@ -94,7 +114,11 @@ func PrepareInterviewWrite(ctx context.Context, workspace string, state core.Int
 	if err != nil {
 		return InterviewWrite{}, err
 	}
-	return InterviewWrite{Workspace: workspace, Stored: raw, State: stored, At: time.Now().UTC().Truncate(time.Microsecond)}, nil
+	write := InterviewWrite{Workspace: workspace, State: stored, At: time.Now().UTC().Truncate(time.Microsecond), writer: core.DecisionHuman}
+	if agent, _ := ctx.Value(interviewAgentKey{}).(bool); agent || actor.Role == core.ActorCompanion {
+		write.writer = core.DecisionFactory
+	}
+	return write, write.over(core.Interview{})
 }
 
 // NewInterview is the first revision of a prepared state.
@@ -103,12 +127,26 @@ func (w InterviewWrite) NewInterview() (core.Interview, error) {
 	if _, err := rand.Read(random); err != nil {
 		return core.Interview{}, err
 	}
-	return core.Interview{ID: "int_" + hex.EncodeToString(random), WorkspaceID: w.Workspace, Revision: 1, CreatedAt: w.At, UpdatedAt: w.At, State: w.State}, nil
+	return core.Interview{ID: "int_" + hex.EncodeToString(random), WorkspaceID: w.Workspace, Revision: 1, CreatedAt: w.At, UpdatedAt: w.At, State: w.State, DecisionAuthors: w.Authors}, nil
 }
 
-// Replace is the revision after the one that this write replaces.
-func (w InterviewWrite) Replace(id string, revision int64, createdAt time.Time) core.Interview {
-	return core.Interview{ID: id, WorkspaceID: w.Workspace, Revision: revision + 1, CreatedAt: createdAt.UTC(), UpdatedAt: w.At, State: w.State}
+// Replace checks the stored draft that a backend holds under its lock and gives
+// the revision after it. It sets the stored form that the backend then writes.
+func (w *InterviewWrite) Replace(id string, stored []byte, revision, expectedRevision int64, built bool, createdAt time.Time) (core.Interview, error) {
+	if built {
+		return core.Interview{}, ErrInterviewBuilt
+	}
+	if revision != expectedRevision {
+		return core.Interview{}, ErrInterviewConflict
+	}
+	var previous core.Interview
+	if err := previous.DecodeStoredInterview(stored); err != nil {
+		return core.Interview{}, err
+	}
+	if err := w.over(previous); err != nil {
+		return core.Interview{}, err
+	}
+	return core.Interview{ID: id, WorkspaceID: w.Workspace, Revision: revision + 1, CreatedAt: createdAt.UTC(), UpdatedAt: w.At, State: w.State, DecisionAuthors: w.Authors}, nil
 }
 
 // InterviewEvent is the audit event of one committed write.

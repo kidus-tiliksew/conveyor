@@ -20,7 +20,8 @@ const (
 	interviewPage      = `SELECT id, revision, project_kind, repository, created_at, updated_at FROM requirement_interviews WHERE workspace_id=? ORDER BY updated_at DESC, id LIMIT ? OFFSET ?`
 	// The lock, the revision and the state share one row, so the next holder
 	// reads the revision that the previous holder committed.
-	interviewLock   = `SELECT revision, created_at FROM requirement_interviews WHERE workspace_id=? AND id=? FOR UPDATE`
+	interviewLock   = `SELECT revision, state, created_at, updated_at FROM requirement_interviews WHERE workspace_id=? AND id=? FOR UPDATE`
+	interviewBuilt  = `SELECT COUNT(*) FROM interview_builds WHERE workspace_id=? AND interview_id=?`
 	interviewUpdate = `UPDATE requirement_interviews SET revision=revision+1, project_kind=?, repository=?, state=?, updated_at=? WHERE workspace_id=? AND id=? AND revision=?`
 )
 
@@ -96,7 +97,7 @@ func (s *Store) GetInterview(ctx context.Context, id string) (core.Interview, er
 		return core.Interview{}, notFound(err, "interview %s", id)
 	}
 	interview.CreatedAt, interview.UpdatedAt = interview.CreatedAt.UTC(), interview.UpdatedAt.UTC()
-	interview.State, err = core.DecodeInterviewState([]byte(stored))
+	err = interview.DecodeStoredInterview([]byte(stored))
 	return interview, err
 }
 
@@ -115,12 +116,20 @@ func (s *Store) SaveInterview(ctx context.Context, id string, expectedRevision i
 	var interview core.Interview
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		var revision int64
-		var createdAt time.Time
-		if err := tx.QueryRowContext(ctx, interviewLock, ws, id).Scan(&revision, &createdAt); err != nil {
+		var stored string
+		var createdAt, updatedAt time.Time
+		if err := tx.QueryRowContext(ctx, interviewLock, ws, id).Scan(&revision, &stored, &createdAt, &updatedAt); err != nil {
 			return notFound(err, "interview %s", id)
 		}
-		if revision != expectedRevision {
-			return store.ErrInterviewConflict
+		// A Build holds the same row lock until its receipt is stored. The two
+		// rows share one partition, so the lock shows the receipt too.
+		var built int
+		if err := tx.QueryRowContext(ctx, interviewBuilt, ws, id).Scan(&built); err != nil {
+			return err
+		}
+		var err error
+		if interview, err = write.Replace(id, []byte(stored), revision, expectedRevision, built > 0, createdAt); err != nil {
+			return err
 		}
 		result, err := tx.ExecContext(ctx, interviewUpdate, string(write.State.ProjectKind), write.State.Repository, string(write.Stored), write.At, ws, id, expectedRevision)
 		if err != nil {
@@ -131,7 +140,6 @@ func (s *Store) SaveInterview(ctx context.Context, id string, expectedRevision i
 		} else if changed != 1 {
 			return store.ErrInterviewConflict
 		}
-		interview = write.Replace(id, expectedRevision, createdAt)
 		return insertWorkspaceEvent(ctx, tx, store.InterviewEvent(store.InterviewSavedEvent, interview))
 	})
 	if err != nil {

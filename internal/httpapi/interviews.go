@@ -25,6 +25,7 @@ const interviewBodyLimit = 2 * core.InterviewStateMaxBytes
 const (
 	interviewConflictMessage = "Another client saved this interview first, and this save changed nothing. Read the interview again, apply your change to that state, and save with its revision."
 	interviewNotFoundMessage = "The interview was not found."
+	interviewBuiltMessage    = "This interview was already built, so it cannot change or be built again. This request changed nothing. Read its build to see what it created."
 )
 
 var (
@@ -103,6 +104,10 @@ func (s *Server) mountInterviewRoutes(r chi.Router) {
 	r.With(s.requireInterviewAccess).Put(base+"/{id}", s.putInterview)
 	r.With(s.requireInterviewAccess).Get(base+"/{id}/documents", s.listInterviewDocuments)
 	r.With(s.requireInterviewAccess).Get(base+"/{id}/decisions", s.listInterviewDecisions)
+	// Build confirms documents, can set a mode and files tasks, so permission to
+	// draft an interview is not enough for it, and no Companion reaches it.
+	r.With(s.requirePerson(store.InterviewBuildCapabilities...)).Get(base+"/{id}/build", s.getInterviewBuild)
+	r.With(s.requirePerson(store.InterviewBuildCapabilities...)).Post(base+"/{id}/build", s.postInterviewBuild)
 }
 
 func writeInterviewRefusal(w http.ResponseWriter, status int, code, message string) {
@@ -118,6 +123,8 @@ func writeInterviewError(w http.ResponseWriter, r *http.Request, err error) {
 		writeInterviewRefusal(w, http.StatusBadRequest, "invalid_interview", err.Error())
 	case errors.Is(err, store.ErrInterviewConflict):
 		writeInterviewRefusal(w, http.StatusConflict, "interview_conflict", interviewConflictMessage)
+	case errors.Is(err, store.ErrInterviewBuilt):
+		writeInterviewRefusal(w, http.StatusConflict, "interview_built", interviewBuiltMessage)
 	case errors.Is(err, errInterviewNotFound):
 		writeInterviewRefusal(w, http.StatusNotFound, "interview_not_found", interviewNotFoundMessage)
 	case errors.Is(err, store.ErrNotFound):

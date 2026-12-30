@@ -51,22 +51,28 @@ func (m *volatileMemory) setDecisionMode(ctx context.Context, workspace string, 
 	if _, err := m.decisionModesLocked(workspace, target); err != nil {
 		return DecisionModeSetting{}, err
 	}
-	key := memoryDecisionModeKey{workspace, target}
-	if old := m.decisionModes[key]; old != mode {
-		if m.decisionModes == nil {
-			m.decisionModes = map[memoryDecisionModeKey]core.DecisionMode{}
-		}
-		m.decisionModes[key] = mode
-		m.appendEventLocked(ctx, DecisionModeEvent(target, old, mode))
-		if err := RequireNarrowedConfirmations(ctx, m.decisionRowsLocked(ctx), ""); err != nil {
-			return DecisionModeSetting{}, err
-		}
+	if err := m.writeDecisionModeLocked(ctx, workspace, target, mode); err != nil {
+		return DecisionModeSetting{}, err
 	}
 	modes, err := m.decisionModesLocked(workspace, target)
 	if err != nil {
 		return DecisionModeSetting{}, err
 	}
 	return ProjectDecisionMode(target.Scope, modes), nil
+}
+
+func (m *memory) writeDecisionModeLocked(ctx context.Context, workspace string, target DecisionModeTarget, mode core.DecisionMode) error {
+	key := memoryDecisionModeKey{workspace, target}
+	old := m.decisionModes[key]
+	if old == mode {
+		return nil
+	}
+	if m.decisionModes == nil {
+		m.decisionModes = map[memoryDecisionModeKey]core.DecisionMode{}
+	}
+	m.decisionModes[key] = mode
+	m.appendEventLocked(ctx, DecisionModeEvent(target, old, mode))
+	return RequireNarrowedConfirmations(ctx, m.decisionRowsLocked(ctx), "")
 }
 
 // TaskDecisionModes implements DecisionModeStore.
