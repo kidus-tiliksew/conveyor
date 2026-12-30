@@ -279,33 +279,43 @@ func TestAssessDecisionSafetyKeepsMatchBounds(t *testing.T) {
 	}
 	// A bar marks each place where the sentence can wrap.
 	for text, stop := range map[string]DecisionStop{
-		"Guests open /files?view=all to|read them.":                         DecisionStopDataAccess,
-		"Guests using the \"Ready? Go\" option can|read every file.":        DecisionStopDataAccess,
-		"Guests using the “Ready! Go”|option can read every file.":          DecisionStopDataAccess,
-		"Guests using the ‘Ready? Go’ option can|read every file.":          DecisionStopDataAccess,
-		"Guests using the 'Ready? Go' option can|read every file.":          DecisionStopDataAccess,
-		"Guests using the ‘Don’t wait! Go’ option can|read every file.":     DecisionStopDataAccess,
-		"Guests using the 'Don't wait! Go' option can|read every file.":     DecisionStopDataAccess,
-		"Guests using the `Ready? Go` option can|read every file.":          DecisionStopDataAccess,
-		"Guests using the [Ready? Go](/go) option can|read every file.":     DecisionStopDataAccess,
-		"Guests (are they ready? Yes) can|read every file.":                 DecisionStopDataAccess,
-		"Guests (in (a) or (b), ready? Yes) can|read every file.":           DecisionStopDataAccess,
-		"Guests who press “Ready?”|can read every file.":                    DecisionStopDataAccess,
-		"Guests who press 'Ready!'|can read every file.":                    DecisionStopDataAccess,
-		"This replaces “Ready?”|DEC-12.":                                    DecisionStopHumanOwned,
-		"Guests can:|- read every file":                                     DecisionStopDataAccess,
-		"Guests " + strings.Repeat("x", 58) + "|read files.":                DecisionStopDataAccess,
-		"Guests " + strings.Repeat("x", 59) + "|read files.":                "",
-		"The reader asks “Any guests?”|Read every file.":                    "",
-		"The reader says “Hello guests!”|Read every file.":                  "",
-		"The reader asks \"Any guests?\"|Read every file.":                  "",
-		"The reader asks ‘Any guests?’|Read every file.":                    "",
-		"The reader asks 'Any guests?'|Read every file.":                    "",
-		"The reader greets people it knows (even guests!)|Read every file.": "",
-		"The reader asks (“Any guests?”)|“Read every file.”":                "",
-		"The reader's log greets guests?|Read the readers' files.":          "",
-		"The reader says \"Hi guests. Bye\"|and can read every file.":       "",
-		"The \"Ready? Go\" option greets guests!|Read every file.":          "",
+		"Guests in the “Ready?” Slack channel can|read every file.":               DecisionStopDataAccess,
+		"Guests in the 'Ready!' Slack channel can|read every file.":               DecisionStopDataAccess,
+		"Guests in the (new!) Slack channel can|read every file.":                 DecisionStopDataAccess,
+		"Guests who press “Ready?”|Can read every file.":                          DecisionStopDataAccess,
+		"Guests that the bot asks “Are you ready?” On Slack can|read every file.": DecisionStopDataAccess,
+		"The new “Guests!” Slack channel can|read every file.":                    DecisionStopDataAccess,
+		"“Guests!” Slack channels can|read every file.":                           DecisionStopDataAccess,
+		"The reader asks guests “Are you ready?”|Then it stops.":                  "",
+		"“Any guests?”|Read every file.":                                          "",
+		"The prompt is: “Any guests?”|Read every file.":                           "",
+		"The reader replies, “No guests!”|Read every file.":                       "",
+		"Guests open /files?view=all to|read them.":                               DecisionStopDataAccess,
+		"Guests using the \"Ready? Go\" option can|read every file.":              DecisionStopDataAccess,
+		"Guests using the “Ready! Go”|option can read every file.":                DecisionStopDataAccess,
+		"Guests using the ‘Ready? Go’ option can|read every file.":                DecisionStopDataAccess,
+		"Guests using the 'Ready? Go' option can|read every file.":                DecisionStopDataAccess,
+		"Guests using the ‘Don’t wait! Go’ option can|read every file.":           DecisionStopDataAccess,
+		"Guests using the 'Don't wait! Go' option can|read every file.":           DecisionStopDataAccess,
+		"Guests using the `Ready? Go` option can|read every file.":                DecisionStopDataAccess,
+		"Guests using the [Ready? Go](/go) option can|read every file.":           DecisionStopDataAccess,
+		"Guests (are they ready? Yes) can|read every file.":                       DecisionStopDataAccess,
+		"Guests (in (a) or (b), ready? Yes) can|read every file.":                 DecisionStopDataAccess,
+		"Guests who press “Ready?”|can read every file.":                          DecisionStopDataAccess,
+		"Guests who press 'Ready!'|can read every file.":                          DecisionStopDataAccess,
+		"This replaces “Ready?”|DEC-12.":                                          DecisionStopHumanOwned,
+		"Guests can:|- read every file":                                           DecisionStopDataAccess,
+		"Guests " + strings.Repeat("x", 58) + "|read files.":                      DecisionStopDataAccess,
+		"Guests " + strings.Repeat("x", 59) + "|read files.":                      "",
+		"The reader asks “Any guests?”|Read every file.":                          "",
+		"The reader says “Hello guests!”|Read every file.":                        "",
+		"The reader asks \"Any guests?\"|Read every file.":                        "",
+		"The reader asks ‘Any guests?’|Read every file.":                          "",
+		"The reader asks 'Any guests?'|Read every file.":                          "",
+		"The reader asks (“Any guests?”)|“Read every file.”":                      "",
+		"The reader's log greets guests?|Read the readers' files.":                "",
+		"The reader says \"Hi guests. Bye\"|and can read every file.":             "",
+		"The \"Ready? Go\" option greets guests!|Read every file.":                "",
 	} {
 		for _, lineBreak := range []string{" ", "\n", "\r\n\t"} {
 			policy := assess(strings.ReplaceAll(text, "|", lineBreak))
@@ -313,6 +323,17 @@ func TestAssessDecisionSafetyKeepsMatchBounds(t *testing.T) {
 				stop != "" && (!slices.Equal(policy.Stops, []DecisionStop{stop}) || policy.Refusal("") == "") {
 				t.Errorf("%q with %q: policy=%+v, want stop %q", text, lineBreak, policy, stop)
 			}
+		}
+	}
+	// A quoted question still belongs to the words before it, also far into a
+	// long sentence, and a text full of such questions stays quick to read.
+	for text, stop := range map[string]DecisionStop{
+		"The bot tells guests and asks “Do you read files?” Then it stops.":                                          DecisionStopDataAccess,
+		strings.Repeat("it asks “a b?” Then ", 100) + "guests hear it as it asks “Do you read files?” Then it stops": DecisionStopDataAccess,
+		strings.Repeat("it asks “a b?” Then ", 1600):                                                                 "",
+	} {
+		if policy := assess(text); slices.Contains(policy.Stops, DecisionStopDataAccess) != (stop != "") {
+			t.Errorf("%.80q: policy=%+v", text, policy)
 		}
 	}
 	// The kind of effect decides which gap comes first, not its place in the text.

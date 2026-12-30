@@ -229,28 +229,42 @@ func decisionSentences(fields ...string) []string {
 // closes it.
 var decisionQuotes = map[rune]rune{'"': '"', '“': '”', '‘': '’', '\'': '\'', '«': '»', '`': '`', '(': ')', '[': ']'}
 
+// decisionQuoteLead is how much text before a quoted question is read with it.
+// It leaves room for the words of a match and the distance between them.
+const decisionQuoteLead = 200
+
 // splitDecisionSentences returns the sentences of one line. A period ends a
 // match everywhere. A question or exclamation mark ends a sentence only before a
 // space, so that one in a URL does not. Inside quotes or parentheses, as in the
 // name of a button, it belongs to the sentence around them: a split there would
 // hide an effect which that sentence states.
+//
+// A quoted question can still come before a new sentence, and its words must not
+// join that one. The text around the quote can be one sentence in either case,
+// and nothing here can tell. So the quote with the text before it is one result,
+// and the text around it is another, with the quoted words masked at the same length.
 func splitDecisionSentences(line string) []string {
 	var sentences []string
 	text := []rune(line)
 	closing := decisionQuoteEnds(text)
-	start, quoteEnd := 0, -1
+	start, quote, quoteEnd := 0, -1, -1
 	for i, mark := range text {
 		if end, opens := closing[i]; opens && i > quoteEnd {
-			quoteEnd = end
+			quote, quoteEnd = i, end
 		}
-		ends := mark == '.'
-		switch {
-		case i == quoteEnd:
-			ends = ends || quoteEndsSentence(text, i)
-		case i > quoteEnd && (mark == '?' || mark == '!'):
-			ends = i+1 == len(text) || unicode.IsSpace(text[i+1])
+		if i == quoteEnd && start <= quote && quotesQuestion(text, start, quote, i) {
+			// The whole sentence again for each quote would make a long text
+			// slow to read.
+			from := max(start, quote-decisionQuoteLead)
+			for from > start && !unicode.IsSpace(text[from-1]) {
+				from--
+			}
+			sentences = append(sentences, string(text[from:i+1]))
+			for masked := quote + 1; masked < i; masked++ {
+				text[masked] = '_'
+			}
 		}
-		if ends {
+		if mark == '.' || i > quoteEnd && (mark == '?' || mark == '!') && (i+1 == len(text) || unicode.IsSpace(text[i+1])) {
 			sentences = append(sentences, string(text[start:i+1]))
 			start = i + 1
 		}
@@ -286,23 +300,50 @@ func decisionQuoteEnds(text []rune) map[int]int {
 	return ends
 }
 
-// quoteEndsSentence reports whether the quote that closes at end also ends the
-// sentence around it. It does when a question or exclamation mark comes last
-// inside it and a capitalized word follows. An identifier in capitals does not
-// start a sentence, because the words before the quote can refer to it.
-func quoteEndsSentence(text []rune, end int) bool {
+// decisionSpeech holds the words that introduce a quoted sentence, unlike the
+// words that lead to a quoted name.
+var decisionSpeech = func() map[string]bool {
+	words := map[string]bool{}
+	for _, word := range strings.Fields("ask asks asked say says said reply replies replied answer answers answered respond responds responded " +
+		"exclaim exclaims exclaimed shout shouts shouted wonder wonders wondered print prints printed show shows showed display displays displayed") {
+		words[word] = true
+	}
+	return words
+}()
+
+// quotesQuestion reports whether the quote from open to end is a whole question
+// or exclamation that a new sentence can follow. The name of a button or a
+// channel can look the same, so the words before the quote must introduce
+// speech. A quote with nothing or a colon before it needs more than one word.
+// When in doubt the answer is no: that keeps the words together, and a false
+// match costs one question.
+func quotesQuestion(text []rune, start, open, end int) bool {
 	last := end
-	for last >= 0 && isDecisionQuote(text[last]) {
+	for last > open && isDecisionQuote(text[last]) {
 		last--
 	}
-	if last < 0 || text[last] != '?' && text[last] != '!' || end+1 == len(text) || !unicode.IsSpace(text[end+1]) {
+	if text[last] != '?' && text[last] != '!' || end+1 == len(text) || !unicode.IsSpace(text[end+1]) {
 		return false
 	}
 	next := end + 1
 	for next < len(text) && (unicode.IsSpace(text[next]) || isDecisionQuote(text[next])) {
 		next++
 	}
-	return next < len(text) && unicode.IsUpper(text[next]) && (next+1 == len(text) || !unicode.IsUpper(text[next+1]))
+	if next == len(text) || !unicode.IsUpper(text[next]) {
+		return false
+	}
+	before := open
+	for before > start && (unicode.IsSpace(text[before-1]) || text[before-1] == ',') {
+		before--
+	}
+	if before == start || text[before-1] == ':' {
+		return slices.ContainsFunc(text[open:last], unicode.IsSpace)
+	}
+	word := before
+	for word > start && unicode.IsLetter(text[word-1]) {
+		word--
+	}
+	return decisionSpeech[strings.ToLower(string(text[word:before]))]
 }
 
 func isDecisionQuote(mark rune) bool {
