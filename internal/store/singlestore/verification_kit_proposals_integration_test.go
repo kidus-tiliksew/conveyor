@@ -39,9 +39,9 @@ func TestVerificationKitProposalsIntegration(t *testing.T) {
 	other.Scenario = "Another scenario."
 	// The events table is renamed away, so each event insert fails after the
 	// row's write.
-	exec(`ALTER TABLE events RENAME TO events_away`)
+	exec(`ALTER TABLE events_columnstore RENAME TO events_columnstore_away`)
 	t.Cleanup(func() {
-		if _, err := st.db.Exec(`ALTER TABLE events_away RENAME TO events`); err != nil {
+		if _, err := st.db.Exec(`ALTER TABLE events_columnstore_away RENAME TO events_columnstore`); err != nil {
 			t.Error(err)
 		}
 	})
