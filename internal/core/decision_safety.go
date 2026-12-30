@@ -158,23 +158,27 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 	}
 	// The rejected alternatives are not part of the choice, so their words do
 	// not count against it.
-	choice := strings.Join(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, other...), "\n")
+	choice := decisionSentences(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, other...)...)
 	for _, match := range decisionStopText {
-		if match.pattern.MatchString(choice) {
+		if slices.ContainsFunc(choice, match.pattern.MatchString) {
 			stop(match.stop)
 		}
 	}
 	for _, mention := range decisionMentionText {
-		if found := mention.pattern.FindString(choice); found != "" {
-			gap("its text says %q, which leaves the effect %q open", found, mention.label)
+		for _, text := range choice {
+			if found := mention.pattern.FindString(text); found != "" {
+				gap("its text says %q, which leaves the effect %q open", found, mention.label)
+			}
 		}
 	}
-	for _, phrase := range decisionOverridePhrase.FindAllString(choice, -1) {
-		for _, id := range decisionTokenPattern.FindAllString(phrase, -1) {
-			// The store checks who owns the decision that Supersedes names. Any
-			// other one is overridden without that check.
-			if id != d.Supersedes {
-				stop(DecisionStopHumanOwned)
+	for _, text := range choice {
+		for _, phrase := range decisionOverridePhrase.FindAllString(text, -1) {
+			for _, id := range decisionTokenPattern.FindAllString(phrase, -1) {
+				// The store checks who owns the decision that Supersedes names. Any
+				// other one is overridden without that check.
+				if id != d.Supersedes {
+					stop(DecisionStopHumanOwned)
+				}
 			}
 		}
 	}
@@ -200,8 +204,36 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 	return policy
 }
 
+var (
+	decisionBlankLines = regexp.MustCompile(`\n(?:[\t\v\f\r\p{Zs}]*\n)+`)
+	decisionLineWrap   = regexp.MustCompile(`[\t\v\f\r\p{Zs}]*\n[\t\v\f\r\p{Zs}]*`)
+	// A question or exclamation mark inside a word, as in a URL, ends nothing.
+	// Splitting there would hide an effect that the sentence states.
+	decisionSentenceEnd = regexp.MustCompile(`\.|[?!](?:[\t\v\f\r\p{Zs}]|$)`)
+)
+
+// decisionSentences returns the sentences of each field in order, each on one
+// line. An author can wrap a sentence anywhere, so a single line break must not
+// hide an effect. Words from two fields, paragraphs or sentences never state an
+// effect together, so they stay apart.
+func decisionSentences(fields ...string) []string {
+	var sentences []string
+	for _, field := range fields {
+		field = strings.Trim(strings.ReplaceAll(field, "\r\n", "\n"), "\n")
+		for _, paragraph := range decisionBlankLines.Split(field, -1) {
+			line := decisionLineWrap.ReplaceAllString(paragraph, " ")
+			// The line holds no other line break, so one can mark each end.
+			marked := decisionSentenceEnd.ReplaceAllString(line, "${0}\n")
+			sentences = append(sentences, strings.Split(marked, "\n")...)
+		}
+	}
+	return sentences
+}
+
 // splitDecisionEffects returns the value of each effect line under an Effects
-// heading and the rest of the context. A line inside a fence is an example.
+// heading and the rest of the context. A line inside a fence is an example. A
+// blank line takes the place of each effect line, so that the text before and
+// after it does not read as one sentence.
 func splitDecisionEffects(context string) (map[string][]string, string) {
 	stated, rest := map[string][]string{}, []string{}
 	fence, inside := "", false
@@ -221,6 +253,7 @@ func splitDecisionEffects(context string) (map[string][]string, string) {
 			} else if effect := decisionEffectLine.FindStringSubmatch(line); inside && effect != nil {
 				label := strings.ToLower(effect[1])
 				stated[label] = append(stated[label], strings.TrimSpace(effect[2]))
+				rest = append(rest, "")
 				continue
 			}
 		}
