@@ -299,7 +299,7 @@ func TestRoleForumCapabilityMatrix(t *testing.T) {
 // refuses unknown values (req-companion-connections AC-2.1, AC-2.3;
 // component-companions invariants 1 and 2).
 func TestCompanionCapabilityAndStageHelpers(t *testing.T) {
-	wantCapabilities := []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges}
+	wantCapabilities := []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges, CapabilityRunInterviews}
 	got := CompanionCapabilities()
 	if !slices.Equal(got, wantCapabilities) {
 		t.Fatalf("companion capabilities = %v, want %v", got, wantCapabilities)
@@ -316,6 +316,12 @@ func TestCompanionCapabilityAndStageHelpers(t *testing.T) {
 	for _, capability := range []Capability{CapabilityViewWorkspace, CapabilityProposeDocuments, CapabilityConfirmDocuments, CapabilityManageMembership, CapabilityCreateTasks, CapabilitySetAssignee, CapabilityOperateGates, CapabilityRecoverWork, CapabilityManageWorkspace, CapabilityManageReferenceDocuments, CapabilityForumModerate, "", "Claim_Work", "unknown"} {
 		if IsCompanionCapability(capability) {
 			t.Fatalf("%q is inside the companion ceiling", capability)
+		}
+	}
+	// A person runs interviews with propose_documents, so no role lists the grant.
+	for _, role := range WorkspaceRoles() {
+		if RoleAllows(role, CapabilityRunInterviews) {
+			t.Fatalf("role %s holds the Companion's interview grant", role)
 		}
 	}
 	wantStages := []string{"plan", "implement", "verify", "review", "risk"}

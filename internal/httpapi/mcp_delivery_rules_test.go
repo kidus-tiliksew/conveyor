@@ -196,6 +196,12 @@ var fa2ddeReached = []struct {
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityRequestChanges}, `
 		POST /v1/tasks/{id}/request-changes`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityProposeDocuments}, `
+		POST /v1/workspaces/{workspace_id}/interviews
+		GET /v1/workspaces/{workspace_id}/interviews
+		GET /v1/workspaces/{workspace_id}/interviews/{id}
+		PUT /v1/workspaces/{workspace_id}/interviews/{id}
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/documents
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions
 		POST /v1/requirements
 		POST /v1/requirements/{id}/versions
 		POST /v1/system-designs

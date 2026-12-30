@@ -1,0 +1,466 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+)
+
+const interviewsPath = "/v1/workspaces/alpha/interviews"
+
+// interviewStateMap is the full fixture state as a JSON client holds it.
+func interviewStateMap(t *testing.T) map[string]any {
+	t.Helper()
+	raw, err := core.EncodeInterviewState(storetest.FullInterviewState())
+	requireOKHTTP(t, err)
+	var state map[string]any
+	requireOKHTTP(t, json.Unmarshal(raw, &state))
+	return state
+}
+
+func interviewRequest(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(fields)
+	requireOKHTTP(t, err)
+	return string(raw)
+}
+
+func (h *forumHarness) interviewCompanion(name string, capabilities ...string) (string, string) {
+	h.t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "capabilities": capabilities, "allowed_stages": []string{"plan", "implement", "verify", "review", "risk"}})
+	record, token := h.createCompanion(h.operator(), "alpha", string(body))
+	return record["id"].(string), token
+}
+
+func (h *forumHarness) interviewEvents() []core.Event {
+	h.t.Helper()
+	events, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), "")
+	requireOKHTTP(h.t, err)
+	var out []core.Event
+	for _, event := range events {
+		if strings.HasPrefix(event.Kind, "interview.") {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// Each client reads exactly what the other one saved.
+//
+// case: req-requirement-interview AC-6.1
+func TestInterviewResumesAcrossClients(t *testing.T) {
+	h := newMCPForumHarness(t)
+	companionID, companion := h.interviewCompanion("Interviewer", "run_interviews")
+	person := h.tokens[core.WorkspaceRoleContributor]
+	same := func(step string, got, want map[string]any) {
+		t.Helper()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s:\n got %v\nwant %v", step, got, want)
+		}
+	}
+
+	state := interviewStateMap(t)
+	created := h.want(http.StatusCreated, person, http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
+	id := created["id"].(string)
+	path := interviewsPath + "/" + id
+	same("created state", created["state"].(map[string]any), state)
+	// case: req-requirement-interview AC-3.1
+	if topics := created["undecided_topics"]; !reflect.DeepEqual(topics, []any{map[string]any{"topic": "Refunds", "question_id": "q-2"}}) {
+		t.Fatalf("undecided topics = %v", topics)
+	}
+	same("MCP resume", h.mcpOK(companion, "get_interview", map[string]any{"workspace_id": "alpha", "interview_id": id}), created)
+
+	for revision, mode := range []any{
+		map[string]any{"mode": "ask", "scope": "workspace"}, map[string]any{"mode": "auto", "scope": "crate"}, map[string]any{"mode": "product_only", "scope": "crate"}, nil,
+	} {
+		// Each save also removes a node and every decision.
+		state = interviewStateMap(t)
+		state["proposed_mode"] = mode
+		state["requirements"] = state["requirements"].([]any)[1:]
+		state["decisions"] = []any{}
+		saved := h.mcpOK(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "expected_revision": revision + 1, "state": state})
+		same("saved state", saved["state"].(map[string]any), state)
+		same("HTTP resume", h.want(http.StatusOK, person, http.MethodGet, path, ""), saved)
+	}
+	state["requirements"] = []any{}
+	saved := h.want(http.StatusOK, person, http.MethodPut, path, interviewRequest(t, map[string]any{"expected_revision": 5, "state": state}))
+	same("MCP resume of an HTTP save", h.mcpOK(companion, "get_interview", map[string]any{"workspace_id": "alpha", "interview_id": id}), saved)
+
+	list := h.want(http.StatusOK, person, http.MethodGet, interviewsPath, "")
+	same("list", h.mcpOK(companion, "list_interviews", map[string]any{"workspace_id": "alpha"}), list)
+	item := list["items"].([]any)[0].(map[string]any)
+	if list["total"] != 1.0 || item["id"] != id || item["revision"] != 6.0 || item["state"] != nil {
+		t.Fatalf("list = %v", list)
+	}
+	started := h.mcpOK(companion, "create_interview", map[string]any{"workspace_id": "alpha", "state": state})
+	same("HTTP resume of an MCP interview", h.want(http.StatusOK, person, http.MethodGet, interviewsPath+"/"+started["id"].(string), ""), started)
+
+	// Each event names the client that wrote, and none holds interview text.
+	actors := map[string]int{}
+	for _, event := range h.interviewEvents() {
+		actors[event.ActorID]++
+		if strings.Contains(string(event.Payload), "Refunds") {
+			t.Fatalf("event payload holds interview text: %s", event.Payload)
+		}
+	}
+	if want := map[string]int{store.UserActorID(h.users[core.WorkspaceRoleContributor]): 2, "companion:" + companionID: 5}; !reflect.DeepEqual(actors, want) {
+		t.Fatalf("event actors = %v, want %v", actors, want)
+	}
+	// No proposal reached the workspace's own mode.
+	if mode := h.want(http.StatusOK, person, http.MethodGet, "/v1/workspaces/alpha/decision-mode", ""); mode["mode"] != nil {
+		t.Fatalf("workspace mode = %v", mode)
+	}
+}
+
+func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
+	h := newMCPForumHarness(t)
+	_, companion := h.interviewCompanion("Interviewer", "run_interviews")
+	person := h.tokens[core.WorkspaceRoleContributor]
+	state := interviewStateMap(t)
+	created := h.want(http.StatusCreated, person, http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
+	id := created["id"].(string)
+	path := interviewsPath + "/" + id
+	saved := h.want(http.StatusOK, person, http.MethodPut, path, interviewRequest(t, map[string]any{"expected_revision": 1, "state": state}))
+	events := len(h.interviewEvents())
+
+	partial := interviewStateMap(t)
+	delete(partial, "decisions")
+	twice := interviewStateMap(t)
+	twice["requirements"] = append(twice["requirements"].([]any), twice["requirements"].([]any)[0])
+	for name, c := range map[string]struct {
+		status int
+		code   string
+		body   string
+	}{
+		"stale":            {http.StatusConflict, "interview_conflict", interviewRequest(t, map[string]any{"expected_revision": 1, "state": state})},
+		"partial":          {http.StatusBadRequest, "invalid_interview", interviewRequest(t, map[string]any{"expected_revision": 2, "state": partial})},
+		"repeated node":    {http.StatusBadRequest, "invalid_interview", interviewRequest(t, map[string]any{"expected_revision": 2, "state": twice})},
+		"half an escape":   {http.StatusBadRequest, "invalid_interview", strings.Replace(interviewRequest(t, map[string]any{"expected_revision": 2, "state": state}), "Keep the URLs.", `\ud83d`, 1)},
+		"no revision":      {http.StatusBadRequest, "invalid_request", interviewRequest(t, map[string]any{"state": state})},
+		"part of revision": {http.StatusBadRequest, "invalid_request", interviewRequest(t, map[string]any{"expected_revision": 1.5, "state": state})},
+		"extra field":      {http.StatusBadRequest, "invalid_request", interviewRequest(t, map[string]any{"expected_revision": 2, "state": state, "confirm": true})},
+		"not JSON":         {http.StatusBadRequest, "invalid_request", `[]`},
+	} {
+		got := h.want(c.status, person, http.MethodPut, path, c.body)
+		if got["error"] != c.code || got["message"] == "" {
+			t.Errorf("%s: %v, want %s", name, got, c.code)
+		}
+	}
+	args := func(revision any, state map[string]any) map[string]any {
+		return map[string]any{"workspace_id": "alpha", "interview_id": id, "expected_revision": revision, "state": state}
+	}
+	h.mcpRefused(companion, "save_interview", args(1, state), "interview_conflict: ")
+	h.mcpRefused(companion, "save_interview", args(2, partial), "invalid_interview: ")
+	h.mcpRefused(companion, "save_interview", args(1.5, state), "expected_revision must be a whole number")
+	h.mcpRefused(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "state": state}, "expected_revision is required")
+	h.mcpRefused(companion, "create_interview", map[string]any{"workspace_id": "alpha", "state": state, "confirm": true}, "unknown argument")
+	h.mcpRefused(companion, "get_interview", map[string]any{"workspace_id": "alpha", "interview_id": "int_missing"}, "interview_not_found: ")
+	if response := h.do(person, http.MethodPost, interviewsPath, `{"state":"`+strings.Repeat("a", interviewBodyLimit)+`"}`); response.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("large body: %d", response.Code)
+	}
+	if got := h.want(http.StatusOK, person, http.MethodGet, path, ""); !reflect.DeepEqual(got, saved) || len(h.interviewEvents()) != events {
+		t.Fatalf("a refused save changed the interview or its events: %v", got)
+	}
+}
+
+func TestInterviewStoresNoCredential(t *testing.T) {
+	h := newMCPForumHarness(t)
+	const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	state := interviewStateMap(t)
+	state["existing_behavior"] = "Deploys with " + secret
+	created := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
+	stored, err := h.st.GetInterview(store.WithWorkspace(h.system, "alpha"), created["id"].(string))
+	requireOKHTTP(t, err)
+	if strings.Contains(stored.State.ExistingBehavior, secret) || !strings.HasPrefix(stored.State.ExistingBehavior, "Deploys with ") {
+		t.Fatalf("stored text = %q", stored.State.ExistingBehavior)
+	}
+}
+
+func TestInterviewAccess(t *testing.T) {
+	h := newMCPForumHarness(t)
+	state := interviewStateMap(t)
+	body := interviewRequest(t, map[string]any{"state": state})
+	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, body)["id"].(string)
+	path := interviewsPath + "/" + id
+	reads := []string{interviewsPath, path, path + "/documents", path + "/decisions"}
+
+	for role, allowed := range map[core.WorkspaceRole]bool{
+		core.WorkspaceRoleViewer: false, core.WorkspaceRoleExecutor: false, core.WorkspaceRoleContributor: true, core.WorkspaceRoleMaintainer: true, core.WorkspaceRoleOperator: true,
+	} {
+		token, status := h.tokens[role], http.StatusNotFound
+		if allowed {
+			status = http.StatusOK
+		}
+		for _, read := range reads {
+			h.want(status, token, http.MethodGet, read, "")
+		}
+		if !allowed {
+			h.want(status, token, http.MethodPost, interviewsPath, body)
+			h.mcpRefused(token, "get_interview", map[string]any{"workspace_id": "alpha", "interview_id": id}, "workspace_not_found")
+			h.mcpRefused(token, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "interview_id": id}, "workspace_not_found")
+		}
+	}
+
+	// Every other grant together opens no interview.
+	_, others := h.interviewCompanion("Others", "forum_participate", "claim_work", "request_changes")
+	record, granted := h.interviewCompanion("Granted", "run_interviews")
+	for _, read := range reads {
+		h.want(http.StatusForbidden, others, http.MethodGet, read, "")
+		h.want(http.StatusOK, granted, http.MethodGet, read, "")
+		// The beta connection and a beta member see an unknown workspace.
+		h.want(http.StatusNotFound, h.betaCompanion, http.MethodGet, read, "")
+		h.want(http.StatusNotFound, h.foreign, http.MethodGet, read, "")
+	}
+	h.want(http.StatusForbidden, others, http.MethodPost, interviewsPath, body)
+	h.mcpRefused(others, "create_interview", map[string]any{"workspace_id": "alpha", "state": state}, errMCPCompanionToolRefused.Error())
+
+	// The same ID in another workspace is missing there.
+	h.want(http.StatusNotFound, h.foreign, http.MethodGet, "/v1/workspaces/beta/interviews/"+id, "")
+	h.want(http.StatusNotFound, h.foreign, http.MethodGet, "/v1/workspaces/beta/interviews/"+id+"/documents", "")
+
+	// The interview grant opens no Forum tool and no claim.
+	h.mcpRefused(granted, mcpForumListSubforums, map[string]any{"workspace_id": "alpha"}, errMCPCompanionToolRefused.Error())
+	h.mcpRefused(granted, "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": "x"}, errMCPCompanionToolRefused.Error())
+
+	// A lost grant applies to the next request, on a held snapshot too.
+	documents := h.mcpOK(granted, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "interview_id": id})
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+record, `{"capabilities":["forum_participate"]}`)
+	h.want(http.StatusForbidden, granted, http.MethodGet, path, "")
+	h.mcpRefused(granted, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "interview_id": id, "snapshot": documents["snapshot"]}, errMCPCompanionToolRefused.Error())
+
+	// case: req-companion-connections AC-1.4
+	revokedID, revoked := h.interviewCompanion("Revoked", "run_interviews")
+	h.want(http.StatusOK, revoked, http.MethodGet, path, "")
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+revokedID+"/revoke", "")
+	h.want(http.StatusUnauthorized, revoked, http.MethodGet, path, "")
+	// case: req-companion-connections AC-2.5
+	lostUser, lostToken := h.member("interview-lost@example.test", "Lost", "alpha", core.WorkspaceRoleOperator)
+	_, lost := h.createCompanion(lostToken, "alpha", `{"name":"Lost","capabilities":["run_interviews"]}`)
+	h.want(http.StatusOK, lost, http.MethodGet, path, "")
+	h.want(http.StatusNoContent, h.operator(), http.MethodDelete, "/v1/workspaces/alpha/members/"+lostUser, "")
+	h.want(http.StatusUnauthorized, lost, http.MethodGet, path, "")
+}
+
+// An interview reads active documents and decisions only, for every caller.
+func TestInterviewDocumentReads(t *testing.T) {
+	h := newMCPForumHarness(t)
+	alpha := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	const marker = "Needle"
+	requirement := func(ctx string, id string, confirm bool) {
+		t.Helper()
+		bound := store.WithWorkspace(alpha, ctx)
+		_, version, err := h.st.CreateRequirement(bound, core.Requirement{ID: id, Slug: id, Title: id}, core.RequirementVersion{Content: "# " + id + "\n\n" + marker + " text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship."}}})
+		requireOKHTTP(t, err)
+		if confirm {
+			_, _, err = h.st.ConfirmRequirementVersion(bound, id, version.Version)
+			requireOKHTTP(t, err)
+		}
+	}
+	requirement("alpha", "req-active", true)
+	requirement("alpha", "req-pending", false)
+	requirement("alpha", "req-archived", true)
+	requirement("beta", "req-foreign", true)
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/requirements/req-archived/archive?workspace_id=alpha", `{"reason":"Old"}`)
+	// A newer proposal leaves the confirmed version current.
+	_, err := h.st.ProposeRequirementVersion(alpha, core.RequirementVersion{RequirementID: "req-active", Content: "# req-active\n\nHaystack", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship later."}}})
+	requireOKHTTP(t, err)
+	decision := func(statement string, confirm bool) string {
+		t.Helper()
+		proposed, err := h.st.ProposeDecision(alpha, core.Decision{Statement: statement, Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+		requireOKHTTP(t, err)
+		if confirm {
+			_, err = h.st.ConfirmDecision(alpha, proposed.ID)
+			requireOKHTTP(t, err)
+		}
+		return proposed.ID
+	}
+	active, pending := decision("Use one store.", true), decision("Use two stores.", false)
+
+	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	_, companion := h.interviewCompanion("Reader", "run_interviews")
+	path := interviewsPath + "/" + id
+	ids := func(page map[string]any, field string) string {
+		var out []string
+		for _, item := range page["items"].([]any) {
+			out = append(out, fmt.Sprint(item.(map[string]any)[field]))
+		}
+		return strings.Join(out, ",")
+	}
+	with := func(fields map[string]any) map[string]any {
+		fields["workspace_id"], fields["interview_id"] = "alpha", id
+		return fields
+	}
+	for name, token := range map[string]string{"companion": companion, "person": h.tokens[core.WorkspaceRoleContributor]} {
+		for step, got := range map[string]string{
+			"HTTP list":      ids(h.want(http.StatusOK, token, http.MethodGet, path+"/documents", ""), "id"),
+			"HTTP kind list": ids(h.want(http.StatusOK, token, http.MethodGet, path+"/documents?kind=requirement", ""), "id"),
+			"HTTP read":      ids(h.want(http.StatusOK, token, http.MethodGet, path+"/documents?kind=requirement&document_id=req-active", ""), "id"),
+			"HTTP search":    ids(h.want(http.StatusOK, token, http.MethodGet, path+"/documents?query=needle", ""), "document_id"),
+			"MCP list":       ids(h.mcpOK(token, "list_documents", with(map[string]any{"kind": "requirement"})), "id"),
+			"MCP read":       ids(h.mcpOK(token, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active"})), "id"),
+			"MCP version":    ids(h.mcpOK(token, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 1})), "id"),
+			"MCP outline":    ids(h.mcpOK(token, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "outline": true})), "id"),
+			"MCP search":     ids(h.mcpOK(token, "search_documents", with(map[string]any{"query": "needle"})), "document_id"),
+		} {
+			if got != "req-active" && step != "MCP outline" {
+				t.Errorf("%s %s = %q", name, step, got)
+			}
+		}
+		for step, got := range map[string]string{
+			"HTTP": ids(h.want(http.StatusOK, token, http.MethodGet, path+"/decisions", ""), "id"),
+			"MCP":  ids(h.mcpOK(token, "list_decisions", with(map[string]any{})), "id"),
+		} {
+			if got != active {
+				t.Errorf("%s %s decisions = %q, want %s", name, step, got, active)
+			}
+		}
+		h.want(http.StatusOK, token, http.MethodGet, path+"/decisions?decision_id="+active, "")
+		h.mcpOK(token, "get_decision", with(map[string]any{"decision_id": active}))
+		h.want(http.StatusNotFound, token, http.MethodGet, path+"/decisions?decision_id="+pending, "")
+		h.mcpRefused(token, "get_decision", with(map[string]any{"decision_id": pending}), store.ErrNotFound.Error())
+
+		// A pending, archived, foreign, and absent document answer alike.
+		for _, hidden := range []string{"req-pending", "req-archived", "req-foreign", "req-absent"} {
+			h.want(http.StatusNotFound, token, http.MethodGet, path+"/documents?kind=requirement&document_id="+hidden, "")
+			h.mcpRefused(token, "get_document", with(map[string]any{"kind": "requirement", "document_id": hidden}), store.ErrNotFound.Error())
+			search := h.mcpOK(token, "search_documents", with(map[string]any{"query": "needle", "document_ids": []string{hidden}}))
+			if !reflect.DeepEqual(search["skipped_documents"], []any{map[string]any{"document_id": hidden, "reason": "not_found"}}) || len(search["items"].([]any)) != 0 {
+				t.Errorf("%s search of %s = %v", name, hidden, search)
+			}
+		}
+		h.mcpRefused(token, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 2}), store.ErrNotFound.Error())
+		for tool, fields := range map[string]map[string]any{
+			"list_documents":   {"kind": "requirement", "include_archived": true},
+			"search_documents": {"query": "needle", "version": 1},
+			"list_decisions":   {"include_history": true},
+			"get_document":     {"kind": "reference", "document_id": "x"},
+		} {
+			h.mcpRefused(token, tool, with(fields), "")
+		}
+		h.mcpRefused(token, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "interview_id": "int_missing"}, "interview_not_found")
+		h.want(http.StatusNotFound, token, http.MethodGet, interviewsPath+"/int_missing/documents", "")
+		h.want(http.StatusBadRequest, token, http.MethodGet, path+"/documents?kind=reference", "")
+		h.want(http.StatusBadRequest, token, http.MethodGet, path+"/documents?include_archived=true", "")
+	}
+	// Without an interview a Companion reads nothing, and a person reads as before.
+	h.mcpRefused(companion, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"}, "interview_id is required for a Companion connection")
+	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"})
+}
+
+// A Companion with every grant confirms nothing, sets no mode, and never passes
+// the guard of the Build act, also with a person's credential beside its token.
+//
+// case: req-companion-connections AC-7.1
+func TestCompanionNeverConfirmsOrBuilds(t *testing.T) {
+	h := newMCPForumHarness(t)
+	_, companion := h.interviewCompanion("Everything", "forum_participate", "claim_work", "request_changes", "run_interviews")
+	alpha := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	_, _, err := h.st.CreateRequirement(alpha, core.Requirement{ID: "req-draft", Slug: "req-draft", Title: "Draft"}, core.RequirementVersion{Content: "# Draft", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship."}}})
+	requireOKHTTP(t, err)
+	decision, err := h.st.ProposeDecision(alpha, core.Decision{Statement: "Use one store.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	requireOKHTTP(t, err)
+	crate, err := h.st.CreateCrate(alpha, store.CrateInput{Name: "Build"})
+	requireOKHTTP(t, err)
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Title: "Build", Repo: "app", BaseBranch: "main", State: core.TaskQueued}
+	requireOKHTTP(t, h.st.CreateTask(alpha, task))
+	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+
+	built := 0
+	const build = "/v1/workspaces/alpha/interviews/build-control"
+	routes := h.handler
+	control := chi.NewRouter()
+	control.With(h.server.requirePerson(core.CapabilityConfirmDocuments, core.CapabilityCreateTasks)).Post("/v1/workspaces/{workspace_id}/interviews/build-control", func(w http.ResponseWriter, _ *http.Request) {
+		built++
+		w.WriteHeader(http.StatusNoContent)
+	})
+	control.NotFound(routes.ServeHTTP)
+	control.MethodNotAllowed(routes.ServeHTTP)
+	h.handler = control
+
+	events := func() int {
+		all, err := h.st.ListEvents(alpha, "")
+		requireOKHTTP(t, err)
+		history, err := h.st.ListEvents(alpha, task.ID)
+		requireOKHTTP(t, err)
+		return len(all) + len(history)
+	}
+	session := h.session("operator@example.test")
+	acts := [][3]string{
+		{http.MethodPost, "/v1/requirements/req-draft/versions/1/confirm", `{}`},
+		{http.MethodPost, "/v1/requirements/req-draft/versions/1/dismiss", `{}`},
+		{http.MethodPost, "/v1/system-designs/component-x/versions/1/confirm", `{}`},
+		{http.MethodPost, "/v1/decisions/" + decision.ID + "/confirm", `{}`},
+		{http.MethodPost, "/v1/decisions/" + decision.ID + "/adopt", `{}`},
+		{http.MethodPost, "/v1/planning-bundles/x/approve", `{}`},
+		{http.MethodPut, "/v1/workspaces/alpha/decision-mode", `{"mode":"auto"}`},
+		{http.MethodPut, "/v1/crates/" + crate.ID + "/decision-mode", `{"mode":"auto"}`},
+		{http.MethodPut, "/v1/tasks/" + task.ID + "/decision-mode", `{"mode":"auto"}`},
+		{http.MethodPost, "/v1/tasks", `{"body":"Build","repo":"app"}`},
+		{http.MethodPost, build, `{}`},
+	}
+	before := events()
+	for _, act := range acts {
+		for name, edit := range map[string]func(*http.Request){
+			"token":             func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+companion) },
+			"token and session": func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+companion); withProof(r, session) },
+			// The session check once took a scheme in another case for no bearer.
+			"lowercase scheme and session": func(r *http.Request) { r.Header.Set("Authorization", "bearer "+companion); withProof(r, session) },
+			"spaced token and session":     func(r *http.Request) { r.Header.Set("Authorization", "Bearer  "+companion); withProof(r, session) },
+			"person's token first": func(r *http.Request) {
+				r.Header["Authorization"] = []string{"Bearer " + h.operator(), "Bearer " + companion}
+			},
+		} {
+			request := httptest.NewRequest(act[0], act[1], strings.NewReader(act[2]))
+			request.Header.Set("X-Workspace-ID", "alpha")
+			edit(request)
+			response := httptest.NewRecorder()
+			h.handler.ServeHTTP(response, request)
+			if response.Code != http.StatusUnauthorized {
+				t.Errorf("%s with %s: %d %s", act[1], name, response.Code, response.Body)
+			}
+		}
+	}
+	for _, tool := range []string{"propose_decision", "propose_requirement_revision", "propose_system_design_revision", "create_task", "confirm_decision", "build_interview"} {
+		h.mcpRefused(companion, tool, map[string]any{"workspace_id": "alpha", "interview_id": id}, "")
+	}
+	if after := events(); after != before || built != 0 {
+		t.Fatalf("refused acts left %d new events and %d builds", after-before, built)
+	}
+	stored, err := h.st.GetDecision(alpha, decision.ID)
+	if err != nil || stored.IsActive() {
+		t.Fatalf("decision = %+v, %v", stored, err)
+	}
+
+	// The guard lets a person through only with every named capability.
+	h.want(http.StatusNoContent, h.operator(), http.MethodPost, build, `{}`)
+	h.want(http.StatusNotFound, h.tokens[core.WorkspaceRoleMaintainer], http.MethodPost, build, `{}`)
+	h.want(http.StatusNotFound, h.foreign, http.MethodPost, build, `{}`)
+	if built != 1 {
+		t.Fatalf("%d builds, want the operator's one", built)
+	}
+	// The same session acts when no Companion token travels with it.
+	request := httptest.NewRequest(http.MethodPut, "/v1/workspaces/alpha/decision-mode", strings.NewReader(`{"mode":"auto"}`))
+	withProof(request, session)
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("session alone: %d %s", response.Code, response.Body)
+	}
+}
+
+// withProof adds a dashboard session with its mutation proof.
+func withProof(r *http.Request, session string) {
+	r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: session})
+	r.Header.Set("X-Conveyor-CSRF", "1")
+	r.Header.Set("Origin", oauthTestIssuer)
+}

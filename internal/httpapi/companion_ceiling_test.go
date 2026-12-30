@@ -11,9 +11,9 @@ import (
 )
 
 // companionAdmittedRoutes are the only routes a Companion token reaches
-// (component-companions, Public surfaces): the three Companion routes and
+// (component-companions, Public surfaces): the three Companion routes,
 // the five Forum routes, three GETs and two POSTs, that name a Companion
-// (component-forum v2, Public surfaces).
+// (component-forum v2, Public surfaces), and the six interview routes.
 var companionAdmittedRoutes = []string{
 	"GET /v1/workspaces/{workspace_id}/companions/agents",
 	"PUT /v1/workspaces/{workspace_id}/companions/self/roster",
@@ -23,10 +23,16 @@ var companionAdmittedRoutes = []string{
 	"GET /v1/workspaces/{workspace_id}/forum/threads/{threadID}",
 	"POST /v1/workspaces/{workspace_id}/forum/threads",
 	"POST /v1/workspaces/{workspace_id}/forum/threads/{threadID}/comments",
+	"POST /v1/workspaces/{workspace_id}/interviews",
+	"GET /v1/workspaces/{workspace_id}/interviews",
+	"GET /v1/workspaces/{workspace_id}/interviews/{id}",
+	"PUT /v1/workspaces/{workspace_id}/interviews/{id}",
+	"GET /v1/workspaces/{workspace_id}/interviews/{id}/documents",
+	"GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions",
 }
 
 // companionForumRoutes are the Forum routes of companionAdmittedRoutes.
-var companionForumRoutes = companionAdmittedRoutes[3:]
+var companionForumRoutes = companionAdmittedRoutes[3:8]
 
 // companionPublicRoutes answer without any credential, so a Companion token
 // adds nothing there: public content, signature-checked receivers, sign-in,
@@ -39,13 +45,13 @@ var companionRefusalExceptions = map[string]bool{}
 
 // TestCompanionCapabilityCeilingAcrossRoutes walks every mounted route with
 // an active Companion token whose stored capabilities hold the whole
-// ceiling. Only the three Companion routes succeed; every other guarded
+// ceiling. Only the admitted routes succeed; every other guarded
 // route refuses the token before any handler acts, whatever capability it
 // needs (req-companion-connections AC-2.2; req-security-boundaries AC-1.7;
 // component-companions invariant 1).
 func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 	h := newCompanionHarness(t)
-	_, token := h.create(`{"name":"Ceiling","capabilities":["forum_participate","claim_work","request_changes"],"allowed_stages":["plan","implement","verify","review","risk"]}`)
+	_, token := h.create(`{"name":"Ceiling","capabilities":["forum_participate","claim_work","request_changes","run_interviews"],"allowed_stages":["plan","implement","verify","review","risk"]}`)
 	var routes []string
 	if err := chi.Walk(h.handler.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		routes = append(routes, method+" "+route)
@@ -100,7 +106,7 @@ func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 // component-operator-notifications v5, Public surfaces; DEC-165(9)).
 func TestCompanionForumRouteCeiling(t *testing.T) {
 	h := newCompanionHarness(t)
-	_, token := h.create(`{"name":"Forum ceiling","capabilities":["forum_participate","claim_work","request_changes"]}`)
+	_, token := h.create(`{"name":"Forum ceiling","capabilities":["forum_participate","claim_work","request_changes","run_interviews"]}`)
 	var forumRoutes []string
 	if err := chi.Walk(h.handler.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		if strings.Contains(route, "/forum/") {

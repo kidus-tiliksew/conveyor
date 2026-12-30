@@ -39,6 +39,7 @@ type Backend interface {
 	ForumSubscriptionStore
 	CrateStore
 	DecisionModeStore
+	InterviewStore
 	EnvironmentStore
 	FeedbackStore
 	ReportStore

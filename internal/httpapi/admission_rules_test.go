@@ -33,10 +33,10 @@ type admissionClass struct {
 	routes       string
 }
 
-var admissionCredentials = []string{"none", "bad token", "bad session", "token", "session", "oauth", "environment", "forum companion", "companion"}
+var admissionCredentials = []string{"none", "bad token", "bad session", "token", "session", "oauth", "environment", "forum companion", "interview companion", "companion"}
 
 const (
-	admissionAnyone = "none, bad token, bad session, token, session, forum companion, companion"
+	admissionAnyone = "none, bad token, bad session, token, session, forum companion, interview companion, companion"
 	admissionPerson = "token, session"
 )
 
@@ -91,7 +91,7 @@ var admissionClasses = []admissionClass{
 		POST /v1/users/reactivate
 		POST /v1/mail/test
 		POST /v1/workspaces`},
-	{name: "Companion connection", admits: "forum companion, companion", routes: `
+	{name: "Companion connection", admits: "forum companion, interview companion, companion", routes: `
 		PUT /v1/workspaces/{workspace_id}/companions/self/roster
 		GET /v1/workspaces/{workspace_id}/companions/events`},
 	{name: "claim holder's token", admits: "token", routes: `
@@ -102,9 +102,9 @@ var admissionClasses = []admissionClass{
 		POST /v1/work-orders/{id}/verdict
 		POST /v1/work-orders/{id}/context-refresh
 		POST /v1/work-orders/{id}/usage`},
-	{name: "agent connection", admits: "token, oauth, forum companion, companion", routes: `
+	{name: "agent connection", admits: "token, oauth, forum companion, interview companion, companion", routes: `
 		ANY /mcp`},
-	{name: "member or Companion connection", admits: "token, session, forum companion, companion", routes: `
+	{name: "member or Companion connection", admits: "token, session, forum companion, interview companion, companion", routes: `
 		GET /v1/workspaces/{workspace_id}/companions/agents`},
 	{name: "member or Forum Companion", admits: "token, session, forum companion", routes: `
 		GET /v1/workspaces/{workspace_id}/forum/subforums
@@ -112,6 +112,13 @@ var admissionClasses = []admissionClass{
 		GET /v1/workspaces/{workspace_id}/forum/threads/{threadID}
 		POST /v1/workspaces/{workspace_id}/forum/threads
 		POST /v1/workspaces/{workspace_id}/forum/threads/{threadID}/comments`},
+	{name: "member or interview Companion", admits: "token, session, interview companion", routes: `
+		POST /v1/workspaces/{workspace_id}/interviews
+		GET /v1/workspaces/{workspace_id}/interviews
+		GET /v1/workspaces/{workspace_id}/interviews/{id}
+		PUT /v1/workspaces/{workspace_id}/interviews/{id}
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/documents
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions`},
 	{name: "member's token", admits: "token", routes: `
 		GET /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/worktree-cleanup`},
@@ -151,7 +158,7 @@ func newAdmissionHarness(t *testing.T) *admissionHarness {
 	key, err := h.st.IssueEnvironmentKey(ctx, environment.ID, "release")
 	requireOKHTTP(t, err)
 	h.bearers = map[string]string{"bad token": "not-a-token", "token": h.memberPAT, "oauth": pair.AccessToken, "environment": key.Value}
-	for name, capability := range map[string]core.Capability{"forum companion": core.CapabilityForumParticipate, "companion": core.CapabilityClaimWork} {
+	for name, capability := range map[string]core.Capability{"forum companion": core.CapabilityForumParticipate, "interview companion": core.CapabilityRunInterviews, "companion": core.CapabilityClaimWork} {
 		connection, err := h.st.CreateCompanionConnection(ctx, "alpha", store.CompanionConnectionInput{Name: name, OwnerUserID: h.member.ID, Capabilities: []core.Capability{capability}, AllowedStages: []string{"implement"}})
 		requireOKHTTP(t, err)
 		h.bearers[name], h.companions[name] = connection.BearerToken, connection.ID
@@ -299,7 +306,8 @@ func TestAdmissionRoutes(t *testing.T) {
 				if !slices.Contains(route.admits, credential) {
 					status := http.StatusUnauthorized
 					switch {
-					case credential == "companion" && route.class.name == "member or Forum Companion":
+					case h.companions[credential] != "" && (route.class.name == "member or Forum Companion" || route.class.name == "member or interview Companion"):
+						// A live connection without the route's grant.
 						status = http.StatusForbidden
 					case credential == "session" && route.class.name == "member's token":
 						// The route's own guard runs after the workspace guards

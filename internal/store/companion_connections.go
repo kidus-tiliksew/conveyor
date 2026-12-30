@@ -416,7 +416,7 @@ func NormalizeCompanionWebhookURL(raw string) (string, error) {
 func NormalizeCompanionCapabilities(capabilities []core.Capability) ([]core.Capability, error) {
 	for _, capability := range capabilities {
 		if !core.IsCompanionCapability(capability) {
-			return nil, companionInvalid("capability is outside the companion set (forum_participate, claim_work, request_changes)")
+			return nil, companionInvalid("capability is outside the companion set (forum_participate, claim_work, request_changes, run_interviews)")
 		}
 	}
 	out := []core.Capability{}

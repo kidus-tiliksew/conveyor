@@ -31,6 +31,9 @@ const (
 	mcpCompanionNever mcpCompanionAccess = "never"
 	mcpCompanionForum mcpCompanionAccess = mcpCompanionAccess(core.CapabilityForumParticipate)
 	mcpCompanionClaim mcpCompanionAccess = mcpCompanionAccess(core.CapabilityClaimWork)
+	// mcpCompanionInterview opens the interview tools, and the reads that name an
+	// interview of the workspace.
+	mcpCompanionInterview mcpCompanionAccess = mcpCompanionAccess(core.CapabilityRunInterviews)
 )
 
 // mcpCompanionToolPolicy is the Companion tool set of
@@ -51,17 +54,17 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	"read_verification_evidence":       mcpCompanionNever,
 	"get_verification_publication":     mcpCompanionNever,
 
-	"get_decision":          mcpCompanionNever,
+	"get_decision":          mcpCompanionInterview,
 	"list_environments":     mcpCompanionNever,
 	"list_feedback_reports": mcpCompanionNever,
 	"list_crates":           mcpCompanionNever,
 	"get_crate":             mcpCompanionNever,
 	"get_lineage":           mcpCompanionNever,
-	"list_decisions":        mcpCompanionNever,
+	"list_decisions":        mcpCompanionInterview,
 	"list_document_events":  mcpCompanionNever,
-	"get_document":          mcpCompanionNever,
-	"search_documents":      mcpCompanionNever,
-	"list_documents":        mcpCompanionNever,
+	"get_document":          mcpCompanionInterview,
+	"search_documents":      mcpCompanionInterview,
+	"list_documents":        mcpCompanionInterview,
 	"get_task_context":      mcpCompanionNever,
 	"list_task_events":      mcpCompanionNever,
 	"get_task":              mcpCompanionNever,
@@ -105,6 +108,11 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	mcpForumGetThread:     mcpCompanionForum,
 	mcpForumCreateThread:  mcpCompanionForum,
 	mcpForumCreateComment: mcpCompanionForum,
+
+	mcpInterviewCreate: mcpCompanionInterview,
+	mcpInterviewList:   mcpCompanionInterview,
+	mcpInterviewGet:    mcpCompanionInterview,
+	mcpInterviewSave:   mcpCompanionInterview,
 }
 
 // errMCPCompanionToolRefused is the one in-band answer for a tool outside
@@ -115,7 +123,7 @@ var errMCPCompanionToolRefused = errors.New("not available to this Companion con
 // the tool, or false when no Companion may call it.
 func mcpCompanionToolCapability(name string) (core.Capability, bool) {
 	switch access := mcpCompanionToolPolicy[name]; access {
-	case mcpCompanionForum, mcpCompanionClaim:
+	case mcpCompanionForum, mcpCompanionClaim, mcpCompanionInterview:
 		return core.Capability(access), true
 	}
 	return "", false

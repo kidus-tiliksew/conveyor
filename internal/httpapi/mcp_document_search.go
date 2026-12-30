@@ -75,6 +75,10 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 		named[id] = false
 	}
 	kinds := []string{"requirement", "system_design", "reference"}
+	forInterview := readString(args, "interview_id") != ""
+	if forInterview {
+		kinds = kinds[:2]
+	}
 	if kind := readString(args, "kind"); kind != "" {
 		kinds = []string{kind}
 	}
@@ -137,6 +141,12 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 	for id, found := range named {
 		if !found {
 			skipped = append(skipped, mcpDocumentSearchSkipped{DocumentID: id, Reason: searchSkipNotFound})
+		}
+	}
+	if forInterview {
+		// The reason would tell the caller about a document it cannot read.
+		for i := range skipped {
+			skipped[i] = mcpDocumentSearchSkipped{DocumentID: skipped[i].DocumentID, Reason: searchSkipNotFound}
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {

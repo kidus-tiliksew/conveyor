@@ -108,6 +108,11 @@ var f41292Capabilities = map[string]core.Capability{
 	"list_subforums":       core.CapabilityViewWorkspace,
 	"create_forum_comment": core.CapabilityForumParticipate,
 	"create_forum_thread":  core.CapabilityForumParticipate,
+
+	"create_interview": core.CapabilityProposeDocuments,
+	"get_interview":    core.CapabilityProposeDocuments,
+	"list_interviews":  core.CapabilityProposeDocuments,
+	"save_interview":   core.CapabilityProposeDocuments,
 }
 
 // f41292Check is one workspace authorization and its answer.

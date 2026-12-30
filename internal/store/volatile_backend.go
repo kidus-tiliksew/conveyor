@@ -45,6 +45,8 @@ type volatileMemory struct {
 	// feedbackReportState holds the report table under the memory mutex
 	// (component-feedback-reports).
 	feedbackReportState feedbackReportState
+	// interviews holds the requirement interviews under the memory mutex.
+	interviews map[memoryScopedKey]memoryInterview
 	// companions holds the Companion tables under the memory mutex
 	// (component-companions).
 	companions companionState
