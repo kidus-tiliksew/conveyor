@@ -212,10 +212,10 @@ func ReviewInterviewBuild(interview core.Interview, authority InterviewBuildAuth
 			LocalID: draft.ID, AuthorKind: author, Kind: decision.Kind, Statement: decision.Statement, Summary: decision.Summary, Context: decision.Context,
 			AlternativesRejected: decision.AlternativesRejected, TargetState: decision.TargetState, TransitionRules: decision.TransitionRules, RollbackPlan: decision.RollbackPlan,
 			RequirementIDs: append([]string{}, decision.RequirementIDs...), NotStated: append([]string{}, missing...), decision: decision,
-			Inherited: interviewDecisionPermission(decision, missing, repository, review.InheritedMode),
+			Inherited: interviewDecisionPermission(decision, author, missing, repository, review.InheritedMode),
 		}
 		if review.ProposedMode != nil {
-			proposed := interviewDecisionPermission(decision, missing, repository, review.ProposedMode.Mode)
+			proposed := interviewDecisionPermission(decision, author, missing, repository, review.ProposedMode.Mode)
 			item.Proposed = &proposed
 		}
 		review.Decisions = append(review.Decisions, item)
@@ -250,9 +250,14 @@ func interviewDecisionPolicy(decision core.Decision, missing []string, repositor
 	return policy
 }
 
-func interviewDecisionPermission(decision core.Decision, missing []string, repository string, mode core.DecisionMode) InterviewBuildPermission {
+func interviewDecisionPermission(decision core.Decision, author core.DecisionParty, missing []string, repository string, mode core.DecisionMode) InterviewBuildPermission {
 	policy := interviewDecisionPolicy(decision, missing, repository, mode)
 	reason := policy.Refusal(decision.Kind)
+	if author == core.DecisionHuman {
+		// The factory owns only what it wrote. An activation without this review
+		// would replace the person's name in the record with the factory's.
+		reason = "a person wrote the decision, so a person must take it as their own"
+	}
 	if reason == "" {
 		return InterviewBuildPermission{FactoryCanDecide: true}
 	}
@@ -287,7 +292,8 @@ type InterviewBuildRequest struct {
 	RequirementRefs  []string `json:"requirement_refs"`
 	DecisionRefs     []string `json:"decision_refs"`
 	// HumanReviewedDecisionIDs are the draft IDs of the decisions that the
-	// person takes as their own. Every other decision is the factory's.
+	// person takes as their own. Every other decision must be one that the
+	// factory wrote and can make.
 	HumanReviewedDecisionIDs []string `json:"human_reviewed_decision_ids"`
 	// Mode is the reviewed proposal when the person agreed to it. Nil sets none.
 	Mode *core.InterviewModeProposal `json:"mode"`

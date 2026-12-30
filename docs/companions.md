@@ -304,9 +304,10 @@ The review `R` shows everything that the Build does:
 | `human_reviewed_decision_ids` | the `local_id` of each decision that the person takes as their own |
 | `mode` | the proposed `mode` and `scope`, or null to keep the workspace's mode |
 
-The person owns each decision in `human_reviewed_decision_ids`. The factory owns
-every other decision, and the Build accepts one only when the mode and the
-safety rules allow it. A `crate` mode creates one crate for the new tasks. The
+The person owns each decision in `human_reviewed_decision_ids`. That list must
+hold every decision with the `author_kind` `human`. The factory owns every other
+decision, and the Build accepts one only when the mode and the safety rules
+allow it. A `crate` mode creates one crate for the new tasks. The
 risk policy and the approvals that an operator turned on still apply.
 
 The Build does everything or nothing. Refusals: 400 `invalid_request`,

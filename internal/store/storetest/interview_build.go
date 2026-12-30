@@ -75,13 +75,23 @@ func BuildableInterviewState() core.InterviewState {
 	}
 }
 
+// create saves a draft that an agent wrote, so the factory can own its decisions.
 func (w interviewBuildCase) create(t *testing.T, change func(*core.InterviewState)) core.Interview {
+	t.Helper()
+	return w.createAs(t, w.agent(), change)
+}
+
+func (w interviewBuildCase) agent() context.Context {
+	return store.WithActor(w.person, core.CompanionActor("cmp-build", w.owner.ID, ""))
+}
+
+func (w interviewBuildCase) createAs(t *testing.T, writer context.Context, change func(*core.InterviewState)) core.Interview {
 	t.Helper()
 	state := BuildableInterviewState()
 	if change != nil {
 		change(&state)
 	}
-	interview, err := w.Backend.CreateInterview(w.person, state)
+	interview, err := w.Backend.CreateInterview(writer, state)
 	requireOK(t, err)
 	return interview
 }
@@ -159,17 +169,26 @@ func (w interviewBuildCase) footprint(t *testing.T, id string) interviewBuildFoo
 	return interviewBuildFootprint{len(requirements), len(decisions), len(tasks), len(crates), len(events), mode.EffectiveMode, interview.Revision}
 }
 
-func (w interviewBuildCase) decisions(t *testing.T, result store.InterviewBuildResult) map[string]core.Decision {
+// decisions reads the active decisions of a Build. The review, the result and the
+// record must name the same author for each one.
+func (w interviewBuildCase) decisions(t *testing.T, review store.InterviewBuildReview, result store.InterviewBuildResult) map[string]core.Decision {
 	t.Helper()
+	if len(result.Decisions) != len(review.Decisions) {
+		t.Fatalf("built %d decisions, want %d", len(result.Decisions), len(review.Decisions))
+	}
 	all, err := w.Backend.ListDecisions(w.person)
 	requireOK(t, err)
 	found := map[string]core.Decision{}
-	for _, built := range result.Decisions {
+	for i, built := range result.Decisions {
 		index := slices.IndexFunc(all, func(d core.Decision) bool { return d.ID == built.DecisionID })
 		if index < 0 {
 			t.Fatalf("decision %+v is not stored", built)
 		}
-		found[built.LocalID] = all[index]
+		shown, stored := review.Decisions[i], all[index]
+		if built.LocalID != shown.LocalID || built.AuthorKind != shown.AuthorKind || stored.AuthorKind != shown.AuthorKind || built.OwnerKind != stored.OwnerKind {
+			t.Fatalf("review shows %s by %s, result %+v, record by %s owned by %s", shown.LocalID, shown.AuthorKind, built, stored.AuthorKind, stored.OwnerKind)
+		}
+		found[built.LocalID] = stored
 	}
 	return found
 }
@@ -215,7 +234,7 @@ func runInterviewBuildResult(t *testing.T, w interviewBuildCase) {
 		t.Fatalf("branch = %+v", branch)
 	}
 
-	decisions := w.decisions(t, result)
+	decisions := w.decisions(t, review, result)
 	for id, owner := range map[string]core.DecisionParty{"standard": core.DecisionFactory, "architecture": core.DecisionFactory, "old": core.DecisionHuman} {
 		decision := decisions[id]
 		if decision.Status != core.DecisionConfirmed || decision.Lifecycle != core.DecisionActive || decision.OwnerKind != owner || decision.OriginSessionID != interview.ID || len(decision.RequirementIDs) == 0 {
@@ -264,7 +283,7 @@ func runInterviewBuildResult(t *testing.T, w interviewBuildCase) {
 	// A decision of the Build is not bound to a task, so it outlives the task.
 	_, err = (Adapter{w.Backend}).CancelTask(w.person, core.Intervention{TaskID: result.Tasks[0].TaskID, Action: core.InterventionCancel, ReasonCode: "not needed"})
 	requireOK(t, err)
-	for id, decision := range w.decisions(t, result) {
+	for id, decision := range w.decisions(t, review, result) {
 		if !decision.IsActive() {
 			t.Fatalf("%s lapsed with its task: %+v", id, decision)
 		}
@@ -305,7 +324,7 @@ func runInterviewBuildModes(t *testing.T, w interviewBuildCase) {
 				requireBuildRefusal(t, err, store.InterviewBuildDecisionReview, needed[i])
 			}
 			result := w.build(t, w.request(t, review, c.agreed, needed...))
-			for id, decision := range w.decisions(t, result) {
+			for id, decision := range w.decisions(t, review, result) {
 				want := core.DecisionFactory
 				if slices.Contains(needed, id) {
 					want = core.DecisionHuman
@@ -379,7 +398,7 @@ func runInterviewBuildSafetyStops(t *testing.T, w interviewBuildCase) {
 				t.Fatalf("questions = %+v", shown)
 			}
 			result := w.build(t, w.request(t, review, true, "old", "standard"))
-			if owner := w.decisions(t, result)["standard"].OwnerKind; owner != core.DecisionHuman {
+			if owner := w.decisions(t, review, result)["standard"].OwnerKind; owner != core.DecisionHuman {
 				t.Fatalf("owner = %s", owner)
 			}
 		})
@@ -541,11 +560,13 @@ func runInterviewBuildRefusals(t *testing.T, w interviewBuildCase) {
 //
 // case: req-factory-decisions AC-4.1
 func runInterviewBuildAuthors(t *testing.T, w interviewBuildCase) {
-	interview := w.create(t, nil)
-	companion := store.WithActor(w.person, core.CompanionActor("cmp-build", w.owner.ID, ""))
+	interview := w.createAs(t, w.person, func(state *core.InterviewState) {
+		state.ProposedMode = &core.InterviewModeProposal{Mode: modeProduct, Scope: core.InterviewModeCrate}
+	})
 	save := func(ctx context.Context, revision int64, change func(*core.InterviewState)) {
 		t.Helper()
 		state := BuildableInterviewState()
+		state.ProposedMode = &core.InterviewModeProposal{Mode: modeProduct, Scope: core.InterviewModeCrate}
 		change(&state)
 		saved, err := w.Backend.SaveInterview(ctx, interview.ID, revision, state)
 		requireOK(t, err)
@@ -557,11 +578,23 @@ func runInterviewBuildAuthors(t *testing.T, w interviewBuildCase) {
 	}
 	// The Companion changes one decision and only repeats the others. The person
 	// then edits that one, which does not make it theirs from the start.
-	save(companion, 1, func(state *core.InterviewState) { state.Decisions[2].Statement = "Name each order with a letter." })
+	save(w.agent(), 1, func(state *core.InterviewState) { state.Decisions[2].Statement = "Name each order with a letter." })
 	save(w.person, 2, func(state *core.InterviewState) { state.Decisions[2].Statement = "Name each order with a word." })
 	review := w.review(t, interview.ID)
-	result := w.build(t, w.request(t, review, false, "standard", "architecture", "old"))
-	decisions := w.decisions(t, result)
+	// The mode and the evidence permit both of the person's own choices. The
+	// factory still cannot take one, because the record would then lose its author.
+	before := w.footprint(t, interview.ID)
+	for id, owned := range map[string][]string{"standard": {"old", "architecture"}, "architecture": {"old", "standard"}} {
+		for _, agreed := range []bool{true, false} {
+			_, _, err := w.Backend.BuildInterview(w.person, w.request(t, review, agreed, owned...))
+			requireBuildRefusal(t, err, store.InterviewBuildDecisionReview, id)
+		}
+	}
+	if after := w.footprint(t, interview.ID); after != before {
+		t.Fatalf("refused Builds changed %+v to %+v", before, after)
+	}
+	result := w.build(t, w.request(t, review, true, "standard", "architecture", "old"))
+	decisions := w.decisions(t, review, result)
 	for id, author := range map[string]core.DecisionParty{"standard": core.DecisionHuman, "architecture": core.DecisionHuman, "old": core.DecisionFactory} {
 		decision := decisions[id]
 		adopted := decision.AdoptedBy == store.UserActorID(w.owner.ID) && !decision.AdoptedAt.IsZero()

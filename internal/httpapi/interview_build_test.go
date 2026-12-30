@@ -21,14 +21,15 @@ func sentState(t *testing.T, state core.InterviewState) json.RawMessage {
 	return raw
 }
 
-// buildableInterview saves a draft that Build accepts and returns its build path.
+// buildableInterview saves a draft that an agent wrote and that Build accepts, and
+// returns its build path.
 func (h *forumHarness) buildableInterview(change func(*core.InterviewState)) string {
 	h.t.Helper()
 	state := storetest.BuildableInterviewState()
 	if change != nil {
 		change(&state)
 	}
-	created := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(h.t, map[string]any{"state": sentState(h.t, state)}))
+	created := h.mcpOK(h.operator(), "create_interview", map[string]any{"workspace_id": "alpha", "state": sentState(h.t, state)})
 	return interviewsPath + "/" + created["id"].(string) + "/build"
 }
 
@@ -199,8 +200,9 @@ func TestInterviewBuildRefusesAnotherReview(t *testing.T) {
 // An agent that drafts over MCP is the author, also with a person's credential.
 func TestInterviewBuildShowsWhoWroteEachDecision(t *testing.T) {
 	h := newMCPForumHarness(t)
-	path := h.buildableInterview(nil)
 	state := storetest.BuildableInterviewState()
+	created := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": sentState(t, state)}))
+	path := interviewsPath + "/" + created["id"].(string) + "/build"
 	state.Decisions[2].Statement = "Name each order with a letter."
 	h.mcpOK(h.operator(), "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": strings.Split(path, "/")[5], "expected_revision": 1, "state": sentState(t, state)})
 	var view interviewBuildView
