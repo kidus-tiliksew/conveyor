@@ -453,7 +453,7 @@ func runEnvironmentProposalCredentials(t *testing.T, w environmentProposalCase) 
 	letters := strings.Repeat("abcde", 4)
 	for _, secret := range []string{
 		"glpat-" + letters, "ghp_" + letters + letters, "AKIA" + strings.Repeat("Q", 16), "npm_" + letters, "sk_live_" + letters, "xoxb-" + letters, key.Value,
-		"Zk3v9QpL7xRt2WbN8mYc4HfD",
+		"Zk3v9QpL7xRt2WbN8mYc4HfD", "Zk3v9QpL7xRt%32WbN8mYc4HfD",
 	} {
 		refused := func(what, field string, err error) {
 			t.Helper()

@@ -36,7 +36,7 @@ func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
 		"https://example.test?x", "https://example.test/#x", "https://example.test/a;b", "https://example.test/a=b", "https://example.test/a&b", "https://example.test\\evil", "https://example.test/a b", "https://example.test/\n", "https://example.test/\x00", "https://example.test/é",
 		"https://exa mple.test", "https://example..test", "https://-a.test", "https://ex_ample.test", "https://example.test.", "https://example.test:", "https://example.test:0", "https://example.test:65536", "https://example.test:80a", "https://1.2.3", "https://0x7f.1", "https://999.1.1.1", "https://[::1", "https://[fe80::1%25eth0]/",
 		"https://example.test/%", "https://example.test/%zz", "https://example.test/%2", "https://example.test/%2574", "https://example.test/%74oken", "https://example.test/%2f", "https://example.test/%3Ftoken", "https://example.test/%0a", "https://example.test/%ff", "https://example.test/%E2%80%AE", "https://example.test/%C2%85",
-		"https://example.test/" + token, "https://" + strings.ReplaceAll(token, "_", "-") + "0Aa.example.test", "https://example.test/cv_env_envkey_Ab3dE6gH9jK2mN5p_Ab3dE6gH9jK2mN5pQ8sT1vW4y", "https://example.test/token/abc123", "https://example.test/password/reset/../hunter", "https://example.test/a/./b", "https://example.test/..", "https://example.test/.", "https://example.test/password/%2e%2e/x", "https://example.test/password/reset/hunter", "https://example.test/token/new/list/hunter", "https://example.test/password/hunter", "https://example.test/token/ABCDEFabcdefABCDEFabcdef", "https://example.test/api-keys//hunter", "https://example.test/token/refresh/token/hunter", "https://example.test/password:hunter", "https://example.test/AKIAIOSFODNN7EXAMPLE", "https://example.test/s/Zk3v9QpL7xRt2WbN8mYc4HfD",
+		"https://example.test/" + token, "https://" + strings.ReplaceAll(token, "_", "-") + "0Aa.example.test", "https://example.test/cv_env_envkey_Ab3dE6gH9jK2mN5p_Ab3dE6gH9jK2mN5pQ8sT1vW4y", "https://example.test/token/abc123", "https://hooks.slack.com/services/T0/B0/x", "https://HOOKS.SLACK.COM/services/T0/B0/x", "https://example.test/password/reset/../hunter", "https://example.test/a/./b", "https://example.test/..", "https://example.test/.", "https://example.test/password/%2e%2e/x", "https://example.test/password/reset/hunter", "https://example.test/token/new/list/hunter", "https://example.test/password/hunter", "https://example.test/token/ABCDEFabcdefABCDEFabcdef", "https://example.test/api-keys//hunter", "https://example.test/token/refresh/token/hunter", "https://example.test/password:hunter", "https://example.test/AKIAIOSFODNN7EXAMPLE", "https://example.test/s/Zk3v9QpL7xRt2WbN8mYc4HfD",
 		"https://example.test/" + strings.Repeat("a", 2048),
 	} {
 		got, err := NormalizeEnvironmentPreviewURL(value)
@@ -47,6 +47,21 @@ func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
 		}
 		if len(value) > 12 && strings.Contains(err.Error(), value[8:]) {
 			t.Errorf("the refusal of %q repeats it", value)
+		}
+	}
+}
+
+// Every known shape is refused inside other text, and ordinary names that only
+// contain a prefix pass.
+func TestForeignCredentialShapes(t *testing.T) {
+	letters := strings.Repeat("abcde", 4)
+	for text, want := range map[string]bool{
+		"sk_live_" + letters: true, "use rk_test_" + letters: true, "a/glpat-" + letters: true, "x=npm_" + letters: true, "_AKIA" + strings.Repeat("Q", 16): true, "glpat%2D" + letters: true,
+		"https://u:p@host": true, "see Hooks.Slack.com/services/T0": true,
+		"task_test_environment": false, "risk_test_environmentforeveryone": false, "disk_live_" + letters: false, "sk_test_environment": false, "ask ops@example.test: now": false,
+	} {
+		if got := holdsForeignCredentialShape(text); got != want {
+			t.Errorf("%q = %t, want %t", text, got, want)
 		}
 	}
 }

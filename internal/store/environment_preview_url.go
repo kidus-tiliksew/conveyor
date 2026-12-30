@@ -18,8 +18,9 @@ var (
 	previewHostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	previewNumeric   = regexp.MustCompile(`^(0x[0-9a-f]*|[0-9]+)$`)
 	// foreignCredentialShapes are well-known credentials of other services that
-	// the shared redactor does not list, and a user and password in a URL.
-	foreignCredentialShapes = regexp.MustCompile(`(AKIA|ASIA)[0-9A-Z]{16}|xox[a-z]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|[sr]k_(live|test)_[A-Za-z0-9]{10,}|hooks\.slack\.com/services/|://[^/\s@]*:[^/\s@]*@`)
+	// the shared redactor does not list, and a user and password in a URL. A
+	// prefix counts only at the start of a word, so task_test_environment passes.
+	foreignCredentialShapes = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|xox[a-z]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,})|(?i:hooks\.slack\.com/services/)|://[^/\s@]*:[^/\s@]*@`)
 	// previewCredentialName finds text that ends in the name of a credential.
 	previewCredentialName = regexp.MustCompile(`(?i)(token|secret|passw(or)?d|passwd|pwd|credential|signature|api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?id)s?$`)
 	// previewCredentialPages are the ordinary pages that follow such a name. Any
@@ -87,7 +88,16 @@ func NormalizeEnvironmentPreviewURL(value string) (string, error) {
 			return refuse("preview_url must hold no . or .. segment")
 		}
 	}
-	for _, text := range []string{value, authority, path, decoded} {
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	// The stored form is checked too, so a link that passes here passes again at
+	// every read.
+	stored := parsed.Scheme + "://" + host + path
+	for _, text := range []string{value, stored, authority, path, decoded} {
 		if checkEnvironmentSecret(field, text) != nil || previewHoldsCredential(text) {
 			return refuse("preview_url must not hold a credential or other secret")
 		}
@@ -96,13 +106,7 @@ func NormalizeEnvironmentPreviewURL(value string) (string, error) {
 	if previewNamesCredential(path) || previewNamesCredential(decoded) {
 		return refuse("preview_url must not hold a credential or other secret")
 	}
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	if port != "" {
-		host += ":" + port
-	}
-	return parsed.Scheme + "://" + host + path, nil
+	return stored, nil
 }
 
 // SafeEnvironmentPreviewURL returns a stored link that still passes the rules,
@@ -205,11 +209,17 @@ func previewHoldsCredential(text string) bool {
 }
 
 // holdsOpaqueToken finds a long run that mixes both cases with digits, as random
-// tokens do.
+// tokens do, in the text as given and after one percent decoding.
 func holdsOpaqueToken(text string) bool {
-	for _, run := range opaqueRun.FindAllString(text, -1) {
-		if strings.ContainsFunc(run, unicode.IsUpper) && strings.ContainsFunc(run, unicode.IsLower) && strings.ContainsFunc(run, unicode.IsDigit) {
-			return true
+	forms := []string{text}
+	if decoded, err := url.PathUnescape(text); err == nil && decoded != text {
+		forms = append(forms, decoded)
+	}
+	for _, form := range forms {
+		for _, run := range opaqueRun.FindAllString(form, -1) {
+			if strings.ContainsFunc(run, unicode.IsUpper) && strings.ContainsFunc(run, unicode.IsLower) && strings.ContainsFunc(run, unicode.IsDigit) {
+				return true
+			}
 		}
 	}
 	return false

@@ -270,7 +270,7 @@ func runEnvironmentNames(t *testing.T, x Fixture) {
 	}
 	requireEnvironmentUnchanged(t, x, before, "a refused name")
 	// Names that differ in more than case are different on every backend.
-	for _, name := range []string{"Ecole", "Production 2", "Pröduction"} {
+	for _, name := range []string{"Ecole", "Production 2", "Pröduction", "task_test_environment"} {
 		createEnvironment(t, x, store.EnvironmentInput{Name: name})
 	}
 	staging := createEnvironment(t, x, store.EnvironmentInput{Name: "Staging"})
