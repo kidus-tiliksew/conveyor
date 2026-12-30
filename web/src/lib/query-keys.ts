@@ -138,3 +138,8 @@ export function requirementImpactQueryKey(
 ) {
   return ['requirement-impact', workspace, requirementId, confirmed, candidate] as const
 }
+
+/** One page of the saved interviews. A draft itself is never cached, because every save must name its revision. */
+export function interviewListQueryKey(workspace: string, offset: number) {
+  return ['interviews', workspace, 'list', offset] as const
+}

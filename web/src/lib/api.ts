@@ -20,6 +20,12 @@ import type {
   FindingLedgerEntry,
   InboxBand,
   InterventionAction,
+  InterviewBuildInput,
+  InterviewBuildProblem,
+  InterviewBuildView,
+  InterviewPage,
+  InterviewRecord,
+  InterviewState,
   LineageImpact,
   MonitorDriftOutcome,
   MonitorStatus,
@@ -3625,4 +3631,73 @@ function forumRefusal(status: number, body: string) {
       })
     : []
   return new ForumRequestError(message, status, code, fields)
+}
+
+/** A refused or failed interview request. `problems` name draft items by their own IDs. */
+export class InterviewRequestError extends JSONReadError {
+  constructor(
+    message: string,
+    status: number,
+    code: string | undefined,
+    readonly problems: InterviewBuildProblem[],
+  ) {
+    super(message, status, code)
+  }
+}
+
+async function interviewJSON<T>(
+  workspace: string,
+  path: string,
+  init: { method?: 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal } = {},
+): Promise<T> {
+  const response = await fetch(`/v1/workspaces/${encodeURIComponent(workspace)}/interviews${path}`, {
+    method: init.method ?? 'GET',
+    headers: init.method ? mutationHeaders() : undefined,
+    body: init.method ? JSON.stringify(init.body) : undefined,
+    signal: init.signal,
+  })
+  if (response.ok) return response.json() as Promise<T>
+  const body = await response.text()
+  let problems: unknown
+  try {
+    problems = (JSON.parse(body) as { problems?: unknown } | null)?.problems
+  } catch {
+    // A proxy can answer with plain text, which names no draft item.
+  }
+  throw new InterviewRequestError(
+    apiErrorMessage(body, response.statusText),
+    response.status,
+    refusalCode(response, body) || undefined,
+    Array.isArray(problems) ? (problems as InterviewBuildProblem[]) : [],
+  )
+}
+
+export function fetchInterviews(workspace: string, limit: number, offset: number, signal?: AbortSignal) {
+  return interviewJSON<InterviewPage>(workspace, `?limit=${limit}&offset=${offset}`, { signal })
+}
+
+export function fetchInterview(workspace: string, id: string, signal?: AbortSignal) {
+  return interviewJSON<InterviewRecord>(workspace, `/${encodeURIComponent(id)}`, { signal })
+}
+
+export function createInterview(workspace: string, state: InterviewState) {
+  return interviewJSON<InterviewRecord>(workspace, '', { method: 'POST', body: { state } })
+}
+
+export function saveInterview(workspace: string, id: string, revision: number, state: InterviewState) {
+  return interviewJSON<InterviewRecord>(workspace, `/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: { expected_revision: revision, state },
+  })
+}
+
+export function fetchInterviewBuild(workspace: string, id: string, signal?: AbortSignal) {
+  return interviewJSON<InterviewBuildView>(workspace, `/${encodeURIComponent(id)}/build`, { signal })
+}
+
+export function buildInterview(workspace: string, id: string, input: InterviewBuildInput) {
+  return interviewJSON<InterviewBuildView>(workspace, `/${encodeURIComponent(id)}/build`, {
+    method: 'POST',
+    body: input,
+  })
 }

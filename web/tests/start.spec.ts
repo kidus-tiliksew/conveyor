@@ -1,0 +1,535 @@
+// The Start interview over a mocked server. These tests prove what the page
+// shows and sends. The Go tests of internal/httpapi/interviews.go and
+// interview_build.go prove the server and its permissions, and no test here
+// proves that an agent inspects a repository.
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, type Page, test } from '@playwright/test'
+import type { InterviewDecisionMode, InterviewState } from '../src/lib/types'
+import { agentState, InterviewServer } from './helpers/interview'
+
+const interviews = '/v1/workspaces/demo/interviews'
+
+async function open(page: Page, path: string, prepare?: (server: InterviewServer) => void) {
+  const server = new InterviewServer()
+  prepare?.(server)
+  await server.serve(page)
+  await page.goto(path)
+  return server
+}
+
+const heading = (page: Page, name: string | RegExp) => page.getByRole('heading', { level: 1, name })
+const outline = (page: Page) => page.getByRole('region', { name: 'Your outline' })
+const next = (page: Page) => page.getByRole('button', { name: 'Continue', exact: true })
+
+test('a new workspace opens Start, and a skip writes nothing', async ({ page }) => {
+  const server = await open(page, '/workspaces/new')
+  await page.getByLabel('Name').fill('Bakery')
+  await page.getByRole('button', { name: 'Create workspace' }).click()
+  await expect(page).toHaveURL(/\/w\/bakery\/start$/)
+  await expect(heading(page, 'What do you want to build?')).toBeFocused()
+  await expect(page.getByRole('navigation')).toHaveCount(0)
+  await page.getByRole('link', { name: 'Skip Start' }).click()
+  await expect(page).toHaveURL(/\/w\/bakery\/$/)
+  await expect(page.getByRole('navigation').first()).toBeVisible()
+  expect(server.writes.map((write) => write.path)).toEqual(['/v1/workspaces'])
+  // An ordinary visit to a workspace never enters Start.
+  await page.goto('/w/demo/')
+  await expect(page).toHaveURL(/\/w\/demo\/$/)
+})
+
+test('answers grow the outline, and a skip leaves its topic undecided', async ({ page }) => {
+  const server = await open(page, '/w/demo/start')
+  await page.getByLabel('Or use your own words').fill('Customers order bread ahead.')
+  await next(page).click()
+  await expect(page).toHaveURL(/interview=int_new/)
+  await expect(heading(page, 'What must a person be able to do first?')).toBeFocused()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
+  // The choices are one radio group, so the arrow keys move through them.
+  await page.getByRole('radio').first().focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.getByRole('radio', { name: 'Find what they need' })).toBeChecked()
+  await next(page).click()
+  await expect(
+    outline(page).locator('[data-requirement="dash-goal"] [data-requirement="dash-behavior-1"]'),
+  ).toBeVisible()
+  await expect(heading(page, 'How will you know that this works?')).toBeVisible()
+  await page.getByRole('button', { name: 'Skip this question' }).click()
+  await expect(outline(page).getByRole('region', { name: 'Not decided yet' })).toContainText('How you know it works')
+  await expect(heading(page, 'How much of the engineering do you want to decide?')).toBeVisible()
+
+  expect(server.writes[0]).toMatchObject({ method: 'POST', path: interviews, proof: '1', authorization: undefined })
+  const last = server.states().at(-1) as InterviewState
+  expect(last.questions.map(({ id, status, answer }) => ({ id, status, answer }))).toEqual([
+    { id: 'dash-goal', status: 'answered', answer: { choice_id: null, text: 'Customers order bread ahead.' } },
+    { id: 'dash-behavior-1', status: 'answered', answer: { choice_id: 'choice-2', text: null } },
+    { id: 'dash-success-1', status: 'skipped', answer: null },
+  ])
+  expect(last.current_question_id).toBeNull()
+  expect(last.requirements).toEqual([
+    { id: 'dash-goal', parent_id: null, text: 'Customers order bread ahead.', acceptance_criteria: [] },
+    { id: 'dash-behavior-1', parent_id: 'dash-goal', text: 'Find what they need', acceptance_criteria: [] },
+  ])
+  // A later answer to the skipped topic adds its check to the behavior.
+  await outline(page)
+    .getByRole('button', { name: /^Answer now/ })
+    .click()
+  await page.getByLabel('Or use your own words').fill('The order shows its pickup day.')
+  await next(page).click()
+  await expect(outline(page).locator('[data-requirement="dash-behavior-1"]')).toContainText('pickup day')
+})
+
+test('an agent draft resumes in full, and a save keeps every other field', async ({ page }) => {
+  const before = agentState()
+  const server = await open(page, '/w/demo/requirements', (it) => it.add('int_agent', before, 7))
+  await page.getByRole('button', { name: 'Resume interview' }).click()
+  await page.getByRole('link', { name: /New area in bakery/ }).click()
+  await expect(heading(page, 'Can a customer change an order after they pay?')).toBeVisible()
+  await expect(page.getByText('Customers read the menu.')).toBeAttached()
+  await expect(outline(page)).toContainText('The daily email stays.')
+  await expect(outline(page)).toContainText('One adapter holds the payment service.')
+  await expect(outline(page).getByRole('region', { name: 'Not decided yet' })).toContainText('Guests')
+  await expect(page.getByRole('button', { name: 'Decision mode: Auto' })).toBeVisible()
+  await page.getByText('Your answers (2)').click()
+  await expect(page.getByText('Skipped, so not decided yet')).toBeVisible()
+  expect(server.writes).toEqual([])
+
+  await page.getByRole('radio', { name: 'No', exact: true }).check()
+  await next(page).click()
+  await expect(heading(page, 'What do you want to do next?')).toBeVisible()
+  const questions = structuredClone(before.questions)
+  questions[2] = { ...questions[2], status: 'answered', answer: { choice_id: 'no', text: null } }
+  expect(server.writes).toHaveLength(1)
+  expect(server.writes[0]).toMatchObject({ method: 'PUT', path: `${interviews}/int_agent` })
+  expect(server.writes[0].body).toEqual({
+    expected_revision: 7,
+    state: { ...before, questions, current_question_id: null },
+  })
+})
+
+test('Add area waits for the agent to read the code, then asks what must stay', async ({ page }) => {
+  const server = await open(page, '/w/demo/requirements')
+  await page.getByRole('link', { name: 'Add area' }).click()
+  await page.getByRole('button', { name: 'Start', exact: true }).click()
+  await expect(heading(page, 'Let your agent read bakery first')).toBeVisible()
+  await expect(page.getByText(/Continue the Conveyor requirement interview int_new in workspace demo/)).toBeVisible()
+  await expect(page.getByText(/Ask only product and safety questions until I choose/)).toBeVisible()
+  expect(server.states()[0]).toMatchObject({ project_kind: 'existing', repository: 'bakery', existing_behavior: '' })
+
+  // The agent saves its summary. The page changes only when the person asks.
+  server.add('int_new', { ...server.state('int_new'), existing_behavior: 'Customers read the menu.' }, 2)
+  await page.getByRole('button', { name: 'Show what the agent saved' }).click()
+  await expect(heading(page, 'What must stay as it is now?')).toBeVisible()
+  await expect(page.getByText('Customers read the menu.')).toBeVisible()
+  await page.getByLabel('Or use your own words').fill('The menu stays public.')
+  await next(page).click()
+  await expect(heading(page, 'What do you want to add or change?')).toBeVisible()
+  await expect(outline(page).getByRole('region', { name: 'What must stay' })).toContainText('The menu stays public.')
+  expect(server.states().at(-1)).toMatchObject({
+    preservation_notes: ['The menu stays public.'],
+    existing_behavior: 'Customers read the menu.',
+    requirements: [],
+  })
+})
+
+test('the outline edits in place, and a removal settles every broken link first', async ({ page }) => {
+  const before = agentState()
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', before))
+  await outline(page).getByRole('button', { name: 'Edit: A customer can order bread ahead.' }).click()
+  await page.getByLabel('What people can do').fill('A customer can order bread and cake.')
+  await page.getByRole('button', { name: 'Add check' }).click()
+  await page.getByLabel('Check 2', { exact: true }).fill('The customer sees the price.')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(outline(page)).toContainText('The customer sees the price.')
+  expect(server.state('int_agent').requirements[0]).toMatchObject({
+    id: 'r-order',
+    text: 'A customer can order bread and cake.',
+    acceptance_criteria: [before.requirements[0].acceptance_criteria[0], { text: 'The customer sees the price.' }],
+  })
+
+  await outline(page)
+    .getByRole('button', { name: /^Edit decision/ })
+    .click()
+  await page.getByLabel('How stored data stays separate and safe to change').fill('Each migration can run again.')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(outline(page)).toContainText('Each migration can run again.')
+  expect(server.state('int_agent').decisions).toEqual([
+    { ...before.decisions[0], storage_notes: 'Each migration can run again.' },
+  ])
+
+  await outline(page)
+    .getByRole('button', { name: /^Remove: A customer can order/ })
+    .click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('This also removes 1 requirement below it')
+  await expect(dialog.getByRole('button', { name: 'Remove', exact: true })).toBeDisabled()
+  await dialog.getByRole('radio', { name: 'Keep the decision without this link' }).check()
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  expect(server.state('int_agent')).toMatchObject({
+    requirements: [],
+    decisions: [{ id: 'd-orders', requirement_ids: [] }],
+  })
+})
+
+test('each stop of the dial saves only a proposal, and Build can still keep the workspace mode', async ({ page }) => {
+  const saved = { ...agentState({ project_kind: 'new', proposed_mode: null, current_question_id: null }) }
+  const cases: { label: string; mode: InterviewDecisionMode; yours: number; person: boolean; merge: string }[] = [
+    { label: 'Ask', mode: 'ask', yours: 4, person: true, merge: 'You approve its plan and its merge.' },
+    { label: 'Auto', mode: 'auto', yours: 3, person: true, merge: 'You approve its plan and its merge.' },
+    {
+      label: 'Product-only',
+      mode: 'product_only',
+      yours: 2,
+      person: false,
+      merge: 'It needs no routine plan or merge approval.',
+    },
+  ]
+  const server = await open(page, '/w/demo/requirements')
+  for (const { label, mode, yours, person, merge } of cases) {
+    server.add(`int_${mode}`, structuredClone(saved))
+    await page.goto(`/w/demo/start?interview=int_${mode}`)
+    await expect(next(page)).toBeDisabled()
+    await page.getByText(label, { exact: true }).click()
+    await expect(page.getByText('You decide', { exact: true })).toHaveCount(yours)
+    await expect(page.getByText(/Approvals that the risk policy of the workspace requires stay on/)).toBeVisible()
+    await next(page).click()
+    await expect(heading(page, 'What do you want to do next?')).toBeVisible()
+    expect(server.state(`int_${mode}`)).toEqual({ ...saved, proposed_mode: { mode, scope: 'workspace' } })
+    // The question that the agent set aside is not asked here in any mode.
+    await expect(page.getByText('Can a customer change an order after they pay?')).toHaveCount(0)
+    await expect(page.getByText(/1 question waits for your agent/)).toBeVisible()
+    await page.getByRole('button', { name: 'Review and build' }).click()
+    await expect(page.getByRole('radio', { name: /^Keep Ask/ })).not.toBeChecked()
+    await page.getByRole('radio', { name: new RegExp(`^Use ${label}`) }).check()
+    await expect(page.getByText('You decide this one')).toHaveCount(person ? 1 : 0)
+    await expect(page.getByText(merge)).toBeVisible()
+    await expect(page.getByText(/risk policy of the workspace can still require/)).toBeVisible()
+    await page.getByRole('radio', { name: /^Keep Ask/ }).check()
+    await expect(page.getByText('You decide this one')).toHaveCount(1)
+  }
+  expect(server.writes.every((write) => write.method === 'PUT' && !write.path.endsWith('/build'))).toBe(true)
+
+  // A narrower mode sets the agent's waiting question aside for the agent to check.
+  server.add('int_ask', agentState({ proposed_mode: { mode: 'ask', scope: 'crate' } }))
+  await page.goto('/w/demo/start?interview=int_ask')
+  await page.getByRole('button', { name: 'Decision mode: Ask' }).click()
+  await page.getByText('Product-only', { exact: true }).click()
+  await next(page).click()
+  await expect(page.getByText(/Never ask a stack, schema, or architecture question/)).toBeVisible()
+  await expect(heading(page, 'What do you want to do next?')).toBeVisible()
+  expect(server.state('int_ask')).toMatchObject({
+    proposed_mode: { mode: 'product_only', scope: 'crate' },
+    current_question_id: null,
+  })
+})
+
+test('a refused save keeps the text, and a conflict waits for the person', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', agentState()))
+  await page.getByLabel('Or use your own words').fill('Only before noon.')
+  server.next = { status: 503, body: { message: 'The server is busy.' } }
+  await next(page).click()
+  await expect(page.getByRole('alert')).toContainText('The server is busy.')
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('Only before noon.')
+  expect(server.writes).toHaveLength(1)
+
+  // The agent saves first, so the next save is refused and nothing repeats it.
+  const latest = agentState({ requirements: [{ ...agentState().requirements[0], text: 'The agent wrote this.' }] })
+  latest.decisions = []
+  server.add('int_agent', latest, 5)
+  await next(page).click()
+  await expect(page.getByRole('alert')).toContainText('Another client saved this interview first.')
+  await expect(next(page)).toBeDisabled()
+  await page.getByRole('button', { name: 'Show the latest draft' }).click()
+  await expect(outline(page)).toContainText('The agent wrote this.')
+  await expect(page.getByRole('region', { name: 'Text that was not saved' })).toContainText('Only before noon.')
+  expect(server.writes).toHaveLength(2)
+
+  await page.getByLabel('Or use your own words').fill('Only before noon.')
+  await next(page).click()
+  await expect(heading(page, 'What do you want to do next?')).toBeVisible()
+  expect(server.writes[2].body).toMatchObject({ expected_revision: 5, state: { requirements: latest.requirements } })
+})
+
+test('Save and leave waits for the server, and other ways out protect the text', async ({ page }) => {
+  const server = await open(page, '/w/demo/requirements', (it) => it.add('int_agent', agentState()))
+  await page.getByRole('button', { name: 'Resume interview' }).click()
+  await page.getByRole('link', { name: /New area/ }).click()
+  await page.getByLabel('Or use your own words').fill('Until the evening before.')
+  await page.goBack()
+  await expect(page.getByRole('dialog', { name: 'Leave without your text?' })).toBeVisible()
+  await page.getByRole('button', { name: 'Stay here' }).click()
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('Until the evening before.')
+
+  let release = () => {}
+  server.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  await page.getByRole('button', { name: 'Save and leave' }).click()
+  await expect(outline(page)).toContainText('Saving')
+  await expect(page).toHaveURL(/\/start\?interview=int_agent/)
+  release()
+  await expect(page).toHaveURL(/\/w\/demo\/requirements/)
+  expect(server.state('int_agent').questions[2].answer).toEqual({ choice_id: null, text: 'Until the evening before.' })
+  expect(server.writes).toHaveLength(1)
+})
+
+test('Build sends exactly what the person reviewed, once, and opens Requirements', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', agentState(), 4))
+  await page.getByRole('button', { name: 'Review and build' }).click()
+  const build = page.getByRole('button', { name: 'Build', exact: true })
+  await expect(page.getByRole('region', { name: 'Requirements (2)' })).toContainText(
+    'A failed payment creates no order.',
+  )
+  await expect(page.getByRole('region', { name: 'First tasks (1)' })).toContainText('Build: A customer can order bread')
+  await expect(page.getByRole('region', { name: 'Not decided yet' })).toContainText('Guests')
+  await expect(build).toBeDisabled()
+  await page.getByRole('radio', { name: /^Use Auto/ }).check()
+  await expect(page.getByText('1 decision waits for you.')).toBeVisible()
+  await expect(page.getByText('Is one database the right place for every order?')).toBeVisible()
+  await page.getByLabel('I read this decision and take it as mine').check()
+
+  let release = () => {}
+  server.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  await build.dblclick()
+  await expect(page.getByRole('button', { name: 'Building' })).toBeDisabled()
+  release()
+  await expect(page).toHaveURL(/\/w\/demo\/requirements\?requirement=req-r-order$/)
+  await expect(page.getByText('A customer pays for the order on the site.').first()).toBeVisible()
+  expect(server.writes).toEqual([
+    {
+      method: 'POST',
+      path: `${interviews}/int_agent/build`,
+      proof: '1',
+      authorization: undefined,
+      body: {
+        expected_revision: 4,
+        review_digest: 'digest-4-3',
+        requirement_refs: ['ref-r-order-4', 'ref-r-pay-4'],
+        decision_refs: ['ref-d-orders-4'],
+        human_reviewed_decision_ids: ['d-orders'],
+        mode: { mode: 'auto', scope: 'crate' },
+      },
+    },
+  ])
+})
+
+test('a stale or refused Build shows why and needs another review', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', agentState()))
+  await page.getByRole('button', { name: 'Review and build' }).click()
+  const build = page.getByRole('button', { name: 'Build', exact: true })
+  const accept = page.getByLabel('I read this decision and take it as mine')
+  const agree = async () => {
+    await page.getByRole('radio', { name: /^Keep Ask/ }).check()
+    await accept.check()
+  }
+  await agree()
+  // A change of the mode takes back what the person accepted under the other one.
+  await page.getByRole('radio', { name: /^Use Auto/ }).check()
+  await expect(accept).not.toBeChecked()
+  await agree()
+  server.configVersion = 9
+  await build.click()
+  await expect(page.getByRole('alert')).toContainText('changed after you read this review')
+  await expect(page.getByRole('radio', { name: /^Keep Ask/ })).not.toBeChecked()
+  await expect(build).toBeDisabled()
+  expect(server.writes).toHaveLength(1)
+
+  await agree()
+  server.next = {
+    status: 409,
+    body: {
+      error: 'decision_needs_person',
+      message: 'A person must review these decisions before the Build.',
+      problems: [{ local_id: 'd-orders', message: 'This decision spends money.' }],
+    },
+  }
+  await build.click()
+  const decisions = page.getByRole('region', { name: 'Decisions (1)' })
+  await expect(decisions.getByRole('alert')).toHaveText('This decision spends money.')
+  expect(server.writes.at(-1)?.body).toMatchObject({ review_digest: 'digest-1-9', mode: null })
+  // Change opens the item's own form in the outline.
+  await decisions.getByRole('button', { name: /^Change/ }).click()
+  await expect(page.getByRole('form', { name: 'Edit proposed decision' })).toBeVisible()
+})
+
+test('an unclear Build answer is read before anything else, and a built interview never builds again', async ({
+  page,
+}) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) =>
+    it.add('int_agent', agentState({ decisions: [], proposed_mode: null })),
+  )
+  await page.getByRole('button', { name: 'Review and build' }).click()
+  await expect(page.getByText(/The workspace mode stays Ask/)).toBeVisible()
+  server.next = 'drop'
+  server.failBuildReads = true
+  await page.getByRole('button', { name: 'Build', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Conveyor gave no clear answer')
+  await expect(page.getByRole('button', { name: 'Build', exact: true })).toHaveCount(0)
+  server.failBuildReads = false
+  await page.getByRole('button', { name: 'Check the result' }).click()
+  await expect(page).toHaveURL(/\/w\/demo\/requirements/)
+  await page.goto('/w/demo/start?interview=int_agent')
+  await expect(page).toHaveURL(/\/w\/demo\/requirements/)
+  expect(server.writes).toHaveLength(1)
+})
+
+test('a missing repository keeps the draft and says how to add one', async ({ page }) => {
+  const draft = agentState({ repository: '', decisions: [], proposed_mode: null })
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => {
+    it.repos = []
+    it.add('int_agent', draft)
+  })
+  await page.getByRole('button', { name: 'Review and build' }).click()
+  await expect(page.getByText('The draft names no repository.')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Add a repository on the Workspace page' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Build', exact: true })).toBeDisabled()
+  server.repos = ['bakery', 'shop']
+  await page.getByRole('button', { name: 'Check again' }).click()
+  await page.getByLabel('Repository', { exact: true }).selectOption('shop')
+  await page.getByRole('button', { name: 'Use this repository' }).click()
+  await expect(page.getByRole('button', { name: 'Build', exact: true })).toBeEnabled()
+  expect(server.states()).toEqual([{ ...draft, repository: 'shop' }])
+})
+
+test('the page follows the latest permissions and never crosses workspaces', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => {
+    it.workspaces.push({ ...it.workspaces[0], id: 'other', name: 'Other' })
+    it.role = 'contributor'
+    it.add('int_agent', agentState())
+  })
+  await expect(heading(page, /change an order/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Review and build' })).toHaveCount(0)
+  await expect(page.getByText(/must do the Build/)).toBeVisible()
+  expect(server.reads.some((path) => path.endsWith('/build'))).toBe(false)
+
+  await page.getByLabel('Or use your own words').fill('My answer')
+  server.role = 'viewer'
+  server.next = { status: 404, body: { error: 'workspace_not_found', message: 'The workspace was not found.' } }
+  await next(page).click()
+  await expect(page.getByText('You cannot run an interview here')).toBeVisible()
+  await expect(next(page)).toBeHidden()
+  await expect(page.getByRole('link', { name: 'Go to the board' })).toBeVisible()
+  // The right comes back, and the text was never lost.
+  server.role = 'contributor'
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('My answer')
+
+  // A fresh Start in another workspace shows nothing of the first one.
+  await page.goto('/w/other/start')
+  await expect(heading(page, 'What do you want to build?')).toBeVisible()
+  await expect(page.getByText('A customer can order bread ahead.')).toHaveCount(0)
+})
+
+test('the outline stays one press away on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', agentState()))
+  await expect(outline(page)).toBeHidden()
+  const toggle = page.getByRole('button', { name: /^Your outline/ })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await toggle.click()
+  await expect(outline(page)).toBeVisible()
+  await expect(heading(page, /change an order/)).toBeHidden()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+  await page.getByRole('button', { name: /^Back to the question/ }).click()
+  await expect(heading(page, /change an order/)).toBeVisible()
+})
+
+const shots = process.env.CONVEYOR_VISUAL_CHECK_DIR
+for (const [size, viewport] of Object.entries({
+  phone: { width: 375, height: 812 },
+  desktop: { width: 1280, height: 900 },
+})) {
+  test(`visual check at ${size} width`, async ({ page }) => {
+    test.skip(!shots, 'Set CONVEYOR_VISUAL_CHECK_DIR to save the screenshots.')
+    const directory = shots as string
+    mkdirSync(directory, { recursive: true })
+    await page.setViewportSize(viewport)
+    const phone = size === 'phone'
+    const shot = async (name: string) => {
+      await page.evaluate(() => document.fonts.ready)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width)
+      await page.screenshot({ path: join(directory, `${name}-${size}.png`), animations: 'disabled' })
+    }
+    const server = await open(page, '/w/demo/start')
+    await expect(heading(page, 'What do you want to build?')).toBeVisible()
+    await shot('01-first-question')
+    await page.getByLabel('Or use your own words').fill('Customers order bread ahead.')
+    await next(page).click()
+    await expect(heading(page, /do first/)).toBeVisible()
+    await page.getByLabel('Or use your own words').fill('A customer picks bread and a pickup day.')
+    await next(page).click()
+    await expect(heading(page, /How will you know/)).toBeVisible()
+    await shot('02-question')
+    if (phone) {
+      await page.getByRole('button', { name: /^Your outline/ }).click()
+      await shot('02b-outline')
+      await page.getByRole('button', { name: /^Back to the question/ }).click()
+    }
+    await page.getByRole('radio').first().check()
+    await next(page).click()
+    await page.getByText('Product-only', { exact: true }).click()
+    await shot('03-mode-dial')
+    server.add('int_agent', agentState(), 3)
+    await page.goto('/w/demo/start?interview=int_agent')
+    await expect(heading(page, /change an order/)).toBeVisible()
+    await shot('04-resumed')
+    if (phone) await page.getByRole('button', { name: /^Your outline/ }).click()
+    await outline(page).getByRole('button', { name: 'Edit: A customer can order bread ahead.' }).click()
+    await shot('05-edit')
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await outline(page)
+      .getByRole('button', { name: /^Remove: A customer can order/ })
+      .click()
+    await shot('06-remove')
+    await page.getByRole('button', { name: 'Keep it' }).click()
+    if (phone) await page.getByRole('button', { name: /^Back to the question/ }).click()
+    await page.getByLabel('Or use your own words').fill('Only before noon.')
+    server.next = {
+      status: 409,
+      body: { error: 'interview_conflict', message: 'Another client saved this interview first.' },
+    }
+    await next(page).click()
+    await expect(page.getByRole('alert')).toBeVisible()
+    await shot('07-conflict')
+    await page.getByRole('button', { name: 'Show the latest draft' }).click()
+    await expect(page.getByRole('region', { name: 'Text that was not saved' })).toBeVisible()
+    await shot('08-latest-draft')
+    await page.getByRole('button', { name: 'Review and build' }).click()
+    await expect(page.getByRole('radio', { name: /^Use Auto/ })).toBeVisible()
+    await shot('09-review')
+    await page.getByRole('radio', { name: /^Use Auto/ }).check()
+    await page.getByText('You decide this one').scrollIntoViewIfNeeded()
+    await shot('10-review-decision')
+    server.repos = []
+    server.add('int_agent', agentState({ repository: '' }), 4)
+    await page.goto('/w/demo/start?interview=int_agent')
+    await page.getByRole('button', { name: 'Review and build' }).click()
+    await expect(page.getByText('The draft names no repository.')).toBeVisible()
+    await shot('11-no-repository')
+    server.add(
+      'int_area',
+      agentState({
+        existing_behavior: '',
+        questions: [],
+        current_question_id: null,
+        requirements: [],
+        decisions: [],
+        proposed_mode: null,
+      }),
+    )
+    await page.goto('/w/demo/start?interview=int_area')
+    await expect(heading(page, /Let your agent read/)).toBeVisible()
+    await shot('12-agent-first')
+    server.build('int_agent')
+    await page.goto('/w/demo/start?interview=int_agent')
+    await expect(page).toHaveURL(/\/requirements/)
+    await expect(page.getByText('A customer can order bread ahead.').first()).toBeVisible()
+    await shot('13-requirements')
+    await page.getByRole('button', { name: 'Resume interview' }).click()
+    await expect(page.getByRole('link', { name: /New area/ }).first()).toBeVisible()
+    await shot('14-resume-list')
+  })
+}
