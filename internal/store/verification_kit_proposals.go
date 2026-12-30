@@ -142,7 +142,9 @@ type VerificationKitProposalStore interface {
 	GetVerificationKitProposal(context.Context, string) (VerificationKitProposal, error)
 	// DecideVerificationKitProposal moves a pending proposal once, with its
 	// audit event. The same person's identical repeat returns the stored
-	// decision.
+	// decision. An approval locks every pinned document and refuses with a
+	// VerificationKitTargetError when one pin no longer resolves, so no document
+	// change can come between that check and the approval.
 	DecideVerificationKitProposal(context.Context, VerificationKitDecision) (VerificationKitProposal, error)
 	// ApprovedVerificationKits returns the approved baseline of a repository:
 	// for each named kit, the latest approval of exactly that digest. A kit
@@ -187,10 +189,18 @@ func verificationKitActor(ctx context.Context) (Actor, error) {
 	return actor, err
 }
 
+// VerificationKitProposalID is the digest of everything that a person approves,
+// so an identical retry finds the same row and any other text or kit content is
+// another proposal.
+func VerificationKitProposalID(in VerificationKitProposalInput) string {
+	// Encoding a list of strings always succeeds.
+	identity, _ := json.Marshal([]string{in.Repository, in.SourceSHA, in.KitID, in.KitDigest, in.Scenario, in.ExpectedResult})
+	sum := sha256.Sum256(identity)
+	return "vkp_" + hex.EncodeToString(sum[:])
+}
+
 // PrepareVerificationKitProposal checks the actor, the workspace and the input
-// before a backend opens its transaction. The ID is the digest of everything
-// that a person approves, so an identical retry finds the same row and any
-// other text or kit content is another proposal.
+// before a backend opens its transaction.
 func PrepareVerificationKitProposal(ctx context.Context, workspace string, in VerificationKitProposalInput) (VerificationKitProposal, error) {
 	actor, err := verificationKitActor(ctx)
 	if err != nil {
@@ -217,10 +227,7 @@ func PrepareVerificationKitProposal(ctx context.Context, workspace string, in Ve
 		return VerificationKitProposal{}, verificationKitInvalid("the kit entry is missing")
 	}
 	in.Targets, in.Kit = slices.Clone(in.Targets), slices.Clone(in.Kit)
-	// Encoding a list of strings always succeeds.
-	identity, _ := json.Marshal([]string{in.Repository, in.SourceSHA, in.KitID, in.KitDigest, in.Scenario, in.ExpectedResult})
-	sum := sha256.Sum256(identity)
-	return VerificationKitProposal{ID: "vkp_" + hex.EncodeToString(sum[:]), WorkspaceID: workspace, VerificationKitProposalInput: in,
+	return VerificationKitProposal{ID: VerificationKitProposalID(in), WorkspaceID: workspace, VerificationKitProposalInput: in,
 		ProposedBy: actor.ID, CreatedAt: time.Now().UTC().Truncate(time.Microsecond), State: VerificationKitPending}, nil
 }
 

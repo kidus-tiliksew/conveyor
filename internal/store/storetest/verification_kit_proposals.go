@@ -28,6 +28,7 @@ func runVerificationKitProposals(t *testing.T, factory Factory) {
 	}{
 		{"Lifecycle", runKitProposalLifecycle},
 		{"Baseline", runKitProposalBaseline},
+		{"StaleTargets", runKitProposalStaleTargets},
 		{"List", runKitProposalList},
 		{"Refusals", runKitProposalRefusals},
 		{"WorkspaceIsolation", runKitProposalWorkspaceIsolation},
@@ -35,6 +36,7 @@ func runVerificationKitProposals(t *testing.T, factory Factory) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			x := factory.fresh(t, nil)
+			SeedKitProposalTargets(t, x.Context, x.Backend)
 			c.run(t, kitProposalCase{x, store.WithActor(x.Context, store.Actor{ID: "user:usr-proposer", Role: core.ActorHuman}), store.WithActor(x.Context, store.Actor{ID: "user:usr-approver", Role: core.ActorHuman})})
 		})
 	}
@@ -53,6 +55,37 @@ func KitProposalInput() store.VerificationKitProposalInput {
 		},
 		Kit: json.RawMessage(`{"id":"checkout","exercises":[ {"argv":["./check.sh","\u003cb\u003e"]} ]}`),
 	}
+}
+
+func kitRequirementVersion(id, note string, criteria ...string) core.RequirementVersion {
+	statement := core.RequirementStatement{ID: "REQ-1", Statement: "A buyer checks out."}
+	for _, criterion := range criteria {
+		statement.AcceptanceCriteria = append(statement.AcceptanceCriteria, core.AcceptanceCriterion{ID: criterion, Statement: "The shop keeps " + criterion + "."})
+	}
+	return core.RequirementVersion{RequirementID: id, Content: "# Checkout " + note, Statements: []core.RequirementStatement{statement}, Origin: core.RequirementOriginOperator}
+}
+
+// SeedKitProposalTargets confirms the two versions of the requirement that
+// KitProposalInput pins.
+func SeedKitProposalTargets(t *testing.T, ctx context.Context, backend store.Backend) {
+	t.Helper()
+	ctx = store.WithActor(ctx, store.SystemActor())
+	_, _, err := backend.CreateRequirement(ctx, core.Requirement{ID: "req-checkout", Title: "Checkout"}, kitRequirementVersion("", "one", "AC-1.1"))
+	requireOK(t, err)
+	_, _, err = backend.ConfirmRequirementVersion(ctx, "req-checkout", 1)
+	requireOK(t, err)
+	ConfirmKitProposalTarget(t, ctx, backend, "two", "AC-1.1")
+}
+
+// ConfirmKitProposalTarget confirms a next version of that requirement, which
+// holds exactly the named criteria.
+func ConfirmKitProposalTarget(t *testing.T, ctx context.Context, backend store.Backend, note string, criteria ...string) {
+	t.Helper()
+	ctx = store.WithActor(ctx, store.SystemActor())
+	version, err := backend.ProposeRequirementVersion(ctx, kitRequirementVersion("req-checkout", note, criteria...))
+	requireOK(t, err)
+	_, _, err = backend.ConfirmRequirementVersion(ctx, "req-checkout", version.Version)
+	requireOK(t, err)
 }
 
 func (w kitProposalCase) propose(t *testing.T, change func(*store.VerificationKitProposalInput)) store.VerificationKitProposal {
@@ -209,6 +242,57 @@ func runKitProposalBaseline(t *testing.T, w kitProposalCase) {
 	if got := w.approved(t, "app", kitRef(first))[kitRef(first)]; later.DecidedAt.After(*first.DecidedAt) && !reflect.DeepEqual(got, summary(later)) {
 		t.Fatalf("latest approval %+v, want %+v", got, later)
 	}
+}
+
+// An approval needs every pin to resolve when it commits. A rejection and the
+// repeat of a stored approval need none.
+func runKitProposalStaleTargets(t *testing.T, w kitProposalCase) {
+	system := store.WithActor(w.Context, store.SystemActor())
+	_, _, err := w.Backend.CreateSystemDesign(system, core.SystemDesign{ID: "design-checkout", Title: "Checkout design", Category: "Architecture"}, core.SystemDesignVersion{Content: "# Checkout\n\n```conveyor:governs\n- repo: app\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	target := func(kind, id string, version int, criterion string) store.VerificationKitTarget {
+		return store.VerificationKitTarget{Pin: verification.Pin{Kind: kind, DocumentID: id, Version: version, AcceptanceCriterionID: criterion}}
+	}
+	pinning := func(name string, targets ...store.VerificationKitTarget) store.VerificationKitProposal {
+		return w.propose(t, func(in *store.VerificationKitProposalInput) { in.KitID, in.Targets = name, targets })
+	}
+	criterion := target(verification.PinAcceptanceCriterion, "req-checkout", 2, "AC-1.1")
+	design := target(verification.PinSystemDesign, "design-checkout", 1, "")
+	refused := func(step string, p store.VerificationKitProposal, stale verification.Pin) {
+		t.Helper()
+		before := len(w.audits(t))
+		var target *store.VerificationKitTargetError
+		_, err := w.Backend.DecideVerificationKitProposal(w.approver, store.VerificationKitDecision{ProposalID: p.ID, KitDigest: p.KitDigest, State: store.VerificationKitApproved})
+		if !errors.As(err, &target) || target.Pin != stale {
+			t.Fatalf("%s: %v, want a refusal of %+v", step, err, stale)
+		}
+		w.expect(t, p)
+		if got := w.approved(t, "app", kitRef(p)); len(got) != 0 || len(w.audits(t)) != before {
+			t.Fatalf("%s left baseline %+v and %d audit events, want none and %d", step, got, len(w.audits(t)), before)
+		}
+	}
+	for name, wrong := range map[string]store.VerificationKitTarget{
+		"missing requirement": target(verification.PinRequirement, "req-missing", 1, ""), "missing design": target(verification.PinSystemDesign, "design-missing", 1, ""),
+		"missing version": target(verification.PinRequirement, "req-checkout", 9, ""), "missing criterion": target(verification.PinAcceptanceCriterion, "req-checkout", 2, "AC-1.9"),
+		"unconfirmed design": design,
+	} {
+		refused(name, pinning(name, criterion, wrong), wrong.Pin)
+	}
+	_, _, err = w.Backend.ConfirmSystemDesignVersion(system, "design-checkout", 1)
+	requireOK(t, err)
+	older := target(verification.PinAcceptanceCriterion, "req-checkout", 1, "AC-1.1")
+	approved := w.decide(t, pinning("both", design, older, criterion), store.VerificationKitApproved, "")
+
+	waiting, rejected := pinning("waiting", design, criterion), pinning("rejected", criterion)
+	ConfirmKitProposalTarget(t, w.Context, w.Backend, "three", "AC-1.2")
+	refused("dropped criterion", waiting, criterion.Pin)
+	if repeat := w.decide(t, approved, store.VerificationKitApproved, ""); !reflect.DeepEqual(repeat, approved) {
+		t.Fatalf("repeat of a stored approval %+v", repeat)
+	}
+	w.decide(t, rejected, store.VerificationKitRejected, "")
+	archived := pinning("archived", design)
+	requireOK(t, w.Backend.ArchiveSystemDesign(system, "design-checkout", "user:usr-approver", nil))
+	refused("archived design", archived, design.Pin)
 }
 
 func runKitProposalList(t *testing.T, w kitProposalCase) {

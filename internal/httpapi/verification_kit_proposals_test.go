@@ -368,6 +368,104 @@ func TestVerificationKitDecisionRefusals(t *testing.T) {
 	}
 }
 
+// confirmBeforeDecision commits a document change after the request was read and
+// just before the store writes the decision.
+type confirmBeforeDecision struct {
+	store.Backend
+	confirm func()
+}
+
+func (c confirmBeforeDecision) DecideVerificationKitProposal(ctx context.Context, decision store.VerificationKitDecision) (store.VerificationKitProposal, error) {
+	c.confirm()
+	return c.Backend.DecideVerificationKitProposal(ctx, decision)
+}
+
+// A confirmation that lands between the request and the decision write refuses
+// the approval, and leaves no approval and no event.
+//
+// case: req-verification-kits AC-8.5
+func TestVerificationKitApprovalSeesALateConfirmation(t *testing.T) {
+	h := newKitProposalHarness(t)
+	digest := h.inventory()["k-current"].Digest
+	pending := h.decode(h.do(h.manager(), http.MethodPost, kitProposalsPath, h.request("k-current", digest)), http.StatusCreated)
+	before := h.recordedKits()
+	h.server.Store = confirmBeforeDecision{h.st, func() {
+		h.propose(checkoutStatements("AC-1.4"))
+		h.confirm(4)
+	}}
+	response := h.do(h.manager(), http.MethodPost, kitProposalsPath+"/"+pending.ID+"/decision", `{"decision":"approve","kit_digest":"`+digest+`"}`)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "kit_target_unavailable") {
+		t.Fatalf("approval beside a confirmation: %d %s", response.Code, response.Body)
+	}
+	h.server.Store = h.st
+	if after := h.recordedKits(); after != before {
+		t.Fatalf("the refused approval wrote a record:\n%s", after)
+	}
+	if kit := h.inventory()["k-current"]; kit.Approval.State != "not_approved" {
+		t.Fatalf("the kit is approved: %+v", kit.Approval)
+	}
+}
+
+// An identical proposal returns the stored one after its criterion left the
+// requirement and its commit became unreadable. A new text still needs both.
+func TestVerificationKitProposalRetryAfterChange(t *testing.T) {
+	h := newKitProposalHarness(t)
+	contributor := h.tokens[core.WorkspaceRoleContributor]
+	digest := h.inventory()["k-current"].Digest
+	body := h.request("k-current", digest, "scenario", "Sign in with ghp_"+strings.Repeat("a1B2", 9))
+	pending := h.decode(h.do(contributor, http.MethodPost, kitProposalsPath, body), http.StatusCreated)
+	stored := h.decode(h.do(h.manager(), http.MethodPost, kitProposalsPath+"/"+pending.ID+"/decision", `{"decision":"approve","kit_digest":"`+digest+`"}`), http.StatusOK)
+	h.propose(checkoutStatements("AC-1.4"))
+	h.confirm(4)
+	before := h.recordedKits()
+	retry := func(step string) {
+		t.Helper()
+		if again := h.decode(h.do(contributor, http.MethodPost, kitProposalsPath, body), http.StatusOK); !reflect.DeepEqual(again, stored) {
+			t.Fatalf("%s: %+v, want %+v", step, again, stored)
+		}
+		args := map[string]any{}
+		requireOKHTTP(t, json.Unmarshal([]byte(body), &args))
+		args["workspace_id"] = "alpha"
+		if text, failed := h.callPropose(contributor, args); failed || !strings.Contains(text, stored.ID) || !strings.Contains(text, `"state":"approved"`) || !strings.Contains(text, `"created":false`) {
+			t.Fatalf("%s through the tool: %t %s", step, failed, text)
+		}
+	}
+	retry("after the criterion left")
+	if response := h.do(contributor, http.MethodPost, kitProposalsPath, h.request("k-current", digest)); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "kit_target_unavailable") {
+		t.Fatalf("new text: %d %s", response.Code, response.Body)
+	}
+	h.server.GitHubApps = github.NewAppClient(nil, "http://127.0.0.1:1")
+	retry("after the repository became unreadable")
+	for name, token := range map[string]string{"viewer": h.tokens[core.WorkspaceRoleViewer], "other workspace": h.foreign} {
+		if response := h.do(token, http.MethodPost, kitProposalsPath, body); response.Code != http.StatusNotFound {
+			t.Errorf("retry by %s: %d %s", name, response.Code, response.Body)
+		}
+	}
+	if after := h.recordedKits(); after != before {
+		t.Fatalf("a retry wrote a record:\n%s", after)
+	}
+}
+
+// callPropose calls the proposal tool and returns its text and error flag.
+func (h *kitProposalHarness) callPropose(token string, arguments map[string]any) (string, bool) {
+	h.t.Helper()
+	raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": mcpProposeVerificationKit, "arguments": arguments}})
+	requireOKHTTP(h.t, err)
+	response := h.do(token, http.MethodPost, "/mcp", string(raw))
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &envelope) != nil || len(envelope.Result.Content) == 0 {
+		h.t.Fatalf("tool call: %d %s", response.Code, response.Body)
+	}
+	return envelope.Result.Content[0].Text, envelope.Result.IsError
+}
+
 // An agent can propose a kit through its person's connection. Its result says
 // that the kit waits, and no tool decides it.
 func TestMCPProposeVerificationKit(t *testing.T) {
@@ -384,21 +482,7 @@ func TestMCPProposeVerificationKit(t *testing.T) {
 		for name, value := range changes {
 			sent[name] = value
 		}
-		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": mcpProposeVerificationKit, "arguments": sent}})
-		requireOKHTTP(t, err)
-		response := h.do(token, http.MethodPost, "/mcp", string(raw))
-		var envelope struct {
-			Result struct {
-				IsError bool `json:"isError"`
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"result"`
-		}
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &envelope) != nil || len(envelope.Result.Content) == 0 {
-			t.Fatalf("tool call: %d %s", response.Code, response.Body)
-		}
-		return envelope.Result.Content[0].Text, envelope.Result.IsError
+		return h.callPropose(token, sent)
 	}
 	contributor := h.tokens[core.WorkspaceRoleContributor]
 	before := h.recordedKits()

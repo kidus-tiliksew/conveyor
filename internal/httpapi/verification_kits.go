@@ -315,31 +315,19 @@ func nonNil[T any](v []T) []T {
 type kitPinResolver struct {
 	store        store.Store
 	mu           sync.Mutex
-	requirements map[string]kitDocumentVersions
-	designs      map[string]kitDocumentVersions
-}
-
-// kitDocumentVersions records a document's served state: its current confirmed
-// version and each version's status other than current.
-type kitDocumentVersions struct {
-	found    bool
-	archived bool
-	title    string
-	current  int
-	versions map[int]string // "confirmed", "pending" or "retired"
-	// criteria holds each requirement version's acceptance criteria by ID.
-	criteria map[int]map[string]string
+	requirements map[string]store.VerificationKitDocument
+	designs      map[string]store.VerificationKitDocument
 }
 
 func newKitPinResolver(st store.Store) *kitPinResolver {
-	return &kitPinResolver{store: st, requirements: map[string]kitDocumentVersions{}, designs: map[string]kitDocumentVersions{}}
+	return &kitPinResolver{store: st, requirements: map[string]store.VerificationKitDocument{}, designs: map[string]store.VerificationKitDocument{}}
 }
 
 // document is safe for the concurrent repository workers. Concurrent misses may
 // read the same document twice; the cached value is identical either way.
 // ErrNotFound means the document is absent; any other read failure is returned
 // and never cached, so it cannot masquerade as an unresolved pin.
-func (p *kitPinResolver) document(ctx context.Context, kind, id string) (kitDocumentVersions, error) {
+func (p *kitPinResolver) document(ctx context.Context, kind, id string) (store.VerificationKitDocument, error) {
 	cache := p.requirements
 	if kind == verification.PinSystemDesign {
 		cache = p.designs
@@ -350,60 +338,40 @@ func (p *kitPinResolver) document(ctx context.Context, kind, id string) (kitDocu
 	if ok {
 		return d, nil
 	}
-	d = kitDocumentVersions{versions: map[int]string{}, criteria: map[int]map[string]string{}}
+	d = store.VerificationKitDocument{}
 	if p.store != nil {
 		var err error
 		switch kind {
 		case verification.PinRequirement, verification.PinAcceptanceCriterion:
 			var doc core.Requirement
 			if doc, err = p.store.GetRequirement(ctx, id); err == nil {
-				d.found, d.archived, d.title, d.current = true, doc.Archived, doc.Title, doc.CurrentVersion
+				d.Found = true
 				var versions []core.RequirementVersion
 				if versions, err = p.store.ListRequirementVersions(ctx, id); err == nil {
-					for _, v := range versions {
-						d.versions[v.Version] = versionStatus(v.Confirmed, v.Retired)
-						d.criteria[v.Version] = map[string]string{}
-						for _, statement := range v.Statements {
-							for _, criterion := range statement.AcceptanceCriteria {
-								d.criteria[v.Version][criterion.ID] = criterion.Statement
-							}
-						}
-					}
+					d = store.RequirementKitDocument(doc, versions)
 				}
 			}
 		case verification.PinSystemDesign:
 			var doc core.SystemDesign
 			if doc, err = p.store.GetSystemDesign(ctx, id); err == nil {
-				d.found, d.archived, d.title, d.current = true, doc.Archived, doc.Title, doc.CurrentVersion
+				d.Found = true
 				var versions []core.SystemDesignVersion
 				if versions, err = p.store.ListSystemDesignVersions(ctx, id); err == nil {
-					for _, v := range versions {
-						d.versions[v.Version] = versionStatus(v.Confirmed, v.Dismissed)
-					}
+					d = store.SystemDesignKitDocument(doc, versions)
 				}
 			}
 		}
-		if err != nil && !(errors.Is(err, store.ErrNotFound) && !d.found) {
-			return kitDocumentVersions{}, err
+		if err != nil && !(errors.Is(err, store.ErrNotFound) && !d.Found) {
+			return store.VerificationKitDocument{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return kitDocumentVersions{}, err
+		return store.VerificationKitDocument{}, err
 	}
 	p.mu.Lock()
 	cache[id] = d
 	p.mu.Unlock()
 	return d, nil
-}
-
-func versionStatus(confirmed, withdrawn bool) string {
-	switch {
-	case confirmed:
-		return "confirmed"
-	case withdrawn:
-		return "retired"
-	}
-	return "pending"
 }
 
 // kitStatusOrder is the registry precedence among pin statuses
@@ -417,9 +385,9 @@ func (p *kitPinResolver) apply(ctx context.Context, kit *kitRegistryKit) error {
 		if err != nil {
 			return err
 		}
-		pin.Status, pin.Reason = pinStatus(d, verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version, AcceptanceCriterionID: pin.AcceptanceCriterionID})
+		pin.Status, pin.Reason = d.PinStatus(verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version, AcceptanceCriterionID: pin.AcceptanceCriterionID})
 		if pin.Status == "behind" {
-			pin.CurrentVersion = d.current
+			pin.CurrentVersion = d.Current
 		}
 	}
 	if kit.Status == "invalid" {
@@ -438,43 +406,6 @@ func (p *kitPinResolver) apply(ctx context.Context, kit *kitRegistryKit) error {
 		}
 	}
 	return nil
-}
-
-// pinStatus compares one pin with the served document. A criterion must be in the
-// version that the pin names, and in the current version of an older pin,
-// because a task under the current version does not hold it otherwise.
-func pinStatus(d kitDocumentVersions, pin verification.Pin) (status, reason string) {
-	status = documentPinStatus(d, pin.Version)
-	if pin.Kind != verification.PinAcceptanceCriterion || status == "unresolved" {
-		return status, ""
-	}
-	_, held := d.criteria[pin.Version][pin.AcceptanceCriterionID]
-	if status == "behind" {
-		_, current := d.criteria[d.current][pin.AcceptanceCriterionID]
-		held = held && current
-	}
-	if !held {
-		return "unresolved", "criterion_missing"
-	}
-	return status, ""
-}
-
-func documentPinStatus(d kitDocumentVersions, version int) string {
-	if !d.found || d.archived || version <= 0 {
-		return "unresolved"
-	}
-	if d.current > 0 && version == d.current {
-		return "current"
-	}
-	switch d.versions[version] {
-	case "confirmed":
-		if version < d.current {
-			return "behind"
-		}
-	case "pending":
-		return "pending"
-	}
-	return "unresolved"
 }
 
 // kitRegistryMemo is a bounded LRU of discovery results keyed by exact commit.

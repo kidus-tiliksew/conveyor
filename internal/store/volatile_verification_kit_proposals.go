@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 var _ VerificationKitProposalStore = (*volatileMemory)(nil)
@@ -54,9 +56,8 @@ func (m *volatileMemory) kitProposalRows(workspace string, match func(Verificati
 	rows := []VerificationKitProposal{}
 	for key, row := range m.kitProposals {
 		if key.workspace == workspace && match(row) {
-			row = row.clone()
 			row.Kit = nil
-			rows = append(rows, row)
+			rows = append(rows, row.clone())
 		}
 	}
 	return rows
@@ -119,9 +120,32 @@ func (m *volatileMemory) DecideVerificationKitProposal(ctx context.Context, deci
 	if err != nil || !changed {
 		return decided, err
 	}
+	if decided.State == VerificationKitApproved {
+		documents := []VerificationKitDocument{}
+		for _, ref := range VerificationKitDocumentRefs(decided.Targets) {
+			documents = append(documents, m.kitDocumentLocked(workspace, ref))
+		}
+		if err := decided.CheckVerificationKitTargets(documents); err != nil {
+			return VerificationKitProposal{}, err
+		}
+	}
 	m.kitProposals[key] = decided.clone()
 	m.appendEventLocked(ctx, VerificationKitProposalEvent(decided))
 	return decided, nil
+}
+
+// kitDocumentLocked reads a pinned document under the mutex that every document
+// write also holds.
+func (m *volatileMemory) kitDocumentLocked(workspace string, ref VerificationKitDocumentRef) VerificationKitDocument {
+	key := memoryScopedKey{workspace: workspace, id: ref.ID}
+	if ref.Kind == verification.PinSystemDesign {
+		if doc, ok := m.systemDesigns[key]; ok {
+			return SystemDesignKitDocument(doc, m.systemDesignVersions[key])
+		}
+	} else if doc, ok := m.requirements[key]; ok {
+		return RequirementKitDocument(doc, m.requirementVersions[key])
+	}
+	return VerificationKitDocument{}
 }
 
 // ApprovedVerificationKits implements VerificationKitProposalStore.

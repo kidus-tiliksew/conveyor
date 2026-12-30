@@ -76,6 +76,13 @@ func (s *Server) proposeVerificationKit(ctx context.Context, in store.Verificati
 	}
 	in.Scenario, _ = redactor.Redact(in.Scenario)
 	in.ExpectedResult, _ = redactor.Redact(in.ExpectedResult)
+	// An identical retry returns the stored proposal, also when the documents or
+	// the repository changed since. Only a new proposal needs live inputs.
+	if stored, err := backend.GetVerificationKitProposal(ctx, store.VerificationKitProposalID(in)); err == nil {
+		return stored, false, nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return none, false, err
+	}
 	kit, digest, err := s.readProposedKit(ctx, in)
 	if err != nil {
 		return none, false, err
@@ -168,11 +175,10 @@ func (s *Server) kitProposalTargets(ctx context.Context, pins []verification.Pin
 		if err != nil {
 			return nil, err
 		}
-		if status, _ := pinStatus(d, pin); status != "current" && status != "behind" {
-			name := strings.TrimSpace(pin.DocumentID + " " + pin.AcceptanceCriterionID)
-			return nil, refuseKitProposal(http.StatusConflict, "kit_target_unavailable", "The kit pins %s at version %d, and no active confirmed document holds that.", name, pin.Version)
+		if err := store.CheckVerificationKitPin(pin, d); err != nil {
+			return nil, err
 		}
-		targets = append(targets, store.VerificationKitTarget{Pin: pin, Title: d.title, Statement: d.criteria[pin.Version][pin.AcceptanceCriterionID]})
+		targets = append(targets, store.VerificationKitTarget{Pin: pin, Title: d.Title, Statement: d.Criteria[pin.Version][pin.AcceptanceCriterionID]})
 	}
 	return targets, nil
 }
@@ -193,7 +199,10 @@ func writeKitProposalError(w http.ResponseWriter, r *http.Request, err error) {
 // nil for any other failure.
 func kitProposalRefusalOf(err error) *kitProposalRefusal {
 	var refusal *kitProposalRefusal
+	var target *store.VerificationKitTargetError
 	switch {
+	case errors.As(err, &target):
+		return &kitProposalRefusal{http.StatusConflict, "kit_target_unavailable", target.Error()}
 	case errors.As(err, &refusal):
 		return refusal
 	case errors.Is(err, store.ErrVerificationKitProposalInvalid):
@@ -369,23 +378,6 @@ func (s *Server) applyKitDecision(ctx context.Context, decision store.Verificati
 		return store.VerificationKitProposal{}, err
 	}
 	decision.Reason, _ = redactor.Redact(decision.Reason)
-	// The documents can change while a proposal waits. An approval needs every
-	// target to be confirmed still, and a rejection needs none.
-	if decision.State == store.VerificationKitApproved {
-		proposal, err := backend.GetVerificationKitProposal(ctx, decision.ProposalID)
-		if err != nil {
-			return store.VerificationKitProposal{}, err
-		}
-		if proposal.State == store.VerificationKitPending {
-			pins := make([]verification.Pin, len(proposal.Targets))
-			for i, target := range proposal.Targets {
-				pins[i] = target.Pin
-			}
-			if _, err := s.kitProposalTargets(ctx, pins); err != nil {
-				return store.VerificationKitProposal{}, err
-			}
-		}
-	}
 	return backend.DecideVerificationKitProposal(ctx, decision)
 }
 

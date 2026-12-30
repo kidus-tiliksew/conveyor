@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 var _ store.VerificationKitProposalStore = (*Store)(nil)
@@ -130,7 +132,9 @@ func (s *Store) GetVerificationKitProposal(ctx context.Context, id string) (stor
 }
 
 // DecideVerificationKitProposal implements store.VerificationKitProposalStore.
-// The row lock orders two decisions, so the second one reads the first.
+// The row lock orders two decisions, so the second one reads the first. An
+// approval takes the document locks before it, in the order of every document
+// write, and holds them until it commits.
 func (s *Store) DecideVerificationKitProposal(ctx context.Context, decision store.VerificationKitDecision) (store.VerificationKitProposal, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "DecideVerificationKitProposal")
 	actor, err := store.PrepareVerificationKitDecision(ctx, decision)
@@ -143,6 +147,13 @@ func (s *Store) DecideVerificationKitProposal(ctx context.Context, decision stor
 	}
 	var decided store.VerificationKitProposal
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		var documents []store.VerificationKitDocument
+		if decision.State == store.VerificationKitApproved {
+			var err error
+			if documents, err = lockKitTargets(ctx, tx, workspaceID, decision.ProposalID); err != nil {
+				return err
+			}
+		}
 		var kit string
 		stored, err := scanKitProposal(tx.QueryRow(ctx, kitProposalSelect+` FOR UPDATE`, workspaceID, decision.ProposalID), workspaceID, &kit)
 		if err != nil {
@@ -151,6 +162,11 @@ func (s *Store) DecideVerificationKitProposal(ctx context.Context, decision stor
 		var changed bool
 		if decided, changed, err = stored.Decide(actor, decision); err != nil || !changed {
 			return err
+		}
+		if decided.State == store.VerificationKitApproved {
+			if err := decided.CheckVerificationKitTargets(documents); err != nil {
+				return err
+			}
 		}
 		updated, err := tx.Exec(ctx, kitProposalDecide, workspaceID, decided.ID, string(decided.State), decided.DecidedBy, *decided.DecidedAt, decided.DecisionReason)
 		if err != nil {
@@ -165,6 +181,76 @@ func (s *Store) DecideVerificationKitProposal(ctx context.Context, decision stor
 		return store.VerificationKitProposal{}, err
 	}
 	return decided, nil
+}
+
+// lockKitTargets locks every document that the proposal pins and reads it as
+// committed. The pins of a stored proposal never change, so they need no lock.
+func lockKitTargets(ctx context.Context, tx pgx.Tx, workspaceID, proposalID string) ([]store.VerificationKitDocument, error) {
+	// Each confirmation that can lock several documents takes this lock first,
+	// so no such write waits for this one while this one waits for it.
+	if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+		return nil, err
+	}
+	proposal, err := scanKitProposal(tx.QueryRow(ctx, kitProposalSelect, workspaceID, proposalID), workspaceID, new(string))
+	if err != nil {
+		return nil, notFound(err, "verification kit proposal %s", proposalID)
+	}
+	documents := []store.VerificationKitDocument{}
+	for _, ref := range store.VerificationKitDocumentRefs(proposal.Targets) {
+		document, err := lockKitDocument(ctx, tx, workspaceID, ref)
+		if err != nil {
+			return nil, err
+		}
+		documents = append(documents, document)
+	}
+	return documents, nil
+}
+
+func lockKitDocument(ctx context.Context, tx pgx.Tx, workspaceID string, ref store.VerificationKitDocumentRef) (store.VerificationKitDocument, error) {
+	table := "requirements"
+	if ref.Kind == verification.PinSystemDesign {
+		table = "system_designs"
+	}
+	var locked string
+	if err := tx.QueryRow(ctx, `SELECT id FROM `+table+` WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspaceID, ref.ID).Scan(&locked); errors.Is(err, pgx.ErrNoRows) {
+		return store.VerificationKitDocument{}, nil
+	} else if err != nil {
+		return store.VerificationKitDocument{}, err
+	}
+	if ref.Kind == verification.PinSystemDesign {
+		doc, err := scanSystemDesign(tx.QueryRow(ctx, systemDesignSelect+` WHERE workspace_id=$1 AND id=$2`, workspaceID, ref.ID), ref.ID)
+		if err != nil {
+			return store.VerificationKitDocument{}, err
+		}
+		versions := []core.SystemDesignVersion{}
+		for _, number := range ref.WithCurrent(doc.CurrentVersion) {
+			version, err := scanSystemDesignVersion(tx.QueryRow(ctx, systemDesignVersionSelect+` WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspaceID, ref.ID, number), ref.ID, number)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return store.VerificationKitDocument{}, err
+			}
+			versions = append(versions, version)
+		}
+		return store.SystemDesignKitDocument(doc, versions), nil
+	}
+	doc, err := getRequirementTx(ctx, tx, ref.ID)
+	if err != nil {
+		return store.VerificationKitDocument{}, err
+	}
+	versions := []core.RequirementVersion{}
+	for _, number := range ref.WithCurrent(doc.CurrentVersion) {
+		version, err := scanRequirementVersion(tx.QueryRow(ctx, requirementVersionSelect+` WHERE workspace_id=$1 AND requirement_id=$2 AND version=$3`, workspaceID, ref.ID, number), ref.ID, number)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return store.VerificationKitDocument{}, err
+		}
+		versions = append(versions, version)
+	}
+	return store.RequirementKitDocument(doc, versions), nil
 }
 
 // ApprovedVerificationKits implements store.VerificationKitProposalStore.
