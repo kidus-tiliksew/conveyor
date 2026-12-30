@@ -320,6 +320,28 @@ func TestPlanMigrateConvertsASubtree(t *testing.T) {
 	if entry, _ := stored.Replacement("AC-2.1"); entry.TargetVersion != 1 {
 		t.Fatalf("the target version is not recorded: %+v", entry)
 	}
+	// A later edit drops the criterion. The recorded version still answers the old
+	// citation, and the old text stays readable.
+	pay, err := s.st.GetRequirementVersion(s.ctx, "req-pay", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pay = pay.Clone()
+	pay.Content = strings.ReplaceAll(pay.Content, "AC-1.1", "AC-1.2")
+	pay.Statements[0].AcceptanceCriteria[0].ID = "AC-1.2"
+	edited, err := s.st.ProposeRequirementVersion(s.ctx, core.RequirementVersion{RequirementID: "req-pay", Content: pay.Content, Statements: pay.Statements,
+		Origin: core.RequirementOriginOperator, RequirementMetadata: pay.RequirementMetadata})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.confirm("req-pay", edited.Version)
+	if got := lookup("AC-2.1"); got.TargetVersion != 1 || !got.Historical || got.Criterion == nil || got.Criterion.ID != "AC-1.1" {
+		t.Fatalf("a later edit lost the target: %+v", got)
+	}
+	var old core.RequirementResolution
+	if err := newPlanAPI().get(t.Context(), "/v1/requirements/req-billing/resolve/AC-2.1?version=3", &old); err != nil || old.Replaced || old.Criterion == nil || old.Criterion.ID != "AC-2.1" {
+		t.Fatalf("historical read=%+v err=%v", old, err)
+	}
 	// The untouched requirement keeps its version and format.
 	if top, err := s.st.GetRequirementVersion(s.ctx, "req-top", 1); err != nil || top.Format == core.RequirementFormatStory {
 		t.Fatalf("another requirement changed: %+v %v", top, err)
