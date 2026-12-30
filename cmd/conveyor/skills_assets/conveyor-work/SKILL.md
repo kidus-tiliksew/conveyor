@@ -37,6 +37,16 @@ in the same conversation, for its own task, with the operator's own credential
 `model`, or the harness's reported value such as `auto` verbatim when the
 harness does not expose one; never guess a model ID.
 
+In every decision mode, stop and ask a person before you change a confirmed
+requirement, spend money, change who can access data, take an action that cannot
+be undone, or override a decision that a person owns. When you do not know the
+effect or the owner, do not act. In Product-only mode, ask in product terms
+alone. In Ask and Auto modes, also name a specific alternative and its
+engineering cost or benefit before the question. Follow
+the playbook section "Stop for a person at a safety stop".
+Give each lasting engineering choice a clean module boundary that scales without
+a rewrite of its callers.
+
 When Conveyor refuses an act, tell your reader what happened, what did not
 change, and the next step with the one who takes it, as the refusal states
 them. Offer no other way out. When the step belongs to a person, ask that

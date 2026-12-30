@@ -2878,7 +2878,7 @@ func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 			if request["type"] != "string" || request["maxLength"] != core.WorkOrderDecisionRequestLimit || core.WorkOrderDecisionRequestLimit != 1024 || !strings.Contains(description, "1024") {
 				t.Fatalf("decision_request schema = %+v", request)
 			}
-			if want := "The operator-facing decision or act needed, at most 1024 Unicode characters (runes). Required when reason is `operator checkpoint reached`. " + timelineFirstSentenceGuidance + " " + personTextGuidance; description != want {
+			if want := "The operator-facing decision or act needed, at most 1024 Unicode characters (runes). Required when reason is `operator checkpoint reached`. " + checkpointQuestionGuidance + " " + timelineFirstSentenceGuidance + " " + personTextGuidance; description != want {
 				t.Fatalf("decision_request description = %q, want %q", description, want)
 			}
 			for _, fragment := range personTextFragments {

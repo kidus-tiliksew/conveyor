@@ -61,6 +61,9 @@ blocked/waiting exercise outcome and the needed operator action. Do not add or
 widen local bindings. Permission admission does not sandbox arbitrary code.
 Use only an authorized environment that can enforce the required restrictions.
 
+The delivered `Safety stops` section applies to each exercise, operation, and
+reconciliation. Check it before the act starts, not after.
+
 Preserve operation identities and inspect uncertain dispatches before retry.
 Run declared observation-only reconciliation under approved read access and
 record applied, not_applied or unknown through reconcile_verification_operation.

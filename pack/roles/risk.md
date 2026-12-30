@@ -43,6 +43,8 @@ How you rate:
   - `high`: A fault can lose data, weaken security, or stop the factory, or
     you cannot read the whole plan or change.
 - When you cannot decide between two tiers, use the higher tier.
+- Read the delivered `Safety stops` section. A stopped act in the plan or change
+  counts in your rating. It is not a reason to skip the rating.
 
 How you finish:
 

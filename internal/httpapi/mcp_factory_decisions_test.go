@@ -205,3 +205,50 @@ func TestBothSubmissionsRefuseChoiceWithoutWrites(t *testing.T) {
 		t.Fatalf("the person's decision=%+v err=%v", kept, err)
 	}
 }
+
+// A stopped session of each stage hands over a plain question with the fixed
+// reason and no class. The release tool states the stops and both forms.
+func TestSafetyStopQuestionReleasesWithoutClass(t *testing.T) {
+	h, setMode := newFactoryDecisionHarness(t)
+	const question = "I stopped before sharing reports and need your choice. Should guests see reports, or must reports stay private to members?"
+	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageReview, core.StageVerify} {
+		order := h.claim(t, stage, "owner", time.Hour, time.Hour)
+		setMode(order.task, core.DecisionModeProductOnly)
+		release := func(checkpoint map[string]any) (string, bool) {
+			return mcpToolCall(t, h.handler, evidenceOwner, "release_work_order", map[string]any{"workspace_id": "demo", "work_order_id": order.id, "session_id": order.session,
+				"reason": core.WorkOrderReleaseReasonOperatorCheckpointReached, "checkpoint": checkpoint})
+		}
+		for name, refused := range map[string]map[string]any{
+			"blank question":    {"decision_request": " "},
+			"long question":     {"decision_request": strings.Repeat("é", core.WorkOrderDecisionRequestLimit+1)},
+			"conflict, no cite": {"decision_request": question, "class": core.WorkOrderCheckpointClassAuthorityConflict},
+		} {
+			if text, isError := release(refused); !isError {
+				t.Errorf("%s: %s was accepted: %s", stage, name, text)
+			}
+		}
+		if text, isError := release(map[string]any{"decision_request": question}); isError {
+			t.Errorf("%s: the question was refused: %s", stage, text)
+		}
+		stored, err := h.st.GetWorkOrder(h.ctx, order.id)
+		if err != nil || stored.State == core.WorkOrderClaimed {
+			t.Errorf("%s: order=%s err=%v", stage, stored.State, err)
+		}
+	}
+	for _, tool := range mcpTools() {
+		if tool["name"] != "release_work_order" {
+			continue
+		}
+		description := tool["description"].(string)
+		for _, want := range []string{"change a confirmed requirement, spend money, change who can access data, take an action that cannot be undone, or override a decision that a person owns", "authority_conflict with citations only"} {
+			if !strings.Contains(description, want) {
+				t.Errorf("the release description lacks %q", want)
+			}
+		}
+	}
+	for _, want := range []string{"In Product-only mode, ask only about what people who use the product see or can do", "In Ask and Auto, also name a specific alternative and its engineering cost or benefit before the question"} {
+		if !strings.Contains(decisionRequestSchema["description"].(string), want) {
+			t.Errorf("the question field lacks %q", want)
+		}
+	}
+}
