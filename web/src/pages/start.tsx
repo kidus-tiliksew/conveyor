@@ -14,7 +14,7 @@ import { ModeDial } from '../components/workspace/start/mode-dial'
 import { QuestionPanel, StepHeading, type TypedAnswers } from '../components/workspace/start/question-panel'
 import { RepositoryField } from '../components/workspace/start/repository-field'
 import { ResumeInterviews } from '../components/workspace/start/resume-list'
-import { type Busy, UnsavedProvider, useUnsavedEntries } from '../components/workspace/start/unsaved'
+import { type Busy, UnsavedProvider, useUnsaved } from '../components/workspace/start/unsaved'
 import {
   type InterviewDraft,
   type SaveProblem,
@@ -169,7 +169,7 @@ function StartInterview({
   const { interview: interviewId, area } = useSearch({ from: '/w/$workspaceId/start' })
   const draft = useInterviewDraft(workspace, interviewId, onAccessRefused)
   const { record, saving, problem } = draft
-  const unsaved = useUnsavedEntries()
+  const { entries: unsaved, outline: outlineText } = useUnsaved()
   const [kind, setKind] = useState<InterviewProjectKind>(area ? 'existing' : 'new')
   const [view, setView] = useState<View>('interview')
   const [revisit, setRevisit] = useState<string>()
@@ -254,7 +254,6 @@ function StartInterview({
   const built = problem?.kind === 'built'
   const busy: Busy = saving ? 'saving' : draft.loading || problem?.kind === 'conflict' || built ? 'locked' : false
 
-  const outlineText = editing !== undefined && unsaved.length > 0
   const saveAndLeave = () => {
     const form = step.current?.querySelector('form')
     // The step's own form saves its answer. Text in the outline has its own Save.
@@ -266,16 +265,27 @@ function StartInterview({
     void navigate({ to: '/w/$workspaceId/requirements', params: { workspaceId: workspace } })
   }
 
+  // An open form holds the item as it was. It closes before the draft changes
+  // under it, or its save would erase the newer text.
+  const closeForms = () => {
+    setEditing(undefined)
+    setGeneration((count) => count + 1)
+  }
+  const commitStep = async (next: InterviewState, label: string, text: string) => {
+    const saved = await commit(next, label, text)
+    if (saved) setEditing(undefined)
+    return saved
+  }
+
   const showLatest = async () => {
     const lost = problem ? [problem.entry, ...unsaved.filter((item) => item.text !== problem.entry.text)] : []
     const latest = await draft.reload()
     if (!latest) return
     draft.clearProblem()
     setKept(lost.filter((item) => item.text))
-    setEditing(undefined)
     setRevisit(undefined)
     typed.current.clear()
-    setGeneration((count) => count + 1)
+    closeForms()
   }
 
   const loadedId = record?.id
@@ -426,6 +436,11 @@ function StartInterview({
         <div className="mx-auto grid max-w-6xl gap-x-16 gap-y-8 px-4 py-8 sm:px-6 lg:grid-cols-2 lg:py-14">
           <div ref={step} className={cn('min-w-0 space-y-6', outlineOpen && 'max-lg:hidden')}>
             {notices}
+            {outlineText && (
+              <p role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
+                Save or cancel your change in the outline first.
+              </p>
+            )}
             <Step
               key={generation}
               draft={draft}
@@ -434,7 +449,7 @@ function StartInterview({
               state={state}
               kind={kind}
               area={Boolean(area)}
-              busy={busy}
+              busy={busy || (outlineText && 'locked')}
               canBuild={canBuild}
               view={view}
               revisit={revisit}
@@ -444,7 +459,10 @@ function StartInterview({
               onView={setView}
               onRevisit={setRevisit}
               onModeSkipped={() => setModeSkipped(true)}
-              commit={commit}
+              commit={commitStep}
+              onRefresh={async () => {
+                if (await draft.reload()) closeForms()
+              }}
             />
           </div>
           <section
@@ -556,6 +574,7 @@ function Step({
   onRevisit,
   onModeSkipped,
   commit,
+  onRefresh,
 }: {
   draft: InterviewDraft
   typed: TypedAnswers
@@ -574,6 +593,7 @@ function Step({
   onRevisit: (id: string | undefined) => void
   onModeSkipped: () => void
   commit: (next: InterviewState, label: string, text: string) => Promise<boolean>
+  onRefresh: () => void
 }) {
   if (!record) {
     return (
@@ -664,12 +684,7 @@ function Step({
     </details>
   )
   const handoff = (
-    <Handoff
-      record={record}
-      loading={draft.loading}
-      blocked={blocked || Boolean(busy)}
-      onRefresh={() => void draft.reload()}
-    />
+    <Handoff record={record} loading={draft.loading} blocked={blocked || Boolean(busy)} onRefresh={onRefresh} />
   )
   const reviewButton = canBuild ? (
     <Button

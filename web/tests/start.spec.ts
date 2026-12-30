@@ -118,7 +118,10 @@ test('Add area waits for the agent to read the code, then asks what must stay', 
 
   // The agent saves its summary. The page changes only when the person asks.
   server.add('int_new', { ...server.state('int_new'), existing_behavior: 'Customers read the menu.' }, 2)
+  // An untouched form closes, because it shows the draft from before.
+  await outline(page).getByRole('button', { name: 'Edit', exact: true }).click()
   await page.getByRole('button', { name: 'Show what the agent saved' }).click()
+  await expect(page.getByRole('form', { name: 'Edit what must stay' })).toHaveCount(0)
   await expect(heading(page, 'What must stay as it is now?')).toBeVisible()
   await expect(page.getByText('Customers read the menu.')).toBeVisible()
   await page.getByLabel('Or use your own words').fill('The menu stays public.')
@@ -137,6 +140,10 @@ test('the outline edits in place, and a removal settles every broken link first'
   const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', before))
   await outline(page).getByRole('button', { name: 'Edit: A customer can order bread ahead.' }).click()
   await page.getByLabel('What people can do').fill('A customer can order bread and cake.')
+  // An answer can change the item under an open form, so the question waits for it.
+  await expect(page.getByRole('radio', { name: 'No', exact: true })).toBeDisabled()
+  await expect(page.getByText('Save or cancel your change in the outline first.')).toBeVisible()
+  await expect(next(page)).toBeDisabled()
   await page.getByRole('button', { name: 'Add check' }).click()
   await page.getByLabel('Check 2', { exact: true }).fill('The customer sees the price.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()

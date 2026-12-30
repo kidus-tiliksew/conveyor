@@ -3,12 +3,17 @@ import type { Entry } from './use-interview-draft'
 
 // Every open form reports its unsaved text here, so leaving, reviewing, and
 // reading a newer draft can all protect it.
-type Unsaved = { entries: Entry[]; report: (key: string, entry: Entry | undefined) => void }
+type Unsaved = {
+  entries: Entry[]
+  /** The open form of the outline holds text. */
+  outline: boolean
+  report: (key: string, entry: Entry | undefined) => void
+}
 
 /** Why the forms are off: this page saves now, or the draft cannot take a change yet. */
 export type Busy = 'saving' | 'locked' | false
 
-const UnsavedContext = createContext<Unsaved>({ entries: [], report: () => {} })
+const UnsavedContext = createContext<Unsaved>({ entries: [], outline: false, report: () => {} })
 
 export function UnsavedProvider({ children }: { children: ReactNode }) {
   const held = useRef(new Map<string, Entry>())
@@ -18,12 +23,12 @@ export function UnsavedProvider({ children }: { children: ReactNode }) {
     else if (!held.current.delete(key)) return
     setEntries([...held.current.values()])
   }, [])
-  const value = useMemo(() => ({ entries, report }), [entries, report])
+  const value = useMemo(() => ({ entries, outline: held.current.has('outline'), report }), [entries, report])
   return <UnsavedContext.Provider value={value}>{children}</UnsavedContext.Provider>
 }
 
-export function useUnsavedEntries() {
-  return useContext(UnsavedContext).entries
+export function useUnsaved() {
+  return useContext(UnsavedContext)
 }
 
 /** Reports text while it is not empty, and takes it back when the form closes. */
