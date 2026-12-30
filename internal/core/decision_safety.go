@@ -225,9 +225,9 @@ func decisionSentences(fields ...string) []string {
 	return sentences
 }
 
-// decisionQuotes maps each mark that opens a quote or an aside to the mark that
-// closes it.
-var decisionQuotes = map[rune]rune{'"': '"', '“': '”', '‘': '’', '\'': '\'', '«': '»', '`': '`', '(': ')', '[': ']'}
+// decisionQuotes maps each mark that closes a quote or an aside to the mark that
+// opens it.
+var decisionQuotes = map[rune]rune{'"': '"', '”': '“', '’': '‘', '\'': '\'', '»': '«', ')': '(', ']': '[', '`': '`'}
 
 // decisionQuoteLead is how much text before a quoted question is read with it.
 // It leaves room for the words of a match and the distance between them.
@@ -246,25 +246,31 @@ const decisionQuoteLead = 200
 func splitDecisionSentences(line string) []string {
 	var sentences []string
 	text := []rune(line)
-	closing := decisionQuoteEnds(text)
-	start, quote, quoteEnd := 0, -1, -1
+	enclosed := enclosedDecisionText(text)
+	start := 0
 	for i, mark := range text {
-		if end, opens := closing[i]; opens && i > quoteEnd {
-			quote, quoteEnd = i, end
+		asks := mark == '?' || mark == '!'
+		open := -1
+		if asks {
+			open = quotedQuestion(text, start, i)
 		}
-		if i == quoteEnd && start <= quote && quotesQuestion(text, start, quote, i) {
+		if open >= 0 {
+			end := i + 1
+			for end < len(text) && isDecisionQuote(text[end]) {
+				end++
+			}
 			// The whole sentence again for each quote would make a long text
 			// slow to read.
-			from := max(start, quote-decisionQuoteLead)
+			from := max(start, open-decisionQuoteLead)
 			for from > start && !unicode.IsSpace(text[from-1]) {
 				from--
 			}
-			sentences = append(sentences, string(text[from:i+1]))
-			for masked := quote + 1; masked < i; masked++ {
+			sentences = append(sentences, string(text[from:end]))
+			for masked := open + 1; masked <= i; masked++ {
 				text[masked] = '_'
 			}
 		}
-		if mark == '.' || i > quoteEnd && (mark == '?' || mark == '!') && (i+1 == len(text) || unicode.IsSpace(text[i+1])) {
+		if mark == '.' || asks && !enclosed[i] && blankDecisionText(text, i+1) {
 			sentences = append(sentences, string(text[start:i+1]))
 			start = i + 1
 		}
@@ -272,32 +278,74 @@ func splitDecisionSentences(line string) []string {
 	return append(sentences, string(text[start:]))
 }
 
-// decisionQuoteEnds returns the index of the closing mark for the index of each
-// opening mark that has one. An apostrophe looks like a single quote. A single
-// quote therefore opens only at the start of a word and closes only at the end
-// of one.
-func decisionQuoteEnds(text []rune) map[int]int {
-	inWord := func(i int) bool {
-		return i >= 0 && i < len(text) && (unicode.IsLetter(text[i]) || unicode.IsDigit(text[i]))
-	}
-	blank := func(i int) bool { return i < 0 || i >= len(text) || unicode.IsSpace(text[i]) }
-	ends, open := map[int]int{}, map[rune][]int{}
-	for i, mark := range text {
-		single := mark == '\'' || mark == '’'
-		if waiting := open[mark]; len(waiting) > 0 && (!single || !inWord(i+1) && !blank(i-1)) {
-			ends[waiting[len(waiting)-1]] = i
-			open[mark] = waiting[:len(waiting)-1]
-			continue
+// enclosedDecisionText reports for each position whether a quote or an aside can
+// hold it. A stray mark, or a mark inside code, makes an exact pairing
+// impossible. So a position is free only if no kind of mark is on both sides of
+// it, or if the marks of that kind balance on each side alone. In any other case
+// the answer is yes: that keeps the words together, and a false match costs one
+// question.
+func enclosedDecisionText(text []rune) []bool {
+	enclosed := make([]bool, len(text))
+	for closer, opener := range decisionQuotes {
+		// Each scan reports for a position whether a mark of this kind comes
+		// earlier in the scan, and whether one of those has no partner.
+		scan := func(forward bool) (seen, open []bool) {
+			seen, open = make([]bool, len(text)), make([]bool, len(text))
+			// Runs of backticks pair by length. Every other mark has length 1.
+			waiting, total, found := map[int]int{}, 0, false
+			for step := range text {
+				i := step
+				if !forward {
+					i = len(text) - 1 - step
+				}
+				seen[i], open[i] = found, total > 0
+				starts, ends, length := text[i] == opener, text[i] == closer, 1
+				switch closer {
+				case '`':
+					if i > 0 && text[i-1] == '`' {
+						continue
+					}
+					for i+length < len(text) && text[i+length] == '`' {
+						length++
+					}
+				case '’', '\'':
+					// An apostrophe looks the same. A quote opens only at the
+					// start of a word and closes only at the end of one.
+					starts = starts && !wordDecisionText(text, i-1) && !blankDecisionText(text, i+1)
+					ends = ends && !wordDecisionText(text, i+1) && !blankDecisionText(text, i-1)
+				}
+				if !forward {
+					starts, ends = ends, starts
+				}
+				if ends && waiting[length] > 0 {
+					waiting[length]--
+					total--
+				} else if starts {
+					waiting[length]++
+					total++
+				}
+				found = found || starts
+			}
+			return seen, open
 		}
-		closer, opens := decisionQuotes[mark]
-		if opens && (mark != '\'' || !inWord(i-1) && !blank(i+1)) {
-			// Marks that look alike cannot nest, so the first one stays open.
-			if closer != mark || len(open[closer]) == 0 {
-				open[closer] = append(open[closer], i)
+		seenBefore, openBefore := scan(true)
+		seenAfter, openAfter := scan(false)
+		for i := range text {
+			if seenBefore[i] && seenAfter[i] && (openBefore[i] || openAfter[i]) {
+				enclosed[i] = true
 			}
 		}
 	}
-	return ends
+	return enclosed
+}
+
+func wordDecisionText(text []rune, i int) bool {
+	return i >= 0 && i < len(text) && (unicode.IsLetter(text[i]) || unicode.IsDigit(text[i]))
+}
+
+// blankDecisionText treats both ends of the text as a space.
+func blankDecisionText(text []rune, i int) bool {
+	return i < 0 || i >= len(text) || unicode.IsSpace(text[i])
 }
 
 // decisionSpeech holds the words that introduce a quoted sentence, unlike the
@@ -311,46 +359,57 @@ var decisionSpeech = func() map[string]bool {
 	return words
 }()
 
-// quotesQuestion reports whether the quote from open to end is a whole question
-// or exclamation that a new sentence can follow. The name of a button or a
-// channel can look the same, so the words before the quote must introduce
-// speech. A quote with nothing or a colon before it needs more than one word.
-// When in doubt the answer is no: that keeps the words together, and a false
-// match costs one question.
-func quotesQuestion(text []rune, start, open, end int) bool {
-	last := end
-	for last > open && isDecisionQuote(text[last]) {
-		last--
+// quotedQuestion returns the index of the mark that opens a quote, when the mark
+// at last ends a whole question or exclamation in that quote and a new sentence
+// can follow. Otherwise it returns -1. The name of a button or a channel can look
+// the same, so the words before the quote must introduce speech. A quote with
+// nothing or a colon before it needs more than one word. When in doubt the answer
+// is -1, which keeps the words together.
+func quotedQuestion(text []rune, start, last int) int {
+	next := last + 1
+	for next < len(text) && isDecisionQuote(text[next]) {
+		next++
 	}
-	if text[last] != '?' && text[last] != '!' || end+1 == len(text) || !unicode.IsSpace(text[end+1]) {
-		return false
+	if next == last+1 || next == len(text) || !unicode.IsSpace(text[next]) {
+		return -1
 	}
-	next := end + 1
 	for next < len(text) && (unicode.IsSpace(text[next]) || isDecisionQuote(text[next])) {
 		next++
 	}
 	if next == len(text) || !unicode.IsUpper(text[next]) {
-		return false
+		return -1
+	}
+	// The nearest opening mark leaves out the fewest words.
+	open := last - 1
+	for open >= start && (text[open] != decisionQuotes[text[last+1]] || text[open] == '\'' && wordDecisionText(text, open-1)) {
+		open--
+	}
+	if open < start {
+		return -1
 	}
 	before := open
-	for before > start && (unicode.IsSpace(text[before-1]) || text[before-1] == ',') {
+	for before > start && (unicode.IsSpace(text[before-1]) || text[before-1] == ',' || isDecisionQuote(text[before-1])) {
 		before--
 	}
 	if before == start || text[before-1] == ':' {
-		return slices.ContainsFunc(text[open:last], unicode.IsSpace)
+		if slices.ContainsFunc(text[open:last], unicode.IsSpace) {
+			return open
+		}
+		return -1
 	}
 	word := before
 	for word > start && unicode.IsLetter(text[word-1]) {
 		word--
 	}
-	return decisionSpeech[strings.ToLower(string(text[word:before]))]
+	if decisionSpeech[strings.ToLower(string(text[word:before]))] {
+		return open
+	}
+	return -1
 }
 
 func isDecisionQuote(mark rune) bool {
-	if _, opens := decisionQuotes[mark]; opens {
-		return true
-	}
-	return strings.ContainsRune("”’»)]", mark)
+	_, closes := decisionQuotes[mark]
+	return closes || strings.ContainsRune("“‘«([", mark)
 }
 
 // splitDecisionEffects returns the value of each effect line under an Effects

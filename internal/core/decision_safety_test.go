@@ -279,6 +279,13 @@ func TestAssessDecisionSafetyKeepsMatchBounds(t *testing.T) {
 	}
 	// A bar marks each place where the sentence can wrap.
 	for text, stop := range map[string]DecisionStop{
+		"Guests using the ``Ready? Go`` option can|read every file.":              DecisionStopDataAccess,
+		"Guests using the ``a ` b? Go`` option can|read every file.":              DecisionStopDataAccess,
+		"Guests (matching `[^)]+`? Yes) can|read files.":                          DecisionStopDataAccess,
+		"Guests (after “:)”, ready? Yes) can|read files.":                         DecisionStopDataAccess,
+		"Guests at 5\" (or 6\" wide? Yes) can|read files.":                        DecisionStopDataAccess,
+		"Guests with one ` mark (ready? Yes) can|read files.":                     DecisionStopDataAccess,
+		"The (a) page greets guests?|Read the (b) file.":                          "",
 		"Guests in the “Ready?” Slack channel can|read every file.":               DecisionStopDataAccess,
 		"Guests in the 'Ready!' Slack channel can|read every file.":               DecisionStopDataAccess,
 		"Guests in the (new!) Slack channel can|read every file.":                 DecisionStopDataAccess,
