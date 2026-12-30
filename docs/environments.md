@@ -19,11 +19,25 @@ a dashboard session and the workspace context that
 | --- | --- | --- |
 | `GET /v1/environments` | `archived`: `false` (default) or `true` | 200 with an array of environment rows, ordered by name without regard to case. Each row also holds [`listening`, `last_signal_at`, and `newest_unresolved`](production-feedback.md#listening) |
 | `POST /v1/environments` | `name`, and optionally each other field of the next route | 201 with the environment row |
-| `PATCH /v1/environments/{id}` | Any of `name`, `tracked_branches`, `github_environments`, `version_rule`, `timing_window_minutes`, and `archived` | 200 with the environment row |
+| `PATCH /v1/environments/{id}` | Any of `name`, `tracked_branches`, `github_environments`, `version_rule`, `timing_window_minutes`, `archived`, and `preview_url` | 200 with the environment row |
+| `PATCH /v1/environments/{id}/auto-fix` | `auto_fix_enabled`: `true` or `false`, and no other field | 200 with the environment row |
 | `POST /v1/environments/{id}/keys` | `label` | 201 with the key row and `value`, with `Cache-Control: no-store` |
-| `DELETE /v1/environments/{id}/keys/{key_id}` | None | 204 |
+| `DELETE /v1/environments/{id}/keys/{key_id}` | None. A body is refused with 400 | 204 |
 | `GET /v1/environments/suggestions` | None | 200 with an array of `{github_environment, repository, last_reported_at}`, ordered by name |
 | `POST /v1/environments/suggestions/ignore` | `github_environment` | 204 |
+
+[Proposals](#proposals) lists the routes for proposed changes.
+
+Each mutation in this table is an act of a workspace manager in person. Send one
+credential with it: a personal access token, or a dashboard session with its
+proof. The server answers 403 `person_required` in these cases, before it reads or
+writes a record:
+
+- The request carries `X-Conveyor-Client-Token`, the secret of a work-order claim.
+- The query holds a field other than `workspace_id`, or cannot be read.
+- The request carries two credentials.
+
+A Companion connection token gets 401.
 
 The two `GET` routes also take `limit` and `offset`, as every list route does.
 `GET /v1/environments/suggestions` returns at most 100 rows when the request
@@ -71,6 +85,8 @@ answers 409.
 | `version_rule` | `null`, or `kind` and `text` |
 | `timing_window_minutes` | A whole number from 1 to 1,440. The default is 60 |
 | `archived` | `true` or `false` |
+| `preview_url` | A link that people open, or `""` for none. An empty text clears it. See [Preview links](#preview-links) |
+| `auto_fix_enabled` | `true` or `false`. A new environment has `false`. Only `PATCH /v1/environments/{id}/auto-fix` changes it. An archived environment refuses the change, and an archive or a restore keeps the value |
 | `created_by`, `created_at` | Set by the server |
 | `keys` | The keys that are not revoked, oldest first |
 
@@ -91,6 +107,41 @@ A version rule text is at most 200 characters:
   `{service}`. An example is `{service}/v{version}`. The text names a valid Git
   tag when its placeholders are replaced, so a template with a space, or one such
   as `v..{version}`, is refused.
+
+### Preview links
+
+A preview link is an absolute `http` or `https` address of at most 2,048 bytes,
+with a host, an optional port, and an optional path. An example is
+`https://staging.example.test/app`. The server refuses a link with one of these
+parts, and the refusal never repeats the link:
+
+- A user name or a password.
+- A query, a fragment, or the characters `;`, `=`, and `&`.
+- A backslash, a space, a control character, or a character outside ASCII.
+- An escape other than `%20` and the escapes of text outside ASCII.
+- A host with more than one reading, such as `0x7f.1`.
+- Text that looks like a credential, such as `/token/abc123`. A segment after a
+  word such as `token` or `password` is refused, unless it is an ordinary page
+  such as `reset` or `refresh`. A segment after such a page follows the same rule.
+- A `.` or `..` segment, because a browser removes it and opens another path.
+
+Conveyor never opens the link. Reads show it to people as untrusted text. A
+stored link that no longer passes these rules is left out of every read.
+
+`environment_previews` lists `id`, `name`, and `preview_url` of each unarchived
+environment that has a link and is relevant to the task. An environment is
+relevant when it tracks a branch of the task's repository, or holds a deploy
+of that repository. The task can be in any state, so a preview shows before the
+merge. The field does not state that the task is live there. It is absent when
+there is no link to show. These reads carry it:
+
+- `GET /v1/tasks/{id}` and the `get_task` tool.
+- `GET /v1/crates/{id}` and the `get_crate` tool, for all member tasks together.
+- `GET /v1/tasks/{id}/verification` and the `get_verification_context` read. The
+  stored verification context does not hold the links.
+
+The `environment` object in a task's or crate's live status also holds
+`preview_url` when the environment has one.
 
 ### Archive and restore
 
@@ -144,6 +195,72 @@ nothing. When the store records an accepted signal or report request, it also
 writes the key's `last_used_at`, at most once a minute. A refused request does
 not change `last_used_at`.
 
+## Proposals
+
+An agent or a person can propose a change to an environment. A proposal changes
+nothing. It stays `pending` until a workspace manager approves or rejects it.
+A manager's own proposal waits too.
+
+| Route | Needs | Answer |
+| --- | --- | --- |
+| `POST /v1/environment-proposals` | `propose_documents` | 201 with the proposal, or 200 for a repeat |
+| `GET /v1/environment-proposals` | `view_workspace` | 200 with `items`, `total`, `limit`, and `offset`, newest first. The query takes `state`, `limit` (25, at most 100), and `offset` |
+| `GET /v1/environment-proposals/{proposal_id}` | `view_workspace` | 200 with the proposal |
+| `POST /v1/environment-proposals/{proposal_id}/decision` | `manage_workspace`, in person | 200 with the decided proposal, with `Cache-Control: no-store` |
+
+A request holds `request_id`, `kind`, `payload`, and, for every kind but
+`create_environment`, `environment_id`:
+
+```json
+{
+  "request_id": "staging-link-1",
+  "kind": "update_environment",
+  "environment_id": "env-261230-a1b2c3",
+  "payload": { "preview_url": "https://staging.example.test" }
+}
+```
+
+| `kind` | `payload` | Effect of an approval |
+| --- | --- | --- |
+| `create_environment` | `name`, and any other field that `POST /v1/environments` takes | Creates the environment |
+| `update_environment` | Any field that `PATCH /v1/environments/{id}` takes | Makes that edit |
+| `issue_key` | `label` | Issues a key |
+| `revoke_key` | `key_id` | Revokes the key |
+| `deploy_pipeline` | `repository`, `pipeline`, and optionally `config_references` | Records consent only |
+| `watcher_binding` | `repository`, `service`, and optionally `config_references` | Records consent only |
+
+Conveyor starts no deploy, installs no watcher, spends nothing, and changes no
+credential outside itself after an approval. `config_references` lists at most 20
+names of files or settings, never their values. No proposal can hold
+`auto_fix_enabled`, a key value, or a key hash. The server refuses text of a
+proposal or a decision reason that looks like a credential, before it stores
+anything.
+
+The same person's repeat of a `request_id` with the same content returns the stored
+proposal, also after a decision. The same `request_id` with other content answers
+409 `environment_proposal_conflict`.
+
+A decision holds `decision` (`approve` or `reject`), the `digest` of the proposal
+that the person read, and an optional `reason`. A proposal takes one decision.
+The server checks every rule again when it approves. The decision, its effect,
+and their events commit together or not at all.
+
+An approved `issue_key` answers with `key`, which holds the key row and its
+`value`. This is the only answer that holds the value. A repeat of the decision
+returns the proposal without `key`. When the answer is lost, revoke the key and
+ask for another one.
+
+| Status and code | Cause |
+| --- | --- |
+| 403 `person_required` | The request carries the context of a work order or a second credential, or its actor is not a person |
+| 404 `environment_proposal_not_found` | The proposal is missing or belongs to another workspace |
+| 409 `environment_proposal_conflict` | The `request_id` already names other content |
+| 409 `environment_proposal_decided` | The proposal has another decision |
+| 409 `environment_proposal_changed` | The `digest` is not the proposal's |
+| 409 `environment_proposal_stale` | The environment is not as it was when the proposal arrived. Reject the proposal, and ask for a new one |
+
+The codes of [Refusals](#refusals) apply too.
+
 ## Suggestions
 
 A suggestion is a GitHub environment name that GitHub reported in a repository
@@ -178,11 +295,18 @@ Each change appends one workspace event with the actor.
 | `environment.restored` | The same, with only the change of `archived`. A request that restores and also edits a field is refused with 409 `environment_archived` and records nothing |
 | `environment.key_issued`, `environment.key_revoked` | `workspace_id`, `environment_id`, `key_id`, and `label` |
 | `environment.suggestion_ignored` | `workspace_id`, `github_environment`, and `changes` with `ignored` |
+| `environment.proposed`, `environment.proposal_approved`, `environment.proposal_rejected` | `workspace_id`, `proposal_id`, `kind`, and `digest`, with `environment_id`, `result_environment_id`, and `result_key_id` when they apply |
+
+A change of `auto_fix_enabled` records `environment.updated`. An approval records
+the event of its effect with the approver as the actor, and then its own event.
 
 A report that records a suggestion, and a key's last use, append no event.
 
 ## MCP
 
 [`list_environments`](mcp.md#operator-investigation-read-only) returns each
-environment row without `keys`, archived environments included. No MCP tool
-creates or edits an environment or a key.
+environment row without `keys`, archived environments included.
+[`propose_environment_change`](mcp.md#environment-proposals) stores a pending
+proposal, and `list_environment_proposals` lists them. No MCP tool creates or
+edits an environment, a key, or the automatic fix policy, and none decides a
+proposal.

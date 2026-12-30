@@ -382,6 +382,23 @@ func (f *storeFaults) UpdateCrate(ctx context.Context, a string, b store.CratePa
 	return faulted(f, "UpdateCrate", func() (store.Crate, error) { return f.Backend.UpdateCrate(ctx, a, b) })
 }
 
+func (f *storeFaults) SetEnvironmentAutoFix(ctx context.Context, a string, b bool) (store.EnvironmentRecord, error) {
+	return faulted(f, "SetEnvironmentAutoFix", func() (store.EnvironmentRecord, error) { return f.Backend.SetEnvironmentAutoFix(ctx, a, b) })
+}
+
+func (f *storeFaults) CreateEnvironmentProposal(ctx context.Context, in store.EnvironmentProposalInput) (store.EnvironmentProposal, bool, error) {
+	created := false
+	p, err := faulted(f, "CreateEnvironmentProposal", func() (p store.EnvironmentProposal, err error) {
+		p, created, err = f.Backend.CreateEnvironmentProposal(ctx, in)
+		return p, err
+	})
+	return p, created, err
+}
+
+func (f *storeFaults) ListEnvironmentProposals(ctx context.Context, q store.EnvironmentProposalQuery) (store.EnvironmentProposalPage, error) {
+	return faulted(f, "ListEnvironmentProposals", func() (store.EnvironmentProposalPage, error) { return f.Backend.ListEnvironmentProposals(ctx, q) })
+}
+
 func (f *storeFaults) UpdateEnvironment(ctx context.Context, a string, b store.EnvironmentPatch) (store.EnvironmentRecord, error) {
 	return faulted(f, "UpdateEnvironment", func() (store.EnvironmentRecord, error) { return f.Backend.UpdateEnvironment(ctx, a, b) })
 }
@@ -1237,6 +1254,9 @@ func TestStoreFailureRouteMatrix(t *testing.T) {
 		// Environments.
 		{name: "environment create", method: post, path: "/v1/environments", body: `{"name":"Other"}`, step: "CreateEnvironment", ok: 201},
 		{name: "environment patch", method: patch, path: "/v1/environments/{environment}", body: `{"timing_window_minutes":5}`, step: "UpdateEnvironment", ok: 200, refusals: []failureRefusal{{&store.EnvironmentNotFoundError{ID: "env-x"}, http.StatusNotFound, `{"environment_id":"env-x","error":"environment_not_found","message":` + matrixJSON((&store.EnvironmentNotFoundError{ID: "env-x"}).Error()) + "}\n"}}},
+		{name: "environment policy", method: patch, path: "/v1/environments/{environment}/auto-fix", body: `{"auto_fix_enabled":true}`, step: "SetEnvironmentAutoFix", ok: 200},
+		{name: "environment proposal", method: post, path: "/v1/environment-proposals", body: `{"request_id":"r1","kind":"issue_key","environment_id":"{environment}","payload":{"label":"other"}}`, step: "CreateEnvironmentProposal", ok: 201},
+		{name: "environment proposals", method: get, path: "/v1/environment-proposals", step: "ListEnvironmentProposals", ok: 200},
 		{name: "environment key", method: post, path: "/v1/environments/{environment}/keys", body: `{"label":"other"}`, step: "IssueEnvironmentKey", ok: 201},
 		{name: "environment revoke", method: del, path: "/v1/environments/{environment}/keys/{key}", step: "RevokeEnvironmentKey", ok: 204},
 		{name: "environment ignore", method: post, path: "/v1/environments/suggestions/ignore", body: `{"github_environment":"preview"}`, step: "IgnoreEnvironmentSuggestion", ok: 204},

@@ -59,6 +59,8 @@ func runEnvironments(t *testing.T, factory Factory) {
 		{"Suggestions", runEnvironmentSuggestions},
 		{"IgnoredSuggestions", runEnvironmentIgnored},
 		{"ActorRequired", runEnvironmentActor},
+		{"PreviewURL", runEnvironmentPreviewURL},
+		{"AutoFixPolicy", runEnvironmentAutoFix},
 		{"ConcurrentNames", runEnvironmentConcurrentNames},
 		{"ConcurrentRestores", runEnvironmentConcurrentRestores},
 		{"ConcurrentKeys", runEnvironmentConcurrentKeys},
@@ -233,7 +235,7 @@ func runEnvironmentCreate(t *testing.T, x Fixture) {
 		t.Fatalf("events = %+v, want one environment.created with an actor", events)
 	}
 	changes := environmentChanges(t, events[0])
-	if len(changes) != 6 {
+	if len(changes) != 8 {
 		t.Fatalf("environment.created changes = %+v, want every field", changes)
 	}
 	for field, change := range changes {
@@ -241,7 +243,7 @@ func runEnvironmentCreate(t *testing.T, x Fixture) {
 			t.Fatalf("environment.created %s old = %v, want null", field, change.Old)
 		}
 	}
-	if changes["name"].New != "Production" || changes["timing_window_minutes"].New != float64(90) || changes["archived"].New != false {
+	if changes["name"].New != "Production" || changes["timing_window_minutes"].New != float64(90) || changes["archived"].New != false || changes["preview_url"].New != "" || changes["auto_fix_enabled"].New != false {
 		t.Fatalf("environment.created changes = %+v", changes)
 	}
 	archived := createEnvironment(t, x, store.EnvironmentInput{Name: "Old", Archived: true})
@@ -268,7 +270,7 @@ func runEnvironmentNames(t *testing.T, x Fixture) {
 	}
 	requireEnvironmentUnchanged(t, x, before, "a refused name")
 	// Names that differ in more than case are different on every backend.
-	for _, name := range []string{"Ecole", "Production 2", "Pröduction"} {
+	for _, name := range []string{"Ecole", "Production 2", "Pröduction", "task_test_environment"} {
 		createEnvironment(t, x, store.EnvironmentInput{Name: name})
 	}
 	staging := createEnvironment(t, x, store.EnvironmentInput{Name: "Staging"})
@@ -539,7 +541,7 @@ func runEnvironmentArchive(t *testing.T, x Fixture) {
 	requireInvalidEnvironmentKey(t, x, kept.Value, "a key of an archived environment")
 	before := environmentState(t, x)
 	for _, patch := range []store.EnvironmentPatch{
-		{Name: ptr("Renamed")}, {Name: ptr("Production")}, {TrackedBranches: &map[string]string{}}, {GitHubEnvironments: &[]string{}}, {VersionRuleSet: true}, {TimingWindowMinutes: ptr(60)},
+		{Name: ptr("Renamed")}, {Name: ptr("Production")}, {TrackedBranches: &map[string]string{}}, {GitHubEnvironments: &[]string{}}, {VersionRuleSet: true}, {TimingWindowMinutes: ptr(60)}, {PreviewURL: ptr("")},
 		{Name: ptr("Renamed"), Archived: ptr(false)}, {Name: ptr("Renamed"), Archived: ptr(true)},
 	} {
 		_, err := x.Backend.UpdateEnvironment(x.Context, production.ID, patch)
@@ -906,7 +908,7 @@ func runEnvironmentKeySecrets(t *testing.T, x Fixture) {
 			}
 		}
 	}
-	for _, secret := range []string{key.Value, "x" + key.Value, token, percentEncoded(key.Value), "token=conformanceassigned0123456789"} {
+	for _, secret := range []string{key.Value, "x" + key.Value, token, percentEncoded(key.Value), "token=conformanceassigned0123456789", "glpat-" + strings.Repeat("ConfOrm", 3), percentEncoded("glpat-" + strings.Repeat("ConfOrm", 3)), "AKIA" + strings.Repeat("Q7", 8)} {
 		create := func(input store.EnvironmentInput) error {
 			if input.Name == "" {
 				input.Name = "Other"
@@ -1078,6 +1080,10 @@ func runEnvironmentActor(t *testing.T, x Fixture) {
 		},
 		"revoke": func() error { return x.Backend.RevokeEnvironmentKey(bare, environment.ID, key.ID) },
 		"ignore": func() error { return x.Backend.IgnoreEnvironmentSuggestion(bare, "preview") },
+		"auto fix": func() error {
+			_, err := x.Backend.SetEnvironmentAutoFix(bare, environment.ID, true)
+			return err
+		},
 	} {
 		if err := act(); !errors.Is(err, store.ErrMissingActor) {
 			t.Fatalf("%s without an actor err=%v", name, err)

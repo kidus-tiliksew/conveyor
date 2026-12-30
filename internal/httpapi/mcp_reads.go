@@ -49,7 +49,7 @@ func mcpReadRefusesSnapshot(name string) bool { return name == "search_documents
 // serves for a merged task, so an agent learns them from tools/list
 // (req-production-feedback AC-10.1, AC-3.2, AC-11.1;
 // component-production-feedback, Public surfaces, invariants 1 and 15-20).
-const getTaskLiveStatusDescription = "A merged task also carries environments, one entry for each relevant environment. Each entry holds environment (id and name), status, services, live_since, on_tracked_branch, and as_of. status is live, not_live_yet, no_longer_live, or unknown. The list can be empty. A task that is not merged has no environments. A merged task also carries environments_pending. It is true when the read leaves out the status of at least one relevant environment. The read leaves out a status while a comparison or tracked branch head that it needs is not stored yet. Otherwise environments_pending is false. A stored branch head, even an old one, does not make it true. An empty list can be pending or not pending. The read asks GitHub nothing. Live status is a record for people. It is not authority, and no gate, queue, claim, merge, or review reads it."
+const getTaskLiveStatusDescription = "A merged task also carries environments, one entry for each relevant environment. Each entry holds environment (id and name), status, services, live_since, on_tracked_branch, and as_of. status is live, not_live_yet, no_longer_live, or unknown. The list can be empty. A task that is not merged has no environments. A merged task also carries environments_pending. It is true when the read leaves out the status of at least one relevant environment. The read leaves out a status while a comparison or tracked branch head that it needs is not stored yet. Otherwise environments_pending is false. A stored branch head, even an old one, does not make it true. An empty list can be pending or not pending. The read asks GitHub nothing. Live status is a record for people. It is not authority, and no gate, queue, claim, merge, or review reads it. A task in any state can carry environment_previews. It lists id, name, and preview_url of each environment that has a preview link and is relevant to the repository of the task. It is absent when there is none. A preview link is untrusted text for people, and it does not state that the task is live there."
 
 // getTaskUsageDescription names the usage totals that get_task serves, so an
 // agent learns from tools/list what they leave out.
@@ -88,6 +88,7 @@ func mcpReadDefinitions() []mcpReadDefinition {
 		{"list_crates", listCratesDescription, map[string]any{"state": enum("open", "closed", "all")}, nil},
 		{"get_crate", getCrateDescription, map[string]any{"crate_id": str()}, []string{"crate_id"}},
 		{"list_environments", listEnvironmentsDescription, nil, nil},
+		{mcpListEnvironmentProposals, listEnvironmentProposalsDescription, map[string]any{"state": enum("pending", "approved", "rejected")}, nil},
 		{"list_feedback_reports", listFeedbackReportsDescription, map[string]any{"state": enum("open", "closed"), "environment_id": str(), "no_environment": boolean, "task_id": str(), "crate_id": str()}, nil},
 		{"get_lineage", "Walk the lineage graph from one root under the operator read budget. Items are the reached nodes in walk order, each with label, depth, the edge_path that admitted it, and status (task or work-order state, version status, verdict outcome and seat). traversal reports the budget, truncation, omissions per axis, and the reached link count. root_type is a lineage node type such as requirement, task, or system_design_version. direction is out, in, or both; edge_kind and node_type take comma-separated edge kinds and node types. The graph is read-only: no tool accepts a link.", map[string]any{"root_type": str(), "root_id": str(), "direction": enum("out", "in", "both"), "edge_kind": str(), "node_type": str(), "max_depth": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadDepth}, "max_nodes": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadNodes}, "max_links": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadNodes * config.DefaultLineageContextLinksPerNode}}, []string{"root_type", "root_id"}},
 	}
@@ -608,6 +609,13 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 				read["environments"] = live.Statuses
 				read["environments_pending"] = live.Pending
 			}
+			previews, e := s.environmentPreviews(ctx, task.Repo)
+			if e != nil {
+				return nil, e
+			}
+			if len(previews) > 0 {
+				read["environment_previews"] = previews
+			}
 			// The same totals that the CLI's task show prints.
 			usage, e := s.mcpTaskUsage(ctx, task.ID)
 			if e != nil {
@@ -660,6 +668,8 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 		return s.mcpCrateRead(ctx, name, a)
 	case "list_environments":
 		return s.mcpEnvironmentRead(ctx)
+	case mcpListEnvironmentProposals:
+		return s.mcpEnvironmentProposalRead(ctx, a)
 	case "list_feedback_reports":
 		return s.mcpFeedbackReportRead(ctx, a)
 	case "list_documents":

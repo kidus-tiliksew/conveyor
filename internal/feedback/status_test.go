@@ -544,3 +544,49 @@ func TestStatusIgnoresResolvedGitHubRepository(t *testing.T) {
 		}
 	}
 }
+
+// Previews follow the relevance rule of live status and need no merged task.
+//
+// case: req-environments AC-4.1
+func TestPreviews(t *testing.T) {
+	f := newStatusFixture()
+	f.environment("env-tracked", "tracked", map[string]string{"app": "main"})
+	f.environment("env-deployed", "Deployed", nil)
+	f.environment("env-both", "both", map[string]string{"app": "main", "conveyor": "main"})
+	f.environment("env-other", "Other", map[string]string{"conveyor": "main"})
+	f.environment("env-elsewhere", "Elsewhere", nil)
+	f.environment("env-archived", "Archived", map[string]string{"app": "main"})
+	f.environment("env-plain", "Plain", map[string]string{"app": "main"})
+	for i := range f.in.Environments {
+		environment := &f.in.Environments[i]
+		environment.Archived = environment.ID == "env-archived"
+		if environment.ID != "env-plain" {
+			environment.PreviewURL = "https://" + strings.ToLower(environment.Name) + ".example.test"
+		}
+	}
+	f.deploy("env-deployed", "api", sha("a"), "app", 1, -1)
+	f.deploy("env-elsewhere", "api", sha("b"), "", 1, -1)
+	names := func(repositories ...string) string {
+		out := []string{}
+		for _, preview := range Previews(f.in, repositories) {
+			if preview.PreviewURL != "https://"+strings.ToLower(preview.Name)+".example.test" {
+				t.Fatalf("preview %+v", preview)
+			}
+			out = append(out, preview.Name)
+		}
+		return strings.Join(out, " ")
+	}
+	for want, repositories := range map[string][]string{
+		"both Deployed tracked":       {"app"},
+		"both Deployed Other tracked": {"app", "conveyor", "app"},
+		"both Other":                  {"conveyor"},
+		"":                            {"missing"},
+	} {
+		if got := names(repositories...); got != want {
+			t.Errorf("previews of %v = %q, want %q", repositories, got, want)
+		}
+	}
+	if got := names(); got != "" {
+		t.Errorf("previews of no repository = %q", got)
+	}
+}

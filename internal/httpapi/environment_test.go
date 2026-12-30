@@ -180,7 +180,7 @@ func environmentBodyKeys(t *testing.T, raw []byte) []string {
 }
 
 var (
-	environmentRowFields = []string{"archived", "created_at", "created_by", "github_environments", "id", "keys", "name", "timing_window_minutes", "tracked_branches", "version_rule"}
+	environmentRowFields = []string{"archived", "auto_fix_enabled", "created_at", "created_by", "github_environments", "id", "keys", "name", "preview_url", "timing_window_minutes", "tracked_branches", "version_rule"}
 	environmentKeyFields = []string{"created_at", "created_by", "id", "label", "last_used_at"}
 )
 
@@ -189,6 +189,7 @@ func environmentMutations(environmentID, keyID string) []struct{ method, path, b
 	return []struct{ method, path, body string }{
 		{http.MethodPost, "/v1/environments", `{"name":"Other"}`},
 		{http.MethodPatch, "/v1/environments/" + environmentID, `{"timing_window_minutes":5}`},
+		{http.MethodPatch, "/v1/environments/" + environmentID + "/auto-fix", `{"auto_fix_enabled":true}`},
 		{http.MethodPost, "/v1/environments/" + environmentID + "/keys", `{"label":"other"}`},
 		{http.MethodDelete, "/v1/environments/" + environmentID + "/keys/" + keyID, ""},
 		{http.MethodPost, "/v1/environments/suggestions/ignore", `{"github_environment":"preview"}`},
@@ -800,6 +801,10 @@ func (f failingEnvironmentStore) CreateEnvironment(context.Context, store.Enviro
 }
 
 func (f failingEnvironmentStore) UpdateEnvironment(context.Context, string, store.EnvironmentPatch) (store.EnvironmentRecord, error) {
+	return store.EnvironmentRecord{}, f.err
+}
+
+func (f failingEnvironmentStore) SetEnvironmentAutoFix(context.Context, string, bool) (store.EnvironmentRecord, error) {
 	return store.EnvironmentRecord{}, f.err
 }
 

@@ -115,6 +115,9 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	mcpInterviewSave:   mcpCompanionInterview,
 
 	mcpProposeVerificationKit: mcpCompanionNever,
+
+	mcpProposeEnvironmentChange: mcpCompanionNever,
+	mcpListEnvironmentProposals: mcpCompanionNever,
 }
 
 // errMCPCompanionToolRefused is the one in-band answer for a tool outside

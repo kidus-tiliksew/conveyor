@@ -83,8 +83,9 @@ func TestMCPToolListOmitsRetiredProposalTools(t *testing.T) {
 		}
 		for _, tool := range envelope.Result.Tools {
 			// A verification kit is repository content that waits for a person's
-			// approval. Its proposal authors no document version.
-			if slices.Contains(retiredProposalToolNames, tool.Name) || strings.HasPrefix(tool.Name, "propose_") && tool.Name != mcpProposeVerificationKit {
+			// approval, and an environment change waits for one too. Neither proposal
+			// authors a document version.
+			if slices.Contains(retiredProposalToolNames, tool.Name) || strings.HasPrefix(tool.Name, "propose_") && tool.Name != mcpProposeVerificationKit && tool.Name != mcpProposeEnvironmentChange {
 				t.Fatalf("%s tool list still offers %s", label, tool.Name)
 			}
 		}

@@ -43,6 +43,7 @@ type Backend interface {
 	InterviewBuildStore
 	VerificationKitProposalStore
 	EnvironmentStore
+	EnvironmentProposalStore
 	FeedbackStore
 	ReportStore
 	ReplyLinkStore

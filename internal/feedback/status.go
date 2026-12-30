@@ -32,6 +32,28 @@ type Inputs struct {
 type EnvironmentRef struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// PreviewURL is left out for an environment without a link. It is a link for
+	// people and says nothing about what is live.
+	PreviewURL string `json:"preview_url,omitempty"`
+}
+
+// environmentRef names an environment without its keys.
+func environmentRef(environment store.Environment) EnvironmentRef {
+	return EnvironmentRef{ID: environment.ID, Name: environment.Name, PreviewURL: environment.PreviewURL}
+}
+
+// Previews returns each unarchived environment that has a link and is relevant
+// to at least one of the repositories, once, ordered by name. It needs no merged
+// task, because people open a preview before the merge.
+func Previews(in Inputs, repositories []string) []EnvironmentRef {
+	v := newView(in)
+	previews := []EnvironmentRef{}
+	for _, environment := range v.environments() {
+		if environment.PreviewURL != "" && slices.ContainsFunc(repositories, func(repository string) bool { return v.relevant(environment, repository) }) {
+			previews = append(previews, environmentRef(environment))
+		}
+	}
+	return previews
 }
 
 // TaskStatus is one merged task's status in one relevant environment
@@ -208,7 +230,7 @@ func (v view) contains(slug, merge, head string, missing *Missing) containment {
 // repository slug needs no background work and is not pending.
 func (v view) taskStatus(environment store.Environment, task store.FeedbackMergedTask) (status TaskStatus, ok, awaiting bool, missing Missing) {
 	slug := store.FeedbackRepository(v.in.Slugs[task.Repository])
-	status = TaskStatus{Environment: EnvironmentRef{ID: environment.ID, Name: environment.Name}, Services: []string{}, AsOf: v.asOf(environment.ID)}
+	status = TaskStatus{Environment: environmentRef(environment), Services: []string{}, AsOf: v.asOf(environment.ID)}
 	if task.MergeCommit == "" || slug == "" {
 		return status, false, false, missing
 	}
@@ -342,7 +364,7 @@ func CrateStatus(in Inputs, members []store.FeedbackMergedTask, openReports map[
 	lines = []CrateLine{}
 	liveIn = map[string][]string{}
 	for _, environment := range v.environments() {
-		line := CrateLine{Environment: EnvironmentRef{ID: environment.ID, Name: environment.Name}, MergedTaskCount: len(members), AsOf: v.asOf(environment.ID), OpenReportCount: openReports[environment.ID]}
+		line := CrateLine{Environment: environmentRef(environment), MergedTaskCount: len(members), AsOf: v.asOf(environment.ID), OpenReportCount: openReports[environment.ID]}
 		relevant := false
 		for _, member := range members {
 			if !v.relevant(environment, member.Repository) {

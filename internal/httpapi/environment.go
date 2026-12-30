@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -132,6 +133,9 @@ func (s *Server) createEnvironment(w http.ResponseWriter, r *http.Request) {
 	if patch.Archived != nil {
 		input.Archived = *patch.Archived
 	}
+	if patch.PreviewURL != nil {
+		input.PreviewURL = *patch.PreviewURL
+	}
 	record, err := backend.CreateEnvironment(r.Context(), input)
 	if err != nil {
 		writeEnvironmentError(w, r, err)
@@ -158,6 +162,71 @@ func (s *Server) patchEnvironment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, record)
+}
+
+// setEnvironmentAutoFix serves PATCH /v1/environments/{id}/auto-fix, the only
+// route that changes the automatic fix policy.
+func (s *Server) setEnvironmentAutoFix(w http.ResponseWriter, r *http.Request) {
+	const field = "auto_fix_enabled"
+	backend, ok := s.environmentStore(w)
+	if !ok {
+		return
+	}
+	fields, ok := decodeEnvironmentObject(w, r, field)
+	if !ok {
+		return
+	}
+	var enabled bool
+	raw, present := fields[field]
+	if !present {
+		writeEnvironmentError(w, r, environmentFieldRefusal(field, field+" is required"))
+		return
+	}
+	if err := environmentValue(raw, field, "true or false", &enabled); err != nil {
+		writeEnvironmentError(w, r, err)
+		return
+	}
+	record, err := backend.SetEnvironmentAutoFix(r.Context(), chi.URLParam(r, "id"), enabled)
+	if err != nil {
+		writeEnvironmentError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, record)
+}
+
+// requirePersonOutsideClaim refuses a request that carries anything of a work
+// order or of a second credential, before it reads or writes a record. It runs
+// after the capability check, so the caller is already a workspace manager. An
+// agent session holds its person's credential, and these acts are for the person
+// alone.
+func (s *Server) requirePersonOutsideClaim(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refuse := func(message string) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "person_required", "message": message})
+		}
+		if len(r.Header.Values("X-Conveyor-Client-Token")) > 0 {
+			refuse("A work-order session cannot change an environment, a key, or an environment policy.")
+			return
+		}
+		// URL.Query drops a pair that it cannot read, so a broken query is
+		// refused instead of ignored.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			refuse("The query of this request cannot be read.")
+			return
+		}
+		for name := range query {
+			if name != "workspace_id" {
+				refuse("This request takes no query field but workspace_id.")
+				return
+			}
+		}
+		if len(r.Header.Values("Authorization"))+len(r.CookiesNamed(dashboardSessionCookie)) > 1 {
+			refuse("Send one credential with this request.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // issueEnvironmentKey serves POST /v1/environments/{id}/keys. Its 201 answer
@@ -187,6 +256,17 @@ func (s *Server) issueEnvironmentKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) revokeEnvironmentKey(w http.ResponseWriter, r *http.Request) {
 	backend, ok := s.environmentStore(w)
 	if !ok {
+		return
+	}
+	// The route takes no field. A body can name a work order or a session, so any
+	// body is refused before the write, also one that states no length.
+	body, err := readBoundedBody(w, r, environmentBodyLimit)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if len(body) > 0 {
+		writeEnvironmentError(w, r, environmentFieldRefusal("body", "this request takes no body"))
 		return
 	}
 	if err := backend.RevokeEnvironmentKey(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "key_id")); err != nil {
@@ -367,7 +447,11 @@ func environmentBranchesValue(raw json.RawMessage) (map[string]string, error) {
 }
 
 func environmentNamesValue(raw json.RawMessage) ([]string, error) {
-	const field, shape = "github_environments", "a list of strings"
+	return environmentTextsValue(raw, "github_environments")
+}
+
+func environmentTextsValue(raw json.RawMessage, field string) ([]string, error) {
+	const shape = "a list of strings"
 	var values []json.RawMessage
 	if err := environmentValue(raw, field, shape, &values); err != nil {
 		return nil, err
@@ -401,10 +485,14 @@ func environmentRuleValue(raw json.RawMessage) (*store.EnvironmentVersionRule, e
 	return &rule, nil
 }
 
+// environmentPatchFields leaves the automatic fix policy out, so no ordinary
+// edit can change it.
+var environmentPatchFields = []string{"name", "tracked_branches", "github_environments", "version_rule", "timing_window_minutes", "archived", "preview_url"}
+
 // decodeEnvironmentPatch reads the fields that PATCH takes, which POST takes
 // too.
 func decodeEnvironmentPatch(w http.ResponseWriter, r *http.Request) (store.EnvironmentPatch, bool) {
-	fields, ok := decodeEnvironmentObject(w, r, "name", "tracked_branches", "github_environments", "version_rule", "timing_window_minutes", "archived")
+	fields, ok := decodeEnvironmentObject(w, r, environmentPatchFields...)
 	if !ok {
 		return store.EnvironmentPatch{}, false
 	}
@@ -454,6 +542,12 @@ func environmentPatchFrom(fields map[string]json.RawMessage) (store.EnvironmentP
 	if raw, present := fields["archived"]; present {
 		patch.Archived = new(bool)
 		if err := environmentValue(raw, "archived", "true or false", patch.Archived); err != nil {
+			return patch, err
+		}
+	}
+	if raw, present := fields["preview_url"]; present {
+		patch.PreviewURL = new(string)
+		if err := environmentValue(raw, "preview_url", "a string", patch.PreviewURL); err != nil {
 			return patch, err
 		}
 	}
