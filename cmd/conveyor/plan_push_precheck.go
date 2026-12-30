@@ -456,8 +456,9 @@ func (p *planPusher) checkRequirementReplacements(ctx context.Context, item Plan
 	}
 	if err != nil {
 		p.refuse(item.ID, planRuleReplacements, "%v", err)
+		return nil
 	}
-	return nil
+	return p.checkMigrationDestinations(ctx, item)
 }
 
 // metadataNode reads what the conversion rules need to know about a target.

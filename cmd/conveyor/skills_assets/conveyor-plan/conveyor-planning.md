@@ -499,6 +499,12 @@ table by hand.
 - **The old requirement changed.** Push refuses the wave. Run the first command
   again. It lists each change and leaves the worksheet alone. Correct the stories,
   set `base_version` to the new version, and run it once more.
+- **A new story changed after its confirmation.** Push refuses the last wave and
+  names each changed ID, because the preview shows other text. Put the confirmed
+  text in the worksheet and run `--prepare`. Show the operator the new preview
+  before you push. Change no new story while the last wave waits for its answer.
+- **Push names several versions with the same text.** It cannot tell which one is
+  yours, so it takes none. Each pending one needs an answer from its owner first.
 - **You remove a pushed story.** Run `conveyor plan drop <wave-dir> <id>` first.
   `--prepare` refuses to forget a pushed proposal.
 - **Edit only the worksheet.** `--prepare` refuses to replace a draft file that

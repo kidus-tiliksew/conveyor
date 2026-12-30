@@ -420,6 +420,12 @@ func preparePlanConversion(ctx context.Context, id, dir string, out io.Writer) e
 				fields.Mode, fields.BaseVersion = PlanModeRevise, sheet.BaseVersion
 				for _, entry := range replacements {
 					fields.LegacyReplacements = append(fields.LegacyReplacements, planReplacementField{entry.SourceID, entry.TargetRequirementID, entry.TargetCriterionID})
+					if target := entry.TargetRequirementID; target != id {
+						if wave.marker.Destinations == nil {
+							wave.marker.Destinations = map[string][]core.RequirementStatement{}
+						}
+						wave.marker.Destinations[target] = documents[target].Statements
+					}
 				}
 				wave.files[path+planBaseSuffix] = base
 			}

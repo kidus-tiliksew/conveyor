@@ -161,6 +161,9 @@ type planMigrationWave struct {
 	Inventory   []string `json:"inventory"`
 	Wave        int      `json:"wave"`
 	Waves       int      `json:"waves"`
+	// Destinations holds the statements that the preview shows for each other
+	// requirement that replaces something. Only the wave of the source has it.
+	Destinations map[string][]core.RequirementStatement `json:"destinations,omitempty"`
 	// Files holds the digest of each prepared file by its path in the draft, so
 	// a later --prepare never overwrites a change made by hand.
 	Files map[string]string `json:"files"`
@@ -219,6 +222,60 @@ func (p *planPusher) checkMigrationSource(ctx context.Context, entries []*planPu
 }
 
 const planRuleMigration = "migrate"
+
+// checkMigrationDestinations compares each confirmed destination with the text
+// in the worksheet. A later version can keep an identifier and change its text,
+// and the old citations would then name text that nobody compared with them.
+func (p *planPusher) checkMigrationDestinations(ctx context.Context, item PlanItem) error {
+	wave := p.draft.Migration
+	if wave == nil || wave.Source != item.ID {
+		return nil
+	}
+	checked := map[string]bool{item.ID: true}
+	for _, entry := range item.LegacyReplacements {
+		id := entry.TargetRequirementID
+		if checked[id] {
+			continue
+		}
+		checked[id] = true
+		node, err := p.metadataNode(ctx, id)
+		if err != nil {
+			return err
+		}
+		if changed := planChangedStatements(wave.Destinations[id], node.Statements); len(changed) > 0 {
+			p.refuse(item.ID, planRuleMigration, "confirmed %s v%d and the worksheet have different text for %s; put the confirmed text in the worksheet, run --prepare again, and read the new preview before you push",
+				id, node.CurrentVersion, strings.Join(changed, ", "))
+		}
+	}
+	return nil
+}
+
+// planChangedStatements returns each statement or criterion ID whose text
+// differs. It compares the parsed text, because the layout carries no meaning.
+func planChangedStatements(expected, confirmed []core.RequirementStatement) []string {
+	texts := func(statements []core.RequirementStatement) map[string]string {
+		held := map[string]string{}
+		for _, statement := range statements {
+			parts := []string{strings.TrimSpace(statement.Statement)}
+			if story := statement.UserStory; story != nil {
+				parts = append(parts, strings.TrimSpace(story.AsA), strings.TrimSpace(story.IWant), strings.TrimSpace(story.SoThat))
+			}
+			held[statement.ID] = strings.Join(parts, "\x00")
+			for _, criterion := range statement.AcceptanceCriteria {
+				held[criterion.ID] = strings.TrimSpace(criterion.Statement)
+			}
+		}
+		return held
+	}
+	before, after := texts(expected), texts(confirmed)
+	var changed []string
+	for _, id := range planUnique(append(planSortedKeys(before), planSortedKeys(after)...)) {
+		if text, held := after[id]; !held || text != before[id] {
+			changed = append(changed, id)
+		}
+	}
+	return changed
+}
 
 // planConversionSource is the live state of a requirement to convert.
 type planConversionSource struct {

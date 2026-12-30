@@ -226,8 +226,8 @@ type planDocumentRecovery struct {
 // version newer than every version the record names is then reported, because
 // it can be the lost post or a version of another person. The same text does
 // not identify the post either when two such versions hold it, because no
-// version names its author. The same holds for two versions with the text in
-// different places of the tree, whatever the record names.
+// version names its author. The same holds for any two versions that fit the
+// request while one of them waits, whatever the record names.
 func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
 		number    int
@@ -398,9 +398,10 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			moved = candidate
 		}
 	}
-	if slices.ContainsFunc(possible, waits) && slices.ContainsFunc(possible, func(other version) bool {
-		return other.parent != possible[0].parent || !planMetadata(other.metadata).matches(possible[0].metadata)
-	}) {
+	// No version names its author, so two that can both be the lost post stay
+	// apart until each pending one has its answer. Taking one could later dismiss
+	// the proposal of another person.
+	if len(possible) > 1 && slices.ContainsFunc(possible, waits) {
 		var ambiguous []string
 		for _, candidate := range possible {
 			state := "closed"

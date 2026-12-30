@@ -479,6 +479,89 @@ func TestPlanPushRecoversAConversion(t *testing.T) {
 	}
 }
 
+// Two pending conversions can be equal in every field. Only one is the lost
+// post, so recovery takes neither, and posts no third one.
+func TestPlanPushRecoversNoneOfTwoEqualConversions(t *testing.T) {
+	s, dir := startMigration(t)
+	sheet := readWorksheet(t, dir)
+	sheet.Stories = []planStory{planTestStory("req-billing", "", "Billing", []string{"REQ-1", "REQ-2", "REQ-3"},
+		planStoryCriterion{"AC-1.1", "The page shall list invoices.", []string{"AC-1.1", "AC-2.1", "AC-2.2"}})}
+	writeWorksheet(t, dir, sheet)
+	mustPrepare(t, dir)
+	wave := filepath.Join(dir, "req-billing", "wave-1")
+	s.loseNextAnswer()
+	if out, err := pushPlan(t, wave, PlanLayerRequirements); err == nil {
+		t.Fatalf("the lost answer went unnoticed:\n%s", out)
+	}
+	rival, err := s.st.GetRequirementVersion(s.ctx, "req-billing", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rival, err = s.st.ProposeRequirementVersion(s.ctx, core.RequirementVersion{RequirementID: "req-billing", Content: rival.Content, Statements: rival.Statements,
+		Origin: core.RequirementOriginOperator, RequirementMetadata: rival.RequirementMetadata}); err != nil || rival.Version != 5 {
+		t.Fatalf("version=%d err=%v", rival.Version, err)
+	}
+	s.takePosts()
+	out, err := pushPlan(t, wave, PlanLayerRequirements)
+	if err == nil {
+		t.Fatalf("push took one of two equal proposals:\n%s", out)
+	}
+	expectPlanLine(t, out, "req-billing: AC-3.13: ", "v4 (pending", "v5 (pending")
+	if record := planPushRecord(t, wave, "req-billing"); record.Phase != PlanPushIntent || record.Version != 0 {
+		t.Fatalf("record=%+v, want the intent alone", record)
+	}
+	if posts := s.takePosts(); len(posts) != 0 {
+		t.Fatalf("recovery posted %v", posts)
+	}
+}
+
+// A destination can change after its confirmation and keep its identifiers. The
+// old citations must not move to text that the preview never showed.
+func TestPlanMigrateRefusesAChangedDestination(t *testing.T) {
+	s, dir := startMigration(t)
+	sheet := readWorksheet(t, dir)
+	sheet.Stories = []planStory{
+		planTestStory("req-billing", "", "Billing", []string{"REQ-1", "REQ-3"}, planStoryCriterion{"AC-1.1", "The page shall list invoices.", []string{"AC-1.1"}}),
+		planTestStory("req-pay", "req-billing", "Payment", []string{"REQ-2"}, planStoryCriterion{"AC-1.1", "The page shall take a payment.", []string{"AC-2.1", "AC-2.2"}}),
+	}
+	writeWorksheet(t, dir, sheet)
+	mustPrepare(t, dir)
+	mustPushPlan(t, filepath.Join(dir, "req-billing", "wave-1"), PlanLayerRequirements)
+	s.confirm("req-pay", 1)
+	const changedText = "The page shall refuse a payment."
+	version, err := s.st.GetRequirementVersion(s.ctx, "req-pay", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version = version.Clone()
+	version.Content = strings.Replace(version.Content, "The page shall take a payment.", changedText, 1)
+	version.Statements[0].AcceptanceCriteria[0].Statement = changedText
+	if version, err = s.st.ProposeRequirementVersion(s.ctx, core.RequirementVersion{RequirementID: "req-pay", Content: version.Content, Statements: version.Statements,
+		Origin: core.RequirementOriginOperator, RequirementMetadata: version.RequirementMetadata}); err != nil {
+		t.Fatal(err)
+	}
+	s.confirm("req-pay", version.Version)
+	s.takePosts()
+	root := filepath.Join(dir, "req-billing", "wave-2")
+	out, err := pushPlan(t, root, PlanLayerRequirements)
+	if err == nil {
+		t.Fatalf("push mapped old citations to other text:\n%s", out)
+	}
+	expectPlanLine(t, out, "req-billing: migrate: ", "confirmed req-pay v2", "different text for AC-1.1;")
+	if posts := s.takePosts(); len(posts) != 0 {
+		t.Fatalf("a refused conversion posted %v", posts)
+	}
+	// The new text goes through the worksheet and the preview first.
+	sheet.Stories[1].Criteria[0].Statement = changedText
+	writeWorksheet(t, dir, sheet)
+	mustPrepare(t, dir)
+	if preview, err := os.ReadFile(filepath.Join(dir, "req-billing.preview.md")); err != nil || !strings.Contains(string(preview), changedText) {
+		t.Fatalf("err=%v\n%s", err, preview)
+	}
+	mustPushPlan(t, root, PlanLayerRequirements)
+	s.confirm("req-billing", 4)
+}
+
 // Target versions are the server's, so only a different target is another
 // mapping.
 func TestPlanMetadataMatches(t *testing.T) {
