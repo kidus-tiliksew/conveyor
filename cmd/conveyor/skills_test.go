@@ -3764,3 +3764,135 @@ func TestSkillsShipSafetyStopsAndDurableChoices(t *testing.T) {
 		}
 	}
 }
+
+// The planning skill routes a start or a resume of an interview to the shared
+// draft, in every copy, before the steps that push document drafts.
+func TestPlanSkillShipsRequirementInterview(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	labels := map[string]string{}
+	add := func(label, file, path string) {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		labels[file+" "+label] = string(content)
+	}
+	add("source", "SKILL.md", filepath.Join("..", "..", ".claude", "skills", "conveyor-plan", "SKILL.md"))
+	add("source", "conveyor-planning.md", filepath.Join("..", "..", "docs", "playbooks", "conveyor-planning.md"))
+	for _, project := range []bool{false, true} {
+		root := filepath.Join(base, fmt.Sprint(project))
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		destinations := skillDestinations(root, supportedSkillTools, project)
+		if _, _, err := installEmbeddedSkillsForDestinations(root, destinations, "v1"); err != nil {
+			t.Fatal(err)
+		}
+		for _, destination := range destinations {
+			for _, file := range []string{"SKILL.md", "conveyor-planning.md"} {
+				add(fmt.Sprintf("%s project=%t", destination.tool.name, project), file, filepath.Join(destination.root, "conveyor-plan", file))
+			}
+		}
+	}
+	required := map[string][]string{
+		"SKILL.md": {
+			"start or resume a requirements interview for a new project or a new area",
+			"follow the playbook section \"Run a requirements interview\"",
+			"It never runs `conveyor plan push`, confirms a document, sets a mode, starts a Build, files a task, or acts at a gate.",
+			"inspect the repository before you ask about the product. Ask one question at a time. Agree on the decision mode before any technical question.",
+			"In Product-only mode, never ask a stack, schema, or architecture question.",
+			"Never run an interview in a session that holds a work order.",
+		},
+		"conveyor-planning.md": {
+			"The rules about `conveyor plan push` do not apply to it.",
+			"Follow the newest prompt before each turn. Never send it back.",
+			"inspect the attached checkout before you ask about the product",
+			"Without access to the repository, stop and report the missing access.",
+			"Say that the person can also write an answer or skip.",
+			"Never turn a skip into a requirement or a mode.",
+			"Never ask a stack, schema, or architecture question.",
+			"The default of a workspace is not an answer from the person.",
+			"Reject storage that a restart erases, skipped migrations, and shared tenant data without isolation.",
+			"When a save answers `interview_conflict`, read the interview again.",
+		},
+	}
+	order := map[string][2]string{
+		"SKILL.md":             {"**Choose the workflow first.**", "Non-negotiables, restated"},
+		"conveyor-planning.md": {"## Run a requirements interview", "## Ground rules"},
+	}
+	for label, content := range labels {
+		file, _, _ := strings.Cut(label, " ")
+		normalized := strings.Join(strings.Fields(content), " ")
+		for _, fragment := range required[file] {
+			if !strings.Contains(normalized, fragment) {
+				t.Errorf("%s lacks %q", label, fragment)
+			}
+		}
+		if first, then := strings.Index(content, order[file][0]), strings.Index(content, order[file][1]); first < 0 || then < first {
+			t.Errorf("%s does not route an interview before document drafts", label)
+		}
+	}
+}
+
+// The worked examples are complete states that the server accepts, and they
+// follow the rules that they show.
+func TestInterviewExamplesAreValidDrafts(t *testing.T) {
+	t.Parallel()
+	content, err := os.ReadFile(filepath.Join("..", "..", "docs", "playbooks", "conveyor-planning.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(content), "\n## Run a requirements interview\n")
+	section, _, _ = strings.Cut(section, "\n## Ground rules\n")
+	states := map[core.InterviewProjectKind]core.InterviewState{}
+	for _, block := range strings.Split(section, "```json\n")[1:] {
+		raw, _, _ := strings.Cut(block, "\n```")
+		state, err := core.ParseInterviewState([]byte(raw))
+		if err != nil {
+			t.Fatalf("example: %v\n%s", err, raw)
+		}
+		states[state.ProjectKind] = state
+		nested := false
+		for _, requirement := range state.Requirements {
+			nested = nested || requirement.ParentID != nil
+		}
+		if !nested || state.CurrentQuestionID == nil {
+			t.Errorf("the %s example shows no tree or no waiting question", state.ProjectKind)
+		}
+		for _, question := range state.Questions {
+			if len(question.Choices) == 0 {
+				t.Errorf("question %s suggests no choices", question.ID)
+			}
+		}
+	}
+	fresh, existing := states[core.InterviewProjectNew], states[core.InterviewProjectExisting]
+	if len(states) != 2 {
+		t.Fatalf("the playbook holds examples for %d project kinds, want 2", len(states))
+	}
+	if fresh.ProposedMode == nil || fresh.ProposedMode.Mode != core.DecisionModeProductOnly || len(fresh.Decisions) == 0 {
+		t.Fatal("the new project example shows no Product-only decision")
+	}
+	technical := regexp.MustCompile(`(?i)\b(stack|schema|architecture|database|framework|language|server|cloud|migration|queue|api)\b`)
+	for _, question := range fresh.Questions {
+		text := question.Text
+		for _, choice := range question.Choices {
+			text += " " + choice.Text
+		}
+		if technical.MatchString(text) {
+			t.Errorf("a Product-only question is technical: %q", text)
+		}
+	}
+	for _, decision := range fresh.Decisions {
+		if decision.StorageNotes == "" || decision.DependencyNotes == "" || len(decision.RequirementIDs) == 0 {
+			t.Errorf("decision %s leaves out its boundaries or its requirements", decision.ID)
+		}
+	}
+	written := slices.ContainsFunc(existing.Questions, func(q core.InterviewQuestion) bool { return q.Answer != nil && q.Answer.Text != nil })
+	if existing.ExistingBehavior == "" || len(existing.PreservationNotes) == 0 || len(existing.UndecidedTopics()) == 0 || !written {
+		t.Error("the existing project example lacks a summary, a behavior that stays, a skip, or a written answer")
+	}
+	if existing.ProposedMode != nil || len(existing.Decisions) != 0 {
+		t.Error("the existing project example drafts a decision without a mode")
+	}
+}

@@ -1,6 +1,6 @@
 ---
 name: conveyor-plan
-description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), standard and architecture decisions (DEC-n), revisions of existing System Designs, task items, and product-overview uploads — through a local draft that `conveyor plan` checks and pushes directly as proposals once the design is settled, with operator approval only for task execution plan files and the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise a requirement, record a decision, revise or retire an existing System Design, or promote an overview claim into a requirement, without using the in-product planning chat. It creates no System Design, because Conveyor accepts no new ones. To revise an existing testing-strategy design, use conveyor-testing-doc.
+description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), standard and architecture decisions (DEC-n), revisions of existing System Designs, task items, and product-overview uploads — through a local draft that `conveyor plan` checks and pushes directly as proposals once the design is settled, with operator approval only for task execution plan files and the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise a requirement, record a decision, revise or retire an existing System Design, or promote an overview claim into a requirement, without using the in-product planning chat. Also use it to start or resume a requirements interview for a new project or a new area. It creates no System Design, because Conveyor accepts no new ones. To revise an existing testing-strategy design, use conveyor-testing-doc.
 ---
 
 # Conveyor local planning
@@ -15,6 +15,18 @@ Read and follow [docs/playbooks/conveyor-planning.md](../../../docs/playbooks/co
 ID discipline, promotion). It links to `writing-documents.md`, the one guide to
 writing requirements and decisions, and to revising existing System Designs. Read
 both before you draft.
+
+**Choose the workflow first.** When the person wants to start a project, add a new
+area, or start or resume an interview, follow the playbook section "Run a
+requirements interview". Its draft lives on the server, and the dashboard and
+Companions share it. That workflow ends at a saved draft with a summary, the open
+topics, and the interview ID. It never runs `conveyor plan push`, confirms a
+document, sets a mode, starts a Build, files a task, or acts at a gate. For an
+existing project, inspect the repository before you ask about the product. Ask one
+question at a time. Agree on the decision mode before any technical question. In
+Product-only mode, never ask a stack, schema, or architecture question. Never run
+an interview in a session that holds a work order. The rest of this page is for
+document drafts.
 
 Conveyor rejects each new System Design (DEC-304(3)). Put a new product promise in
 a requirement and a durable choice in a standard decision. Put a structural change
