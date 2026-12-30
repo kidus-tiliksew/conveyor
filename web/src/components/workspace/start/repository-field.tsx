@@ -10,11 +10,14 @@ export function RepositoryField({
   value,
   busy,
   action,
+  onPick,
   onChoose,
 }: {
   value: string
   busy: Busy
   action: string
+  /** Hears each selection before it is saved. */
+  onPick?: (repository: string) => void
   onChoose: (repository: string) => void
 }) {
   const { workspace } = useWorkspaceSelection()
@@ -69,7 +72,15 @@ export function RepositoryField({
         <label className="mb-1 block text-sm text-muted" htmlFor={id}>
           Repository
         </label>
-        <Select id={id} value={selected} disabled={Boolean(busy)} onChange={(event) => setPicked(event.target.value)}>
+        <Select
+          id={id}
+          value={selected}
+          disabled={Boolean(busy)}
+          onChange={(event) => {
+            setPicked(event.target.value)
+            onPick?.(event.target.value)
+          }}
+        >
           <option value="" disabled>
             Choose a repository
           </option>

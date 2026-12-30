@@ -31,6 +31,7 @@ import {
   goalQuestion,
   modeLabels,
   modeScope,
+  openQuestion,
   outlineCounts,
   proposeMode,
   scopeText,
@@ -235,6 +236,13 @@ function StartInterview({
     return () => controller.abort()
   }, [canBuild, finish, resumed, workspace])
 
+  // The review and its accepted decisions go when the person loses a right to
+  // build. A later right starts a new review.
+  const reviewing = view === 'review' && canBuild
+  useEffect(() => {
+    if (!canBuild) setView((shown) => (shown === 'review' ? 'interview' : shown))
+  }, [canBuild])
+
   const live = useRef(false)
   live.current = unsaved.length > 0 || saving || building
   // Stable callbacks read the live state, so the router keeps one blocker.
@@ -336,12 +344,16 @@ function StartInterview({
 
   const state = record?.state ?? emptyInterview(kind)
   const mode = state.proposed_mode
-  const open =
-    view === 'mode' ? undefined : (state.questions.find((item) => item.id === revisit) ?? currentQuestion(state))
-  // Text for a question that is not on the screen, which the person can forget about.
-  const closedAnswers = state.questions
-    .map((item) => ({ key: questionKey(item.id), item }))
-    .filter(({ key, item }) => item.id !== open?.id && unsaved.some((entry) => entry.key === key))
+  const open = view === 'mode' ? undefined : (openQuestion(state, revisit) ?? currentQuestion(state))
+  // Text for a question that is not on the screen. The page offers to open the
+  // question only while the draft lets a person answer it here. The decision mode
+  // can forbid a question that was set aside, so only the text shows for that one.
+  const typedAnswers = state.questions.flatMap((item) => {
+    const entry = item.id === open?.id ? undefined : unsaved.find(({ key }) => key === questionKey(item.id))
+    return entry ? [{ key: entry.key, id: item.id, text: entry.text, item }] : []
+  })
+  const closedAnswers = typedAnswers.filter(({ id }) => openQuestion(state, id))
+  const waitingAnswers = typedAnswers.filter(({ id }) => !openQuestion(state, id))
   const openEditor = (next: Editing) => {
     setView('interview')
     setEditing(next)
@@ -433,7 +445,7 @@ function StartInterview({
     </Dialog>
   )
 
-  if (view === 'review' && record) {
+  if (reviewing && record) {
     return (
       <div className="flex h-full flex-col">
         {header}
@@ -462,6 +474,15 @@ function StartInterview({
         <div className="mx-auto grid max-w-6xl gap-x-16 gap-y-8 px-4 py-8 sm:px-6 lg:grid-cols-2 lg:py-14">
           <div ref={step} className={cn('min-w-0 space-y-6', outlineOpen && 'max-lg:hidden')}>
             {notices}
+            {waitingAnswers.map(({ key, id, text }) => (
+              <div key={key} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
+                <p>You entered this text for a question that now waits for your agent. It is not saved.</p>
+                <p className="mt-1 whitespace-pre-wrap text-muted wrap-anywhere">{text}</p>
+                <Button variant="secondary" size="sm" className="mt-2" onClick={() => forgetAnswer(id)}>
+                  Drop it
+                </Button>
+              </div>
+            ))}
             {closedAnswers.map(({ key, item }) => (
               <div key={key} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
                 <p className="wrap-anywhere">Your answer to "{item.text}" is not saved.</p>
@@ -501,6 +522,7 @@ function StartInterview({
               revisit={revisit}
               modeSkipped={modeSkipped}
               blocked={unsaved.length > 0}
+              refreshBlocked={unsaved.length > waitingAnswers.length}
               onKind={(next) => {
                 // The text stays in case the person comes back to this start.
                 report(questionKey(goalQuestion('new').id), undefined)
@@ -620,6 +642,7 @@ function Step({
   revisit,
   modeSkipped,
   blocked,
+  refreshBlocked,
   onKind,
   onSaved,
   onView,
@@ -640,6 +663,8 @@ function Step({
   revisit: string | undefined
   modeSkipped: boolean
   blocked: boolean
+  /** A newer draft would replace text. Text for a question that waits for the agent stays. */
+  refreshBlocked: boolean
   onKind: (kind: InterviewProjectKind) => void
   /** The server has the answer to this question, so the page drops its own copy. */
   onSaved: (questionId: string) => void
@@ -727,7 +752,7 @@ function Step({
     )
   }
 
-  const again = state.questions.find((item) => item.id === revisit)
+  const again = openQuestion(state, revisit)
   const question = again ?? currentQuestion(state)
   const history = state.questions.filter((item) => item.status !== 'pending' && item.id !== question?.id)
   const lastAnswer = history.at(-1)
@@ -738,7 +763,7 @@ function Step({
     </details>
   )
   const handoff = (
-    <Handoff record={record} loading={draft.loading} blocked={blocked || Boolean(busy)} onRefresh={onRefresh} />
+    <Handoff record={record} loading={draft.loading} blocked={refreshBlocked || Boolean(busy)} onRefresh={onRefresh} />
   )
   const reviewButton = canBuild ? (
     <Button

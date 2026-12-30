@@ -57,7 +57,7 @@ export function BuildReview({
   onBuilt: () => void
   onAccessRefused: () => void
 }) {
-  const [review, setReview] = useState<InterviewBuildReview>()
+  const [loaded, setReview] = useState<InterviewBuildReview>()
   const [loadError, setLoadError] = useState<string>()
   const [reading, setReading] = useState(0)
   const [answer, setAnswer] = useState<ModeAnswer>()
@@ -70,6 +70,12 @@ export function BuildReview({
   const locked = useRef(false)
   const mounted = useRef(true)
   const { id, revision } = record
+  // A review of an earlier revision never shows, not even for one frame.
+  const review = loaded?.revision === revision ? loaded : undefined
+  // A selection counts only against the saved repository that it was made from.
+  const saved = record.state.repository
+  const [picked, setPicked] = useState<{ from: string; name: string }>()
+  const repositoryPending = picked !== undefined && picked.from === saved && picked.name !== saved
   const callbacks = useRef({ onReload, onBuilt, onAccessRefused })
   callbacks.current = { onReload, onBuilt, onAccessRefused }
 
@@ -200,13 +206,15 @@ export function BuildReview({
   const titles = new Map(review?.requirements.map((item) => [item.requirement_id, item.title]))
   const blocked = !review
     ? ''
-    : review.problems.length > 0
-      ? 'Correct the problems in the draft first.'
-      : !settled
-        ? 'Choose the decision mode first.'
-        : waiting > 0
-          ? `${counted(waiting, 'decision')} ${waiting === 1 ? 'waits' : 'wait'} for you.`
-          : ''
+    : repositoryPending
+      ? 'Use the repository that you selected, or select the saved one again.'
+      : review.problems.length > 0
+        ? 'Correct the problems in the draft first.'
+        : !settled
+          ? 'Choose the decision mode first.'
+          : waiting > 0
+            ? `${counted(waiting, 'decision')} ${waiting === 1 ? 'waits' : 'wait'} for you.`
+            : ''
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -241,8 +249,9 @@ export function BuildReview({
               {general.length > 0 && <Problems problems={general} />}
               <Section title="Repository for the first tasks">
                 <RepositoryField
-                  key={record.state.repository}
-                  value={record.state.repository}
+                  key={saved}
+                  value={saved}
+                  onPick={(name) => setPicked({ from: saved, name })}
                   busy={saving ? 'saving' : sending && 'locked'}
                   action="Use this repository"
                   onChoose={onRepository}

@@ -7,15 +7,29 @@ import { join } from 'node:path'
 import { expect, type Page, test } from '@playwright/test'
 import type { InterviewDecisionMode, InterviewState } from '../src/lib/types'
 import { agentState, InterviewServer } from './helpers/interview'
+import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 
 const interviews = '/v1/workspaces/demo/interviews'
 
 async function open(page: Page, path: string, prepare?: (server: InterviewServer) => void) {
   const server = new InterviewServer()
   prepare?.(server)
+  await installQueryClientProbe(page)
   await server.serve(page)
   await page.goto(path)
   return server
+}
+
+// Reads the person's permissions again, as the shell does after a refusal.
+async function refreshIdentity(page: Page) {
+  await withQueryClient(
+    page,
+    (client, queryKey) =>
+      (client as unknown as { invalidateQueries(filter: { queryKey: string[] }): Promise<void> }).invalidateQueries({
+        queryKey,
+      }),
+    ['caller-identity', 'demo'],
+  )
 }
 
 const heading = (page: Page, name: string | RegExp) => page.getByRole('heading', { level: 1, name })
@@ -136,7 +150,9 @@ test('Add area waits for the agent to read the code, then asks what must stay', 
 })
 
 test('the outline edits in place, and a removal settles every broken link first', async ({ page }) => {
-  const before = agentState()
+  // The second ID is also the name of a property that every object inherits.
+  const named = { ...agentState().decisions[0], id: 'constructor', statement: 'Payments stay in one module.' }
+  const before = agentState({ decisions: [...agentState().decisions, named] })
   const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', before))
   await outline(page).getByRole('button', { name: 'Edit: A customer can order bread ahead.' }).click()
   await page.getByLabel('What people can do').fill('A customer can order bread and cake.')
@@ -155,13 +171,14 @@ test('the outline edits in place, and a removal settles every broken link first'
   })
 
   await outline(page)
-    .getByRole('button', { name: /^Edit decision/ })
+    .getByRole('button', { name: /^Edit decision: One database/ })
     .click()
   await page.getByLabel('How stored data stays separate and safe to change').fill('Each migration can run again.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(outline(page)).toContainText('Each migration can run again.')
   expect(server.state('int_agent').decisions).toEqual([
     { ...before.decisions[0], storage_notes: 'Each migration can run again.' },
+    named,
   ])
 
   await outline(page)
@@ -170,7 +187,10 @@ test('the outline edits in place, and a removal settles every broken link first'
   const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText('This also removes 1 requirement below it')
   await expect(dialog.getByRole('button', { name: 'Remove', exact: true })).toBeDisabled()
-  await dialog.getByRole('radio', { name: 'Keep the decision without this link' }).check()
+  const linked = (name: string) => dialog.getByRole('group', { name })
+  await linked('One database').getByRole('radio', { name: 'Keep the decision without this link' }).check()
+  await expect(dialog.getByRole('button', { name: 'Remove', exact: true })).toBeDisabled()
+  await linked('Payments stay').getByRole('radio', { name: 'Remove the decision too' }).check()
   await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
   await expect(dialog).toBeHidden()
   expect(server.state('int_agent')).toMatchObject({
@@ -220,6 +240,7 @@ test('each stop of the dial saves only a proposal, and Build can still keep the 
   // A narrower mode sets the agent's waiting question aside for the agent to check.
   server.add('int_ask', agentState({ proposed_mode: { mode: 'ask', scope: 'crate' } }))
   await page.goto('/w/demo/start?interview=int_ask')
+  await page.getByLabel('Or use your own words').fill('Half an answer')
   await page.getByRole('button', { name: 'Decision mode: Ask' }).click()
   await page.getByText('Product-only', { exact: true }).click()
   await next(page).click()
@@ -229,6 +250,15 @@ test('each stop of the dial saves only a proposal, and Build can still keep the 
     proposed_mode: { mode: 'product_only', scope: 'crate' },
     current_question_id: null,
   })
+  // The typed text stays, but nothing here offers or names the question again.
+  await expect(page.getByText('Half an answer')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Open it' })).toHaveCount(0)
+  await expect(page.getByText('Can a customer change an order after they pay?')).toHaveCount(0)
+  // The agent finds the question permitted and asks it again, with the text still there.
+  const asked = server.state('int_ask')
+  server.add('int_ask', { ...asked, current_question_id: 'q-change' }, 9)
+  await page.getByRole('button', { name: 'Show what the agent saved' }).click()
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('Half an answer')
 })
 
 test('a refused save keeps the text, and a conflict waits for the person', async ({ page }) => {
@@ -434,6 +464,60 @@ test('a missing repository keeps the draft and says how to add one', async ({ pa
   expect(server.states()).toEqual([{ ...draft, repository: 'shop' }])
 })
 
+test('a repository that is only selected blocks Build until it is saved or put back', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => {
+    it.repos = ['bakery', 'shop']
+    it.add('int_agent', agentState({ decisions: [], proposed_mode: null }))
+  })
+  await page.getByRole('button', { name: 'Review and build' }).click()
+  const build = page.getByRole('button', { name: 'Build', exact: true })
+  const repository = page.getByLabel('Repository', { exact: true })
+  await expect(build).toBeEnabled()
+  await repository.selectOption('shop')
+  await expect(build).toBeDisabled()
+  await expect(page.getByText(/Use the repository that you selected/)).toBeVisible()
+  await repository.selectOption('bakery')
+  await expect(build).toBeEnabled()
+
+  await repository.selectOption('shop')
+  server.next = { status: 503, body: { message: 'The server is busy.' } }
+  await page.getByRole('button', { name: 'Use this repository' }).click()
+  await expect(page.getByRole('alert')).toContainText('The server is busy.')
+  await expect(repository).toHaveValue('shop')
+  await expect(build).toBeDisabled()
+  await page.getByRole('button', { name: 'Use this repository' }).click()
+  await expect(build).toBeEnabled()
+  await expect(page.getByText(/^In shop\./)).toBeVisible()
+  await build.click()
+  await expect(page).toHaveURL(/\/requirements/)
+  expect(server.writes.at(-1)?.body).toMatchObject({ expected_revision: 2, review_digest: 'digest-2-3' })
+})
+
+test('a lost right to build closes the review and forgets what was accepted', async ({ page }) => {
+  const server = await open(page, '/w/demo/start?interview=int_agent', (it) => it.add('int_agent', agentState()))
+  const agree = async () => {
+    await page.getByRole('button', { name: 'Review and build' }).click()
+    await expect(page.getByRole('radio', { name: /^Keep Ask/ })).not.toBeChecked()
+    await page.getByRole('radio', { name: /^Keep Ask/ }).check()
+  }
+  for (const lost of ['confirm_documents', 'create_tasks']) {
+    await agree()
+    await expect(page.getByLabel('I read this decision and take it as mine')).not.toBeChecked()
+    await page.getByLabel('I read this decision and take it as mine').check()
+    await expect(page.getByRole('button', { name: 'Build', exact: true })).toBeEnabled()
+    const rights = ['view_workspace', 'propose_documents', 'confirm_documents', 'create_tasks']
+    server.capabilities = rights.filter((right) => right !== lost)
+    await refreshIdentity(page)
+    await expect(page.getByText(/must do the Build/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Build', exact: true })).toHaveCount(0)
+    await expect(heading(page, /change an order/)).toBeVisible()
+    server.capabilities = rights
+    await refreshIdentity(page)
+    await expect(page.getByRole('button', { name: 'Review and build' })).toBeVisible()
+  }
+  expect(server.writes).toEqual([])
+})
+
 test('the page follows the latest permissions and never crosses workspaces', async ({ page }) => {
   const server = await open(page, '/w/demo/start?interview=int_agent', (it) => {
     it.workspaces.push({ ...it.workspaces[0], id: 'other', name: 'Other' })
@@ -549,8 +633,20 @@ for (const [size, viewport] of Object.entries({
     await page.getByRole('radio', { name: /^Use Auto/ }).check()
     await page.getByText('You decide this one').scrollIntoViewIfNeeded()
     await shot('10-review-decision')
+    server.repos = ['bakery', 'shop']
+    await page.goto('/w/demo/start?interview=int_agent')
+    await page.getByLabel('Or use your own words').fill('Only before noon.')
+    await page.getByRole('button', { name: 'Decision mode: Auto' }).click()
+    await page.getByText('Product-only', { exact: true }).click()
+    await next(page).click()
+    await expect(page.getByText(/waits for your agent. It is not saved/)).toBeVisible()
+    await shot('10b-text-waits')
+    await page.getByRole('button', { name: 'Drop it' }).click()
+    await page.getByRole('button', { name: 'Review and build' }).click()
+    await page.getByLabel('Repository', { exact: true }).selectOption('shop')
+    await shot('10c-repository-selected')
     server.repos = []
-    server.add('int_agent', agentState({ repository: '' }), 4)
+    server.add('int_agent', agentState({ repository: '' }), 9)
     await page.goto('/w/demo/start?interview=int_agent')
     await page.getByRole('button', { name: 'Review and build' }).click()
     await expect(page.getByText('The draft names no repository.')).toBeVisible()

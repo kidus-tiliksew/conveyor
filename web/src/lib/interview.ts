@@ -174,6 +174,13 @@ export function currentQuestion(state: InterviewState): InterviewQuestion | unde
   return state.questions.find((item) => item.id === state.current_question_id) ?? nextGuidedQuestion(state)
 }
 
+/** A question that this page can open: the current one, or one with an answer or a skip. */
+export function openQuestion(state: InterviewState, id: string | undefined) {
+  return state.questions.find(
+    (item) => item.id === id && (item.status !== 'pending' || item.id === state.current_question_id),
+  )
+}
+
 export function setAsideCount(state: InterviewState) {
   return state.questions.filter((item) => item.status === 'pending' && item.id !== state.current_question_id).length
 }
@@ -321,7 +328,8 @@ export function removeRequirement(
   choices: Record<string, LinkChoice | undefined>,
 ): InterviewState | undefined {
   const plan = removalPlan(state, id)
-  if (plan.decisions.some((item) => !choices[item.id])) return undefined
+  // An ID can equal the name of a built-in object property, so only an exact choice counts.
+  if (plan.decisions.some((item) => choices[item.id] !== 'unlink' && choices[item.id] !== 'remove')) return undefined
   const removed = new Set(plan.requirements.map((item) => item.id))
   const linked = new Set(plan.decisions.map((item) => item.id))
   return {
