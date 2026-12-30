@@ -187,8 +187,14 @@ func (d InterviewDecision) CorpusDecision(corpus map[string]string) (decision De
 		decision.AlternativesRejected = "The interview states no rejected alternative."
 		missing = append(missing, "alternatives_rejected")
 	}
-	if d.Effects == nil {
-		missing = append(missing, "effects")
+	effects := InterviewDecisionEffects{}
+	if d.Effects != nil {
+		effects = *d.Effects
+	}
+	for _, effect := range effects.texts() {
+		if strings.TrimSpace(*effect.text) == "" {
+			missing = append(missing, effect.field)
+		}
 	}
 	for _, id := range d.RequirementIDs {
 		decision.RequirementIDs = append(decision.RequirementIDs, corpus[id])
@@ -198,16 +204,14 @@ func (d InterviewDecision) CorpusDecision(corpus map[string]string) (decision De
 			decision.Context += "\n\n## " + note.heading + "\n\n" + text
 		}
 	}
-	if d.Effects != nil {
-		var lines []string
-		for index, effect := range d.Effects.texts() {
-			if text := strings.TrimSpace(*effect.text); text != "" {
-				lines = append(lines, "- "+decisionEffects[index].label+": "+corpusEffect(index, text, d.RequirementIDs, corpus))
-			}
+	var lines []string
+	for index, effect := range effects.texts() {
+		if text := strings.TrimSpace(*effect.text); text != "" {
+			lines = append(lines, "- "+decisionEffects[index].label+": "+corpusEffect(index, text, d.RequirementIDs, corpus))
 		}
-		if len(lines) > 0 {
-			decision.Context += "\n\n## " + DecisionEffectsHeading + "\n\n" + strings.Join(lines, "\n")
-		}
+	}
+	if len(lines) > 0 {
+		decision.Context += "\n\n## " + DecisionEffectsHeading + "\n\n" + strings.Join(lines, "\n")
 	}
 	return decision, missing
 }

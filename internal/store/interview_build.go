@@ -200,6 +200,11 @@ func ReviewInterviewBuild(interview core.Interview, authority InterviewBuildAuth
 		} else {
 			decision = normalized
 		}
+		// The store keeps one record for equal content, and one record cannot have
+		// two owners.
+		if index := slices.IndexFunc(review.Decisions, func(other InterviewBuildDecision) bool { return sameDecisionContent(other.decision, decision) }); index >= 0 {
+			problem(draft.ID, "The decision repeats the content of decision %q.", review.Decisions[index].LocalID)
+		}
 		// A draft without a recorded author came from an unknown client, and
 		// nothing shows that a person wrote it.
 		author := cmp.Or(interview.DecisionAuthors[draft.ID], core.DecisionFactory)

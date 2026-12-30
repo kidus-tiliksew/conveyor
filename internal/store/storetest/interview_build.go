@@ -3,6 +3,7 @@ package storetest
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -250,7 +251,7 @@ func runInterviewBuildResult(t *testing.T, w interviewBuildCase) {
 		events, err := w.Backend.ListTaskContextEvents(w.person, built.TaskID)
 		requireOK(t, err)
 		attached, _ := store.ActiveTaskContextReferences(events)
-		if len(attached) != len(shown.RequirementIDs) || len(attached) != []int{3, 1}[i] {
+		if !slices.Equal(slices.Sorted(maps.Keys(attached)), slices.Sorted(slices.Values(shown.RequirementIDs))) || len(attached) != []int{3, 1}[i] {
 			t.Fatalf("task context = %v, want %v", attached, shown.RequirementIDs)
 		}
 	}
@@ -504,10 +505,15 @@ func runInterviewBuildRefusals(t *testing.T, w interviewBuildCase) {
 		localID string
 		change  func(*core.InterviewState)
 	}{
-		"no requirement":       {"", func(s *core.InterviewState) { s.Requirements, s.Decisions = nil, nil }},
-		"no repository":        {"", func(s *core.InterviewState) { s.Repository = "" }},
-		"unknown repository":   {"", func(s *core.InterviewState) { s.Repository = "elsewhere" }},
-		"unlinked decision":    {"standard", func(s *core.InterviewState) { s.Decisions[0].RequirementIDs = nil }},
+		"no requirement":     {"", func(s *core.InterviewState) { s.Requirements, s.Decisions = nil, nil }},
+		"no repository":      {"", func(s *core.InterviewState) { s.Repository = "" }},
+		"unknown repository": {"", func(s *core.InterviewState) { s.Repository = "elsewhere" }},
+		"unlinked decision":  {"standard", func(s *core.InterviewState) { s.Decisions[0].RequirementIDs = nil }},
+		"repeated decision": {"again", func(s *core.InterviewState) {
+			again := s.Decisions[0]
+			again.ID = "again"
+			s.Decisions = append(s.Decisions, again)
+		}},
 		"half an architecture": {"architecture", func(s *core.InterviewState) { s.Decisions[1].RollbackPlan = "" }},
 	} {
 		draft := w.review(t, w.create(t, c.change).ID)

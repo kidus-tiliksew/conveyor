@@ -78,8 +78,11 @@ func TestInterviewEffectsKeepTheirMeaning(t *testing.T) {
 			t.Errorf("%q: missing %v, policy %+v", line, missing, policy)
 		}
 	}
+	if _, missing := (InterviewDecision{Statement: "S", Rationale: "R", AlternativesRejected: "A", Summary: "S", Kind: DecisionStandard, Effects: &InterviewDecisionEffects{Cost: "Free.", DataAccess: " "}}).CorpusDecision(corpus); !reflect.DeepEqual(missing, []string{"effects.requirements", "effects.data_access", "effects.irreversible_acts"}) {
+		t.Fatalf("missing effects = %v", missing)
+	}
 	bare, missing := InterviewDecision{Statement: "S"}.CorpusDecision(corpus)
-	if want := []string{"kind", "summary", "rationale", "alternatives_rejected", "effects"}; !reflect.DeepEqual(missing, want) || strings.Contains(bare.Context, "None.") {
+	if want := []string{"kind", "summary", "rationale", "alternatives_rejected", "effects.requirements", "effects.cost", "effects.data_access", "effects.irreversible_acts"}; !reflect.DeepEqual(missing, want) || strings.Contains(bare.Context, "None.") {
 		t.Fatalf("missing = %v, decision %+v", missing, bare)
 	}
 }
