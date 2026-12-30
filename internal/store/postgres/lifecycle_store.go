@@ -23,11 +23,26 @@ func (s *Store) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, i
 	if !lease.ValidFor(id) {
 		return core.Task{}, fmt.Errorf("task lifecycle mutation requires a valid taskops lease")
 	}
+	decisions, err := store.PrepareTaskDecisions(ctx, s, id, command.Decisions)
+	if err != nil {
+		return core.Task{}, err
+	}
 	var result core.Task
-	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		key := "conveyor:task-operation:" + workspace(ctx) + ":" + id
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", key); err != nil {
 			return err
+		}
+		if decisions != nil {
+			// The plan's claim is still live here: its order completes after the
+			// plan version commits.
+			order, err := lockedUploadOrderTx(ctx, tx, id, command.Decisions.WorkOrderID)
+			if err != nil {
+				return err
+			}
+			if err = s.recordSubmittedDecisionsTx(ctx, tx, q, id, "", decisions, order); err != nil {
+				return err
+			}
 		}
 		var applyErr error
 		result, applyErr = s.applyTaskCommandTx(ctx, tx, q, id, command)

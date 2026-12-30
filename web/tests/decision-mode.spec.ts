@@ -217,6 +217,7 @@ test('each page shows the served mode and its source, and a viewer gets no contr
   await page.goto(pages.workspace)
   await expect(section(page)).toContainText('Ask')
   await expect(section(page)).toContainText('Nobody set a mode, so the default applies.')
+  await expect(section(page)).toContainText('Agents can record choices within this mode.')
   await expect(section(page)).toContainText('New tasks here wait for a person to approve the plan and the merge.')
 
   state.choices.workspace = 'product_only'
@@ -275,6 +276,7 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   await page.goto(pages.task)
   const card = section(page)
   await card.getByRole('button', { name: 'Change' }).click()
+  await expect(card).toContainText('When you allow less, you must adopt or dismiss each waiting choice')
   await expect(card.getByRole('radio')).toHaveCount(4)
   await expect(card.getByRole('radio', { name: 'Use the mode of its crate or workspace' })).toBeChecked()
   await expect(card.getByRole('button', { name: 'Save mode' })).toBeDisabled()

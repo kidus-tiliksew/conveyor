@@ -435,13 +435,46 @@ func (d *Dispatcher) refuseUnsettledDecisions(ctx context.Context, task core.Tas
 	if err == nil || errors.Is(err, store.ErrBackendOperation) || !store.IsTaskDecisionRefusal(err) {
 		return err
 	}
-	// Adoption answers a missing authority only. It does not free a predecessor
-	// that a person owns or that something else already replaced.
-	step := "Dismiss the decision, then merge again. Adopting it does not clear this refusal."
-	if errors.Is(err, store.ErrDecisionAuthority) {
-		step = "Adopt the decision to keep it, or dismiss it. Then merge again."
+	return taskDecisionsRefusal(err, mergeUnchangedMerge, "Then merge again.")
+}
+
+// taskDecisionsRefusal names each blocked decision with the acts that clear it.
+// Adoption answers a missing authority only. It does not stand in for a review,
+// and it does not free a predecessor that a person owns or that something else
+// already replaced.
+func taskDecisionsRefusal(err error, unchanged, after string) error {
+	var blocked *store.TaskDecisionsBlockedError
+	if !errors.As(err, &blocked) {
+		return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "A decision that this task recorded needs a person before the merge.", unchanged,
+			core.OperatorStep("Dismiss the decision. "+after, ""))
 	}
-	return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "A decision that this task recorded needs a person before the merge.", mergeUnchangedMerge, core.OperatorStep(step, ""))
+	var adopt, dismiss, all []string
+	for _, decision := range blocked.Blocked {
+		all = append(all, decision.ID)
+		if decision.Adoptable {
+			adopt = append(adopt, decision.ID)
+		} else {
+			dismiss = append(dismiss, decision.ID)
+		}
+	}
+	var steps []string
+	if len(adopt) > 0 {
+		steps = append(steps, "Adopt "+strings.Join(adopt, ", ")+" to keep the choice, or dismiss it.")
+	}
+	if len(dismiss) > 0 {
+		steps = append(steps, "Dismiss "+strings.Join(dismiss, ", ")+". Adoption does not clear this refusal.")
+	}
+	return core.NewRefusal(ineligibleMerge(err), MergeDecisionPendingCode, "Decisions that this task recorded need a person before the merge: "+strings.Join(all, ", ")+".", unchanged,
+		core.OperatorStep(strings.Join(append(steps, after), " "), ""))
+}
+
+// observedDecisionsRefusal answers a merge that GitHub already holds when the
+// task's decisions keep Conveyor from recording it. The merge itself stands.
+func observedDecisionsRefusal(err error) error {
+	if err == nil || errors.Is(err, store.ErrBackendOperation) || !store.IsTaskDecisionRefusal(err) {
+		return err
+	}
+	return taskDecisionsRefusal(err, mergeUnchangedUncertain, "Then read the task again, so that Conveyor records the merge that GitHub holds.")
 }
 
 // conflictFixDispatchedRefusal is the refusal of a merge whose pull request

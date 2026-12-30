@@ -36,7 +36,7 @@ function sourceText(level: DecisionModeLevel, source: DecisionModeSetting['sourc
   return source === 'crate' ? 'Set on the crate of this task.' : 'Set on the workspace.'
 }
 
-// What the mode changes now: only the approvals that a new task starts with.
+// What the mode changes for approvals: only those that a new task starts with.
 function effectText(level: DecisionModeLevel, { task_defaults: defaults }: DecisionModeSetting) {
   if (level === 'task')
     return 'This task keeps the plan and merge approvals it was created with. A mode change does not add or remove one.'
@@ -106,7 +106,15 @@ function DecisionModeCard({ workspace, level, id }: Props) {
                   <p className="mt-1 text-xs leading-5 text-muted">{effective.text}</p>
                 )}
               </div>
+              <p className="text-xs leading-5 text-muted">
+                Agents can record choices within this mode. Each one waits for review and takes effect on merge.
+              </p>
               <p className="text-xs leading-5 text-muted">{effectText(level, read.data)}</p>
+              {canEdit && editing && (
+                <p className="text-xs leading-5 text-muted">
+                  When you allow less, you must adopt or dismiss each waiting choice that goes beyond the new mode.
+                </p>
+              )}
               {canEdit && editing && (
                 <DecisionModeForm
                   workspace={workspace}

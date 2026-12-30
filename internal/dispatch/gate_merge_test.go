@@ -2079,7 +2079,7 @@ func TestMergeAtGateWaitsForTaskDecision(t *testing.T) {
 	// Only a live claim records a task decision, and the fixture task is past
 	// its claims, so the store answers the reads with one.
 	decision := core.Decision{ID: "DEC-1", Status: core.DecisionProposed, AuthorKind: core.DecisionFactory, OwnerKind: core.DecisionFactory, OriginTaskID: task.ID, Kind: core.DecisionStandard}
-	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}}
+	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}, reviewed: []string{decision.ID}}
 	_, err := d.MergeAtGate(ctx, task, gateOperator)
 	var refusal *core.Refusal
 	if !errors.As(err, &refusal) || refusal.Code != MergeDecisionPendingCode || !MergeRouteRefusal(err) || !errors.Is(err, store.ErrDecisionAuthority) || forge.merges != 0 {
@@ -2087,7 +2087,7 @@ func TestMergeAtGateWaitsForTaskDecision(t *testing.T) {
 	}
 	assertGatePending(t, st, ctx, task.ID)
 	decision.OwnerKind = core.DecisionHuman
-	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}}
+	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}, reviewed: []string{decision.ID}}
 	if out, err := d.MergeAtGate(ctx, task, gateOperator); err != nil || out.State != core.TaskMerged || forge.merges != 1 {
 		t.Fatalf("out=%+v err=%v merges=%d", out, err, forge.merges)
 	}
@@ -2096,8 +2096,78 @@ func TestMergeAtGateWaitsForTaskDecision(t *testing.T) {
 type decisionListStore struct {
 	mergeIdentityStore
 	decisions []core.Decision
+	reviewed  []string
+	// modes and repository are what the store would read for the task.
+	modes      core.DecisionModes
+	repository string
 }
 
 func (s decisionListStore) ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error) {
 	return s.decisions, nil
+}
+
+func (s decisionListStore) GetTaskDecisionState(context.Context, string) (store.TaskDecisionState, error) {
+	return store.TaskDecisionState{Pending: s.decisions, Reviewed: s.reviewed, Modes: s.modes, Repository: s.repository}, nil
+}
+
+// The merge judges the stated effects again. Text that describes an effect after
+// "None", or that Conveyor does not know, sends nothing to the forge.
+func TestMergeAtGateChecksStatedEffects(t *testing.T) {
+	accepted := map[string]string{"Requirements": "No confirmed requirement changes for req-reader.", "Cost": "No money is spent for req-reader.",
+		"Data access": "Nobody gains or loses access to data for req-reader.", "Irreversible acts": "A later commit restores the present state without loss for req-reader."}
+	for name, test := range map[string]struct {
+		label, line string
+		merges      int
+	}{
+		"accepted":   {"Cost", accepted["Cost"], 1},
+		"spending":   {"Cost", "The reader costs 500 USD annually.", 0},
+		"access":     {"Data access", "Guests can now read every file.", 0},
+		"unfamiliar": {"Cost", "The reader stays as it is today.", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, st, task, d, forge := gateMergeFixture(t, "gate-effects-"+name)
+			context := "## Effects\n"
+			for label, line := range accepted {
+				if label == test.label {
+					line = test.line
+				}
+				context += "\n- " + label + ": None. " + line
+			}
+			decision := core.Decision{ID: "DEC-1", Status: core.DecisionProposed, AuthorKind: core.DecisionFactory, OwnerKind: core.DecisionFactory, OriginTaskID: task.ID, Kind: core.DecisionStandard,
+				Summary: "One reader parses every file.", Statement: "Use one reader.", Context: context, RequirementIDs: []string{"req-reader"}}
+			d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), decisions: []core.Decision{decision}, reviewed: []string{decision.ID},
+				modes: core.DecisionModes{Task: core.DecisionModeProductOnly}, repository: task.Repo}
+			_, err := d.MergeAtGate(ctx, task, gateOperator)
+			if forge.merges != test.merges || (test.merges == 0) != errors.Is(err, store.ErrDecisionAuthority) || (test.merges == 1 && err != nil) {
+				t.Fatalf("error=%v merges=%d", err, forge.merges)
+			}
+			if test.merges == 0 {
+				assertGatePending(t, st, ctx, task.ID)
+			}
+		})
+	}
+}
+
+// A blocked merge names every decision at once, with the act that clears each.
+func TestMergeRefusalNamesEachTaskDecision(t *testing.T) {
+	ctx, st, task, d, forge := gateMergeFixture(t, "gate-decisions")
+	decision := func(id string, owner core.DecisionParty) core.Decision {
+		return core.Decision{ID: id, Status: core.DecisionProposed, AuthorKind: core.DecisionFactory, OwnerKind: owner, OriginTaskID: task.ID, Kind: core.DecisionStandard}
+	}
+	d.Store = decisionListStore{mergeIdentityStore: st.(mergeIdentityStore), reviewed: []string{"DEC-1"},
+		decisions: []core.Decision{decision("DEC-1", core.DecisionFactory), decision("DEC-2", core.DecisionHuman)}}
+	_, err := d.MergeAtGate(ctx, task, gateOperator)
+	var refusal *core.Refusal
+	if !errors.As(err, &refusal) || refusal.NextStep == nil || !errors.Is(err, store.ErrDecisionReview) || forge.merges != 0 {
+		t.Fatalf("error=%v merges=%d", err, forge.merges)
+	}
+	for _, want := range []string{"Adopt DEC-1 to keep the choice, or dismiss it.", "Dismiss DEC-2. Adoption does not clear this refusal."} {
+		if !strings.Contains(refusal.NextStep.Text, want) {
+			t.Errorf("step %q lacks %q", refusal.NextStep.Text, want)
+		}
+	}
+	if !strings.Contains(refusal.Message, "DEC-1, DEC-2") {
+		t.Errorf("message %q does not name both decisions", refusal.Message)
+	}
+	assertGatePending(t, st, ctx, task.ID)
 }

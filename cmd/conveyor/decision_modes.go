@@ -68,7 +68,7 @@ func decisionModeCmd(level, collection string, connect func() *client, asJSON *b
 		choices += "|" + decisionModeInherit
 	}
 	text := "Show or set the decision mode of a " + level + "."
-	long := text + "\n\nWithout a mode, the command shows the mode. A mode states which decisions Conveyor can make without a person. Today it sets only which approvals new tasks start with: a Product-only task needs no plan approval and no merge approval, unless the workspace turns one on. Existing tasks keep their approvals. A person who can confirm decisions can change it."
+	long := text + "\n\nWithout a mode, the command shows the mode. A mode states which decisions Conveyor can make without a person. Agents can record choices within the mode, and each choice takes effect when its task merges. The mode also sets which approvals new tasks start with: a Product-only task needs no plan approval and no merge approval, unless the workspace turns one on. Existing tasks keep their approvals. A person who can confirm decisions can change it."
 	if inherit {
 		long += "\ninherit removes the choice, so the parent's choice applies again."
 	} else {

@@ -406,7 +406,8 @@ conveyor task decision-mode <task-id> [ask|auto|product-only|inherit]
 
 Without a mode, each command shows the mode. With a mode, it changes the
 workspace's, crate's, or task's own choice. `inherit` removes the choice of a
-crate or a task. Today a mode sets only which approvals new tasks start with.
+crate or a task. A mode sets which choices agents can record
+and which approvals new tasks start with.
 [Decision modes](tasks.md#decision-modes) says what each mode means and which
 one applies.
 

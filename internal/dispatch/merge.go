@@ -2400,10 +2400,10 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 	}
 	if bypass != nil {
 		_, err = taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{Kind: command, ProjectStages: true, Bypass: bypass})
-		return err
+		return observedDecisionsRefusal(err)
 	}
 	if final == nil {
-		return d.transition(ctx, taskID, command, "", "")
+		return observedDecisionsRefusal(d.transition(ctx, taskID, command, "", ""))
 	}
 	final.TaskID = taskID
 	if final.UserID != "" {
@@ -2411,7 +2411,7 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 		ctx = store.WithActor(ctx, core.Actor{ID: store.UserActorID(final.UserID), Role: core.ActorUser})
 	}
 	_, err = taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{Kind: command, ProjectStages: true, FinalApproval: final})
-	return err
+	return observedDecisionsRefusal(err)
 }
 
 func (d *Dispatcher) recordMergeFailureWithAuthor(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {

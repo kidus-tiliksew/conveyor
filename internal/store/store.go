@@ -608,8 +608,13 @@ type DocumentStore interface {
 	// task to merge or close, in numeric order and without their supersession
 	// records. A merge reads it, so it selects no other decision.
 	ListTaskPendingDecisions(ctx context.Context, taskID string) ([]core.Decision, error)
-	// WithDecisionReplaceLocks runs fn while it holds the replacement lock of
-	// each decision, taken in the given order. The caller holds taskID's
+	// GetTaskDecisionState reads what a merge needs to judge the task's pending
+	// decisions: the modes, the decisions that need a person's confirmation,
+	// the ones that a passed review judged, and the pending ones themselves.
+	GetTaskDecisionState(ctx context.Context, taskID string) (TaskDecisionState, error)
+	// WithDecisionReplaceLocks runs fn while it holds the workspace's decision
+	// policy lock and then the replacement lock of each decision, taken in the
+	// given order. The caller holds taskID's
 	// side-effect lock. The number of decisions never changes how many
 	// connections the call holds.
 	WithDecisionReplaceLocks(ctx context.Context, taskID string, decisionIDs []string, fn func(context.Context) error) error
@@ -986,6 +991,9 @@ type memory struct {
 	systemDesigns               map[memoryScopedKey]core.SystemDesign
 	systemDesignVersions        map[memoryScopedKey][]core.SystemDesignVersion
 	decisions                   map[memoryScopedKey]core.Decision
+	decisionModes               map[memoryDecisionModeKey]core.DecisionMode
+	decisionConfirmations       map[memoryScopedKey]bool
+	decisionReviews             map[memoryScopedKey][]DecisionReview
 	decisionSupersessionSweeps  map[memoryDecisionSweepKey]core.DecisionSupersessionSweepEntry
 	planningSessions            map[memoryScopedKey]core.PlanningSession
 	planningBundles             map[memoryScopedKey]core.PlanningBundle

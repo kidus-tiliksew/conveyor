@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 var (
@@ -19,9 +20,15 @@ var (
 	// ErrDecisionAuthority refuses a decision that needs a person, because the
 	// effective mode or a safety stop withholds it from the factory.
 	ErrDecisionAuthority = errors.New("the decision needs a person")
+	// ErrDecisionUnassessed joins ErrDecisionAuthority when only the evidence
+	// about the decision's effects is missing, which its author can supply.
+	ErrDecisionUnassessed = errors.New("the effects of the decision are not stated")
 	// ErrDecisionHumanOwned refuses a factory replacement of a decision that a
 	// person owns.
 	ErrDecisionHumanOwned = errors.New("a person owns the decision")
+	// ErrDecisionReview refuses a decision that no passed review judged. A
+	// person's adoption does not stand in for the review.
+	ErrDecisionReview = errors.New("the decision has no passed review")
 	// ErrDecisionAdoption refuses an adoption that the decision's state rules
 	// out.
 	ErrDecisionAdoption = errors.New("the decision cannot be adopted")
@@ -32,7 +39,27 @@ const (
 	DecisionAdoptedEvent   = "decision.adopted"
 	DecisionActivatedEvent = "decision.activated"
 	DecisionLapsedEvent    = "decision.lapsed"
+	// DecisionConfirmationEvent records that a person narrowed the permission
+	// under which the factory recorded a pending decision.
+	DecisionConfirmationEvent = "decision.confirmation_required"
+	// TaskDecisionsRecordedEvent is the task event that binds the decisions of
+	// one submission to its work order, so a replay cannot add another.
+	TaskDecisionsRecordedEvent = "work_order.decisions_recorded"
 )
+
+// MaxTaskDecisions and MaxTaskDecisionText bound the pending decisions of one
+// task and the bytes of all their texts. A review order delivers the whole set
+// and never cuts it, so the bound applies where they are recorded.
+const (
+	MaxTaskDecisions    = 20
+	MaxTaskDecisionText = 32 << 10
+)
+
+// DecisionPolicyLockKey names the workspace lock that orders a mode change and
+// a crate move against a whole merge act with pending decisions. The forge merge
+// cannot be undone, so the permission it relied on must not narrow meanwhile. It
+// comes after the task's lock and before every replacement lock and row.
+const DecisionPolicyLockKey = "decision-policy"
 
 // DecisionPolicySource tells the store what the factory can decide for one
 // task and one decision. Trusted server code supplies it, never a request. The
@@ -82,7 +109,8 @@ func withStableDecisionPolicy(ctx context.Context) context.Context {
 func DecisionReplaceLockKey(decisionID string) string { return "decision-replace/" + decisionID }
 
 // WithTaskDecisionReplacements runs fn, a task's whole merge act, while it holds
-// the lock of each decision that the task replaces. The caller holds the task's
+// the policy lock and the lock of each decision that the task replaces. A task
+// without a pending decision takes neither. The caller holds the task's
 // side-effect lock.
 func WithTaskDecisionReplacements(ctx context.Context, st interface {
 	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
@@ -98,7 +126,7 @@ func WithTaskDecisionReplacements(ctx context.Context, st interface {
 			replaced = append(replaced, decision.Supersedes)
 		}
 	}
-	if len(replaced) == 0 {
+	if len(pending) == 0 {
 		return fn(ctx)
 	}
 	// One order for every caller keeps two merges from waiting for each other.
@@ -106,31 +134,117 @@ func WithTaskDecisionReplacements(ctx context.Context, st interface {
 	return st.WithDecisionReplaceLocks(ctx, taskID, slices.Compact(replaced), fn)
 }
 
-// NestDecisionReplaceLocks takes the lock of each decision in order with lock,
-// for a store whose nested locks share one session.
-func NestDecisionReplaceLocks(ctx context.Context, lock func(context.Context, string, func(context.Context) error) error, decisionIDs []string, fn func(context.Context) error) error {
-	if len(decisionIDs) == 0 {
+// DecisionMergeLockKeys lists the locks of a merge act in the order that every
+// backend takes them.
+func DecisionMergeLockKeys(replacedIDs []string) []string {
+	keys := []string{DecisionPolicyLockKey}
+	for _, id := range replacedIDs {
+		keys = append(keys, DecisionReplaceLockKey(id))
+	}
+	return keys
+}
+
+// NestDecisionLocks takes the lock of each key in order with lock, for a store
+// whose nested locks share one session.
+func NestDecisionLocks(ctx context.Context, lock func(context.Context, string, func(context.Context) error) error, keys []string, fn func(context.Context) error) error {
+	if len(keys) == 0 {
 		return fn(ctx)
 	}
-	return lock(ctx, DecisionReplaceLockKey(decisionIDs[0]), func(ctx context.Context) error {
-		return NestDecisionReplaceLocks(ctx, lock, decisionIDs[1:], fn)
+	return lock(ctx, keys[0], func(ctx context.Context) error {
+		return NestDecisionLocks(ctx, lock, keys[1:], fn)
 	})
 }
 
-// factoryDecisionRefusal judges one factory decision. Without a source the
-// zero policy applies, and that policy permits nothing.
-func factoryDecisionRefusal(ctx context.Context, taskID string, decision core.Decision) error {
-	var policy core.DecisionPolicy
+// TaskDecisionState is what the server knows about a task when it judges the
+// task's decisions. Each backend reads it in one transaction.
+type TaskDecisionState struct {
+	Modes      core.DecisionModes
+	Repository string
+	// ConfirmationRequired names the decisions whose permission a person
+	// narrowed. A later wider mode does not remove a name.
+	ConfirmationRequired []string
+	// Reviewed names the decisions that every effective approval judged, as
+	// EffectiveDecisionReviews reads them.
+	Reviewed []string
+	// Pending is filled only by Store.GetTaskDecisionState.
+	Pending []core.Decision
+}
+
+// policyFor judges one decision from the stored modes and from the server's own
+// safety assessment. A bound source replaces both.
+func (state TaskDecisionState) policyFor(ctx context.Context, taskID string, decision core.Decision) (core.DecisionPolicy, error) {
 	if source, _ := ctx.Value(decisionPolicyKey{}).(DecisionPolicySource); source != nil {
-		var err error
-		if policy, err = source(ctx, taskID, decision.Clone()); err != nil {
-			return fmt.Errorf("read the decision policy: %w", err)
+		policy, err := source(ctx, taskID, decision.Clone())
+		if err != nil {
+			return policy, fmt.Errorf("read the decision policy: %w", err)
+		}
+		return policy, nil
+	}
+	policy := core.AssessDecisionSafety(decision, state.Repository)
+	policy.Modes = state.Modes
+	return policy, nil
+}
+
+func (state TaskDecisionState) refusal(ctx context.Context, taskID string, decision core.Decision) error {
+	policy, err := state.policyFor(ctx, taskID, decision)
+	if err != nil {
+		return err
+	}
+	reason := policy.Refusal(decision.Kind)
+	switch {
+	case reason == "":
+		return nil
+	case policy.Modes.ModePermits(decision.Kind) && len(policy.Stops) == 0:
+		return fmt.Errorf("%w: %w: %s", ErrDecisionAuthority, ErrDecisionUnassessed, reason)
+	}
+	return fmt.Errorf("%w: %s. %s", ErrDecisionAuthority, reason, policy.Question(decision))
+}
+
+// PreflightTaskDecisions judges the decisions of a submission before its first
+// outside effect. The submission's own transaction judges them again under its
+// locks.
+func PreflightTaskDecisions(ctx context.Context, st interface {
+	GetTaskDecisionState(context.Context, string) (TaskDecisionState, error)
+	GetDecision(context.Context, string) (core.Decision, error)
+}, taskID string, batch *taskops.DecisionBatch) error {
+	source, _ := st.(decisionRepositorySource)
+	prepared, err := PrepareTaskDecisions(ctx, source, taskID, batch)
+	if err != nil || prepared == nil {
+		return err
+	}
+	state, err := st.GetTaskDecisionState(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	for _, decision := range prepared.decisions {
+		if err = state.refusal(ctx, taskID, decision); err != nil {
+			return err
+		}
+		if decision.Supersedes == "" {
+			continue
+		}
+		prior, err := st.GetDecision(ctx, decision.Supersedes)
+		if err != nil {
+			return err
+		}
+		if err = factoryReplacementRefusal(prior); err != nil {
+			return state.replacementQuestion(ctx, taskID, decision, err)
 		}
 	}
-	if reason := policy.Refusal(decision.Kind); reason != "" {
-		return fmt.Errorf("%w: %s", ErrDecisionAuthority, reason)
-	}
 	return nil
+}
+
+// replacementQuestion adds the mode's question to the refusal of a decision
+// that would replace one a person owns. Another error passes unchanged.
+func (state TaskDecisionState) replacementQuestion(ctx context.Context, taskID string, decision core.Decision, refusal error) error {
+	if !errors.Is(refusal, ErrDecisionHumanOwned) {
+		return refusal
+	}
+	policy, err := state.policyFor(ctx, taskID, decision)
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w. %s", refusal, policy.Question(decision))
 }
 
 // TaskDecisionRequest records a decision that a session made for its task.
@@ -189,11 +303,97 @@ func PrepareInitialDecision(decision core.Decision) (core.Decision, error) {
 	return prepareFactoryDecision(decision)
 }
 
+// PrepareTaskDecisions readies every decision of one submission before the
+// submission's transaction starts.
+func PrepareTaskDecisions(ctx context.Context, source decisionRepositorySource, taskID string, batch *taskops.DecisionBatch) (*PreparedTaskDecisions, error) {
+	if batch == nil || len(batch.Decisions) == 0 {
+		return nil, nil
+	}
+	prepared := &PreparedTaskDecisions{claim: ClaimBinding{WorkOrderID: batch.WorkOrderID, SessionID: batch.SessionID, ClaimantID: batch.ClaimantID}}
+	for _, decision := range batch.Decisions {
+		decision, err := PrepareTaskDecision(TaskDecisionRequest{TaskID: taskID, Decision: decision})
+		if err != nil {
+			return nil, err
+		}
+		if source != nil {
+			if err = CheckDecisionRepositories(ctx, source, decision); err != nil {
+				return nil, err
+			}
+		}
+		for _, other := range prepared.decisions {
+			if sameDecisionContent(other, decision) {
+				return nil, fmt.Errorf("%w: the submission holds the same decision twice", ErrDecisionInvalid)
+			}
+			if decision.Supersedes != "" && other.Supersedes == decision.Supersedes {
+				return nil, fmt.Errorf("%w: two decisions of the submission replace %s", ErrDecisionSupersessionConflict, decision.Supersedes)
+			}
+		}
+		prepared.decisions = append(prepared.decisions, decision)
+	}
+	return prepared, nil
+}
+
+// PreparedTaskDecisions holds the validated decisions of one submission and the
+// claim that made it. Nil records nothing.
+type PreparedTaskDecisions struct {
+	claim     ClaimBinding
+	decisions []core.Decision
+}
+
+// MatchTaskDecisions pairs each submitted decision with the stored one that has
+// the same content. It returns false when a submitted one has no pair.
+func MatchTaskDecisions(taskID string, submitted, stored []core.Decision) ([]core.Decision, bool) {
+	matched := make([]core.Decision, 0, len(submitted))
+	for _, decision := range submitted {
+		decision, err := PrepareTaskDecision(TaskDecisionRequest{TaskID: taskID, Decision: decision})
+		if err != nil {
+			return nil, false
+		}
+		index := slices.IndexFunc(stored, func(other core.Decision) bool { return sameDecisionContent(other, decision) })
+		if index < 0 {
+			return nil, false
+		}
+		matched = append(matched, stored[index])
+	}
+	return matched, true
+}
+
+// TaskDecisionReceipt is the payload of TaskDecisionsRecordedEvent.
+type TaskDecisionReceipt struct {
+	WorkOrderID string   `json:"work_order_id"`
+	HeadSHA     string   `json:"head_sha,omitempty"`
+	DecisionIDs []string `json:"decision_ids"`
+}
+
+// TaskDecisionReceiptEvent names what one submission recorded.
+func TaskDecisionReceiptEvent(order core.WorkOrder, headSHA string, recorded []core.Decision) core.Event {
+	receipt := TaskDecisionReceipt{WorkOrderID: order.ID, HeadSHA: headSHA}
+	for _, decision := range recorded {
+		receipt.DecisionIDs = append(receipt.DecisionIDs, decision.ID)
+	}
+	return core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: TaskDecisionsRecordedEvent, Payload: core.JSONPayload(receipt)}
+}
+
+// SubmittedTaskDecisions reads the decision IDs that one order's submission
+// recorded.
+func SubmittedTaskDecisions(events []core.Event, workOrderID string) []string {
+	for i := len(events) - 1; i >= 0; i-- {
+		var receipt TaskDecisionReceipt
+		if events[i].Kind == TaskDecisionsRecordedEvent && json.Unmarshal(events[i].Payload, &receipt) == nil && receipt.WorkOrderID == workOrderID {
+			return receipt.DecisionIDs
+		}
+	}
+	return nil
+}
+
+// decisionRepositorySource lists the repositories of the bound workspace.
+type decisionRepositorySource interface {
+	WorkspaceConfig(context.Context) (config.VersionedDocument, error)
+}
+
 // CheckDecisionRepositories refuses a code path in a repository that the bound
 // workspace does not have.
-func CheckDecisionRepositories(ctx context.Context, source interface {
-	WorkspaceConfig(context.Context) (config.VersionedDocument, error)
-}, decision core.Decision) error {
+func CheckDecisionRepositories(ctx context.Context, source decisionRepositorySource, decision core.Decision) error {
 	if len(decision.Governs) == 0 {
 		return nil
 	}
@@ -242,6 +442,30 @@ type DecisionRows interface {
 	SaveDecision(decision core.Decision) error
 	AppendDecisionEvent(kind string, payload any) error
 	RecomputeSweep(decision core.Decision) error
+	// DecisionState reads the task's state without its pending decisions. The
+	// caller holds the workspace's policy row, which every writer of a mode, a
+	// requirement to confirm, or a review of a decision takes.
+	DecisionState(taskID string) (TaskDecisionState, error)
+	// PendingFactoryOwned returns the workspace's pending factory decisions
+	// that no person adopted, of one task or of all tasks for an empty ID.
+	PendingFactoryOwned(taskID string) ([]core.Decision, error)
+	// RequireConfirmation records that a person must adopt or dismiss the
+	// decision. A repeat keeps the first record.
+	RequireConfirmation(decision core.Decision, requiredBy string, at time.Time) error
+	// RecordDecisionReview stores which decisions one verdict judged.
+	RecordDecisionReview(review DecisionReview) error
+}
+
+// DecisionReview binds the decisions that one verdict judged to its round, seat
+// and head.
+type DecisionReview struct {
+	TaskID      string
+	Round, Seat int
+	HeadSHA     string
+	WorkOrderID string
+	Approved    bool
+	DecisionIDs []string
+	At          time.Time
 }
 
 // CheckDecisionRequirements refuses a link to a requirement that is missing,
@@ -336,28 +560,99 @@ func taskDecisionClaimRefusal(ctx context.Context, request TaskDecisionRequest, 
 // task. order is the claim's order, read under its lock. A retry of the same
 // pending decision returns the stored one.
 func RecordTaskDecision(ctx context.Context, rows DecisionRows, request TaskDecisionRequest, decision core.Decision, order core.WorkOrder) (core.Decision, error) {
-	if _, err := RequireActor(ctx); err != nil {
-		return core.Decision{}, err
-	}
-	if err := taskDecisionClaimRefusal(ctx, request, order, time.Now()); err != nil {
-		return core.Decision{}, err
-	}
-	if err := factoryDecisionRefusal(ctx, request.TaskID, decision); err != nil {
-		return core.Decision{}, err
-	}
-	pending, err := rows.TaskPending(request.TaskID)
+	recorded, err := RecordTaskDecisions(ctx, rows, request.TaskID, &PreparedTaskDecisions{claim: request.Claim, decisions: []core.Decision{decision}}, order)
 	if err != nil {
 		return core.Decision{}, err
 	}
-	for _, prior := range pending {
-		if sameDecisionContent(prior, decision) {
-			return prior, nil
-		}
-		if decision.Supersedes != "" && prior.Supersedes == decision.Supersedes {
-			return core.Decision{}, fmt.Errorf("%w: decision %s of this task already replaces %s", ErrDecisionSupersessionConflict, prior.ID, decision.Supersedes)
+	return recorded[0], nil
+}
+
+// RecordTaskDecisions stores every decision of one submission or none. order is
+// the claim's order as it was before the submission changed it.
+func RecordTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, prepared *PreparedTaskDecisions, order core.WorkOrder) ([]core.Decision, error) {
+	write, err := planTaskDecisions(ctx, rows, taskID, prepared, order)
+	if err != nil {
+		return nil, err
+	}
+	return write()
+}
+
+// planTaskDecisions makes every check and returns the writes. Memory has no
+// rollback, so it calls this before the submission's first write.
+func planTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, prepared *PreparedTaskDecisions, order core.WorkOrder) (func() ([]core.Decision, error), error) {
+	if prepared == nil {
+		return func() ([]core.Decision, error) { return nil, nil }, nil
+	}
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, err
+	}
+	if err := taskDecisionClaimRefusal(ctx, TaskDecisionRequest{TaskID: taskID, Claim: prepared.claim}, order, time.Now()); err != nil {
+		return nil, err
+	}
+	state, err := rows.DecisionState(taskID)
+	if err != nil {
+		return nil, err
+	}
+	for _, decision := range prepared.decisions {
+		if err = state.refusal(ctx, taskID, decision); err != nil {
+			return nil, err
 		}
 	}
-	return insertFactoryDecision(rows, decision)
+	pending, err := rows.TaskPending(taskID)
+	if err != nil {
+		return nil, err
+	}
+	recorded, fresh := slices.Clone(prepared.decisions), []int{}
+	for i, decision := range prepared.decisions {
+		stored := slices.IndexFunc(pending, func(prior core.Decision) bool { return sameDecisionContent(prior, decision) })
+		if stored >= 0 {
+			recorded[i] = pending[stored]
+			continue
+		}
+		for _, prior := range pending {
+			if decision.Supersedes != "" && prior.Supersedes == decision.Supersedes {
+				return nil, fmt.Errorf("%w: decision %s of this task already replaces %s", ErrDecisionSupersessionConflict, prior.ID, decision.Supersedes)
+			}
+		}
+		fresh = append(fresh, i)
+	}
+	if len(fresh) == 0 {
+		return func() ([]core.Decision, error) { return recorded, nil }, nil
+	}
+	size := 0
+	for _, decision := range pending {
+		size += decisionSize(decision)
+	}
+	for _, i := range fresh {
+		size += decisionSize(recorded[i])
+	}
+	if len(pending)+len(fresh) > MaxTaskDecisions || size > MaxTaskDecisionText {
+		return nil, fmt.Errorf("%w: the pending decisions of one task are at most %d and hold at most %d bytes", ErrDecisionInvalid, MaxTaskDecisions, MaxTaskDecisionText)
+	}
+	// The number comes first, in the lock order of a person's proposal.
+	id, err := rows.NextDecisionID()
+	if err != nil {
+		return nil, err
+	}
+	for _, i := range fresh {
+		if err = checkFactoryDecision(rows, recorded[i]); err != nil {
+			return nil, state.replacementQuestion(ctx, taskID, recorded[i], err)
+		}
+	}
+	return func() ([]core.Decision, error) {
+		for n, i := range fresh {
+			if n > 0 {
+				if id, err = rows.NextDecisionID(); err != nil {
+					return nil, err
+				}
+			}
+			recorded[i].ID = id
+			if recorded[i], err = writeFactoryDecision(rows, recorded[i]); err != nil {
+				return nil, err
+			}
+		}
+		return recorded, nil
+	}, nil
 }
 
 // ActivateInitialDecision stores a permitted initial choice and puts it into
@@ -367,7 +662,12 @@ func ActivateInitialDecision(ctx context.Context, rows DecisionRows, decision co
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Decision{}, err
 	}
-	if err := factoryDecisionRefusal(ctx, decision.OriginTaskID, decision); err != nil {
+	// Only a bound source permits an initial choice: Build states the mode that
+	// it agreed with the person, and no stored state stands in for that.
+	if source, _ := ctx.Value(decisionPolicyKey{}).(DecisionPolicySource); source == nil {
+		return core.Decision{}, fmt.Errorf("%w: %s", ErrDecisionAuthority, core.DecisionPolicy{}.Refusal(decision.Kind))
+	}
+	if err := (TaskDecisionState{}).refusal(ctx, decision.OriginTaskID, decision); err != nil {
 		return core.Decision{}, err
 	}
 	recorded, err := rows.Recorded(decision)
@@ -394,20 +694,28 @@ func insertFactoryDecision(rows DecisionRows, decision core.Decision) (core.Deci
 		return core.Decision{}, err
 	}
 	decision.ID = id
+	if err = checkFactoryDecision(rows, decision); err != nil {
+		return core.Decision{}, err
+	}
+	return writeFactoryDecision(rows, decision)
+}
+
+func checkFactoryDecision(rows DecisionRows, decision core.Decision) error {
 	if decision.Supersedes != "" {
 		prior, err := rows.LockDecision(decision.Supersedes)
 		if err != nil {
-			return core.Decision{}, err
+			return err
 		}
 		if err = factoryReplacementRefusal(prior); err != nil {
-			return core.Decision{}, err
+			return err
 		}
 	}
-	if err = CheckDecisionRequirements(rows, decision); err != nil {
-		return core.Decision{}, err
-	}
+	return CheckDecisionRequirements(rows, decision)
+}
+
+func writeFactoryDecision(rows DecisionRows, decision core.Decision) (core.Decision, error) {
 	decision.CreatedAt = decisionNow()
-	decision, err = rows.InsertDecision(decision)
+	decision, err := rows.InsertDecision(decision)
 	if err != nil {
 		return core.Decision{}, err
 	}
@@ -426,14 +734,28 @@ func factoryReplacementRefusal(prior core.Decision) error {
 	return nil
 }
 
+func decisionTexts(d core.Decision) []string {
+	return []string{d.Statement, d.Context, d.AlternativesRejected, d.Summary, d.TargetState, d.TransitionRules, d.RollbackPlan}
+}
+
+func decisionSize(d core.Decision) int {
+	size := 0
+	for _, text := range slices.Concat(decisionTexts(d), d.RequirementIDs) {
+		size += len(text)
+	}
+	for _, scope := range d.Governs {
+		for _, glob := range scope.Paths {
+			size += len(scope.Repository) + len(glob)
+		}
+	}
+	return size
+}
+
 func sameDecisionContent(a, b core.Decision) bool {
 	if a.OriginTaskID != b.OriginTaskID || a.Supersedes != b.Supersedes || a.Kind != b.Kind {
 		return false
 	}
-	texts := func(d core.Decision) []string {
-		return []string{d.Statement, d.Context, d.AlternativesRejected, d.Summary, d.TargetState, d.TransitionRules, d.RollbackPlan}
-	}
-	return slices.Equal(texts(a), texts(b)) && slices.Equal(a.RequirementIDs, b.RequirementIDs) &&
+	return slices.Equal(decisionTexts(a), decisionTexts(b)) && slices.Equal(a.RequirementIDs, b.RequirementIDs) &&
 		slices.EqualFunc(a.Governs, b.Governs, func(x, y core.GovernedScope) bool {
 			return x.Repository == y.Repository && slices.Equal(x.Paths, y.Paths)
 		})
@@ -475,37 +797,243 @@ func ReviewedMerge(state core.TaskState, gate core.GateKind, command core.TaskCo
 	return state == core.TaskApproved || (state == core.TaskAwaiting && gate == core.GateKindMergeApproval)
 }
 
-// taskDecisionMergeRefusal names the first decision that cannot take effect
-// with its task's merge. A person who adopted the decision has confirmed it, so
-// neither the mode nor the review state is asked again. Dismissing it is the
-// person's other way to clear the refusal.
-func taskDecisionMergeRefusal(ctx context.Context, taskID string, pending []core.Decision, reviewed bool, read func(id string) (core.Decision, error)) error {
+// BlockedDecision is one decision that keeps its task from merging.
+type BlockedDecision struct {
+	ID string
+	// Adoptable is true when a person's adoption clears the refusal. A
+	// dismissal always clears it.
+	Adoptable bool
+	Err       error
+}
+
+// TaskDecisionsBlockedError names every decision that keeps a task from merging,
+// so a person can answer all of them at once.
+type TaskDecisionsBlockedError struct{ Blocked []BlockedDecision }
+
+func (e *TaskDecisionsBlockedError) Error() string {
+	texts := make([]string, len(e.Blocked))
+	for i, blocked := range e.Blocked {
+		texts[i] = blocked.Err.Error()
+	}
+	return strings.Join(texts, "; ")
+}
+
+func (e *TaskDecisionsBlockedError) Unwrap() []error {
+	errs := make([]error, len(e.Blocked))
+	for i, blocked := range e.Blocked {
+		errs[i] = blocked.Err
+	}
+	return errs
+}
+
+// taskDecisionMergeRefusal names each decision that cannot take effect with its
+// task's merge. A person's adoption answers the mode, a safety stop and
+// a narrowed permission. It never answers a missing review. Dismissing the
+// decision clears every refusal.
+func taskDecisionMergeRefusal(ctx context.Context, taskID string, state TaskDecisionState, reviewed bool, read func(id string) (core.Decision, error)) error {
+	var blocked []BlockedDecision
 	replaced := map[string]string{}
-	for _, decision := range pending {
-		if decision.OwnerKind == core.DecisionFactory {
-			if !reviewed {
-				return fmt.Errorf("%w: decision %s has no passed review at this merge; adopt or dismiss it", ErrDecisionAuthority, decision.ID)
-			}
-			if err := factoryDecisionRefusal(ctx, taskID, decision); err != nil {
-				return fmt.Errorf("decision %s must be adopted or dismissed before the merge: %w", decision.ID, err)
-			}
+	for _, decision := range state.Pending {
+		adoptable, refusal, err := pendingDecisionRefusal(ctx, taskID, state, decision, reviewed, replaced, read)
+		if err != nil {
+			return err
 		}
-		if decision.Supersedes == "" {
-			continue
+		if refusal != nil {
+			blocked = append(blocked, BlockedDecision{ID: decision.ID, Adoptable: adoptable, Err: refusal})
 		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return &TaskDecisionsBlockedError{Blocked: blocked}
+}
+
+// pendingDecisionRefusal keeps a refusal apart from an error of a read, which
+// says nothing about the decision. The refusals that only a dismissal clears
+// come first, so nobody adopts a decision that still could not merge.
+func pendingDecisionRefusal(ctx context.Context, taskID string, state TaskDecisionState, decision core.Decision, reviewed bool, replaced map[string]string, read func(id string) (core.Decision, error)) (adoptable bool, refusal, err error) {
+	if !reviewed || !slices.Contains(state.Reviewed, decision.ID) {
+		return false, fmt.Errorf("%w: dismiss decision %s, or let a review judge it, before the merge", ErrDecisionReview, decision.ID), nil
+	}
+	if decision.Supersedes != "" {
 		if other := replaced[decision.Supersedes]; other != "" {
-			return fmt.Errorf("%w: decisions %s and %s both replace %s", ErrDecisionSupersessionConflict, other, decision.ID, decision.Supersedes)
+			return false, fmt.Errorf("%w: decisions %s and %s both replace %s", ErrDecisionSupersessionConflict, other, decision.ID, decision.Supersedes), nil
 		}
 		replaced[decision.Supersedes] = decision.ID
 		prior, err := read(decision.Supersedes)
 		if err != nil {
+			return false, nil, err
+		}
+		if refusal = factoryReplacementRefusal(prior); refusal != nil {
+			refusal = state.replacementQuestion(ctx, taskID, decision, refusal)
+			if !IsTaskDecisionRefusal(refusal) {
+				return false, nil, refusal
+			}
+			return false, fmt.Errorf("decision %s must be dismissed before the merge: %w", decision.ID, refusal), nil
+		}
+	}
+	if decision.OwnerKind != core.DecisionFactory {
+		return false, nil, nil
+	}
+	if slices.Contains(state.ConfirmationRequired, decision.ID) {
+		return true, fmt.Errorf("%w: a person narrowed the decision mode after the factory recorded decision %s; adopt or dismiss it before the merge", ErrDecisionAuthority, decision.ID), nil
+	}
+	if refusal = state.refusal(ctx, taskID, decision); refusal != nil && !errors.Is(refusal, ErrDecisionAuthority) {
+		return false, nil, refusal
+	}
+	if refusal != nil {
+		refusal = fmt.Errorf("decision %s must be adopted or dismissed before the merge: %w", decision.ID, refusal)
+	}
+	return true, refusal, nil
+}
+
+// RequireNarrowedConfirmations marks each pending decision that the present mode
+// of its task no longer permits. A mode change calls it for the workspace, and a
+// crate move for its one task, in the transaction that changed the mode.
+func RequireNarrowedConfirmations(ctx context.Context, rows DecisionRows, taskID string) error {
+	pending, err := rows.PendingFactoryOwned(taskID)
+	if err != nil {
+		return err
+	}
+	states := map[string]TaskDecisionState{}
+	for _, decision := range pending {
+		state, known := states[decision.OriginTaskID]
+		if !known {
+			if state, err = rows.DecisionState(decision.OriginTaskID); err != nil {
+				return err
+			}
+			states[decision.OriginTaskID] = state
+		}
+		if state.Modes.ModePermits(decision.Kind) || slices.Contains(state.ConfirmationRequired, decision.ID) {
+			continue
+		}
+		actor := ActorFromContext(ctx).ID
+		if err = rows.RequireConfirmation(decision, actor, decisionNow()); err != nil {
 			return err
 		}
-		if err = factoryReplacementRefusal(prior); err != nil {
-			return fmt.Errorf("decision %s must be dismissed before the merge: %w", decision.ID, err)
+		if err = rows.AppendDecisionEvent(DecisionConfirmationEvent, decisionEventPayload(decision, map[string]any{"kind": decision.Kind, "effective_mode": state.Modes.Effective(), "required_by": actor})); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ValidateDecisionCoverage requires a verdict to judge exactly the pending
+// decisions of its task. A stale or cut list is refused, so the reviewer reads
+// the order again. An approval accepts every one of them.
+func ValidateDecisionCoverage(coverage []core.DecisionCoverage, verdict string, pending []core.Decision) error {
+	judged := map[string]bool{}
+	for _, item := range coverage {
+		if strings.TrimSpace(item.Summary) == "" {
+			return refuseCoverage("decision_coverage_summary", "Give a summary for each decision in decision_coverage.", "review decision_coverage for %s has no summary", item.DecisionID)
+		}
+		if item.Judgment != core.DecisionAccepted && item.Judgment != core.DecisionRejected {
+			return refuseCoverage("decision_coverage_judgment", "Set each judgment to accepted or rejected.", "review decision_coverage for %s has judgment %q", item.DecisionID, item.Judgment)
+		}
+		if judged[item.DecisionID] {
+			return refuseCoverage("decision_coverage_repeated", "Judge each decision once in decision_coverage.", "review decision_coverage names %s twice", item.DecisionID)
+		}
+		judged[item.DecisionID] = true
+		if verdict == "approve" && item.Judgment == core.DecisionRejected {
+			return refuseCoverage("decision_coverage_blocks_approval", "Request changes with a finding that names the rejected decision.", "review decision_coverage blocks approve: %s is rejected", item.DecisionID)
+		}
+	}
+	var missing []string
+	for _, decision := range pending {
+		if !judged[decision.ID] {
+			missing = append(missing, decision.ID)
+		}
+		delete(judged, decision.ID)
+	}
+	if len(missing) > 0 {
+		return refuseCoverage("decision_coverage_missing", "Read the order again, and judge each pending decision in decision_coverage.", "review decision_coverage does not judge pending decisions %s", strings.Join(missing, ", "))
+	}
+	for id := range judged {
+		return refuseCoverage("decision_coverage_unknown", "Read the order again, and judge only its pending decisions.", "review decision_coverage names %s, which is not a pending decision of this task", id)
+	}
+	return nil
+}
+
+// EffectiveDecisionReviews returns the decisions that every approval of the
+// task's latest review round judged. A seat answers with its own verdict in that
+// round, or with the earlier verdict whose approval the round carried. An
+// approval of an older round that the latest one did not carry counts for
+// nothing, and so does a round in which a seat asked for changes or gave no
+// evidence.
+func EffectiveDecisionReviews(rounds []ReviewRoundSeats, reviews []DecisionReview) []string {
+	if len(rounds) == 0 {
+		return nil
+	}
+	latest := rounds[0]
+	for _, round := range rounds {
+		if round.ReviewRound > latest.ReviewRound {
+			latest = round
+		}
+	}
+	bySeat := map[int]DecisionReview{}
+	head := ""
+	for _, review := range reviews {
+		if review.Round != latest.ReviewRound {
+			continue
+		}
+		if head == "" {
+			head = review.HeadSHA
+		}
+		if !review.Approved || review.HeadSHA == "" || review.HeadSHA != head {
+			return nil
+		}
+		bySeat[review.Seat] = review
+	}
+	for _, carried := range latest.CarriedSeats {
+		index := slices.IndexFunc(reviews, func(review DecisionReview) bool {
+			return review.Approved && review.Seat == carried.SeatIndex && review.WorkOrderID == carried.ReviewWorkOrderID && review.HeadSHA == carried.ApprovedHeadSHA
+		})
+		if index >= 0 {
+			bySeat[carried.SeatIndex] = reviews[index]
+		}
+	}
+	for seat := 1; seat <= latest.SeatCount; seat++ {
+		if _, answered := bySeat[seat]; !answered {
+			return nil
+		}
+	}
+	judged, seats := map[string]int{}, len(bySeat)
+	for _, review := range bySeat {
+		for _, id := range review.DecisionIDs {
+			judged[id]++
+		}
+	}
+	var ids []string
+	for id, count := range judged {
+		if count == seats {
+			ids = append(ids, id)
+		}
+	}
+	core.SortDecisionIDs(ids)
+	return ids
+}
+
+// decisionReviewOf is the stored form of a verdict's coverage. covering is the
+// verdict that counts for later rounds.
+func decisionReviewOf(decision core.ReviewDecision, covering string) DecisionReview {
+	head := decision.ReviewedCommitSHA
+	if head == "" {
+		head = decision.HeadSHA
+	}
+	review := DecisionReview{TaskID: decision.TaskID, Round: decision.ReviewRound, Seat: decision.ReviewSeat, HeadSHA: head,
+		WorkOrderID: decision.ReviewWorkOrderID, Approved: covering == "approve", At: decisionNow()}
+	for _, item := range decision.DecisionCoverage {
+		review.DecisionIDs = append(review.DecisionIDs, item.DecisionID)
+	}
+	return review
+}
+
+// RecordVerdictDecisions stores what an accepted verdict judged.
+func RecordVerdictDecisions(rows DecisionRows, decision core.ReviewDecision, covering string) error {
+	if len(decision.DecisionCoverage) == 0 {
+		return nil
+	}
+	return rows.RecordDecisionReview(decisionReviewOf(decision, covering))
 }
 
 // CheckTaskDecisionsMerge refuses a merge whose pending decisions cannot take
@@ -517,20 +1045,25 @@ func taskDecisionMergeRefusal(ctx context.Context, taskID string, pending []core
 // not count as a reviewed merge.
 func CheckTaskDecisionsMerge(ctx context.Context, st interface {
 	ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error)
+	GetTaskDecisionState(context.Context, string) (TaskDecisionState, error)
 	GetDecision(context.Context, string) (core.Decision, error)
 }, task core.Task) error {
 	pending, err := st.ListTaskPendingDecisions(ctx, task.ID)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	state, err := st.GetTaskDecisionState(ctx, task.ID)
 	if err != nil {
 		return err
 	}
 	reviewed := ReviewedMerge(task.State, task.GateKind, core.TaskMergeRecover)
-	return taskDecisionMergeRefusal(ctx, task.ID, pending, reviewed, func(id string) (core.Decision, error) { return st.GetDecision(ctx, id) })
+	return taskDecisionMergeRefusal(ctx, task.ID, state, reviewed, func(id string) (core.Decision, error) { return st.GetDecision(ctx, id) })
 }
 
 // IsTaskDecisionRefusal reports a merge that waits for a person's act on one of
 // the task's decisions.
 func IsTaskDecisionRefusal(err error) bool {
-	return errors.Is(err, ErrDecisionAuthority) || errors.Is(err, ErrDecisionHumanOwned) || errors.Is(err, ErrDecisionSupersessionConflict)
+	return errors.Is(err, ErrDecisionAuthority) || errors.Is(err, ErrDecisionReview) || errors.Is(err, ErrDecisionHumanOwned) || errors.Is(err, ErrDecisionSupersessionConflict)
 }
 
 // SettleTaskDecisions ends the wait of a task's pending decisions in the
@@ -544,7 +1077,12 @@ func SettleTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, 
 		return err
 	}
 	if state == core.TaskMerged {
-		if err = taskDecisionMergeRefusal(ctx, taskID, pending, reviewed, rows.LockDecision); err != nil {
+		live, err := rows.DecisionState(taskID)
+		if err != nil {
+			return err
+		}
+		live.Pending = pending
+		if err = taskDecisionMergeRefusal(ctx, taskID, live, reviewed, rows.LockDecision); err != nil {
 			return err
 		}
 		for _, decision := range pending {

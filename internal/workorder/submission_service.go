@@ -39,6 +39,9 @@ type SubmissionOptions struct {
 	FindingDispositions []core.FindingDisposition
 	DisputeEscalation   bool
 	DisputeRationale    string
+	// Decisions are the pending decisions that the session records with its
+	// change.
+	Decisions []core.Decision
 }
 
 // SubmitForReviewWithReviewSeats is SubmitForReview with an optional declared
@@ -130,7 +133,15 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		return nil, err
 	}
 	if replay {
-		return s.submissionReplayResult(ctx, order)
+		recorded, replayErr := s.replayedDecisions(ctx, order, opts.Decisions)
+		if replayErr != nil {
+			return nil, replayErr
+		}
+		result, replayErr := s.submissionReplayResult(ctx, order)
+		if replayErr == nil && len(recorded) > 0 {
+			result["factory_decisions"] = recorded
+		}
+		return result, replayErr
 	}
 	if order.Stage != core.StageImplement {
 		return nil, refuseChange(store.Refusef("work order %s is not implement", id), "submission_stage", core.RefusalThisAgent, "Submit the change with the implementation order of the task.", core.RefusalUnchangedChange)
@@ -166,6 +177,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err != nil {
 		return nil, store.Refuse(err)
 	}
+	if err = s.refuseSelfJustifiedFindings(ctx, task.ID, findingDispositions); err != nil {
+		return nil, err
+	}
 	// A refresh already dispatched for this exact conflict-fix head owns the
 	// review; the order and its own job complete once without repeating any
 	// PR, context, stale-approval, stage, or dispatch effect.
@@ -174,6 +188,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	} else if ok {
 		if opts.DisputeEscalation {
 			return nil, refuseChange(store.Refusef("dispute_escalation is refused on a completing conflict-fix refresh"), "refresh_dispute", core.RefusalThisAgent, "Omit dispute_escalation on a conflict-fix refresh.", core.RefusalUnchangedChange)
+		}
+		if err = refuseDecisionsHere(opts.Decisions, "refresh_decisions", "a completing conflict-fix refresh"); err != nil {
+			return nil, err
 		}
 		if len(dispositions) > 0 {
 			return nil, refuseChange(store.Refusef("governance dispositions are refused on a completing conflict-fix refresh"), "refresh_governance", core.RefusalThisAgent, "Omit governance_dispositions on a conflict-fix refresh.", core.RefusalUnchangedChange)
@@ -299,6 +316,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 		disputedRationales = append(disputedRationales, fmt.Sprintf("%s: %s", bf.FindingID, d.Rationale))
 	}
+	if sameRejectedHead && (allBlockingDisputed || opts.DisputeEscalation) {
+		if err = refuseDecisionsHere(opts.Decisions, "dispute_decisions", "a finding dispute"); err != nil {
+			return nil, err
+		}
+	}
 	if sameRejectedHead && allBlockingDisputed && !opts.DisputeEscalation {
 		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
 			return nil, refuseChangeWithoutStep(store.Refuse(fmt.Errorf("submission refused before side effects: %w", err)), "dispute_state", task.ID)
@@ -404,6 +426,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err = s.admitTaskLink(cfg, task); err != nil {
 		return nil, err
 	}
+	decisions, err := s.taskDecisionBatch(ctx, order, opts.Decisions, core.RefusalUnchangedChange)
+	if err != nil {
+		return nil, err
+	}
 	// Eligible task-owned evidence reaches the review seats and the pull
 	// request; its absence never refuses the submission
 	// (req-review-gates-evidence REQ-8/AC-8.2, AC-8.3; DEC-53).
@@ -451,7 +477,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		// The head's review scope is fixed once, before the first submission
 		// effect, and recorded with the comparison below
 		// (feature-delta-review-rounds DR-3; req-review-gates-evidence AC-12.3).
-		if reviewScope, err = s.submissionReviewScope(ctx, task, order, repo.GitHub, target.Base.SHA, headSHA); err != nil {
+		if reviewScope, err = s.submissionReviewScope(ctx, task, order, repo.GitHub, target.Base.SHA, headSHA, decisions != nil); err != nil {
 			return nil, err
 		}
 		authorID, err = store.WorkOrderOwnerUserID(ctx, s.Store, order)
@@ -583,15 +609,25 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	resetSeatCoverage := task.ApprovalStale || submissionMarksApprovalStale(task, order)
+	resetSeatCoverage := decisions != nil || task.ApprovalStale || submissionMarksApprovalStale(task, order)
 	if plan, ok := reviewScope["carry_forward_plan"].(*store.SubmissionCarryForwardPlan); ok && plan != nil && plan.Reset {
 		resetSeatCoverage = true
 	}
-	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage); err != nil {
+	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage, decisions); err != nil {
+		if decisions != nil {
+			err = refuseTaskDecision(err, core.RefusalUnchangedChange)
+		}
+		return nil, err
+	}
+	recordedDecisions, err := s.submittedDecisions(ctx, task.ID, decisions)
+	if err != nil {
 		return nil, err
 	}
 	if isPolishOrder {
 		polishInScope, polishFallbackReason := s.evaluateAdvisoryPolishScope(ctx, task, order, repo.GitHub, headSHA, polishRoundAdvisory, polishCitedSet, findingDispositions)
+		if decisions != nil {
+			polishInScope, polishFallbackReason = false, "decisions_recorded"
+		}
 		if polishInScope {
 			updatedTask, polishErr := taskops.New(s.Store).CompleteAdvisoryPolishSubmission(ctx, task.ID, order.JobID, headSHA, task.SetupContract.VerifyStage)
 			if polishErr != nil {
@@ -646,6 +682,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			"context_freshness":               freshness,
 			"governance":                      governanceResult,
 		}
+		if len(recordedDecisions) > 0 {
+			result["factory_decisions"] = recordedDecisions
+		}
 		if nextStage == core.StageVerify {
 			result["next_stage"] = nextStage
 		}
@@ -697,6 +736,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	reviewExecution := cfg.Routing.Stages["review"].Execution
 	s.Dispatcher.Enqueue(ctx, task.ID)
 	result := map[string]any{"pr_url": prURL, "review_execution": reviewExecution, "await_review": true, "context_freshness": freshness, "governance": governanceResult}
+	if len(recordedDecisions) > 0 {
+		result["factory_decisions"] = recordedDecisions
+	}
 	if nextStage == core.StageVerify {
 		result["next_stage"] = nextStage
 	}
@@ -883,12 +925,17 @@ func submissionMarksApprovalStale(task core.Task, order core.WorkOrder) bool {
 //     later_round_review policy, the judged head, and GitHub's comparison of
 //     the judged head with the submitted head. A failed comparison read gives
 //     full and never refuses the submission.
-func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, order core.WorkOrder, slug, baseSHA, headSHA string) (map[string]any, error) {
+func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, order core.WorkOrder, slug, baseSHA, headSHA string, decisions bool) (map[string]any, error) {
 	if task.ApprovalStale || submissionMarksApprovalStale(task, order) {
 		return nil, nil
 	}
 	fields := func(scope, baseline string, plan *store.SubmissionCarryForwardPlan) map[string]any {
 		out := map[string]any{"review_scope": scope, "review_baseline_sha": baseline}
+		if decisions {
+			// No seat has judged a choice that this submission records, so no
+			// seat keeps its approval.
+			plan = &store.SubmissionCarryForwardPlan{HeadSHA: headSHA, Reset: true}
+		}
 		if plan != nil {
 			out["carry_forward_plan"] = plan
 		}
@@ -1390,7 +1437,7 @@ func (s *Service) completeDisputeEscalation(ctx context.Context, order core.Work
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
 // (component-submission-merge invariants 20 and 68).
-func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition, resetSeatCoverage bool) error {
+func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition, resetSeatCoverage bool, decisions *taskops.DecisionBatch) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	if governance.Attached == nil {
@@ -1400,7 +1447,7 @@ func (s *Service) completeImplementationSubmission(ctx context.Context, order co
 		governance.Skipped = []core.SubmissionGovernanceCandidate{}
 	}
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions, ResetSeatCoverage: resetSeatCoverage})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions, ResetSeatCoverage: resetSeatCoverage, Decisions: decisions})
 	})
 	return err
 }
@@ -1521,7 +1568,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions, task.ApprovalStale); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions, task.ApprovalStale, nil); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}

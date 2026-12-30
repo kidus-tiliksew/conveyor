@@ -1202,6 +1202,10 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		return core.Job{}, err
 	}
 	order := request.Order
+	decisions, err := store.PrepareTaskDecisions(ctx, s, order.TaskID, request.Decisions)
+	if err != nil {
+		return core.Job{}, err
+	}
 	var lifecycleErr error
 	var completed core.Job
 	err = s.orderTx(ctx, order.ID, func(tx *sql.Tx, current core.WorkOrder) error {
@@ -1211,6 +1215,9 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		var err error
 		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, current, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview)
 		if err != nil || lifecycleErr != nil {
+			return err
+		}
+		if err = recordSubmittedDecisionsTx(ctx, tx, order.TaskID, order.HeadSHA, decisions, current); err != nil {
 			return err
 		}
 		job, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), order.JobID))

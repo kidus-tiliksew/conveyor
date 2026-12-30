@@ -23,7 +23,7 @@ func newCarryForwardFixture(t *testing.T, failFast, distinctModels bool) *deltaF
 func newCarryForwardFixtureWithPolicy(t *testing.T, failFast, distinctModels bool, laterRoundReview string) *deltaFixture {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	memory := store.NewMemory()
+	memory := store.NewVolatileBackend()
 	f := &deltaFixture{ctx: ctx, head: deltaJudged, base: deltaBase, ancestry: githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1}}
 	f.st = failingSubmissionStore{Store: memory, fail: &f.failNext}
 	reviewCfg := config.ReviewPanel{

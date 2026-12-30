@@ -217,7 +217,11 @@ func TestReviewEvidenceSource(t *testing.T) {
 // one outsider.
 func newReviewEvidenceServer(t *testing.T, ctx context.Context) (store.Store, *dispatch.Dispatcher, http.Handler) {
 	t.Helper()
-	st := store.NewMemory()
+	return newReviewEvidenceServerOn(t, ctx, store.NewMemory())
+}
+
+func newReviewEvidenceServerOn(t *testing.T, ctx context.Context, st store.Store) (store.Store, *dispatch.Dispatcher, http.Handler) {
+	t.Helper()
 	oneSeat := config.PolicyContract{MaxBounces: 2, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}}
 	for _, id := range []string{evidenceTask, evidenceOtherTask} {
 		requireOKHTTP(t, st.CreateTask(ctx, core.Task{

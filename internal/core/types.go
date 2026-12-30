@@ -1277,6 +1277,24 @@ type ReviewDecision struct {
 	MergeApproval           bool
 	MaxBounces              int
 	CoveredPaths            []string
+	// DecisionCoverage judges each pending decision that the task recorded.
+	DecisionCoverage []DecisionCoverage
+}
+
+// DecisionJudgment is a reviewer's answer on one decision of the task.
+type DecisionJudgment string
+
+const (
+	DecisionAccepted DecisionJudgment = "accepted"
+	DecisionRejected DecisionJudgment = "rejected"
+)
+
+// DecisionCoverage is one reviewer's judgment of one decision that the task
+// recorded. It is change material under review, never cited authority.
+type DecisionCoverage struct {
+	DecisionID string           `json:"decision_id"`
+	Judgment   DecisionJudgment `json:"judgment"`
+	Summary    string           `json:"summary"`
 }
 
 // SeatApprovalCoverage records the latest commit head and changed paths

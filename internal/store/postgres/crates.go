@@ -629,7 +629,7 @@ func (s *Store) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, e
 // moveTaskCrate changes tasks.crate_id and, when invariant 40 applies,
 // base_branch, then appends one task event (component-crates invariants 1, 2,
 // 8, and 40; req-crates AC-2.2, AC-2.3, AC-4.1, AC-7.2; DEC-155(7)).
-// The crate is locked FOR SHARE before the task FOR UPDATE so a concurrent
+// The crate is locked FOR SHARE before the task row FOR UPDATE so a concurrent
 // crate edit that locks the crate then members cannot deadlock with a join.
 // changed is set inside the transaction function and read only after the
 // transaction commits, so a retried or rolled-back attempt never reports it.
@@ -641,6 +641,16 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 	changed := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		changed = false
+		// The new crate can narrow the task's decision mode, so the move waits
+		// for a merge that relies on the present one. The task's own lock comes
+		// first, as in every task command: one that holds the task row also asks
+		// for the policy row.
+		if err := lockTaskOperationTx(ctx, tx, workspaceID, taskID); err != nil {
+			return err
+		}
+		if err := lockDecisionPolicyChangeTx(ctx, tx); err != nil {
+			return err
+		}
 		var crateBranch *string
 		if crateID != "" {
 			branch, err := lockJoinableCrateTx(ctx, tx, workspaceID, crateID)
@@ -672,6 +682,9 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 			return err
 		}
 		if err := insertEvent(ctx, q, store.TaskCrateMoveEventPayload(payload, store.CrateTime(time.Now()))); err != nil {
+			return err
+		}
+		if err := store.RequireNarrowedConfirmations(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, taskID); err != nil {
 			return err
 		}
 		changed = true

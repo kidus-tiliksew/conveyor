@@ -820,12 +820,27 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 	if err := m.taskDecisionMergeRefusalLocked(ctx, task, state, reviewed); err != nil {
 		return core.Task{}, err
 	}
+	decisions, err := PrepareTaskDecisions(ctx, nil, id, command.Decisions)
+	if err != nil {
+		return core.Task{}, err
+	}
+	var planOrder core.WorkOrder
+	if decisions != nil {
+		planOrder = m.workOrders[decisions.claim.WorkOrderID]
+	}
+	recordDecisions, err := planTaskDecisions(ctx, m.decisionRowsLocked(ctx), id, decisions, planOrder)
+	if err != nil {
+		return core.Task{}, err
+	}
 	if command.PlanVersion != nil {
 		// The submitted plan version commits with its plan-state move and its
 		// risk order (taskops.Command.PlanVersion; req-task-plan-state AC-1.2).
 		spec := *command.PlanVersion
 		spec.TaskID = id
 		if _, err := m.createSpecVersionLocked(ctx, spec); err != nil {
+			return core.Task{}, err
+		}
+		if err := m.recordSubmittedDecisionsLocked(ctx, planOrder, "", recordDecisions); err != nil {
 			return core.Task{}, err
 		}
 	}

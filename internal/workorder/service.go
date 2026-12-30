@@ -155,6 +155,13 @@ type Context struct {
 	FixReports          []reports.FixReportEntry  `json:"fix_reports,omitempty"`
 	FixReportsTruncated *bool                     `json:"fix_reports_truncated,omitempty"`
 	FindingLedger       []core.FindingLedgerEntry `json:"finding_ledger,omitempty"`
+	// DecisionMode is the task's effective mode at the time of this read. Only a
+	// plan or implementation order carries it.
+	DecisionMode core.DecisionMode `json:"decision_mode,omitempty"`
+	// PendingDecisions is the complete ordered list of choices that the task
+	// recorded and that wait for its merge. It is change material under review,
+	// not authority, and it is never cut.
+	PendingDecisions []core.Decision `json:"pending_decisions,omitempty"`
 }
 
 // PlanRevisionContext carries the durable request that caused a plan-stage
@@ -1355,6 +1362,9 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 			return Context{}, err
 		}
 	}
+	if err := s.deliverTaskDecisions(ctx, &result); err != nil {
+		return Context{}, err
+	}
 	result.RolePrompt += pack.DoneCriteriaReference(order.Stage, result.ApprovedSpec, task.Body, task.Source, len(servedRequirements) > 0)
 	for _, event := range events {
 		if event.Kind == "pipeline.bounced" {
@@ -2187,7 +2197,14 @@ func (s *Service) UploadImplementerEvidence(ctx context.Context, id, session str
 // remain in-band, retain the claim, and record no plan version
 // (component-work-orders invariant 56; component-mcp-protocol invariant 40).
 func (s *Service) SubmitPlan(ctx context.Context, id, session string, value pipeline.StructuredPlan) (map[string]any, error) {
-	return s.submitStageDocument(ctx, id, session, func(ctx context.Context, task core.Task, job core.Job, order core.WorkOrder) (dispatch.SubmittedPlan, error) {
+	return s.SubmitPlanWithDecisions(ctx, id, session, value, nil)
+}
+
+// SubmitPlanWithDecisions is SubmitPlan for a session that also records pending
+// decisions of its task.
+func (s *Service) SubmitPlanWithDecisions(ctx context.Context, id, session string, value pipeline.StructuredPlan, decisions []core.Decision) (map[string]any, error) {
+	var batch *taskops.DecisionBatch
+	result, err := s.submitStageDocument(ctx, id, session, func(ctx context.Context, task core.Task, job core.Job, order core.WorkOrder) (dispatch.SubmittedPlan, error) {
 		// A planned review seat count below the task's minimum is refused
 		// before any plan version or lifecycle change, so the order stays
 		// claimed for correction (req-review-gates-evidence AC-2.8;
@@ -2201,8 +2218,23 @@ func (s *Service) SubmitPlan(ctx context.Context, id, session string, value pipe
 				return dispatch.SubmittedPlan{}, err
 			}
 		}
-		return s.Dispatcher.ApplyExternalPlan(ctx, task, job, value, order.Agent, order.Model)
+		var err error
+		if batch, err = s.taskDecisionBatch(ctx, order, decisions, core.RefusalUnchangedPlan); err != nil {
+			return dispatch.SubmittedPlan{}, err
+		}
+		submitted, err := s.Dispatcher.ApplyExternalPlanDecisions(ctx, task, job, value, order.Agent, order.Model, batch)
+		if batch != nil {
+			err = refuseTaskDecision(err, core.RefusalUnchangedPlan)
+		}
+		return submitted, err
 	})
+	if err != nil || batch == nil {
+		return result, err
+	}
+	if result["factory_decisions"], err = s.submittedDecisions(ctx, result["task_id"].(string), batch); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // submitStageDocument passes apply the locked context: on PostgreSQL every

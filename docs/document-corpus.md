@@ -257,10 +257,13 @@ Only an active decision is authority. A decision that the factory records for a
 task stays pending through review. It becomes active when the task merges and
 lapses when the task closes without a merge. Nobody can confirm it earlier. A
 merge waits when the mode does not permit such a decision, and adopting or
-dismissing it ends that wait. A merge also waits when a person owns the decision
+dismissing it ends that wait. A merge also waits when no passed review judged the
+decision, which an adoption does not replace, when a person owns the decision
 to be replaced, or when something else already replaced it. Then only dismissing
-the task's decision ends the wait, and a person can propose the replacement. No released setting lets the factory record decisions
-yet, so every decision is written by a person today.
+the task's decision ends the wait, and a person can propose the replacement. The
+merge refusal names every waiting decision with the act that ends its wait. An
+agent records one with its plan or its change, as
+[Factory decisions](mcp.md#factory-decisions) describes.
 
 The server mints DEC-n IDs from a per-workspace sequence; like requirement
 IDs, they are never recycled.

@@ -27,7 +27,6 @@ type volatileMemory struct {
 	workspaceGitHubApps     map[string]workspaceAppRecord
 	gitHubWebhookDeliveries map[string]map[string]gitHubWebhookDelivery
 	stagePreferences        map[string]StagePreferences
-	decisionModes           map[memoryDecisionModeKey]core.DecisionMode
 	// gitHubAppClock gives the time of an App connection. Tests replace it, and
 	// nil is the system clock.
 	gitHubAppClock func() time.Time

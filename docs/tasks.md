@@ -320,9 +320,10 @@ records nothing. The refusals are:
 ## Decision modes
 
 A decision mode is a saved choice about which decisions Conveyor can make
-without a person. Today it sets only which approvals a new task starts with, as
-[Approvals of new tasks](#approvals-of-new-tasks) describes. A person who can confirm decisions sets it on a
-workspace, and can set another one on a crate or a task.
+without a person. It also sets which approvals a new task starts with, as
+[Approvals of new tasks](#approvals-of-new-tasks) describes. A person who can
+confirm decisions sets it on a workspace, and can set another one on a crate or
+a task.
 
 | Mode | Value | What it means for decisions |
 | --- | --- | --- |
@@ -359,6 +360,22 @@ workspace.
   task.
 - A task that Conveyor takes in from a GitHub issue asks for both approvals in
   every mode.
+
+### Choices that a task records
+
+A plan or implementation session records a choice with its submission, in the
+[`factory_decisions`](mcp.md#factory-decisions) field. The choice stays pending
+through review. It takes effect when the task merges, and it lapses when the
+task closes without a merge.
+
+A mode can become narrower while a choice waits: a person sets one, removes one,
+or moves the task to another crate. Conveyor then marks each waiting choice that
+the new mode of its task does not permit. The task cannot merge until a person
+adopts or dismisses each marked choice. A later wider mode does not remove the
+mark. A mode change and a crate move wait while a merge with waiting choices
+runs.
+
+### Routes
 
 | Route | Request and response |
 | --- | --- |

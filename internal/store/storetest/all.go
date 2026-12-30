@@ -588,6 +588,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"RequirementInsight", true, RunRequirementInsightConformance},
 		{"Decisions", true, runDecisions},
 		{"DecisionLifecycle", true, runDecisionLifecycle},
+		{"TaskDecisions", true, runTaskDecisions},
 		{"Monitor", true, runMonitor},
 		{"EmptyProjections", true, runEmptyProjections},
 		{"ProjectionReads", true, runProjectionReads},

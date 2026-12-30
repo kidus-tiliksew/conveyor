@@ -121,9 +121,37 @@ func (w *decisionWorld) perform(ctx context.Context, taskID string, kind core.Ta
 	return err
 }
 
+// approve runs a real review round in which each seat accepts every pending
+// decision of the task.
 func (w *decisionWorld) approve(t *testing.T, taskID string) {
 	t.Helper()
-	requireOK(t, w.perform(w.ctx, taskID, core.TaskReviewAccept))
+	for _, order := range w.openRound(t, taskID, 1) {
+		decision := ffDecision(order, "approve", ffClaim(t, w.x, order))
+		decision.DecisionCoverage = w.coverage(t, taskID, core.DecisionAccepted)
+		requireOK(t, ffAccept(w.x, decision))
+	}
+	if task := w.task(t, taskID); task.State != core.TaskApproved {
+		t.Fatalf("task after its review is %s", task.State)
+	}
+}
+
+func (w *decisionWorld) openRound(t *testing.T, taskID string, round int) []core.WorkOrder {
+	t.Helper()
+	resolution := resolveSeats(t, w.x, taskID, round)
+	jobs, orders := seatMembers(taskID, round, resolution.SeatCount)
+	requireOK(t, createSeatRound(w.x, taskID, resolution, jobs, orders))
+	return orders
+}
+
+func (w *decisionWorld) coverage(t *testing.T, taskID string, judgment core.DecisionJudgment) []core.DecisionCoverage {
+	t.Helper()
+	pending, err := w.st.ListTaskPendingDecisions(w.ctx, taskID)
+	requireOK(t, err)
+	var coverage []core.DecisionCoverage
+	for _, decision := range pending {
+		coverage = append(coverage, core.DecisionCoverage{DecisionID: decision.ID, Judgment: judgment, Summary: "Judged beside the change."})
+	}
+	return coverage
 }
 
 // events counts the decision's events of one kind and returns the last actor.
@@ -523,8 +551,8 @@ func (w *decisionWorld) mergeRefusals(t *testing.T) {
 	}
 
 	tightened, narrow := w.record(t, w.decision("Allowed, then tightened."))
-	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, w.task(t, tightened)), store.ErrDecisionAuthority)
-	refused("no review", w.allowed, tightened, narrow.ID, core.TaskMergeRecover, store.ErrDecisionAuthority)
+	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.allowed, w.st, w.task(t, tightened)), store.ErrDecisionReview)
+	refused("no review", w.allowed, tightened, narrow.ID, core.TaskMergeRecover, store.ErrDecisionReview)
 	w.approve(t, tightened)
 	requireDecisionError(t, store.CheckTaskDecisionsMerge(w.ctx, w.st, w.task(t, tightened)), store.ErrDecisionAuthority)
 	refused("tightened mode", w.ctx, tightened, narrow.ID, core.TaskMergeConfirm, store.ErrDecisionAuthority)
