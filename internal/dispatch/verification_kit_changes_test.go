@@ -141,6 +141,14 @@ func newKitMergeFixture(t *testing.T, atGate bool) *kitMergeFixture {
 	f.approvals = &kitApprovalFixture{VerificationKitProposalStore: memory}
 	f.kits = &kitForgeFixture{t: t, revisions: map[string]githubtrigger.VerificationDiscovery{}, bases: map[string]string{kitBase: kitBranchPoint}}
 	f.d.KitApprovals, f.d.DiscoverKits, f.d.MergeBase = f.approvals, f.kits.discover, f.kits.mergeBase
+	// The base branch holds the same kits as the branch point, unless a test
+	// changes it.
+	f.d.DiscoverKits = func(ctx context.Context, repo, sha string) githubtrigger.VerificationDiscovery {
+		if _, own := f.kits.revisions[sha]; !own && f.kits.bases[sha] != "" {
+			sha = f.kits.bases[sha]
+		}
+		return f.kits.discover(ctx, repo, sha)
+	}
 	f.d.ReadCommitChecks = NoChecksReportedForTest
 	f.pr = githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", BaseSHA: kitBase, HeadSHA: kitHead, HeadRef: f.task.Branch, URL: "https://github.test/acme/app/pull/7"}
 	f.d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return f.pr, nil }
@@ -462,6 +470,31 @@ func TestKitChangeComparesTheWholeChange(t *testing.T) {
 	if changes := f.read(t); changes.BaseSHA != later || changes.HeadSHA != refreshed || changes.State != KitChangesApprovalRequired {
 		t.Fatalf("refreshed head: %+v", changes)
 	}
+}
+
+// The base branch can declare and approve a kit after the head branched. A
+// change to a script that the kit now uses still needs a person.
+func TestKitChangeProtectsAKitDeclaredAfterTheBranchPoint(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	f.kits.declare(kitBase, kitFixtureManifest, map[string]string{"pay.sh": kitSHA("1")})
+	none := githubtrigger.VerificationDiscovery{State: "no_manifest"}
+	f.kits.revisions[kitBranchPoint], f.kits.revisions[kitHead] = none, none
+	changed := []string{"README.md", "kits/checkout-other/pay.sh"}
+	f.d.KitChangedPaths = func(context.Context, string, string, string) ([]string, error) { return changed, nil }
+	if changes := f.read(t); changes.State != KitChangesUnchanged {
+		t.Fatalf("an unrelated change is held: %+v", changes)
+	}
+	changed = append(changed, "kits/checkout/pay.sh", "kits/checkout/notes.md")
+	if changes := f.read(t); changes.State != KitChangesApprovalRequired || !slices.Equal(changes.Kits[0].Paths, []string{"pay.sh"}) || !slices.Equal(changes.ApprovalIDs, []string{"vkp_first"}) {
+		t.Fatalf("the later kit is not protected: %+v", changes)
+	}
+	f.d.KitChangedPaths = func(context.Context, string, string, string) ([]string, error) {
+		return nil, errors.New("too many files")
+	}
+	if err := f.merge(); refusalCode(err) != MergeKitChangesUnreadCode {
+		t.Fatalf("without the changed files: %v", err)
+	}
+	f.untouched(t, "later kit")
 }
 
 // The base can hold more than a person approved. The approved commit shows

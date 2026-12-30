@@ -172,6 +172,11 @@ func TestCompareKitsKeepsApprovedPartsOfAGrownKit(t *testing.T) {
 	if got := compared(t, snapshot(t, validManifest, replaced), snapshot(t, validManifest, next), protection); len(got) != 0 {
 		t.Fatalf("the fixture protects the replacement already: %v", labels(got))
 	}
+	// The replacement of one file says nothing about a field that is absent.
+	bare := strings.Replace(validManifest, "    ui: {argv: [\"./ui.sh\"], port: 8080, assets: [index.html]}\n", "", 1)
+	if got := compared(t, snapshot(t, bare, replaced), snapshot(t, validManifest, replaced), KitProtection{Contracts: []KitContract{step[0].Contract()}}); len(got) != 0 {
+		t.Errorf("a replaced file protects another item: %v", labels(got))
+	}
 	protection.Contracts = append(protection.Contracts, step[0].Contract())
 	if got := compared(t, snapshot(t, validManifest, replaced), snapshot(t, validManifest, next), protection); !slices.Equal(labels(got), []string{"file exercise.sh modified"}) {
 		t.Errorf("an approved replacement is not protected: %v", labels(got))

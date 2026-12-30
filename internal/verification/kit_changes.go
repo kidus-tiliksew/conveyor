@@ -80,9 +80,21 @@ func (c KitChange) Contract() KitContract {
 func (c KitContract) Covers(change KitChange) bool {
 	switch change.Kind {
 	case KitItemField, KitItemExercise, KitItemFile:
-		return c[KitItem{change.Kind, change.Name}] == change.Before
+		return c.approves(KitItem{change.Kind, change.Name}, change.Before)
 	}
 	return true
+}
+
+// approves reports whether the contract names exactly this value. A whole kit
+// also approves what it leaves out. The contract of one replacement says
+// nothing about any other item.
+func (c KitContract) approves(item KitItem, value string) bool {
+	approved, named := c[item]
+	return approved == value && (named || len(c) > 1)
+}
+
+func (p KitProtection) holds(item KitItem, value string) bool {
+	return p.Whole || slices.ContainsFunc(p.Contracts, func(c KitContract) bool { return c.approves(item, value) })
 }
 
 // protects reports whether a copy of the kit holds an exercise or a file that
@@ -93,7 +105,7 @@ func (p KitProtection) protects(copies []kitCopy) bool {
 	}
 	for _, c := range copies {
 		for item, value := range c.contract {
-			if item.Kind != KitItemField && slices.ContainsFunc(p.Contracts, func(approved KitContract) bool { return approved[item] == value }) {
+			if item.Kind != KitItemField && p.holds(item, value) {
 				return true
 			}
 		}
@@ -214,6 +226,33 @@ func CompareKits(base, head KitSnapshot, protected map[string]KitProtection) ([]
 	return sortKitChanges(changes), nil
 }
 
+// Declares reports whether the snapshot names the kit at all.
+func (s KitSnapshot) Declares(id string) bool {
+	return s.Manifest != nil && slices.ContainsFunc(s.Manifest.Kits, func(kit Kit) bool { return kit.ID == id })
+}
+
+// CompareLaterKit covers a kit that the base branch declared after the head
+// branched. The head cannot declare it, but it can still change a file that
+// the kit now uses, and Git merges that without a conflict. paths lists what
+// the head changed.
+func CompareLaterKit(tip KitSnapshot, id string, protection KitProtection, paths []string) ([]KitChange, error) {
+	copies, err := tip.copies()
+	if err != nil {
+		return nil, err
+	}
+	changes := []KitChange{}
+	for _, c := range copies[id] {
+		for _, path := range paths {
+			name, inside := strings.CutPrefix(path, c.kit.Path+"/")
+			value := c.contract[KitItem{KitItemFile, name}]
+			if inside && value != "" && protection.holds(KitItem{KitItemFile, name}, value) {
+				changes = append(changes, KitChange{KitID: id, Kind: KitItemFile, Name: name, Change: KitChangeEdited, Before: value})
+			}
+		}
+	}
+	return sortKitChanges(changes), nil
+}
+
 func copiesHash(copies []kitCopy) string {
 	parts := [][]byte{}
 	for _, c := range copies {
@@ -251,7 +290,7 @@ func compareKit(id string, before, after []kitCopy, protection KitProtection) []
 	}
 	from, to := before[0], after[0]
 	holds := func(item KitItem) bool {
-		return protection.Whole || slices.ContainsFunc(protection.Contracts, func(c KitContract) bool { return c[item] == from.contract[item] })
+		return protection.holds(item, from.contract[item])
 	}
 	items := map[KitItem]bool{}
 	for item := range from.contract {

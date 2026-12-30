@@ -54,6 +54,9 @@ func TestApproverMergeWithoutStoredTokenIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	dispatcher := New(mergeIdentityStore{st}, cfg, nil)
+	// The wrapper hides every reader but the store's own, and a durable store
+	// without a kit approval reader merges nothing.
+	dispatcher.KitApprovals = st
 	views := 0
 	dispatcher.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
 		views++

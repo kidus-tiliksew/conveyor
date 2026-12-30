@@ -131,9 +131,11 @@ type Dispatcher struct {
 	// with them. Injectable for tests.
 	DiscoverKits func(ctx context.Context, repo, revision string) github.VerificationDiscovery
 	MergeBase    func(ctx context.Context, repo, base, head string) (string, error)
-	kitSnapshots kitSnapshotCache
-	memoryQueue  chan queuedTask
-	durableQueue bool
+	// KitChangedPaths lists the files that a head changed since it branched.
+	KitChangedPaths func(ctx context.Context, repo, base, head string) ([]string, error)
+	kitSnapshots    kitSnapshotCache
+	memoryQueue     chan queuedTask
+	durableQueue    bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -159,6 +161,13 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 			return "", err
 		}
 		return github.MergeBase(forgeCtx, repo, base, head)
+	}
+	d.KitChangedPaths = func(ctx context.Context, repo, base, head string) ([]string, error) {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		return github.TouchedPaths(forgeCtx, repo, base, head)
 	}
 	d.SubmissionPR = func(ctx context.Context, repo, branch string) (github.SubmissionPullRequest, error) {
 		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
