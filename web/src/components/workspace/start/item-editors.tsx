@@ -9,7 +9,7 @@ import type {
 } from '../../../lib/types'
 import { Button } from '../../ui/button'
 import { Input, Select, Textarea } from '../../ui/input'
-import { type Busy, useReportUnsaved } from './unsaved'
+import { type Busy, outlineKey, useReportUnsaved } from './unsaved'
 
 function EditorFrame({
   label,
@@ -30,7 +30,7 @@ function EditorFrame({
   children: ReactNode
 }) {
   const ref = useRef<HTMLFormElement>(null)
-  useReportUnsaved('outline', label, unsaved)
+  useReportUnsaved(outlineKey, label, unsaved)
   useEffect(() => {
     ref.current?.querySelector<HTMLElement>('textarea, input')?.focus()
     ref.current?.scrollIntoView({ block: 'nearest' })
@@ -64,11 +64,13 @@ function TextField({
   label,
   value,
   rows = 2,
+  required,
   onChange,
 }: {
   label: string
   value: string
   rows?: number
+  required?: boolean
   onChange: (value: string) => void
 }) {
   const id = useId()
@@ -77,6 +79,7 @@ function TextField({
       <span className="mb-1 block text-xs font-medium text-muted">{label}</span>
       <Textarea
         id={id}
+        aria-required={required}
         value={value}
         rows={rows}
         className="min-h-0"
@@ -163,7 +166,7 @@ export function RequirementEditor({
       onSave={() => onSave(next, summary)}
       onCancel={onCancel}
     >
-      <TextField label="What people can do" value={text} rows={3} onChange={setText} />
+      <TextField label="What people can do" required value={text} rows={3} onChange={setText} />
       <Lines
         legend="How you check that it works"
         name="Check"
@@ -299,7 +302,7 @@ export function DecisionEditor({
       onSave={() => onSave(next, summary)}
       onCancel={onCancel}
     >
-      <TextField label="Decision" value={form.statement} rows={3} onChange={field('statement')} />
+      <TextField label="Decision" required value={form.statement} rows={3} onChange={field('statement')} />
       <TextField label="Why" value={form.rationale} onChange={field('rationale')} />
       <TextField
         label="How stored data stays separate and safe to change"

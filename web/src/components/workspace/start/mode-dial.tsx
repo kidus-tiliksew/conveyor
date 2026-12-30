@@ -52,6 +52,7 @@ export function ModeDial({
     : []
   return (
     <form
+      data-unsaved="mode"
       className="space-y-6"
       onSubmit={(event) => {
         event.preventDefault()

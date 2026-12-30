@@ -253,6 +253,8 @@ function mapGuidedAnswer(state: InterviewState, id: string, before: string, afte
         : [...holder.acceptance_criteria, { id, text: after }]
     return replaceRequirement(state, { ...holder, acceptance_criteria: checks })
   }
+  // Without a requirement to hold it, a check stays only in the answers.
+  if (round !== undefined) return state
   const existing = state.requirements.find((item) => item.id === id)
   if (before) {
     // The person removed or rewrote this entry, and that later act stands.

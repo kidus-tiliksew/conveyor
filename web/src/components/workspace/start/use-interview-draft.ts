@@ -31,6 +31,10 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
   const [problem, setProblem] = useState<SaveProblem>()
   // The server's latest answer, ahead of the next render.
   const held = useRef<InterviewRecord | undefined>(undefined)
+  // The interview that the address asks for. A late answer about another one changes nothing.
+  const asked = useRef(interviewId)
+  // The ID of a draft that this page created, whose address it opens itself.
+  const created = useRef<string | undefined>(undefined)
   const writing = useRef(false)
   const reading = useRef<AbortController | undefined>(undefined)
   const mounted = useRef(true)
@@ -75,6 +79,7 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
   }, [])
 
   useEffect(() => {
+    asked.current = interviewId
     // The address follows the first save, and that answer is already here.
     if (interviewId === held.current?.id) return
     reading.current?.abort()
@@ -98,6 +103,7 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
         return undefined
       }
       const base = held.current
+      const scope = asked.current
       writing.current = true
       reading.current?.abort()
       setLoading(false)
@@ -108,9 +114,10 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
           ? await saveInterview(workspace, base.id, base.revision, next)
           : await createInterview(workspace, next)
         // The person can have opened another workspace or interview meanwhile.
-        if (!mounted.current || held.current !== base) return undefined
+        if (!mounted.current || asked.current !== scope || held.current !== base) return undefined
         adopt(saved)
         if (!base) {
+          created.current = saved.id
           await navigate({
             to: '/w/$workspaceId/start',
             params: { workspaceId: workspace },
@@ -120,7 +127,7 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
         }
         return saved
       } catch (error) {
-        if (!mounted.current || held.current !== base) return undefined
+        if (!mounted.current || asked.current !== scope || held.current !== base) return undefined
         if (isAccessRefusal(error)) refused.current()
         const code = error instanceof InterviewRequestError ? error.code : undefined
         setProblem({
@@ -140,7 +147,7 @@ export function useInterviewDraft(workspace: string, interviewId: string | undef
   const reload = useCallback(async () => (held.current ? load(held.current.id) : undefined), [load])
   const clearProblem = useCallback(() => setProblem(undefined), [])
 
-  return { record, loading, loadError, saving, problem, save, load, reload, clearProblem }
+  return { record, created, loading, loadError, saving, problem, save, load, reload, clearProblem }
 }
 
 /** The server no longer lets this person use interviews here. */

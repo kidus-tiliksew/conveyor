@@ -39,6 +39,7 @@ export function BuildReview({
   onEdit,
   onRepository,
   onReload,
+  onSending,
   onBuilt,
   onAccessRefused,
 }: {
@@ -51,6 +52,8 @@ export function BuildReview({
   onEdit: (editing: Editing) => void
   onRepository: (repository: string) => void
   onReload: () => Promise<unknown>
+  /** A Build runs, so the page keeps this review open until the server answers. */
+  onSending: (sending: boolean) => void
   onBuilt: () => void
   onAccessRefused: () => void
 }) {
@@ -94,8 +97,11 @@ export function BuildReview({
         if (controller.signal.aborted) return
         if (view.status === 'built') callbacks.current.onBuilt()
         // Another client saved first, so the outline on this page is old too.
-        else if (view.review.revision !== revision) void callbacks.current.onReload()
-        else setReview(view.review)
+        else if (view.review.revision !== revision) {
+          void callbacks.current.onReload().then((latest) => {
+            if (!latest && !controller.signal.aborted) setLoadError('The latest draft did not load.')
+          })
+        } else setReview(view.review)
       },
       (error) => {
         if (controller.signal.aborted) return
@@ -136,10 +142,12 @@ export function BuildReview({
     if (locked.current) return
     locked.current = true
     setSending(true)
+    onSending(true)
     try {
       await act()
     } finally {
       locked.current = false
+      onSending(false)
       if (mounted.current) setSending(false)
     }
   }

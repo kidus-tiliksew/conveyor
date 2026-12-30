@@ -83,7 +83,7 @@ function ResumeDialog({ onClose }: { onClose: () => void }) {
             {total > 0 && items.length > 0 && `${offset + 1} to ${offset + items.length} of ${total}`}
           </p>
           <div className="flex gap-2">
-            {total > pageSize && (
+            {(offset > 0 || total > pageSize) && (
               <>
                 <Button
                   variant="secondary"

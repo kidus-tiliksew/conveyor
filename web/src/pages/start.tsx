@@ -14,7 +14,7 @@ import { ModeDial } from '../components/workspace/start/mode-dial'
 import { QuestionPanel, StepHeading, type TypedAnswers } from '../components/workspace/start/question-panel'
 import { RepositoryField } from '../components/workspace/start/repository-field'
 import { ResumeInterviews } from '../components/workspace/start/resume-list'
-import { type Busy, UnsavedProvider, useUnsaved } from '../components/workspace/start/unsaved'
+import { type Busy, outlineKey, questionKey, UnsavedProvider, useUnsaved } from '../components/workspace/start/unsaved'
 import {
   type InterviewDraft,
   type SaveProblem,
@@ -168,8 +168,9 @@ function StartInterview({
   const navigate = useNavigate()
   const { interview: interviewId, area } = useSearch({ from: '/w/$workspaceId/start' })
   const draft = useInterviewDraft(workspace, interviewId, onAccessRefused)
-  const { record, saving, problem } = draft
-  const { entries: unsaved, outline: outlineText } = useUnsaved()
+  const { record, created, saving, problem } = draft
+  const { entries: unsaved, report } = useUnsaved()
+  const outlineText = unsaved.some((item) => item.key === outlineKey)
   const [kind, setKind] = useState<InterviewProjectKind>(area ? 'existing' : 'new')
   const [view, setView] = useState<View>('interview')
   const [revisit, setRevisit] = useState<string>()
@@ -179,11 +180,22 @@ function StartInterview({
   // A newer draft closes the open forms, whose text the notice then shows.
   const [generation, setGeneration] = useState(0)
   const [kept, setKept] = useState<{ label: string; text: string }[]>([])
+  const [building, setBuilding] = useState(false)
   const [status, setStatus] = useState('')
   const step = useRef<HTMLDivElement>(null)
   const leaving = useRef(false)
   const free = useRef(false)
   const typed = useRef<TypedAnswers>(new Map())
+  const forgetAnswer = useCallback(
+    (id: string) => {
+      typed.current.delete(id)
+      report(questionKey(id), undefined)
+    },
+    [report],
+  )
+  const forgetAnswers = useCallback(() => {
+    for (const id of [...typed.current.keys()]) forgetAnswer(id)
+  }, [forgetAnswer])
 
   // Another interview in the same tab starts with none of the earlier page state.
   const shown = useRef(interviewId)
@@ -198,8 +210,8 @@ function StartInterview({
     setModeSkipped(false)
     setEditing(undefined)
     setKept([])
-    typed.current.clear()
-  }, [interviewId, record])
+    forgetAnswers()
+  }, [forgetAnswers, interviewId, record])
 
   const finish = useCallback(() => {
     free.current = true
@@ -224,14 +236,19 @@ function StartInterview({
   }, [canBuild, finish, resumed, workspace])
 
   const live = useRef(false)
-  live.current = unsaved.length > 0 || saving
+  live.current = unsaved.length > 0 || saving || building
   // Stable callbacks read the live state, so the router keeps one blocker.
-  const shouldBlockFn = useCallback<ShouldBlockFn>(({ current, next }) => {
-    if (free.current || !live.current) return false
-    if (current.pathname !== next.pathname) return true
-    const from = (current.search as StartSearch).interview
-    return from !== undefined && from !== (next.search as StartSearch).interview
-  }, [])
+  const shouldBlockFn = useCallback<ShouldBlockFn>(
+    ({ current, next }) => {
+      if (free.current || !live.current) return false
+      if (current.pathname !== next.pathname) return true
+      const to = (next.search as StartSearch).interview
+      // The page itself opens the address of the draft that it just created.
+      if (to !== undefined && to === created.current) return false
+      return (current.search as StartSearch).interview !== to
+    },
+    [created],
+  )
   const enableBeforeUnload = useCallback(() => !free.current && live.current, [])
   const blocker = useBlocker({ shouldBlockFn, enableBeforeUnload, withResolver: true })
 
@@ -256,8 +273,8 @@ function StartInterview({
 
   const saveAndLeave = () => {
     const form = step.current?.querySelector('form')
-    // The step's own form saves its answer. Text in the outline has its own Save.
-    if (!busy && !outlineText && unsaved.length > 0 && form) {
+    // Only the form on the screen can save its text. The leave dialog protects the rest.
+    if (!busy && unsaved.length === 1 && form?.dataset.unsaved === unsaved[0].key) {
       leaving.current = true
       form.requestSubmit()
       return
@@ -284,7 +301,7 @@ function StartInterview({
     draft.clearProblem()
     setKept(lost.filter((item) => item.text))
     setRevisit(undefined)
-    typed.current.clear()
+    forgetAnswers()
     closeForms()
   }
 
@@ -319,6 +336,12 @@ function StartInterview({
 
   const state = record?.state ?? emptyInterview(kind)
   const mode = state.proposed_mode
+  const open =
+    view === 'mode' ? undefined : (state.questions.find((item) => item.id === revisit) ?? currentQuestion(state))
+  // Text for a question that is not on the screen, which the person can forget about.
+  const closedAnswers = state.questions
+    .map((item) => ({ key: questionKey(item.id), item }))
+    .filter(({ key, item }) => item.id !== open?.id && unsaved.some((entry) => entry.key === key))
   const openEditor = (next: Editing) => {
     setView('interview')
     setEditing(next)
@@ -331,7 +354,7 @@ function StartInterview({
         <Button
           variant="ghost"
           className="h-9"
-          disabled={Boolean(busy) || view === 'mode'}
+          disabled={Boolean(busy) || building || view === 'mode'}
           onClick={() => {
             setView('mode')
             setOutlineOpen(false)
@@ -343,7 +366,7 @@ function StartInterview({
       )}
       {!record && <LeaveLink>{area ? 'Go to the board' : 'Skip Start'}</LeaveLink>}
       {(record || unsaved.length > 0) && (
-        <Button variant="secondary" className="h-9" disabled={busy === 'saving'} onClick={saveAndLeave}>
+        <Button variant="secondary" className="h-9" disabled={busy === 'saving' || building} onClick={saveAndLeave}>
           Save and leave
         </Button>
       )}
@@ -394,9 +417,11 @@ function StartInterview({
       <div className="space-y-4 px-5 py-4">
         <h2 className="text-base font-semibold tracking-tight">Leave without your text?</h2>
         <p className="text-sm text-muted">
-          {saving
-            ? 'Conveyor did not confirm your last change yet.'
-            : 'You entered text that is not saved. The rest of the draft is saved.'}
+          {building
+            ? 'Conveyor did not confirm the Build yet. It can finish after you leave.'
+            : saving
+              ? 'Conveyor did not confirm your last change yet.'
+              : 'You entered text that is not saved. The rest of the draft is saved.'}
         </p>
         <div className="flex justify-end gap-2 border-t border-border pt-4">
           <Button variant="ghost" onClick={blocker.proceed}>
@@ -421,6 +446,7 @@ function StartInterview({
           onEdit={openEditor}
           onRepository={(repository) => void commit({ ...record.state, repository }, 'Repository', repository)}
           onReload={draft.reload}
+          onSending={setBuilding}
           onBuilt={finish}
           onAccessRefused={onAccessRefused}
         />
@@ -436,6 +462,26 @@ function StartInterview({
         <div className="mx-auto grid max-w-6xl gap-x-16 gap-y-8 px-4 py-8 sm:px-6 lg:grid-cols-2 lg:py-14">
           <div ref={step} className={cn('min-w-0 space-y-6', outlineOpen && 'max-lg:hidden')}>
             {notices}
+            {closedAnswers.map(({ key, item }) => (
+              <div key={key} role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
+                <p className="wrap-anywhere">Your answer to "{item.text}" is not saved.</p>
+                <div className="mt-2 flex gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setView('interview')
+                      setRevisit(item.id)
+                    }}
+                  >
+                    Open it
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => forgetAnswer(item.id)}>
+                    Drop it
+                  </Button>
+                </div>
+              </div>
+            ))}
             {outlineText && (
               <p role="status" className="rounded-lg bg-attention-soft px-4 py-3 text-sm">
                 Save or cancel your change in the outline first.
@@ -455,7 +501,12 @@ function StartInterview({
               revisit={revisit}
               modeSkipped={modeSkipped}
               blocked={unsaved.length > 0}
-              onKind={setKind}
+              onKind={(next) => {
+                // The text stays in case the person comes back to this start.
+                report(questionKey(goalQuestion('new').id), undefined)
+                setKind(next)
+              }}
+              onSaved={forgetAnswer}
               onView={setView}
               onRevisit={setRevisit}
               onModeSkipped={() => setModeSkipped(true)}
@@ -570,6 +621,7 @@ function Step({
   modeSkipped,
   blocked,
   onKind,
+  onSaved,
   onView,
   onRevisit,
   onModeSkipped,
@@ -589,6 +641,8 @@ function Step({
   modeSkipped: boolean
   blocked: boolean
   onKind: (kind: InterviewProjectKind) => void
+  /** The server has the answer to this question, so the page drops its own copy. */
+  onSaved: (questionId: string) => void
   onView: (view: View) => void
   onRevisit: (id: string | undefined) => void
   onModeSkipped: () => void
@@ -633,7 +687,7 @@ function Step({
             busy={busy}
             onAnswer={async (input, text) => {
               const first = answerQuestion(emptyInterview('new'), goalQuestion('new'), input)
-              if (await commit(first, 'Your answer', text)) typed.clear()
+              if (await commit(first, 'Your answer', text)) onSaved(goalQuestion('new').id)
             }}
           />
         ) : (
@@ -739,7 +793,7 @@ function Step({
           onBack={again ? () => onRevisit(undefined) : lastAnswer ? () => onRevisit(lastAnswer.id) : undefined}
           onAnswer={async (input, text) => {
             if (!(await commit(answerQuestion(state, question, input), 'Your answer', text))) return
-            typed.delete(question.id)
+            onSaved(question.id)
             onRevisit(undefined)
           }}
         />

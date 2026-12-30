@@ -268,6 +268,17 @@ test('Save and leave waits for the server, and other ways out protect the text',
   await page.getByRole('button', { name: 'Stay here' }).click()
   await expect(page.getByLabel('Or use your own words')).toHaveValue('Until the evening before.')
 
+  // An answer that waits on a closed question is still protected.
+  await page.getByRole('button', { name: 'Back', exact: true }).click()
+  await expect(
+    page.getByText('Your answer to "Can a customer change an order after they pay?" is not saved.'),
+  ).toBeVisible()
+  await page.getByRole('button', { name: 'Save and leave' }).click()
+  await page.getByRole('button', { name: 'Stay here' }).click()
+  expect(server.writes).toEqual([])
+  await page.getByRole('button', { name: 'Open it' }).click()
+  await expect(page.getByLabel('Or use your own words')).toHaveValue('Until the evening before.')
+
   let release = () => {}
   server.hold = new Promise((resolve) => {
     release = resolve
@@ -279,6 +290,27 @@ test('Save and leave waits for the server, and other ways out protect the text',
   await expect(page).toHaveURL(/\/w\/demo\/requirements/)
   expect(server.state('int_agent').questions[2].answer).toEqual({ choice_id: null, text: 'Until the evening before.' })
   expect(server.writes).toHaveLength(1)
+})
+
+test('a late first save never replaces the interview that the person opened', async ({ page }) => {
+  const server = await open(page, '/w/demo/start', (it) => it.add('int_agent', agentState()))
+  await page.getByLabel('Or use your own words').fill('Customers order bread ahead.')
+  let release = () => {}
+  server.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  await next(page).click()
+  await page.getByRole('button', { name: 'Open a saved interview' }).click()
+  await page.getByRole('link', { name: /New area in bakery/ }).click()
+  await expect(page.getByRole('dialog', { name: 'Leave without your text?' })).toBeVisible()
+  await page.getByRole('button', { name: 'Leave without it' }).click()
+  await expect(heading(page, /change an order/)).toBeVisible()
+  const answered = page.waitForResponse((response) => response.request().method() === 'POST')
+  release()
+  await answered
+  await expect(page).toHaveURL(/interview=int_agent/)
+  await expect(outline(page)).toContainText('A customer can order bread ahead.')
+  await expect(outline(page)).not.toContainText('Customers order bread ahead.')
 })
 
 test('Build sends exactly what the person reviewed, once, and opens Requirements', async ({ page }) => {
@@ -302,6 +334,7 @@ test('Build sends exactly what the person reviewed, once, and opens Requirements
   })
   await build.dblclick()
   await expect(page.getByRole('button', { name: 'Building' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Decision mode: Auto' })).toBeDisabled()
   release()
   await expect(page).toHaveURL(/\/w\/demo\/requirements\?requirement=req-r-order$/)
   await expect(page.getByText('A customer pays for the order on the site.').first()).toBeVisible()
@@ -483,6 +516,12 @@ for (const [size, viewport] of Object.entries({
     await page.goto('/w/demo/start?interview=int_agent')
     await expect(heading(page, /change an order/)).toBeVisible()
     await shot('04-resumed')
+    await page.getByLabel('Or use your own words').fill('Only before noon.')
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Open it' })).toBeVisible()
+    await shot('04b-unsaved-answer')
+    await page.getByRole('button', { name: 'Drop it' }).click()
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
     if (phone) await page.getByRole('button', { name: /^Your outline/ }).click()
     await outline(page).getByRole('button', { name: 'Edit: A customer can order bread ahead.' }).click()
     await shot('05-edit')

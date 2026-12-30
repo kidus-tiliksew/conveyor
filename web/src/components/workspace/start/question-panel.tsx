@@ -5,7 +5,7 @@ import type { InterviewQuestion } from '../../../lib/types'
 import { cn } from '../../../lib/utils'
 import { Button } from '../../ui/button'
 import { Textarea } from '../../ui/input'
-import { type Busy, useReportUnsaved } from './unsaved'
+import { type Busy, questionKey, useReportUnsaved } from './unsaved'
 
 /** The heading of a step. It takes the focus when the step opens, so a keyboard or a screen reader starts there. */
 export function StepHeading({ children, hint }: { children: ReactNode; hint?: ReactNode }) {
@@ -58,9 +58,10 @@ export function QuestionPanel({
   const own = text.trim()
   const chosen = question.choices.find((item) => item.id === choice)
   const answer = chosen?.text ?? own
-  useReportUnsaved('question', question.text, answer === answerText(question) ? '' : answer)
+  useReportUnsaved(questionKey(question.id), question.text, answer === answerText(question) ? '' : answer, true)
   return (
     <form
+      data-unsaved={questionKey(question.id)}
       className="space-y-6"
       onSubmit={(event) => {
         event.preventDefault()
