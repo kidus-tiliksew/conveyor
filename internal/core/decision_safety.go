@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // DecisionEffectsHeading is the heading in a decision's context under which its
@@ -207,10 +208,6 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 var (
 	decisionBlankLines = regexp.MustCompile(`\n(?:[\t\v\f\r\p{Zs}]*\n)+`)
 	decisionLineWrap   = regexp.MustCompile(`[\t\v\f\r\p{Zs}]*\n[\t\v\f\r\p{Zs}]*`)
-	// A question or exclamation mark ends nothing inside a word, as in a URL, or
-	// inside quotes or parentheses, as in the name of a button. Splitting there
-	// would hide an effect that the sentence around it states.
-	decisionSentenceEnd = regexp.MustCompile("\"[^\"]*\"|“[^”]*”|`[^`]*`|\\([^()]*\\)" + `|\.|[?!](?:[\t\v\f\r\p{Zs}]|$)`)
 )
 
 // decisionSentences returns the sentences of each field in order, each on one
@@ -222,19 +219,97 @@ func decisionSentences(fields ...string) []string {
 	for _, field := range fields {
 		field = strings.Trim(strings.ReplaceAll(field, "\r\n", "\n"), "\n")
 		for _, paragraph := range decisionBlankLines.Split(field, -1) {
-			line := decisionLineWrap.ReplaceAllString(paragraph, " ")
-			// The line holds no other line break, so one can mark each end.
-			marked := decisionSentenceEnd.ReplaceAllStringFunc(line, func(found string) string {
-				if strings.HasPrefix(found, "?") || strings.HasPrefix(found, "!") {
-					return found + "\n"
-				}
-				// A period ends a match everywhere, also inside quotes.
-				return strings.ReplaceAll(found, ".", ".\n")
-			})
-			sentences = append(sentences, strings.Split(marked, "\n")...)
+			sentences = append(sentences, splitDecisionSentences(decisionLineWrap.ReplaceAllString(paragraph, " "))...)
 		}
 	}
 	return sentences
+}
+
+// decisionQuotes maps each mark that opens a quote or an aside to the mark that
+// closes it.
+var decisionQuotes = map[rune]rune{'"': '"', '“': '”', '‘': '’', '\'': '\'', '«': '»', '`': '`', '(': ')', '[': ']'}
+
+// splitDecisionSentences returns the sentences of one line. A period ends a
+// match everywhere. A question or exclamation mark ends a sentence only before a
+// space, so that one in a URL does not. Inside quotes or parentheses, as in the
+// name of a button, it belongs to the sentence around them: a split there would
+// hide an effect which that sentence states.
+func splitDecisionSentences(line string) []string {
+	var sentences []string
+	text := []rune(line)
+	closing := decisionQuoteEnds(text)
+	start, quoteEnd := 0, -1
+	for i, mark := range text {
+		if end, opens := closing[i]; opens && i > quoteEnd {
+			quoteEnd = end
+		}
+		ends := mark == '.'
+		switch {
+		case i == quoteEnd:
+			ends = ends || quoteEndsSentence(text, i)
+		case i > quoteEnd && (mark == '?' || mark == '!'):
+			ends = i+1 == len(text) || unicode.IsSpace(text[i+1])
+		}
+		if ends {
+			sentences = append(sentences, string(text[start:i+1]))
+			start = i + 1
+		}
+	}
+	return append(sentences, string(text[start:]))
+}
+
+// decisionQuoteEnds returns the index of the closing mark for the index of each
+// opening mark that has one. An apostrophe looks like a single quote. A single
+// quote therefore opens only at the start of a word and closes only at the end
+// of one.
+func decisionQuoteEnds(text []rune) map[int]int {
+	inWord := func(i int) bool {
+		return i >= 0 && i < len(text) && (unicode.IsLetter(text[i]) || unicode.IsDigit(text[i]))
+	}
+	blank := func(i int) bool { return i < 0 || i >= len(text) || unicode.IsSpace(text[i]) }
+	ends, open := map[int]int{}, map[rune][]int{}
+	for i, mark := range text {
+		single := mark == '\'' || mark == '’'
+		if waiting := open[mark]; len(waiting) > 0 && (!single || !inWord(i+1) && !blank(i-1)) {
+			ends[waiting[len(waiting)-1]] = i
+			open[mark] = waiting[:len(waiting)-1]
+			continue
+		}
+		closer, opens := decisionQuotes[mark]
+		if opens && (mark != '\'' || !inWord(i-1) && !blank(i+1)) {
+			// Marks that look alike cannot nest, so the first one stays open.
+			if closer != mark || len(open[closer]) == 0 {
+				open[closer] = append(open[closer], i)
+			}
+		}
+	}
+	return ends
+}
+
+// quoteEndsSentence reports whether the quote that closes at end also ends the
+// sentence around it. It does when a question or exclamation mark comes last
+// inside it and a capitalized word follows. An identifier in capitals does not
+// start a sentence, because the words before the quote can refer to it.
+func quoteEndsSentence(text []rune, end int) bool {
+	last := end
+	for last >= 0 && isDecisionQuote(text[last]) {
+		last--
+	}
+	if last < 0 || text[last] != '?' && text[last] != '!' || end+1 == len(text) || !unicode.IsSpace(text[end+1]) {
+		return false
+	}
+	next := end + 1
+	for next < len(text) && (unicode.IsSpace(text[next]) || isDecisionQuote(text[next])) {
+		next++
+	}
+	return next < len(text) && unicode.IsUpper(text[next]) && (next+1 == len(text) || !unicode.IsUpper(text[next+1]))
+}
+
+func isDecisionQuote(mark rune) bool {
+	if _, opens := decisionQuotes[mark]; opens {
+		return true
+	}
+	return strings.ContainsRune("”’»)]", mark)
 }
 
 // splitDecisionEffects returns the value of each effect line under an Effects

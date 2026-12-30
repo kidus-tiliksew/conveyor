@@ -272,23 +272,47 @@ func TestAssessDecisionSafetyKeepsSentencesApart(t *testing.T) {
 // A mark inside a sentence does not end it, and a wrap counts as one space
 // toward the distance that a match can span.
 func TestAssessDecisionSafetyKeepsMatchBounds(t *testing.T) {
-	for text, stopped := range map[string]bool{
-		"Guests using the \"Ready? Go\" option can read every file.":  true,
-		"Guests using the “Ready! Go”\noption can read every file.":   true,
-		"Guests using the `Ready? Go` option can read every file.":    true,
-		"Guests (are they ready? Yes) can read every file.":           true,
-		"The reader says \"Hi guests. Bye\" and can read every file.": false,
-		"The \"Ready? Go\" option greets guests! Read every file.":    false,
-		// A list can finish the sentence that opens it.
-		"Guests can:\n- read every file":                       true,
-		"Guests open /files?view=all to read them.":            true,
-		"Guests\n" + strings.Repeat("x", 58) + "\nread files.": true,
-		"Guests\n" + strings.Repeat("x", 59) + "\nread files.": false,
-	} {
+	assess := func(text string) DecisionPolicy {
 		policy := AssessDecisionSafety(readerDecision(func(d *Decision) { d.Statement = text }), "app")
 		policy.Modes = DecisionModes{Task: DecisionModeProductOnly}
-		if slices.Contains(policy.Stops, DecisionStopDataAccess) != stopped || stopped && policy.Refusal("") == "" {
-			t.Errorf("%q: policy=%+v", text, policy)
+		return policy
+	}
+	// A bar marks each place where the sentence can wrap.
+	for text, stop := range map[string]DecisionStop{
+		"Guests open /files?view=all to|read them.":                         DecisionStopDataAccess,
+		"Guests using the \"Ready? Go\" option can|read every file.":        DecisionStopDataAccess,
+		"Guests using the “Ready! Go”|option can read every file.":          DecisionStopDataAccess,
+		"Guests using the ‘Ready? Go’ option can|read every file.":          DecisionStopDataAccess,
+		"Guests using the 'Ready? Go' option can|read every file.":          DecisionStopDataAccess,
+		"Guests using the ‘Don’t wait! Go’ option can|read every file.":     DecisionStopDataAccess,
+		"Guests using the 'Don't wait! Go' option can|read every file.":     DecisionStopDataAccess,
+		"Guests using the `Ready? Go` option can|read every file.":          DecisionStopDataAccess,
+		"Guests using the [Ready? Go](/go) option can|read every file.":     DecisionStopDataAccess,
+		"Guests (are they ready? Yes) can|read every file.":                 DecisionStopDataAccess,
+		"Guests (in (a) or (b), ready? Yes) can|read every file.":           DecisionStopDataAccess,
+		"Guests who press “Ready?”|can read every file.":                    DecisionStopDataAccess,
+		"Guests who press 'Ready!'|can read every file.":                    DecisionStopDataAccess,
+		"This replaces “Ready?”|DEC-12.":                                    DecisionStopHumanOwned,
+		"Guests can:|- read every file":                                     DecisionStopDataAccess,
+		"Guests " + strings.Repeat("x", 58) + "|read files.":                DecisionStopDataAccess,
+		"Guests " + strings.Repeat("x", 59) + "|read files.":                "",
+		"The reader asks “Any guests?”|Read every file.":                    "",
+		"The reader says “Hello guests!”|Read every file.":                  "",
+		"The reader asks \"Any guests?\"|Read every file.":                  "",
+		"The reader asks ‘Any guests?’|Read every file.":                    "",
+		"The reader asks 'Any guests?'|Read every file.":                    "",
+		"The reader greets people it knows (even guests!)|Read every file.": "",
+		"The reader asks (“Any guests?”)|“Read every file.”":                "",
+		"The reader's log greets guests?|Read the readers' files.":          "",
+		"The reader says \"Hi guests. Bye\"|and can read every file.":       "",
+		"The \"Ready? Go\" option greets guests!|Read every file.":          "",
+	} {
+		for _, lineBreak := range []string{" ", "\n", "\r\n\t"} {
+			policy := assess(strings.ReplaceAll(text, "|", lineBreak))
+			if stop == "" && (len(policy.Stops) != 0 || policy.SafetyGap != "" || policy.Refusal("") != "") ||
+				stop != "" && (!slices.Equal(policy.Stops, []DecisionStop{stop}) || policy.Refusal("") == "") {
+				t.Errorf("%q with %q: policy=%+v, want stop %q", text, lineBreak, policy, stop)
+			}
 		}
 	}
 	// The kind of effect decides which gap comes first, not its place in the text.
