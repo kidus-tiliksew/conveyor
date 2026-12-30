@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/testsupport/vk10fixture"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
@@ -56,7 +57,16 @@ func TestPrepareVerificationSelectsByCriterion(t *testing.T) {
 	pin := func(id string) verification.Pin {
 		return verification.Pin{Kind: verification.PinAcceptanceCriterion, DocumentID: "req-verification-kits", Version: 1, AcceptanceCriterionID: id}
 	}
-	for step, read := range map[string]store.VerificationSnapshot{"prepared": snapshot, "read again": tf.Context(snapshot.Contexts[0].ID)} {
+	// The current requirement drops the criterion after the claim froze it.
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), snapshot.Contexts[0].WorkspaceID)
+	version, err := b.ProposeRequirementVersion(ctx, core.RequirementVersion{RequirementID: "req-verification-kits", Content: "# Changed fixture", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-3", Statement: "Observe the disposable API.", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-3.9", Statement: "Another result."}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.ConfirmRequirementVersion(ctx, "req-verification-kits", version.Version); err != nil {
+		t.Fatal(err)
+	}
+	for step, read := range map[string]store.VerificationSnapshot{"prepared": snapshot, "read after the change": tf.Context(snapshot.Contexts[0].ID), "prepared after the change": tf.PrepareVerification("criterion-again")} {
 		selection := read.Selections[0]
 		if !reflect.DeepEqual(selection.Receipt.ContextCriteria, []verification.Pin{pin("AC-3.1")}) {
 			t.Fatalf("%s: context criteria %+v", step, selection.Receipt.ContextCriteria)

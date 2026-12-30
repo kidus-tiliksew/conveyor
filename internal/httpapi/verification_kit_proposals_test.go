@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -44,7 +45,7 @@ func checkoutStatements(ids ...string) []core.RequirementStatement {
 func newKitProposalHarness(t *testing.T) *kitProposalHarness {
 	t.Helper()
 	h := &kitProposalHarness{environmentHarness: newEnvironmentHarness(t), headA: fixtureSHA("proposals", "a"), headB: fixtureSHA("proposals", "b")}
-	// Version 1 holds AC-1.1 and AC-1.2. The current version 2 drops AC-1.2.
+	// Version 1 holds two criteria. The current version 2 drops the second one.
 	_, _, err := h.st.CreateRequirement(h.ctx, core.Requirement{ID: "req-checkout", Title: "Checkout"}, core.RequirementVersion{Content: "# Checkout", Statements: checkoutStatements("AC-1.1", "AC-1.2"), Origin: core.RequirementOriginOperator})
 	requireOKHTTP(t, err)
 	h.confirm(1)
@@ -178,10 +179,27 @@ func TestVerificationKitProposalLifecycle(t *testing.T) {
 		t.Fatalf("a pending proposal changed the inventory: %+v", after.Approval)
 	}
 
+	otherEvents := func() (count int) {
+		events, err := h.st.ListEvents(h.ctx, "")
+		requireOKHTTP(t, err)
+		for _, event := range events {
+			if !strings.HasPrefix(event.Kind, "verification_kit.") {
+				count++
+			}
+		}
+		return count
+	}
+	requirement, err := h.st.GetRequirement(h.ctx, "req-checkout")
+	requireOKHTTP(t, err)
+	others := otherEvents()
 	decision := `{"decision":"approve","kit_digest":"` + kit.Digest + `","reason":"It shows the receipt."}`
 	approved := h.decode(h.do(maintainer, http.MethodPost, path+"/decision", decision), http.StatusOK)
 	if approved.State != store.VerificationKitApproved || !strings.HasPrefix(approved.DecidedBy, "user:") || approved.DecidedBy == approved.ProposedBy || approved.DecisionReason != "It shows the receipt." {
 		t.Fatalf("approved %+v", approved)
+	}
+	// An approval accepts nothing: the requirement and every other record stay.
+	if after, err := h.st.GetRequirement(h.ctx, "req-checkout"); err != nil || !reflect.DeepEqual(after, requirement) || otherEvents() != others {
+		t.Fatalf("an approval changed %+v to %+v, %v", requirement, after, err)
 	}
 	recorded := h.recordedKits()
 	h.decode(h.do(maintainer, http.MethodPost, path+"/decision", decision), http.StatusOK)
