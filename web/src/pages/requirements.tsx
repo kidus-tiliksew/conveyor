@@ -81,6 +81,7 @@ import { Dialog } from '../components/ui/dialog'
 import { Disclosure } from '../components/ui/disclosure'
 import { MarkdownProse, withoutLeadingTitle } from '../components/ui/markdown-prose'
 import { PageHeader } from '../components/ui/page-header'
+import { ResumeInterviews } from '../components/workspace/start/resume-list'
 import {
   acknowledgeRequirementStaleness,
   archiveRequirement,
@@ -349,7 +350,20 @@ export function RequirementsPage() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader title="Requirements" description="What this product should do, written down and confirmed.">
-        {canPropose && createButton}
+        {canPropose && (
+          <>
+            <ResumeInterviews />
+            <Link
+              to="/w/$workspaceId/start"
+              params={{ workspaceId: workspace }}
+              search={{ area: true }}
+              className="inline-flex h-7 items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium shadow-xs hover:border-edge hover:bg-raised/60"
+            >
+              Add area
+            </Link>
+            {createButton}
+          </>
+        )}
       </PageHeader>
       {shownForm && canPropose && (
         <RequirementProposalDialog

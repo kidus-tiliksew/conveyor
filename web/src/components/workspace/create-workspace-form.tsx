@@ -1,8 +1,8 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import { useState } from 'react'
 import { createWorkspace, WorkspaceCreationDeniedError } from '../../lib/api'
 import type { WorkspaceRecord } from '../../lib/types'
-import { useWorkspaceSelection } from '../app-shell'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
 
@@ -28,14 +28,15 @@ export function CreateWorkspaceForm({
   onCancel?: () => void
 }) {
   const queryClient = useQueryClient()
-  const { switchWorkspace } = useWorkspaceSelection()
+  const navigate = useNavigate()
   const [name, setName] = useState('')
   const id = slugify(name)
   const create = useMutation({
     mutationFn: () => createWorkspace({ id, name: name.trim() }),
     onSuccess: async (created) => {
       await queryClient.invalidateQueries({ queryKey: ['workspaces'] })
-      switchWorkspace(created.id)
+      // The list names the new workspace first, so its address opens at once.
+      void navigate({ to: '/w/$workspaceId/start', params: { workspaceId: created.id } })
       onCreated?.(created)
     },
   })

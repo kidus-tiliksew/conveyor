@@ -3293,3 +3293,193 @@ export interface ForumReadMark {
   thread_id: string
   last_read_at: string
 }
+
+// One requirement interview, the draft that the dashboard and agents share. The
+// server refuses a save that leaves out a field, so every field here is sent
+// back, also the ones that this page does not show.
+export type InterviewProjectKind = 'new' | 'existing'
+export type InterviewDecisionMode = 'ask' | 'auto' | 'product_only'
+export type InterviewModeScope = 'workspace' | 'crate'
+
+export interface InterviewQuestion {
+  id: string
+  topic: string
+  text: string
+  choices: { id: string; text: string }[]
+  status: 'pending' | 'answered' | 'skipped'
+  answer: { choice_id: string | null; text: string | null } | null
+}
+
+export interface InterviewCriterion {
+  id: string
+  text: string
+}
+
+export interface InterviewRequirement {
+  id: string
+  parent_id: string | null
+  text: string
+  acceptance_criteria: InterviewCriterion[]
+}
+
+export interface InterviewDecisionEffects {
+  requirements?: string
+  cost?: string
+  data_access?: string
+  irreversible_acts?: string
+}
+
+export interface InterviewDecision {
+  id: string
+  statement: string
+  rationale: string
+  requirement_ids: string[]
+  storage_notes: string
+  dependency_notes: string
+  kind?: 'standard' | 'architecture'
+  summary?: string
+  alternatives_rejected?: string
+  effects?: InterviewDecisionEffects | null
+  target_state?: string
+  transition_rules?: string
+  rollback_plan?: string
+}
+
+export interface InterviewModeProposal {
+  mode: InterviewDecisionMode
+  scope: InterviewModeScope
+}
+
+export interface InterviewState {
+  project_kind: InterviewProjectKind
+  repository: string
+  existing_behavior: string
+  preservation_notes: string[]
+  questions: InterviewQuestion[]
+  current_question_id: string | null
+  requirements: InterviewRequirement[]
+  decisions: InterviewDecision[]
+  proposed_mode: InterviewModeProposal | null
+}
+
+export interface InterviewSummary {
+  id: string
+  workspace_id: string
+  revision: number
+  project_kind: InterviewProjectKind
+  repository: string
+  created_at: string
+  updated_at: string
+}
+
+export interface InterviewPage {
+  items: InterviewSummary[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface InterviewRecord {
+  id: string
+  workspace_id: string
+  revision: number
+  created_at: string
+  updated_at: string
+  state: InterviewState
+  // Derived by the server from the skipped questions, and never sent back.
+  undecided_topics: { topic: string; question_id: string }[]
+}
+
+export interface InterviewBuildProblem {
+  local_id: string
+  message: string
+}
+
+export interface InterviewBuildPermission {
+  factory_can_decide: boolean
+  reason: string
+  question: string
+}
+
+export interface InterviewBuildApprovals {
+  plan_state: 'needed' | 'not_required'
+  merge_approval: boolean
+}
+
+export interface InterviewBuildRequirement {
+  ref: string
+  local_id: string
+  requirement_id: string
+  parent_requirement_id: string
+  title: string
+  content: string
+  statements: { id: string; statement: string; acceptance_criteria?: { id: string; statement: string }[] | null }[]
+}
+
+export interface InterviewBuildDecision {
+  ref: string
+  local_id: string
+  author_kind: 'human' | 'factory'
+  kind: 'standard' | 'architecture'
+  statement: string
+  summary: string
+  context: string
+  alternatives_rejected: string
+  target_state: string
+  transition_rules: string
+  rollback_plan: string
+  requirement_ids: string[]
+  not_stated: string[]
+  inherited: InterviewBuildPermission
+  proposed: InterviewBuildPermission | null
+}
+
+export interface InterviewBuildTask {
+  local_id: string
+  title: string
+  body: string
+  repository: string
+  requirement_ids: string[]
+  inherited: InterviewBuildApprovals
+  proposed: InterviewBuildApprovals | null
+}
+
+export interface InterviewBuildReview {
+  interview_id: string
+  workspace_id: string
+  revision: number
+  review_digest: string
+  config_version: number
+  inherited_mode: InterviewDecisionMode
+  proposed_mode: (InterviewModeProposal & { crate_name: string }) | null
+  requirements: InterviewBuildRequirement[]
+  decisions: InterviewBuildDecision[]
+  tasks: InterviewBuildTask[]
+  problems: InterviewBuildProblem[]
+}
+
+export interface InterviewBuildResult {
+  interview_id: string
+  revision: number
+  requirements: { local_id: string; requirement_id: string; version: number }[]
+  decisions: { local_id: string; decision_id: string; author_kind: string; owner_kind: string }[]
+  effective_mode: InterviewDecisionMode
+  mode_source: string
+  crate_id: string
+  tasks: { local_id: string; task_id: string }[]
+  built_by: string
+  built_at: string
+}
+
+export type InterviewBuildView =
+  | { status: 'review'; review: InterviewBuildReview; result: null }
+  | { status: 'built'; review: null; result: InterviewBuildResult }
+
+export interface InterviewBuildInput {
+  expected_revision: number
+  review_digest: string
+  requirement_refs: string[]
+  decision_refs: string[]
+  human_reviewed_decision_ids: string[]
+  mode: InterviewModeProposal | null
+}
