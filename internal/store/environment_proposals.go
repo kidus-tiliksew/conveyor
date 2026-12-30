@@ -74,7 +74,9 @@ var (
 	// ErrEnvironmentProposalChanged refuses a decision on a digest that the
 	// proposal does not have.
 	ErrEnvironmentProposalChanged = errors.New("the decision names other content than the environment proposal")
-	// ErrEnvironmentProposalStale refuses an approval after the target changed.
+	// ErrEnvironmentProposalStale refuses an approval while the target differs
+	// from the record that the proposal described. A target that has the reviewed
+	// values again passes, because the approval then does what the person read.
 	ErrEnvironmentProposalStale = errors.New("the environment changed after the proposal")
 	// ErrEnvironmentProposalActor refuses a write by anyone but a person.
 	ErrEnvironmentProposalActor = errors.New("only a person can propose or decide an environment change")

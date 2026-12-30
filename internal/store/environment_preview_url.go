@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -19,9 +20,11 @@ var (
 	// previewCredentialShapes are well-known credentials that the shared
 	// redactor does not list.
 	previewCredentialShapes = regexp.MustCompile(`(AKIA|ASIA)[0-9A-Z]{16}|xox[a-z]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|[sr]k_(live|test)_[A-Za-z0-9]{10,}|hooks\.slack\.com/services/`)
-	// previewNamedCredential finds a path that names a credential and then
-	// gives a value, such as /token/abc123 or /password:hunter2.
-	previewNamedCredential = regexp.MustCompile(`(?i)(token|secret|passw(or)?d|passwd|pwd|credentials?|signature|api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?id)s?(:[^/]|/+[^/]*[0-9][^/]*)`)
+	// previewCredentialName finds text that ends in the name of a credential.
+	previewCredentialName = regexp.MustCompile(`(?i)(token|secret|passw(or)?d|passwd|pwd|credential|signature|api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?id)s?$`)
+	// previewCredentialPages are the ordinary pages that follow such a name. Any
+	// other segment there can be the credential itself.
+	previewCredentialPages = []string{"change", "confirm", "edit", "forgot", "help", "list", "new", "refresh", "reset", "settings"}
 	previewUserInfo        = regexp.MustCompile(`[^/]*:[^/]*@`)
 	previewOpaqueRun       = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
 )
@@ -81,6 +84,10 @@ func NormalizeEnvironmentPreviewURL(value string) (string, error) {
 		if checkEnvironmentSecret(field, text) != nil || previewHoldsCredential(text) {
 			return refuse("preview_url must not hold a credential or other secret")
 		}
+	}
+	// Only the path is checked for names, because a host can be called token.
+	if previewNamesCredential(path) || previewNamesCredential(decoded) {
+		return refuse("preview_url must not hold a credential or other secret")
 	}
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
@@ -151,11 +158,30 @@ func previewPath(path string) (string, bool) {
 	return text, true
 }
 
+// previewNamesCredential finds a name of a credential in a path that is followed
+// by a value, such as /token/abc or /password:hunter.
+func previewNamesCredential(text string) bool {
+	named := false
+	for _, segment := range strings.Split(text, "/") {
+		if segment == "" {
+			continue
+		}
+		if named && !slices.Contains(previewCredentialPages, strings.ToLower(segment)) {
+			return true
+		}
+		if name, value, found := strings.Cut(segment, ":"); found && value != "" && previewCredentialName.MatchString(name) {
+			return true
+		}
+		named = previewCredentialName.MatchString(segment)
+	}
+	return false
+}
+
 // previewHoldsCredential finds credential-like text that no known shape
-// covers: a named value, an embedded user and password, or a long run that
-// mixes both cases with digits, as random tokens do.
+// covers: an embedded user and password, or a long run that mixes both cases
+// with digits, as random tokens do.
 func previewHoldsCredential(text string) bool {
-	if previewCredentialShapes.MatchString(text) || previewNamedCredential.MatchString(text) || previewUserInfo.MatchString(text) {
+	if previewCredentialShapes.MatchString(text) || previewUserInfo.MatchString(text) {
 		return true
 	}
 	for _, run := range previewOpaqueRun.FindAllString(text, -1) {

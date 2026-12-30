@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -207,14 +208,20 @@ func (s *Server) requirePersonOutsideClaim(next http.Handler) http.Handler {
 			refuse("A work-order session cannot change an environment, a key, or an environment policy.")
 			return
 		}
-		for name := range r.URL.Query() {
+		// URL.Query drops a pair that it cannot read, so a broken query is
+		// refused instead of ignored.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			refuse("The query of this request cannot be read.")
+			return
+		}
+		for name := range query {
 			if name != "workspace_id" {
 				refuse("This request takes no query field but workspace_id.")
 				return
 			}
 		}
-		_, noSession := r.Cookie(dashboardSessionCookie)
-		if headers := r.Header.Values("Authorization"); len(headers) > 1 || len(headers) == 1 && noSession == nil {
+		if len(r.Header.Values("Authorization"))+len(r.CookiesNamed(dashboardSessionCookie)) > 1 {
 			refuse("Send one credential with this request.")
 			return
 		}

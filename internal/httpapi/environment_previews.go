@@ -41,13 +41,19 @@ func (s *Server) environmentPreviewsOf(ctx context.Context, read func() ([]strin
 	if err != nil || len(repositories) == 0 {
 		return nil, err
 	}
-	ids := make([]string, len(listed))
-	for i, environment := range listed {
-		ids[i] = environment.ID
+	// A tracked branch decides relevance alone. Deploy history grows, so it is
+	// read only for the environments that no tracked branch decides.
+	undecided := []string{}
+	for _, environment := range listed {
+		if !slices.ContainsFunc(repositories, func(repository string) bool { return environment.TrackedBranches[repository] != "" }) {
+			undecided = append(undecided, environment.ID)
+		}
 	}
-	state, err := backend.ReadFeedbackInputs(ctx, ids)
-	if err != nil {
-		return nil, err
+	var state store.FeedbackInputs
+	if len(undecided) > 0 {
+		if state, err = backend.ReadFeedbackInputs(ctx, undecided); err != nil {
+			return nil, err
+		}
 	}
 	return feedback.Previews(feedback.Inputs{Environments: listed, State: state}, repositories), nil
 }

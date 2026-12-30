@@ -34,7 +34,7 @@ proof. The server answers 403 `person_required` in these cases, before it reads 
 writes a record:
 
 - The request carries `X-Conveyor-Client-Token`, the secret of a work-order claim.
-- The query holds a field other than `workspace_id`.
+- The query holds a field other than `workspace_id`, or cannot be read.
 - The request carries two credentials.
 
 A Companion connection token gets 401.
@@ -120,7 +120,9 @@ parts, and the refusal never repeats the link:
 - A backslash, a space, a control character, or a character outside ASCII.
 - An escape other than `%20` and the escapes of text outside ASCII.
 - A host with more than one reading, such as `0x7f.1`.
-- Text that looks like a credential, such as `/token/abc123`.
+- Text that looks like a credential, such as `/token/abc123`. A segment after a
+  word such as `token` or `password` is refused, unless it is an ordinary page
+  such as `reset` or `refresh`.
 
 Conveyor never opens the link. Reads show it to people as untrusted text. A
 stored link that no longer passes these rules is left out of every read.
@@ -252,7 +254,7 @@ ask for another one.
 | 409 `environment_proposal_conflict` | The `request_id` already names other content |
 | 409 `environment_proposal_decided` | The proposal has another decision |
 | 409 `environment_proposal_changed` | The `digest` is not the proposal's |
-| 409 `environment_proposal_stale` | The environment changed after the proposal. Reject it, and ask for a new one |
+| 409 `environment_proposal_stale` | The environment is not as it was when the proposal arrived. Reject the proposal, and ask for a new one |
 
 The codes of [Refusals](#refusals) apply too.
 

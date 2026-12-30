@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -78,11 +79,17 @@ func TestEnvironmentPersonActsRefuseAgentContext(t *testing.T) {
 			status int
 			change func(*http.Request)
 		}{
-			"claim token beside a bearer":   {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.Header.Set("X-Conveyor-Client-Token", "claim") }},
-			"claim token beside a session":  {http.StatusForbidden, func(r *http.Request) { session(r); r.Header.Set("X-Conveyor-Client-Token", "claim") }},
-			"empty claim token":             {http.StatusForbidden, func(r *http.Request) { session(r); r.Header["X-Conveyor-Client-Token"] = []string{""} }},
-			"session ID in the query":       {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.URL.RawQuery = "session_id=s" }},
-			"order in the query":            {http.StatusForbidden, func(r *http.Request) { session(r); r.URL.RawQuery = "work_order_id=o" }},
+			"claim token beside a bearer":  {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.Header.Set("X-Conveyor-Client-Token", "claim") }},
+			"claim token beside a session": {http.StatusForbidden, func(r *http.Request) { session(r); r.Header.Set("X-Conveyor-Client-Token", "claim") }},
+			"empty claim token":            {http.StatusForbidden, func(r *http.Request) { session(r); r.Header["X-Conveyor-Client-Token"] = []string{""} }},
+			"session ID in the query":      {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.URL.RawQuery = "session_id=s" }},
+			"order in the query":           {http.StatusForbidden, func(r *http.Request) { session(r); r.URL.RawQuery = "work_order_id=o" }},
+			"unreadable query, semicolon":  {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.URL.RawQuery = "work_order_id=o;" }},
+			"unreadable query, escape":     {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); r.URL.RawQuery = "work_order_id=%zz" }},
+			"two sessions": {http.StatusForbidden, func(r *http.Request) {
+				session(r)
+				r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
+			}},
 			"bearer beside a session":       {http.StatusForbidden, func(r *http.Request) { session(r); bearer(r, h.manager()) }},
 			"two bearers":                   {http.StatusForbidden, func(r *http.Request) { bearer(r, h.manager()); bearer(r, h.manager()) }},
 			"other scheme beside a session": {http.StatusForbidden, func(r *http.Request) { session(r); r.Header.Set("Authorization", "Basic eDp5") }},
@@ -419,6 +426,39 @@ func TestEnvironmentPreviewLinks(t *testing.T) {
 		if response := h.do(h.foreign, http.MethodGet, path, ""); response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "canary") {
 			t.Fatalf("foreign %s: %d %s", path, response.Code, response.Body)
 		}
+	}
+}
+
+// deployReadCounter records which environments a read loads deploys for.
+type deployReadCounter struct {
+	store.Backend
+	read [][]string
+}
+
+func (c *deployReadCounter) ReadFeedbackInputs(ctx context.Context, ids []string) (store.FeedbackInputs, error) {
+	c.read = append(c.read, ids)
+	return c.Backend.ReadFeedbackInputs(ctx, ids)
+}
+
+// A link that a tracked branch decides needs no deploy history.
+func TestEnvironmentPreviewsReadFewDeploys(t *testing.T) {
+	t.Parallel()
+	h := newEnvironmentHarness(t)
+	h.create(`{"name":"Tracked","tracked_branches":{"app":"main"},"preview_url":"https://tracked.example.test"}`)
+	counter := &deployReadCounter{Backend: h.st}
+	h.server.Store = counter
+	previews := func() int {
+		t.Helper()
+		found, err := h.server.environmentPreviews(h.ctx, "app")
+		requireOKHTTP(t, err)
+		return len(found)
+	}
+	if found := previews(); found != 1 || len(counter.read) != 0 {
+		t.Fatalf("%d links after deploy reads %v", found, counter.read)
+	}
+	other := h.create(`{"name":"Other","preview_url":"https://other.example.test"}`)
+	if found := previews(); found != 1 || len(counter.read) != 1 || !slices.Equal(counter.read[0], []string{other.ID}) {
+		t.Fatalf("%d links after deploy reads %v, want one read of %s", found, counter.read, other.ID)
 	}
 }
 
