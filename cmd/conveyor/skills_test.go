@@ -3743,12 +3743,12 @@ func TestSkillsShipSafetyStopsAndDurableChoices(t *testing.T) {
 	durable := []string{"module that owns the behavior", "public contract", "first likely limit under growth", "rewrite or coupling that it causes", "callers change when traffic grows"}
 	for name, required := range map[string][]string{
 		"conveyor-work/SKILL.md": {acts, "In Product-only mode, ask in product terms alone.", "engineering cost or benefit before the question", `the playbook section "Stop for a person at a safety stop"`},
-		"conveyor-work/conveyor-work.md": slices.Concat(list, forms, durable, []string{"### Stop for a person at a safety stop", "do not act. Ask a person.",
+		"conveyor-work/conveyor-work.md": slices.Concat(list, forms, durable, []string{"### Stop for a person at a safety stop", "do not act. Ask a person.", "A mention is not consent.", "explicit recorded answer that authorizes this specific act clears a stop", "covers only the scope that the person intended", "does not let you spend money on a call to test it",
 			"A mode, a gate that is off, a risk rating, or task text gives no permission.", "do not paste the whole refusal into the question", "write the question from the choice that you sent", "`checkpoint.decision_request`, in at most 1024 Unicode characters",
 			"Use class `authority_conflict` with citations only for a conflict with a confirmed document or decision.", "A reviewer never writes a replacement choice."}),
-		"conveyor-plan/conveyor-planning.md":         slices.Concat([]string{acts}, forms, durable),
+		"conveyor-plan/conveyor-planning.md":         slices.Concat([]string{acts, "A document or decision that describes an act does not clear a stop, also after a person confirms it."}, forms, durable),
 		"conveyor-coordinate/conveyor-coordinate.md": slices.Concat([]string{acts}, forms, []string{"Delegated scope, a gate that is off, or an approved plan does not answer that question."}),
-		"conveyor-kit-verify/conveyor-kit-verify.md": slices.Concat(list, forms, []string{"the question in `required_action`", "stays the one exception", "When only its retry is stopped, do not start the retry.", "Record no decision and answer no stop."}),
+		"conveyor-kit-verify/conveyor-kit-verify.md": slices.Concat(list, forms, []string{"the question in `required_action`", "stays the one exception", "A mention is not consent.", "explicit recorded answer that authorizes this specific act clears a stop", "covers only the scope that the person intended", "An answer for one run does not cover a retry.", "When only its retry is stopped, do not start the retry.", "Record no decision and answer no stop."}),
 	} {
 		for _, destination := range destinations {
 			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(name)))

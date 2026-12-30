@@ -771,6 +771,11 @@ does one of these acts (`req-factory-decisions` REQ-3; DEC-302):
 
 - When you do not know the effect of an act, do not start it. Ask a person.
 - A `kit_permissions` record lets the runner start. It does not clear a stop.
+- A mention is not consent. A requirement, plan, or kit that describes a paid
+  call does not authorize you to spend money on a run. Only a person's explicit
+  recorded answer that authorizes this specific act clears a stop.
+- An answer covers only the scope that the person intended. An answer for one run
+  does not cover a retry.
 - Before a context exists, release with reason `operator checkpoint reached` and
   the question in the decision request.
 - Once a context exists, submit `operator_action_required` with the question in

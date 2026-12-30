@@ -613,8 +613,9 @@ Keep the three headings exactly as written. The diagram is optional, and its
 - In every mode, a work-order session stops for a person before it does one of
   these acts: change a confirmed requirement, spend money, change who can access
   data, take an action that cannot be undone, or override a decision that a
-  person owns. A decision in this draft does not clear a stop until a person
-  confirms it.
+  person owns. A document or decision that describes an act does not clear a stop,
+  also after a person confirms it. Only a person's explicit recorded answer that
+  authorizes the specific act does.
 - Give each engineering decision a durable foundation (DEC-302). In `context`,
   name the module that owns the behavior, its public contract, the first likely
   limit under growth, and how to scale behind that contract. In

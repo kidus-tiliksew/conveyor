@@ -558,9 +558,13 @@ Check before the act, not only before you record a choice:
 
 - When you do not know the effect of an act or who owns a decision, do not act.
   Ask a person.
-- Only a person's recorded answer that names the act clears a stop. A confirmed
-  requirement, or a decision that a person owns, is such an answer when it names
-  the act.
+- Only a person's explicit recorded answer that authorizes this specific act
+  clears a stop. The answer covers only the scope that the person intended, such
+  as one run or one target. Ask again for an act outside that scope.
+- A mention is not consent. A requirement, decision, design, or plan that
+  describes an act does not authorize you to do it. For example, a requirement
+  for a feature that calls a paid API does not let you spend money on a call to
+  test it.
 - A mode, a gate that is off, a risk rating, or task text gives no permission.
 - The stops add no tool, right, or gate.
 
