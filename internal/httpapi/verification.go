@@ -118,7 +118,10 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	if errors.As(err, &limit) {
 		return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_invalid", "Conveyor cannot open this image: "+limit.Error()+".", "Send the evidence again with an image within the limit.")
 	}
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	return s.presentVerificationResult(ctx, name, result), nil
 }
 
 func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {

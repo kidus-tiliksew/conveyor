@@ -34,6 +34,7 @@ const (
 	environmentWitness           = "environment"
 	environmentSuggestionWitness = "suggestion"
 	feedbackReportWitness        = "feedback_report"
+	environmentProposalWitness   = "environment_proposal"
 )
 
 // environmentClaim is the claim a mutation holds and the revision that the
@@ -73,6 +74,8 @@ func claimEnvironments(ctx context.Context, tx *sql.Tx, ws string) (environmentC
 		query = `SELECT COUNT(*) FROM environment_suggestions WHERE workspace_id=? AND name_digest=? AND revision>=?`
 	case feedbackReportWitness:
 		query = `SELECT COUNT(*) FROM feedback_reports WHERE workspace_id=? AND id=? AND revision>=?`
+	case environmentProposalWitness:
+		query = `SELECT COUNT(*) FROM environment_proposals WHERE workspace_id=? AND id=? AND revision>=?`
 	default:
 		return claim, fmt.Errorf("environment claim holder names no record")
 	}
@@ -138,22 +141,25 @@ func environmentNameDigest(name string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-const environmentColumns = `id,name,tracked_branches,github_environments,version_rule_kind,version_rule_text,timing_window_minutes,archived,created_by,created_at`
+const environmentColumns = `id,name,tracked_branches,github_environments,version_rule_kind,version_rule_text,timing_window_minutes,archived,preview_url,auto_fix_enabled,created_by,created_at`
 
 func scanEnvironment(row interface{ Scan(...any) error }, workspaceID string) (store.Environment, error) {
 	environment := store.Environment{Workspace: workspaceID}
 	var branches, names string
-	var ruleKind, ruleText sql.NullString
+	var ruleKind, ruleText, previewURL sql.NullString
 	var createdAt time.Time
-	if err := row.Scan(&environment.ID, &environment.Name, &branches, &names, &ruleKind, &ruleText, &environment.TimingWindowMinutes, &environment.Archived, &environment.CreatedBy, &createdAt); err != nil {
+	if err := row.Scan(&environment.ID, &environment.Name, &branches, &names, &ruleKind, &ruleText, &environment.TimingWindowMinutes, &environment.Archived, &previewURL, &environment.AutoFixEnabled, &environment.CreatedBy, &createdAt); err != nil {
 		return store.Environment{}, err
 	}
 	environment.CreatedAt = store.EnvironmentTime(createdAt)
-	var kind, text *string
+	var kind, text, preview *string
 	if ruleKind.Valid && ruleText.Valid {
 		kind, text = &ruleKind.String, &ruleText.String
 	}
-	if err := store.ApplyEnvironmentRow(&environment, []byte(branches), []byte(names), kind, text); err != nil {
+	if previewURL.Valid {
+		preview = &previewURL.String
+	}
+	if err := store.ApplyEnvironmentRow(&environment, []byte(branches), []byte(names), kind, text, preview); err != nil {
 		return store.Environment{}, err
 	}
 	return environment, nil
@@ -261,46 +267,54 @@ func (s *Store) CreateEnvironment(ctx context.Context, input store.EnvironmentIn
 	if err != nil {
 		return store.EnvironmentRecord{}, err
 	}
-	environment, err := store.NewEnvironment(ws, actor.ID, input, time.Now())
-	if err != nil {
-		return store.EnvironmentRecord{}, err
-	}
+	var environment store.Environment
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		claim, err := claimEnvironments(ctx, tx, ws)
 		if err != nil {
 			return err
 		}
-		repositories, err := environmentRepositoriesTx(ctx, tx, ws)
-		if err != nil {
-			return err
-		}
-		if err := store.CheckEnvironmentRepositories(environment.TrackedBranches, repositories); err != nil {
-			return err
-		}
-		environments, err := environmentsTx(ctx, tx, ws)
-		if err != nil {
-			return err
-		}
-		if err := store.CheckEnvironmentConflicts(environment, environments); err != nil {
-			return err
-		}
-		row := store.NewEnvironmentRow(environment)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO environments (workspace_id,id,name,name_fold,tracked_branches,github_environments,version_rule_kind,version_rule_text,timing_window_minutes,archived,created_by,created_at,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			ws, environment.ID, environment.Name, row.NameFold, row.TrackedBranches, row.GitHubEnvironments, row.RuleKind, row.RuleText, environment.TimingWindowMinutes, environment.Archived, environment.CreatedBy, environment.CreatedAt, claim.next()); err != nil {
-			return err
-		}
-		if err := forgetEnvironmentSuggestions(ctx, tx, environment); err != nil {
-			return err
-		}
-		if err := claim.record(ctx, tx, environmentWitness, environment.ID); err != nil {
-			return err
-		}
-		return insertEnvironmentEvent(ctx, tx, store.EnvironmentCreatedEvent, store.EnvironmentCreatedPayload(environment), environment.CreatedAt)
+		environment, err = createEnvironmentTx(ctx, tx, claim, actor, input)
+		return err
 	})
 	if err != nil {
 		return store.EnvironmentRecord{}, err
 	}
 	return store.EnvironmentRecord{Environment: environment, Keys: []store.EnvironmentKey{}}, nil
+}
+
+// createEnvironmentTx stores a normalized request. The caller holds the claim.
+func createEnvironmentTx(ctx context.Context, tx *sql.Tx, claim environmentClaim, actor store.Actor, input store.EnvironmentInput) (store.Environment, error) {
+	ws := claim.workspace
+	environment, err := store.NewEnvironment(ws, actor.ID, input, time.Now())
+	if err != nil {
+		return store.Environment{}, err
+	}
+	repositories, err := environmentRepositoriesTx(ctx, tx, ws)
+	if err != nil {
+		return store.Environment{}, err
+	}
+	if err := store.CheckEnvironmentRepositories(environment.TrackedBranches, repositories); err != nil {
+		return store.Environment{}, err
+	}
+	environments, err := environmentsTx(ctx, tx, ws)
+	if err != nil {
+		return store.Environment{}, err
+	}
+	if err := store.CheckEnvironmentConflicts(environment, environments); err != nil {
+		return store.Environment{}, err
+	}
+	row := store.NewEnvironmentRow(environment)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO environments (workspace_id,id,name,name_fold,tracked_branches,github_environments,version_rule_kind,version_rule_text,timing_window_minutes,archived,preview_url,auto_fix_enabled,created_by,created_at,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)`,
+		ws, environment.ID, environment.Name, row.NameFold, row.TrackedBranches, row.GitHubEnvironments, row.RuleKind, row.RuleText, environment.TimingWindowMinutes, environment.Archived, row.PreviewURL, environment.CreatedBy, environment.CreatedAt, claim.next()); err != nil {
+		return store.Environment{}, err
+	}
+	if err := forgetEnvironmentSuggestions(ctx, tx, environment); err != nil {
+		return store.Environment{}, err
+	}
+	if err := claim.record(ctx, tx, environmentWitness, environment.ID); err != nil {
+		return store.Environment{}, err
+	}
+	return environment, insertEnvironmentEvent(ctx, tx, store.EnvironmentCreatedEvent, store.EnvironmentCreatedPayload(environment), environment.CreatedAt)
 }
 
 // UpdateEnvironment implements store.EnvironmentStore.
@@ -320,60 +334,128 @@ func (s *Store) UpdateEnvironment(ctx context.Context, id string, patch store.En
 		if err != nil {
 			return err
 		}
+		result, err = updateEnvironmentTx(ctx, tx, claim, id, patch)
+		return err
+	})
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	return result, nil
+}
+
+// updateEnvironmentTx applies a patch. The caller holds the claim.
+func updateEnvironmentTx(ctx context.Context, tx *sql.Tx, claim environmentClaim, id string, patch store.EnvironmentPatch) (store.EnvironmentRecord, error) {
+	ws := claim.workspace
+	environments, err := environmentsTx(ctx, tx, ws)
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	current, err := environmentNamed(environments, id)
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	if err := store.CheckEnvironmentEditable(current, patch); err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	patch, err = store.NormalizeEnvironmentPatch(patch)
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	next, kind, payload := store.ApplyEnvironmentPatch(current, patch)
+	if patch.TrackedBranches != nil {
+		repositories, err := environmentRepositoriesTx(ctx, tx, ws)
+		if err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+		if err := store.CheckEnvironmentRepositories(*patch.TrackedBranches, repositories); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+	}
+	if kind != "" {
+		if err := store.CheckEnvironmentConflicts(next, environments); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+		row := store.NewEnvironmentRow(next)
+		if _, err := tx.ExecContext(ctx, `UPDATE environments SET name=?,name_fold=?,tracked_branches=?,github_environments=?,version_rule_kind=?,version_rule_text=?,timing_window_minutes=?,archived=?,preview_url=?,revision=? WHERE workspace_id=? AND id=?`,
+			next.Name, row.NameFold, row.TrackedBranches, row.GitHubEnvironments, row.RuleKind, row.RuleText, next.TimingWindowMinutes, next.Archived, row.PreviewURL, claim.next(), ws, id); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+		if err := forgetEnvironmentSuggestions(ctx, tx, next); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+		if err := claim.record(ctx, tx, environmentWitness, id); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+		if err := insertEnvironmentEvent(ctx, tx, kind, payload, store.EnvironmentTime(time.Now())); err != nil {
+			return store.EnvironmentRecord{}, err
+		}
+	}
+	keys, err := environmentKeysTx(ctx, tx, ws, id)
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	return store.EnvironmentRecords([]store.Environment{next}, keys)[0], nil
+}
+
+func environmentNamed(environments []store.Environment, id string) (store.Environment, error) {
+	for _, environment := range environments {
+		if environment.ID == id {
+			return environment, nil
+		}
+	}
+	return store.Environment{}, &store.EnvironmentNotFoundError{ID: id}
+}
+
+// environmentKeysTx reads one environment's keys that are not revoked.
+func environmentKeysTx(ctx context.Context, tx *sql.Tx, ws, id string) (map[string][]store.EnvironmentKey, error) {
+	rows, err := tx.QueryContext(ctx, environmentKeysSQL+` AND environment_id=?`, ws, id)
+	if err != nil {
+		return nil, err
+	}
+	return collectEnvironmentKeys(rows)
+}
+
+// SetEnvironmentAutoFix implements store.EnvironmentStore.
+func (s *Store) SetEnvironmentAutoFix(ctx context.Context, id string, enabled bool) (store.EnvironmentRecord, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetEnvironmentAutoFix")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	ws, err := workspace(ctx)
+	if err != nil {
+		return store.EnvironmentRecord{}, err
+	}
+	id = strings.TrimSpace(id)
+	var result store.EnvironmentRecord
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		claim, err := claimEnvironments(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
 		environments, err := environmentsTx(ctx, tx, ws)
 		if err != nil {
 			return err
 		}
-		current, found := store.Environment{}, false
-		for _, environment := range environments {
-			if environment.ID == id {
-				current, found = environment, true
-			}
-		}
-		if !found {
-			return &store.EnvironmentNotFoundError{ID: id}
-		}
-		if err := store.CheckEnvironmentEditable(current, patch); err != nil {
-			return err
-		}
-		patch, err := store.NormalizeEnvironmentPatch(patch)
+		current, err := environmentNamed(environments, id)
 		if err != nil {
 			return err
 		}
-		next, kind, payload := store.ApplyEnvironmentPatch(current, patch)
-		if patch.TrackedBranches != nil {
-			repositories, err := environmentRepositoriesTx(ctx, tx, ws)
-			if err != nil {
-				return err
-			}
-			if err := store.CheckEnvironmentRepositories(*patch.TrackedBranches, repositories); err != nil {
-				return err
-			}
-		}
-		if kind != "" {
-			if err := store.CheckEnvironmentConflicts(next, environments); err != nil {
-				return err
-			}
-			row := store.NewEnvironmentRow(next)
-			if _, err := tx.ExecContext(ctx, `UPDATE environments SET name=?,name_fold=?,tracked_branches=?,github_environments=?,version_rule_kind=?,version_rule_text=?,timing_window_minutes=?,archived=?,revision=? WHERE workspace_id=? AND id=?`,
-				next.Name, row.NameFold, row.TrackedBranches, row.GitHubEnvironments, row.RuleKind, row.RuleText, next.TimingWindowMinutes, next.Archived, claim.next(), ws, id); err != nil {
-				return err
-			}
-			if err := forgetEnvironmentSuggestions(ctx, tx, next); err != nil {
-				return err
-			}
-			if err := claim.record(ctx, tx, environmentWitness, id); err != nil {
-				return err
-			}
-			if err := insertEnvironmentEvent(ctx, tx, kind, payload, store.EnvironmentTime(time.Now())); err != nil {
-				return err
-			}
-		}
-		rows, err := tx.QueryContext(ctx, environmentKeysSQL+` AND environment_id=?`, ws, id)
+		next, payload, err := store.ApplyEnvironmentAutoFix(current, enabled)
 		if err != nil {
 			return err
 		}
-		keys, err := collectEnvironmentKeys(rows)
+		if payload != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE environments SET auto_fix_enabled=? WHERE workspace_id=? AND id=?`, enabled, ws, id); err != nil {
+				return err
+			}
+			if err := claim.touchEnvironment(ctx, tx, id); err != nil {
+				return err
+			}
+			if err := insertEnvironmentEvent(ctx, tx, store.EnvironmentUpdatedEvent, payload, store.EnvironmentTime(time.Now())); err != nil {
+				return err
+			}
+		}
+		keys, err := environmentKeysTx(ctx, tx, ws, id)
 		if err != nil {
 			return err
 		}
@@ -440,6 +522,26 @@ func (s *Store) IssueEnvironmentKey(ctx context.Context, environmentID, label st
 	if err != nil {
 		return store.IssuedEnvironmentKey{}, err
 	}
+	var issued store.IssuedEnvironmentKey
+	environmentID = strings.TrimSpace(environmentID)
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		claim, err := claimEnvironments(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		issued, err = issueEnvironmentKeyTx(ctx, tx, claim, actor, environmentID, label)
+		return err
+	})
+	if err != nil {
+		return store.IssuedEnvironmentKey{}, err
+	}
+	return issued, nil
+}
+
+// issueEnvironmentKeyTx mints and stores a key. The caller holds the claim and
+// returns the value only after the transaction commits.
+func issueEnvironmentKeyTx(ctx context.Context, tx *sql.Tx, claim environmentClaim, actor store.Actor, environmentID, label string) (store.IssuedEnvironmentKey, error) {
+	ws := claim.workspace
 	issued, hash, err := store.MintEnvironmentKey(label, actor.ID, time.Now())
 	if err != nil {
 		return store.IssuedEnvironmentKey{}, err
@@ -449,43 +551,32 @@ func (s *Store) IssueEnvironmentKey(ctx context.Context, environmentID, label st
 	if len(hash) != sha256.Size {
 		return store.IssuedEnvironmentKey{}, fmt.Errorf("environment key digest is %d bytes, want %d", len(hash), sha256.Size)
 	}
-	environmentID = strings.TrimSpace(environmentID)
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		claim, err := claimEnvironments(ctx, tx, ws)
-		if err != nil {
-			return err
-		}
-		var archived bool
-		err = tx.QueryRowContext(ctx, `SELECT archived FROM environments WHERE workspace_id=? AND id=?`, ws, environmentID).Scan(&archived)
-		if errors.Is(err, sql.ErrNoRows) {
-			return &store.EnvironmentNotFoundError{ID: environmentID}
-		}
-		if err != nil {
-			return err
-		}
-		if archived {
-			return &store.EnvironmentArchivedError{ID: environmentID}
-		}
-		var keys int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM environment_keys WHERE workspace_id=? AND environment_id=? AND revoked_at IS NULL`, ws, environmentID).Scan(&keys); err != nil {
-			return err
-		}
-		if keys >= store.MaxEnvironmentKeys {
-			return &store.EnvironmentKeyLimitError{ID: environmentID}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO environment_keys (workspace_id,id,environment_id,label,key_hash,created_by,created_at) VALUES (?,?,?,?,?,?,?)`,
-			ws, issued.ID, environmentID, label, hash, issued.CreatedBy, issued.CreatedAt); err != nil {
-			return err
-		}
-		if err := claim.touchEnvironment(ctx, tx, environmentID); err != nil {
-			return err
-		}
-		return insertEnvironmentEvent(ctx, tx, store.EnvironmentKeyIssuedEvent, store.EnvironmentKeyPayload(ws, environmentID, issued.ID, label), issued.CreatedAt)
-	})
+	var archived bool
+	err = tx.QueryRowContext(ctx, `SELECT archived FROM environments WHERE workspace_id=? AND id=?`, ws, environmentID).Scan(&archived)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.IssuedEnvironmentKey{}, &store.EnvironmentNotFoundError{ID: environmentID}
+	}
 	if err != nil {
 		return store.IssuedEnvironmentKey{}, err
 	}
-	return issued, nil
+	if archived {
+		return store.IssuedEnvironmentKey{}, &store.EnvironmentArchivedError{ID: environmentID}
+	}
+	var keys int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM environment_keys WHERE workspace_id=? AND environment_id=? AND revoked_at IS NULL`, ws, environmentID).Scan(&keys); err != nil {
+		return store.IssuedEnvironmentKey{}, err
+	}
+	if keys >= store.MaxEnvironmentKeys {
+		return store.IssuedEnvironmentKey{}, &store.EnvironmentKeyLimitError{ID: environmentID}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO environment_keys (workspace_id,id,environment_id,label,key_hash,created_by,created_at) VALUES (?,?,?,?,?,?,?)`,
+		ws, issued.ID, environmentID, label, hash, issued.CreatedBy, issued.CreatedAt); err != nil {
+		return store.IssuedEnvironmentKey{}, err
+	}
+	if err := claim.touchEnvironment(ctx, tx, environmentID); err != nil {
+		return store.IssuedEnvironmentKey{}, err
+	}
+	return issued, insertEnvironmentEvent(ctx, tx, store.EnvironmentKeyIssuedEvent, store.EnvironmentKeyPayload(ws, environmentID, issued.ID, label), issued.CreatedAt)
 }
 
 // RevokeEnvironmentKey implements store.EnvironmentStore.
@@ -504,31 +595,37 @@ func (s *Store) RevokeEnvironmentKey(ctx context.Context, environmentID, keyID s
 		if err != nil {
 			return err
 		}
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM environments WHERE workspace_id=? AND id=?`, ws, environmentID).Scan(&count); err != nil {
-			return err
-		}
-		if count == 0 {
-			return &store.EnvironmentNotFoundError{ID: environmentID}
-		}
-		var label string
-		var revoked sql.NullTime
-		err = tx.QueryRowContext(ctx, `SELECT label,revoked_at FROM environment_keys WHERE workspace_id=? AND id=? AND environment_id=? FOR UPDATE`, ws, keyID, environmentID).Scan(&label, &revoked)
-		if errors.Is(err, sql.ErrNoRows) {
-			return &store.EnvironmentNotFoundError{ID: environmentID, KeyID: keyID}
-		}
-		if err != nil || revoked.Valid {
-			return err
-		}
-		now := store.EnvironmentTime(time.Now())
-		if _, err := tx.ExecContext(ctx, `UPDATE environment_keys SET revoked_at=? WHERE workspace_id=? AND id=?`, now, ws, keyID); err != nil {
-			return err
-		}
-		if err := claim.touchEnvironment(ctx, tx, environmentID); err != nil {
-			return err
-		}
-		return insertEnvironmentEvent(ctx, tx, store.EnvironmentKeyRevokedEvent, store.EnvironmentKeyPayload(ws, environmentID, keyID, label), now)
+		return revokeEnvironmentKeyTx(ctx, tx, claim, environmentID, keyID)
 	})
+}
+
+// revokeEnvironmentKeyTx revokes a key. The caller holds the claim.
+func revokeEnvironmentKeyTx(ctx context.Context, tx *sql.Tx, claim environmentClaim, environmentID, keyID string) error {
+	ws := claim.workspace
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM environments WHERE workspace_id=? AND id=?`, ws, environmentID).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return &store.EnvironmentNotFoundError{ID: environmentID}
+	}
+	var label string
+	var revoked sql.NullTime
+	err := tx.QueryRowContext(ctx, `SELECT label,revoked_at FROM environment_keys WHERE workspace_id=? AND id=? AND environment_id=? FOR UPDATE`, ws, keyID, environmentID).Scan(&label, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &store.EnvironmentNotFoundError{ID: environmentID, KeyID: keyID}
+	}
+	if err != nil || revoked.Valid {
+		return err
+	}
+	now := store.EnvironmentTime(time.Now())
+	if _, err := tx.ExecContext(ctx, `UPDATE environment_keys SET revoked_at=? WHERE workspace_id=? AND id=?`, now, ws, keyID); err != nil {
+		return err
+	}
+	if err := claim.touchEnvironment(ctx, tx, environmentID); err != nil {
+		return err
+	}
+	return insertEnvironmentEvent(ctx, tx, store.EnvironmentKeyRevokedEvent, store.EnvironmentKeyPayload(ws, environmentID, keyID, label), now)
 }
 
 // readEnvironmentKey resolves a key by the digest of the presented value

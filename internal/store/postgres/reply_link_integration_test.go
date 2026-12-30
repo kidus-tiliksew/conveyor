@@ -23,8 +23,10 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "replies"}); err != nil {
 		t.Fatal(err)
 	}
-	environment, err := st.CreateEnvironment(ctx, store.EnvironmentInput{Name: "Production"})
-	if err != nil {
+	// The store writes the current columns, and this schema is older than some of
+	// them, so the row goes in as that version stored it.
+	environment := store.Environment{ID: "env-stored"}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO environments(workspace_id,id,name,name_fold,tracked_branches,github_environments,timing_window_minutes,created_by,created_at) VALUES('replies',$1,'Production',$2,'{}','[]',60,'system',now())`, environment.ID, store.EnvironmentFold("Production")); err != nil {
 		t.Fatal(err)
 	}
 	key, err := st.IssueEnvironmentKey(ctx, environment.ID, "watcher")

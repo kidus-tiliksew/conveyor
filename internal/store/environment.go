@@ -88,8 +88,13 @@ type Environment struct {
 	VersionRule         *EnvironmentVersionRule `json:"version_rule"`
 	TimingWindowMinutes int                     `json:"timing_window_minutes"`
 	Archived            bool                    `json:"archived"`
-	CreatedBy           string                  `json:"created_by"`
-	CreatedAt           time.Time               `json:"created_at"`
+	// PreviewURL is a link for people, empty for none. Conveyor never opens it.
+	PreviewURL string `json:"preview_url"`
+	// AutoFixEnabled changes only through SetEnvironmentAutoFix, so no edit or
+	// proposal can carry it along.
+	AutoFixEnabled bool      `json:"auto_fix_enabled"`
+	CreatedBy      string    `json:"created_by"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // EnvironmentKey is a key's readable metadata. It holds no value and no
@@ -151,6 +156,7 @@ type EnvironmentInput struct {
 	VersionRule         *EnvironmentVersionRule
 	TimingWindowMinutes *int
 	Archived            bool
+	PreviewURL          string
 }
 
 // EnvironmentPatch is an edit request. A nil member leaves that field
@@ -164,13 +170,15 @@ type EnvironmentPatch struct {
 	VersionRule         *EnvironmentVersionRule
 	TimingWindowMinutes *int
 	Archived            *bool
+	// PreviewURL clears the link when it is empty.
+	PreviewURL *string
 }
 
 // EditsFields reports whether the patch names a field other than archived,
 // which an archived environment refuses (component-environments invariant
 // 10).
 func (p EnvironmentPatch) EditsFields() bool {
-	return p.Name != nil || p.TrackedBranches != nil || p.GitHubEnvironments != nil || p.VersionRuleSet || p.TimingWindowMinutes != nil
+	return p.Name != nil || p.TrackedBranches != nil || p.GitHubEnvironments != nil || p.VersionRuleSet || p.TimingWindowMinutes != nil || p.PreviewURL != nil
 }
 
 // EnvironmentListQuery selects environments by archived state, or every
@@ -198,6 +206,10 @@ type EnvironmentStore interface {
 	// that changes nothing records nothing. A missing record answers first,
 	// then an archived record's refusal, and then a field value's.
 	UpdateEnvironment(ctx context.Context, id string, patch EnvironmentPatch) (EnvironmentRecord, error)
+	// SetEnvironmentAutoFix turns the automatic fix policy of one environment
+	// on or off. It is the only write of that policy. A value that is already
+	// set records nothing, and an archived environment refuses it.
+	SetEnvironmentAutoFix(ctx context.Context, id string, enabled bool) (EnvironmentRecord, error)
 	// ListEnvironments returns the selected environments without keys,
 	// ordered by name without regard to case and then by ID. It reads no key.
 	ListEnvironments(ctx context.Context, query EnvironmentListQuery) ([]Environment, error)
@@ -514,6 +526,9 @@ func NormalizeEnvironmentInput(input EnvironmentInput) (EnvironmentInput, error)
 	if err := checkEnvironmentTimingWindow(window); err != nil {
 		return EnvironmentInput{}, err
 	}
+	if input.PreviewURL, err = NormalizeEnvironmentPreviewURL(input.PreviewURL); err != nil {
+		return EnvironmentInput{}, err
+	}
 	input.TimingWindowMinutes = &window
 	return input, nil
 }
@@ -555,6 +570,13 @@ func NormalizeEnvironmentPatch(patch EnvironmentPatch) (EnvironmentPatch, error)
 		if err := checkEnvironmentTimingWindow(*patch.TimingWindowMinutes); err != nil {
 			return EnvironmentPatch{}, err
 		}
+	}
+	if patch.PreviewURL != nil {
+		preview, err := NormalizeEnvironmentPreviewURL(*patch.PreviewURL)
+		if err != nil {
+			return EnvironmentPatch{}, err
+		}
+		patch.PreviewURL = &preview
 	}
 	return patch, nil
 }
@@ -672,7 +694,7 @@ func NewEnvironment(workspace, createdBy string, input EnvironmentInput, now tim
 	}
 	return CloneEnvironment(Environment{
 		ID: id, Workspace: workspace, Name: input.Name, TrackedBranches: input.TrackedBranches, GitHubEnvironments: input.GitHubEnvironments,
-		VersionRule: input.VersionRule, TimingWindowMinutes: *input.TimingWindowMinutes, Archived: input.Archived, CreatedBy: createdBy, CreatedAt: EnvironmentTime(now),
+		VersionRule: input.VersionRule, TimingWindowMinutes: *input.TimingWindowMinutes, Archived: input.Archived, PreviewURL: input.PreviewURL, CreatedBy: createdBy, CreatedAt: EnvironmentTime(now),
 	}), nil
 }
 
@@ -773,6 +795,8 @@ func EnvironmentCreatedPayload(environment Environment) json.RawMessage {
 		"version_rule":          {New: environment.VersionRule},
 		"timing_window_minutes": {New: environment.TimingWindowMinutes},
 		"archived":              {New: environment.Archived},
+		"preview_url":           {New: environment.PreviewURL},
+		"auto_fix_enabled":      {New: environment.AutoFixEnabled},
 	}})
 }
 
@@ -828,6 +852,10 @@ func ApplyEnvironmentPatch(current Environment, patch EnvironmentPatch) (Environ
 		next.TimingWindowMinutes = *patch.TimingWindowMinutes
 		changes["timing_window_minutes"] = EnvironmentChange{Old: current.TimingWindowMinutes, New: next.TimingWindowMinutes}
 	}
+	if patch.PreviewURL != nil && *patch.PreviewURL != current.PreviewURL {
+		next.PreviewURL = *patch.PreviewURL
+		changes["preview_url"] = EnvironmentChange{Old: current.PreviewURL, New: next.PreviewURL}
+	}
 	if len(changes) == 0 && (patch.Archived == nil || *patch.Archived == current.Archived) {
 		return current, "", nil
 	}
@@ -842,6 +870,22 @@ func ApplyEnvironmentPatch(current Environment, patch EnvironmentPatch) (Environ
 	}
 	next = CloneEnvironment(next)
 	return next, kind, core.JSONPayload(EnvironmentEventPayload{WorkspaceID: current.Workspace, EnvironmentID: current.ID, Changes: changes})
+}
+
+// ApplyEnvironmentAutoFix sets the automatic fix policy and returns the next
+// environment and the event payload, which is nil when nothing changes.
+func ApplyEnvironmentAutoFix(current Environment, enabled bool) (Environment, json.RawMessage, error) {
+	if current.Archived {
+		return Environment{}, nil, &EnvironmentArchivedError{ID: current.ID}
+	}
+	next := CloneEnvironment(current)
+	if current.AutoFixEnabled == enabled {
+		return next, nil, nil
+	}
+	next.AutoFixEnabled = enabled
+	return next, core.JSONPayload(EnvironmentEventPayload{WorkspaceID: current.Workspace, EnvironmentID: current.ID, Changes: map[string]EnvironmentChange{
+		"auto_fix_enabled": {Old: current.AutoFixEnabled, New: enabled},
+	}}), nil
 }
 
 func sameEnvironmentRule(a, b *EnvironmentVersionRule) bool {
@@ -859,6 +903,8 @@ type EnvironmentRow struct {
 	TrackedBranches    string
 	GitHubEnvironments string
 	RuleKind, RuleText *string
+	// PreviewURL is NULL for no link.
+	PreviewURL *string
 }
 
 // NewEnvironmentRow renders an environment for a durable backend's row.
@@ -872,11 +918,14 @@ func NewEnvironmentRow(environment Environment) EnvironmentRow {
 	if rule := environment.VersionRule; rule != nil {
 		columns.RuleKind, columns.RuleText = &rule.Kind, &rule.Text
 	}
+	if environment.PreviewURL != "" {
+		columns.PreviewURL = &environment.PreviewURL
+	}
 	return columns
 }
 
 // ApplyEnvironmentRow reads the stored form back into an environment.
-func ApplyEnvironmentRow(environment *Environment, branches, names []byte, ruleKind, ruleText *string) error {
+func ApplyEnvironmentRow(environment *Environment, branches, names []byte, ruleKind, ruleText, previewURL *string) error {
 	if err := json.Unmarshal(branches, &environment.TrackedBranches); err != nil {
 		return fmt.Errorf("decode environment tracked branches: %w", err)
 	}
@@ -885,6 +934,9 @@ func ApplyEnvironmentRow(environment *Environment, branches, names []byte, ruleK
 	}
 	if ruleKind != nil && ruleText != nil {
 		environment.VersionRule = &EnvironmentVersionRule{Kind: *ruleKind, Text: *ruleText}
+	}
+	if previewURL != nil {
+		environment.PreviewURL = SafeEnvironmentPreviewURL(*previewURL)
 	}
 	*environment = CloneEnvironment(*environment)
 	return nil

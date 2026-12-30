@@ -683,12 +683,19 @@ func (s *Server) Handler() http.Handler {
 			// requires, and every mutation needs manage_workspace
 			// (component-environments invariant 2).
 			r.Get("/environments", s.listEnvironments)
-			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/environments", s.createEnvironment)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Post("/environments", s.createEnvironment)
 			r.Get("/environments/suggestions", s.listEnvironmentSuggestions)
-			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/environments/suggestions/ignore", s.ignoreEnvironmentSuggestion)
-			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Patch("/environments/{id}", s.patchEnvironment)
-			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/environments/{id}/keys", s.issueEnvironmentKey)
-			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Delete("/environments/{id}/keys/{key_id}", s.revokeEnvironmentKey)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Post("/environments/suggestions/ignore", s.ignoreEnvironmentSuggestion)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Patch("/environments/{id}", s.patchEnvironment)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Post("/environments/{id}/keys", s.issueEnvironmentKey)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Delete("/environments/{id}/keys/{key_id}", s.revokeEnvironmentKey)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Patch("/environments/{id}/auto-fix", s.setEnvironmentAutoFix)
+			// Anyone who can propose documents can propose an environment change.
+			// Only a workspace manager decides one, and no agent tool does.
+			r.Get("/environment-proposals", s.listEnvironmentProposals)
+			r.Get("/environment-proposals/{proposal_id}", s.getEnvironmentProposal)
+			r.With(s.requireMutationCapability(core.CapabilityProposeDocuments)).Post("/environment-proposals", s.postEnvironmentProposal)
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace), s.requirePersonOutsideClaim).Post("/environment-proposals/{proposal_id}/decision", s.decideEnvironmentProposal)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/monitor/observations", s.observeMonitorSignal)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/monitor/drift/{id}/resolve", s.resolveMonitorDrift)
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/recover", s.recoverTask)
@@ -2064,6 +2071,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	live, merged, err := s.feedbackTaskEnvironments(r.Context(), t)
 	if err == nil {
 		response, err = withFeedbackEnvironments(response, live, merged)
+	}
+	if err == nil {
+		response, err = s.withEnvironmentPreviews(r.Context(), response, t.Repo)
 	}
 	if err != nil {
 		writeStoreFailure(w, r, err)

@@ -33,6 +33,7 @@ type environmentState struct {
 	keys         map[memoryScopedKey]environmentKeyRecord
 	// suggestions is keyed by workspace and the fold of the name.
 	suggestions map[memoryScopedKey]environmentSuggestionRecord
+	proposals   map[memoryScopedKey]EnvironmentProposal
 }
 
 func newEnvironmentState() environmentState {
@@ -40,6 +41,7 @@ func newEnvironmentState() environmentState {
 		environments: map[memoryScopedKey]Environment{},
 		keys:         map[memoryScopedKey]environmentKeyRecord{},
 		suggestions:  map[memoryScopedKey]environmentSuggestionRecord{},
+		proposals:    map[memoryScopedKey]EnvironmentProposal{},
 	}
 }
 
@@ -102,9 +104,14 @@ func (m *volatileMemory) CreateEnvironment(ctx context.Context, input Environmen
 	if input, err = NormalizeEnvironmentInput(input); err != nil {
 		return EnvironmentRecord{}, err
 	}
-	workspace := workspaceOrDefault(ctx, "")
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.createEnvironmentLocked(ctx, actor, workspaceOrDefault(ctx, ""), input)
+}
+
+// createEnvironmentLocked stores a normalized request under the held mutex. It
+// writes nothing before every check has passed.
+func (m *volatileMemory) createEnvironmentLocked(ctx context.Context, actor Actor, workspace string, input EnvironmentInput) (EnvironmentRecord, error) {
 	repositories, err := m.environmentRepositoriesLocked(workspace)
 	if err != nil {
 		return EnvironmentRecord{}, err
@@ -134,10 +141,13 @@ func (m *volatileMemory) UpdateEnvironment(ctx context.Context, id string, patch
 	if _, err := RequireActor(ctx); err != nil {
 		return EnvironmentRecord{}, err
 	}
-	workspace := workspaceOrDefault(ctx, "")
-	key := memoryScopedKey{workspace: workspace, id: strings.TrimSpace(id)}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.updateEnvironmentLocked(ctx, workspaceOrDefault(ctx, ""), strings.TrimSpace(id), patch)
+}
+
+func (m *volatileMemory) updateEnvironmentLocked(ctx context.Context, workspace, id string, patch EnvironmentPatch) (EnvironmentRecord, error) {
+	key := memoryScopedKey{workspace: workspace, id: id}
 	current, ok := m.environmentState.environments[key]
 	if !ok {
 		return EnvironmentRecord{}, &EnvironmentNotFoundError{ID: key.id}
@@ -170,6 +180,30 @@ func (m *volatileMemory) UpdateEnvironment(ctx context.Context, id string, patch
 	return EnvironmentRecords([]Environment{next}, m.environmentKeysLocked(workspace))[0], nil
 }
 
+// SetEnvironmentAutoFix implements EnvironmentStore.
+func (m *volatileMemory) SetEnvironmentAutoFix(ctx context.Context, id string, enabled bool) (EnvironmentRecord, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return EnvironmentRecord{}, err
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	key := memoryScopedKey{workspace: workspace, id: strings.TrimSpace(id)}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.environmentState.environments[key]
+	if !ok {
+		return EnvironmentRecord{}, &EnvironmentNotFoundError{ID: key.id}
+	}
+	next, payload, err := ApplyEnvironmentAutoFix(current, enabled)
+	if err != nil {
+		return EnvironmentRecord{}, err
+	}
+	if payload != nil {
+		m.environmentState.environments[key] = CloneEnvironment(next)
+		m.appendEventLocked(ctx, core.Event{Kind: EnvironmentUpdatedEvent, At: EnvironmentTime(time.Now()), Payload: payload})
+	}
+	return EnvironmentRecords([]Environment{next}, m.environmentKeysLocked(workspace))[0], nil
+}
+
 // ListEnvironments implements EnvironmentStore.
 func (m *volatileMemory) ListEnvironments(ctx context.Context, query EnvironmentListQuery) ([]Environment, error) {
 	m.mu.RLock()
@@ -194,14 +228,16 @@ func (m *volatileMemory) IssueEnvironmentKey(ctx context.Context, environmentID,
 	if label, err = NormalizeEnvironmentKeyLabel(label); err != nil {
 		return IssuedEnvironmentKey{}, err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.issueEnvironmentKeyLocked(ctx, actor, workspaceOrDefault(ctx, ""), strings.TrimSpace(environmentID), label)
+}
+
+func (m *volatileMemory) issueEnvironmentKeyLocked(ctx context.Context, actor Actor, workspace, environmentID, label string) (IssuedEnvironmentKey, error) {
 	issued, hash, err := MintEnvironmentKey(label, actor.ID, time.Now())
 	if err != nil {
 		return IssuedEnvironmentKey{}, err
 	}
-	workspace := workspaceOrDefault(ctx, "")
-	environmentID = strings.TrimSpace(environmentID)
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	environment, ok := m.environmentState.environments[memoryScopedKey{workspace: workspace, id: environmentID}]
 	if !ok {
 		return IssuedEnvironmentKey{}, &EnvironmentNotFoundError{ID: environmentID}
@@ -224,10 +260,12 @@ func (m *volatileMemory) RevokeEnvironmentKey(ctx context.Context, environmentID
 	if _, err := RequireActor(ctx); err != nil {
 		return err
 	}
-	workspace := workspaceOrDefault(ctx, "")
-	environmentID, keyID = strings.TrimSpace(environmentID), strings.TrimSpace(keyID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.revokeEnvironmentKeyLocked(ctx, workspaceOrDefault(ctx, ""), strings.TrimSpace(environmentID), strings.TrimSpace(keyID))
+}
+
+func (m *volatileMemory) revokeEnvironmentKeyLocked(ctx context.Context, workspace, environmentID, keyID string) error {
 	if _, ok := m.environmentState.environments[memoryScopedKey{workspace: workspace, id: environmentID}]; !ok {
 		return &EnvironmentNotFoundError{ID: environmentID}
 	}

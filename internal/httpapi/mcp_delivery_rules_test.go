@@ -138,6 +138,8 @@ var fa2ddeReached = []struct {
 		GET /v1/feedback-reports/{id}
 		GET /v1/environments
 		GET /v1/environments/suggestions
+		GET /v1/environment-proposals
+		GET /v1/environment-proposals/{proposal_id}
 		GET /v1/artifacts
 		GET /v1/artifacts/{id}`},
 	{[]core.Capability{core.CapabilityManageWorkspace}, `
@@ -176,6 +178,8 @@ var fa2ddeReached = []struct {
 		POST /v1/environments
 		POST /v1/environments/suggestions/ignore
 		PATCH /v1/environments/{id}
+		PATCH /v1/environments/{id}/auto-fix
+		POST /v1/environment-proposals/{proposal_id}/decision
 		POST /v1/environments/{id}/keys
 		DELETE /v1/environments/{id}/keys/{key_id}
 		POST /v1/monitor/observations
@@ -208,6 +212,7 @@ var fa2ddeReached = []struct {
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/documents
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions
 		POST /v1/workspaces/{workspace_id}/verification-kits/proposals
+		POST /v1/environment-proposals
 		POST /v1/requirements
 		POST /v1/requirements/{id}/versions
 		POST /v1/system-designs
