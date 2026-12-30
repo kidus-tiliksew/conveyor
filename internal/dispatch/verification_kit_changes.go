@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -39,8 +38,12 @@ const (
 	kitChangeUnchangedApproval = "Conveyor recorded no approval of the kit change."
 	kitChangeApprovedKits      = "The pull request changes or removes approved verification checks: "
 
+	// kitBaseMoved is the reason of a hold that a merge of the base branch into
+	// the pull request ends.
+	kitBaseMoved = "base_moved"
+
 	kitChangesReadLimit = 30 * time.Second
-	maxKitSnapshots     = 32
+	maxKitSnapshots     = 16
 )
 
 var (
@@ -155,12 +158,17 @@ func (d *Dispatcher) kitSnapshot(ctx context.Context, workspace, githubRepo, sha
 		return verification.KitSnapshot{}, &kitReadError{reason: "no_app"}
 	}
 	found := d.DiscoverKits(ctx, githubRepo, sha)
-	snapshot := verification.KitSnapshot{Revision: sha, ManifestHash: found.ManifestHash, Manifest: found.Manifest, Trees: found.Trees}
+	snapshot := verification.KitSnapshot{Revision: sha, ManifestHash: found.ManifestHash, Manifest: found.Manifest, Trees: found.Trees, Files: map[string]string{}}
+	for path, entry := range found.Entries {
+		if entry.Mode != "040000" {
+			snapshot.Files[path] = entry.Mode + " " + entry.BlobOID
+		}
+	}
 	switch {
 	case ctx.Err() != nil:
 		return verification.KitSnapshot{}, &kitReadError{reason: "transport", err: ctx.Err()}
 	case found.State == "no_manifest":
-		snapshot = verification.KitSnapshot{Revision: sha}
+		snapshot.ManifestHash, snapshot.Manifest, snapshot.Trees = "", nil, nil
 	case found.State == "present" && found.Manifest != nil && found.ManifestHash != "":
 	case found.State == "malformed" && found.ManifestHash != "":
 		// The manifest was read whole. Its faults are the commit's own.
@@ -173,43 +181,57 @@ func (d *Dispatcher) kitSnapshot(ctx context.Context, workspace, githubRepo, sha
 	return snapshot, nil
 }
 
-// kitComparisonPair names the commits that decide what the pull request
-// changes. The submission recorded the pair for its head. A head without a
-// record, or a pull request whose base now gives another merge base, is
-// compared from what GitHub shows now.
-func (d *Dispatcher) kitComparisonPair(ctx context.Context, githubRepo string, events []core.Event, pr github.PullRequest) (base, mergeBase string, err error) {
+// kitPair names the commits that decide a merge. base and fork are what the
+// approval binds: the base commit that the submission recorded and the commit
+// that the head branched from. tip is the base branch as it is now, which is
+// what the merge would change.
+type kitPair struct{ base, fork, tip string }
+
+// kitComparisonPair resolves the commits of one pull request. A head without a
+// record, or a base branch that now gives another branch point, binds that
+// branch point, so a later commit on the base branch does not void a decision.
+func (d *Dispatcher) kitComparisonPair(ctx context.Context, githubRepo string, task core.Task, events []core.Event, pr github.PullRequest) (kitPair, error) {
 	if pr.HeadSHA == "" {
-		return "", "", &kitReadError{reason: "head_unknown"}
+		return kitPair{}, &kitReadError{reason: "head_unknown"}
 	}
-	if d.MergeBase == nil {
-		return "", "", &kitReadError{reason: "no_app"}
+	if d.MergeBase == nil || d.KitBaseHead == nil {
+		return kitPair{}, &kitReadError{reason: "no_app"}
 	}
-	read := func(base string) (string, error) {
+	fork := func(base string) (string, error) {
 		found, err := d.MergeBase(ctx, githubRepo, base, pr.HeadSHA)
 		if err != nil {
 			return "", &kitReadError{reason: "comparison_unread", err: err}
 		}
 		return found, nil
 	}
-	recorded := store.RecordedHeadBase(events, pr.HeadSHA)
-	if recorded == "" && pr.BaseSHA == "" {
-		return "", "", &kitReadError{reason: "base_unknown"}
+	pair := kitPair{base: store.RecordedHeadBase(events, pr.HeadSHA), tip: pr.BaseSHA}
+	if !pr.Merged {
+		// GitHub can keep naming the base commit of the last push, so the
+		// branch itself says what the merge would change.
+		sha, state := d.KitBaseHead(ctx, githubRepo, cmp.Or(pr.BaseRef, task.BaseBranch))
+		if state != "present" {
+			return kitPair{}, &kitReadError{reason: cmp.Or(state, "unavailable")}
+		}
+		pair.tip = sha
 	}
-	if recorded == "" {
-		mergeBase, err = read(pr.BaseSHA)
-		return pr.BaseSHA, mergeBase, err
+	if pair.tip == "" {
+		return kitPair{}, &kitReadError{reason: "base_unknown"}
 	}
-	if mergeBase, err = read(recorded); err != nil || pr.BaseSHA == "" || pr.BaseSHA == recorded {
-		return recorded, mergeBase, err
+	var err error
+	if pair.fork, err = fork(pair.tip); err != nil || pair.base == pair.tip {
+		return pair, err
 	}
-	live, err := read(pr.BaseSHA)
-	if err != nil {
-		return "", "", err
+	if pair.base != "" {
+		recorded, err := fork(pair.base)
+		if err != nil {
+			return kitPair{}, err
+		}
+		if recorded == pair.fork {
+			return pair, nil
+		}
 	}
-	if live != mergeBase {
-		return pr.BaseSHA, live, nil
-	}
-	return recorded, mergeBase, nil
+	pair.base = pair.fork
+	return pair, nil
 }
 
 // kitContract is one approved source of protection with its identity.
@@ -265,39 +287,6 @@ func (d *Dispatcher) protectKit(ctx context.Context, workspace, githubRepo, kitI
 	return whole, contracts, nil
 }
 
-// laterKits finds changes to the files of an approved kit that the base branch
-// declared after the head branched. Most pull requests stop at the first
-// check, because the base branch declares no such kit.
-func (d *Dispatcher) laterKits(ctx context.Context, workspace, githubRepo string, change store.VerificationKitChange, pr github.PullRequest, base verification.KitSnapshot, protected map[string]verification.KitProtection) (later []verification.KitChange, tip verification.KitSnapshot, paths []string, err error) {
-	sha := cmp.Or(pr.BaseSHA, change.BaseSHA)
-	if sha == change.MergeBaseSHA || base.ManifestHash != "" && base.Manifest == nil {
-		return nil, tip, nil, nil
-	}
-	if tip, err = d.kitSnapshot(ctx, workspace, githubRepo, sha); err != nil {
-		return nil, tip, nil, err
-	}
-	for _, id := range slices.Sorted(maps.Keys(protected)) {
-		if base.Declares(id) || !tip.Declares(id) {
-			continue
-		}
-		if paths == nil {
-			if d.KitChangedPaths == nil {
-				return nil, tip, nil, &kitReadError{reason: "no_app"}
-			}
-			if paths, err = d.KitChangedPaths(ctx, githubRepo, sha, change.HeadSHA); err != nil {
-				return nil, tip, nil, &kitReadError{reason: "comparison_unread", err: err}
-			}
-			paths = append([]string{}, paths...)
-		}
-		found, err := verification.CompareLaterKit(tip, id, protected[id], paths)
-		if err != nil {
-			return nil, tip, nil, err
-		}
-		later = append(later, found...)
-	}
-	return later, tip, paths, nil
-}
-
 // compareKitsForMerge finds the protected differences of one pull request and
 // the approvals that protect them. It reads GitHub only for a repository with
 // an approved kit, and the approved commits only for a kit that differs.
@@ -306,45 +295,48 @@ func (d *Dispatcher) compareKitsForMerge(ctx context.Context, kits store.Verific
 	change := store.VerificationKitChange{WorkspaceID: workspace, Repository: task.Repo, TaskID: task.ID, PullRequest: pr.Number, HeadSHA: pr.HeadSHA, ApprovalIDs: []string{}, Changes: []verification.KitChange{}}
 	ctx, cancel := context.WithTimeout(ctx, kitChangesReadLimit)
 	defer cancel()
-	var err error
-	if change.BaseSHA, change.MergeBaseSHA, err = d.kitComparisonPair(ctx, githubRepo, events, pr); err != nil {
-		return change, err
-	}
-	base, err := d.kitSnapshot(ctx, workspace, githubRepo, change.MergeBaseSHA)
+	pair, err := d.kitComparisonPair(ctx, githubRepo, task, events, pr)
 	if err != nil {
 		return change, err
 	}
-	head, err := d.kitSnapshot(ctx, workspace, githubRepo, change.HeadSHA)
-	if err != nil {
+	change.BaseSHA, change.MergeBaseSHA = pair.base, pair.fork
+	var commits verification.KitComparison
+	if commits.Fork, err = d.kitSnapshot(ctx, workspace, githubRepo, pair.fork); err != nil {
 		return change, err
 	}
-	protected := map[string]verification.KitProtection{}
+	if commits.Base, err = d.kitSnapshot(ctx, workspace, githubRepo, pair.tip); err != nil {
+		return change, err
+	}
+	if commits.Head, err = d.kitSnapshot(ctx, workspace, githubRepo, change.HeadSHA); err != nil {
+		return change, err
+	}
+	// Most pull requests touch no approved kit, and this pass needs no approved
+	// commit to tell.
+	touched := []string{}
 	for _, approval := range approvals {
-		protected[approval.KitID] = verification.KitProtection{Whole: true}
+		if slices.Contains(touched, approval.KitID) {
+			continue
+		}
+		found, err := commits.Compare(map[string]verification.KitProtection{approval.KitID: {Whole: true}})
+		var unsettled *verification.UnsettledKitError
+		if err != nil && !errors.As(err, &unsettled) {
+			return change, err
+		}
+		if err != nil || len(found) > 0 {
+			touched = append(touched, approval.KitID)
+		}
 	}
-	candidates, err := verification.CompareKits(base, head, protected)
-	if err != nil {
-		return change, err
-	}
-	later, tip, paths, err := d.laterKits(ctx, workspace, githubRepo, change, pr, base, protected)
-	if err != nil || len(candidates)+len(later) == 0 {
-		return change, err
+	if len(touched) == 0 {
+		return change, nil
 	}
 	merged, err := kits.MergedVerificationKitChanges(ctx, task.Repo)
 	if err != nil {
 		return change, err
 	}
-	protected = map[string]verification.KitProtection{}
+	protected := map[string]verification.KitProtection{}
 	sources := map[string][]kitContract{}
-	for _, candidate := range append(candidates, later...) {
-		if _, done := protected[candidate.KitID]; done {
-			continue
-		}
-		declared := base
-		if tip.Declares(candidate.KitID) && !base.Declares(candidate.KitID) {
-			declared = tip
-		}
-		whole, contracts, err := d.protectKit(ctx, workspace, githubRepo, candidate.KitID, declared, approvals, merged)
+	for _, id := range touched {
+		whole, contracts, err := d.protectKit(ctx, workspace, githubRepo, id, commits.Base, approvals, merged)
 		if err != nil {
 			return change, err
 		}
@@ -354,21 +346,17 @@ func (d *Dispatcher) compareKitsForMerge(ctx context.Context, kits store.Verific
 				protection.Contracts = append(protection.Contracts, source.contract)
 			}
 		}
-		protected[candidate.KitID], sources[candidate.KitID] = protection, contracts
+		protected[id], sources[id] = protection, contracts
 	}
-	if change.Changes, err = verification.CompareKits(base, head, protected); err != nil {
+	found, err := commits.Compare(protected)
+	var unsettled *verification.UnsettledKitError
+	if errors.As(err, &unsettled) {
+		return change, &kitReadError{reason: kitBaseMoved, err: unsettled}
+	}
+	if err != nil {
 		return change, err
 	}
-	for i, candidate := range later {
-		if i > 0 && later[i-1].KitID == candidate.KitID {
-			continue
-		}
-		found, err := verification.CompareLaterKit(tip, candidate.KitID, protected[candidate.KitID], paths)
-		if err != nil {
-			return change, err
-		}
-		change.Changes = append(change.Changes, found...)
-	}
+	change.Changes = found
 	for _, difference := range change.Changes {
 		for _, source := range sources[difference.KitID] {
 			if source.contract == nil || protected[difference.KitID].Whole || source.contract.Covers(difference) {
@@ -445,6 +433,11 @@ func (d *Dispatcher) kitChanges(ctx context.Context, task core.Task, githubRepo 
 
 func (c VerificationKitChanges) unavailable(reason string) VerificationKitChanges {
 	c.State, c.Reason = KitChangesUnavailable, reason
+	if reason == kitBaseMoved {
+		c.Message = "The base branch and the pull request both changed the same part of an approved verification check, so Conveyor cannot tell what would merge."
+		c.NextStep = core.OperatorStep("Ask the agent to merge the base branch into the pull request and submit it again.", "conveyor task status "+c.TaskID)
+		return c
+	}
 	if reason == "no_pull_request" {
 		c.Message = "The task has no pull request to compare with the approved verification checks."
 		return c

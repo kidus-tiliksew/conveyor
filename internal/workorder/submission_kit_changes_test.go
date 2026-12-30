@@ -38,6 +38,7 @@ func TestSubmissionReportsAHeldKitChange(t *testing.T) {
 		return github.PullRequest{Number: 1, State: "open", BaseSHA: base, HeadSHA: head}, nil
 	}
 	f.service.Dispatcher.MergeBase = func(context.Context, string, string, string) (string, error) { return base, nil }
+	f.service.Dispatcher.KitBaseHead = func(context.Context, string, string) (string, string) { return base, "present" }
 	f.service.Dispatcher.DiscoverKits = func(_ context.Context, _, sha string) github.VerificationDiscovery {
 		switch sha {
 		case base:

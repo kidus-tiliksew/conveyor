@@ -2,7 +2,9 @@ package dispatch
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -72,15 +74,35 @@ func (f *kitForgeFixture) mergeBase(_ context.Context, _, base, _ string) (strin
 // declare gives a commit a manifest and the kit's files by blob.
 func (f *kitForgeFixture) declare(sha, manifest string, files map[string]string) string {
 	f.t.Helper()
+	inFolder := map[string]string{}
+	for name, blob := range files {
+		inFolder["kits/checkout/"+name] = blob
+	}
+	return f.commit(sha, manifest, inFolder)
+}
+
+// commit gives a commit a manifest, or none, and all its files by blob.
+func (f *kitForgeFixture) commit(sha, manifest string, files map[string]string) string {
+	f.t.Helper()
+	entries := map[string]verification.TreeEntry{}
+	for name, blob := range files {
+		entries[name] = verification.TreeEntry{Mode: "100755", Path: name, BlobOID: blob}
+	}
+	if manifest == "" {
+		f.revisions[sha] = githubtrigger.VerificationDiscovery{Revision: sha, State: "no_manifest", Entries: entries}
+		return ""
+	}
 	m, err := verification.Parse(strings.NewReader(manifest), nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	tree := []verification.TreeEntry{}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		tree = append(tree, verification.TreeEntry{Mode: "100755", Path: name, BlobOID: files[name]})
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		if name, inside := strings.CutPrefix(path, m.Kits[0].Path+"/"); inside {
+			tree = append(tree, verification.TreeEntry{Mode: "100755", Path: name, BlobOID: files[path]})
+		}
 	}
-	f.revisions[sha] = githubtrigger.VerificationDiscovery{Revision: sha, State: "present", ManifestHash: "hash-" + sha, Manifest: m, Trees: map[string][]verification.TreeEntry{"checkout": tree}}
+	f.revisions[sha] = githubtrigger.VerificationDiscovery{Revision: sha, State: "present", Entries: entries, ManifestHash: fmt.Sprintf("%x", sha256.Sum256([]byte(manifest))), Manifest: m, Trees: map[string][]verification.TreeEntry{"checkout": tree}}
 	digest, err := verification.ContentDigest(m.Kits[0], tree)
 	if err != nil {
 		f.t.Fatal(err)
@@ -149,6 +171,7 @@ func newKitMergeFixture(t *testing.T, atGate bool) *kitMergeFixture {
 		}
 		return f.kits.discover(ctx, repo, sha)
 	}
+	f.d.KitBaseHead = func(context.Context, string, string) (string, string) { return f.pr.BaseSHA, "present" }
 	f.d.ReadCommitChecks = NoChecksReportedForTest
 	f.pr = githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", BaseSHA: kitBase, HeadSHA: kitHead, HeadRef: f.task.Branch, URL: "https://github.test/acme/app/pull/7"}
 	f.d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return f.pr, nil }
@@ -459,7 +482,7 @@ func TestKitChangeComparesTheWholeChange(t *testing.T) {
 	}
 	// Another base commit with another merge base is another comparison.
 	f.kits.bases[later] = judged
-	if changes := f.read(t); changes.BaseSHA != later || changes.State != KitChangesUnchanged {
+	if changes := f.read(t); changes.BaseSHA != judged || changes.State != KitChangesUnchanged {
 		t.Fatalf("a stale pair was used: %+v", changes)
 	}
 	// A refreshed head has no submission record of its own.
@@ -467,34 +490,106 @@ func TestKitChangeComparesTheWholeChange(t *testing.T) {
 	refreshed := kitSHA("a")
 	f.kits.declare(refreshed, kitFixtureManifest, map[string]string{"pay.sh": kitSHA("2")})
 	f.pr.HeadSHA = refreshed
-	if changes := f.read(t); changes.BaseSHA != later || changes.HeadSHA != refreshed || changes.State != KitChangesApprovalRequired {
+	if changes := f.read(t); changes.BaseSHA != kitBranchPoint || changes.HeadSHA != refreshed || changes.State != KitChangesApprovalRequired {
 		t.Fatalf("refreshed head: %+v", changes)
 	}
 }
 
-// The base branch can declare and approve a kit after the head branched. A
-// change to a script that the kit now uses still needs a person.
-func TestKitChangeProtectsAKitDeclaredAfterTheBranchPoint(t *testing.T) {
+// The base branch can declare an approved kit, or move it to another folder,
+// after the head branched. A change to a script that the kit uses now needs a
+// person on both merge paths. The script that they approved stays protected
+// after it merges.
+//
+// case: req-verification-kits AC-12.1
+func TestKitChangeProtectsAKitThatTheBaseChangedAfterTheBranchPoint(t *testing.T) {
+	const script, old = "kits/checkout/pay.sh", "kits/old/pay.sh"
+	inOldFolder := strings.Replace(kitFixtureManifest, "path: kits/checkout", "path: kits/old", 1)
+	for name, forkManifest := range map[string]string{"declared later": "", "moved folder": inOldFolder} {
+		for _, atGate := range []bool{true, false} {
+			f := newKitMergeFixture(t, atGate)
+			files := func(blob string, more ...string) map[string]string {
+				out := map[string]string{script: blob, old: kitSHA("1"), "README.md": kitSHA("1"), "kits/checkout-other/pay.sh": kitSHA("1")}
+				for _, path := range more {
+					out[path] = kitSHA("3")
+				}
+				return out
+			}
+			f.approvals.approved = nil
+			f.approvals.approve("vkp_current", kitBase, f.kits.commit(kitBase, kitFixtureManifest, files(kitSHA("1"))))
+			f.kits.commit(kitBranchPoint, forkManifest, files(kitSHA("1")))
+
+			f.kits.commit(kitHead, forkManifest, files(kitSHA("1"), "README.md", old, "kits/checkout-other/pay.sh", "kits/checkout/notes.md"))
+			if changes := f.read(t); changes.State != KitChangesUnchanged {
+				t.Fatalf("%s: unrelated files are held: %+v", name, changes)
+			}
+			f.d.kitSnapshots = kitSnapshotCache{}
+			f.kits.commit(kitHead, forkManifest, files(kitSHA("2"), "README.md"))
+			if err := f.merge(); err == nil {
+				t.Fatalf("%s: the script merged", name)
+			}
+			f.untouched(t, name)
+			changes := f.read(t)
+			if changes.State != KitChangesApprovalRequired || !slices.Equal(changes.Kits[0].Paths, []string{"pay.sh"}) || len(changes.Kits[0].Changes) != 1 ||
+				changes.Kits[0].Changes[0].After != "100755 "+kitSHA("2") || !slices.Equal(changes.ApprovalIDs, []string{"vkp_current"}) {
+				t.Fatalf("%s: %+v", name, changes)
+			}
+			if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, f.decision(changes)); err != nil {
+				t.Fatal(err)
+			}
+			if atGate {
+				if err := f.merge(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if f.merges != 1 {
+				t.Fatalf("%s: %d merges after the approval", name, f.merges)
+			}
+
+			landed, next := kitSHA("6"), kitSHA("5")
+			f.kits.commit(landed, kitFixtureManifest, files(kitSHA("2")))
+			f.kits.commit(next, kitFixtureManifest, files(kitSHA("7")))
+			f.kits.bases[landed] = landed
+			f.task = f.approvedTask(t, "kit-next", next)
+			f.submitted(t, f.task.ID, map[string]any{"number": 8, "base_sha": landed, "head_sha": next})
+			f.pr = githubtrigger.PullRequest{Number: 8, State: "open", Mergeable: "MERGEABLE", BaseSHA: landed, HeadSHA: next}
+			f.merges = 0
+			if err := f.merge(); !errors.Is(err, ErrKitChangeHeld) {
+				t.Fatalf("%s: the approved replacement is not protected: %v", name, err)
+			}
+			f.untouched(t, name+", second pull request")
+		}
+	}
+}
+
+// When both sides changed one approved script, no commit shows what would
+// merge, so a person cannot approve it yet.
+func TestKitChangeHoldsWhenBothSidesChangedOneScript(t *testing.T) {
 	f := newKitMergeFixture(t, false)
-	f.kits.declare(kitBase, kitFixtureManifest, map[string]string{"pay.sh": kitSHA("1")})
-	none := githubtrigger.VerificationDiscovery{State: "no_manifest"}
-	f.kits.revisions[kitBranchPoint], f.kits.revisions[kitHead] = none, none
-	changed := []string{"README.md", "kits/checkout-other/pay.sh"}
-	f.d.KitChangedPaths = func(context.Context, string, string, string) ([]string, error) { return changed, nil }
-	if changes := f.read(t); changes.State != KitChangesUnchanged {
-		t.Fatalf("an unrelated change is held: %+v", changes)
-	}
-	changed = append(changed, "kits/checkout/pay.sh", "kits/checkout/notes.md")
-	if changes := f.read(t); changes.State != KitChangesApprovalRequired || !slices.Equal(changes.Kits[0].Paths, []string{"pay.sh"}) || !slices.Equal(changes.ApprovalIDs, []string{"vkp_first"}) {
-		t.Fatalf("the later kit is not protected: %+v", changes)
-	}
-	f.d.KitChangedPaths = func(context.Context, string, string, string) ([]string, error) {
-		return nil, errors.New("too many files")
+	later := kitSHA("f")
+	f.kits.bases[later] = kitBranchPoint
+	f.approvals.approve("vkp_later", later, f.kits.declare(later, kitFixtureManifest, map[string]string{"pay.sh": kitSHA("3")}))
+	// GitHub still names the base commit of the last push.
+	f.d.KitBaseHead = func(_ context.Context, _, branch string) (string, string) {
+		if branch != "main" {
+			t.Errorf("reads branch %q", branch)
+		}
+		return later, "present"
 	}
 	if err := f.merge(); refusalCode(err) != MergeKitChangesUnreadCode {
-		t.Fatalf("without the changed files: %v", err)
+		t.Fatal(err)
 	}
-	f.untouched(t, "later kit")
+	changes := f.read(t)
+	if changes.State != KitChangesUnavailable || changes.Reason != kitBaseMoved || changes.NextStep == nil {
+		t.Fatalf("%+v", changes)
+	}
+	if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, f.decision(changes)); refusalCode(err) != MergeKitChangesUnreadCode {
+		t.Fatalf("approval: %v", err)
+	}
+	f.untouched(t, "both sides")
+	f.d.KitBaseHead = func(context.Context, string, string) (string, string) { return "", "rate_limited" }
+	if changes := f.read(t); changes.State != KitChangesUnavailable || changes.Reason != "rate_limited" {
+		t.Fatalf("an unread base branch: %+v", changes)
+	}
 }
 
 // The base can hold more than a person approved. The approved commit shows

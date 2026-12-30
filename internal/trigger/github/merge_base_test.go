@@ -2,7 +2,6 @@ package github
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -24,23 +23,6 @@ func TestMergeBaseReadsOnlyACompleteAnswer(t *testing.T) {
 		})
 		if got != c.want || (err == nil) != (c.want != "") {
 			t.Errorf("%s: %q, %v", c.name, got, err)
-		}
-	}
-}
-
-func TestTouchedPathsNamesBothEndsOfARename(t *testing.T) {
-	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	read := func(body string) ([]string, error) {
-		return touchedPaths(context.Background(), "org/app", base, head, func(context.Context, ...string) ([]byte, error) { return []byte(body), nil })
-	}
-	got, err := read(`{"files":[{"filename":"new.sh","previous_filename":"old.sh"},{"filename":"a.go"}]}`)
-	if err != nil || !slices.Equal(got, []string{"new.sh", "old.sh", "a.go"}) {
-		t.Fatal(got, err)
-	}
-	full := `{"files":[` + strings.TrimSuffix(strings.Repeat(`{"filename":"a"},`, compareFileLimit), ",") + `]}`
-	for _, body := range []string{full, `{}`, `{"files":[{}]}`, `x`} {
-		if got, err := read(body); err == nil {
-			t.Errorf("%.30s reads as %d paths", body, len(got))
 		}
 	}
 }
