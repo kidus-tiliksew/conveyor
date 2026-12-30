@@ -154,6 +154,24 @@ test('Add area waits for the agent to read the code, then asks what must stay', 
   })
 })
 
+test('a goal for new code never answers the goal for existing code', async ({ page }) => {
+  const server = await open(page, '/w/demo/start')
+  const first = page.getByRole('radio', { name: 'A website where customers can book or buy' })
+  await first.check()
+  await page.getByRole('radio', { name: 'From code I have' }).check()
+  await page.getByRole('radio', { name: 'From nothing' }).check()
+  await expect(first).toBeChecked()
+  await page.getByRole('radio', { name: 'From code I have' }).check()
+  await page.getByRole('button', { name: 'Start', exact: true }).click()
+  await expect(heading(page, 'Let your agent read bakery first')).toBeVisible()
+  server.add('int_new', { ...server.state('int_new'), existing_behavior: 'Customers read the menu.' }, 2)
+  await page.getByRole('button', { name: 'Show what the agent saved' }).click()
+  await page.getByRole('button', { name: 'Skip this question' }).click()
+  await expect(heading(page, 'What do you want to add or change?')).toBeVisible()
+  await expect(page.getByRole('radio', { name: 'People can do something new' })).not.toBeChecked()
+  await expect(next(page)).toBeDisabled()
+})
+
 test('the outline edits in place, and a removal settles every broken link first', async ({ page }) => {
   // The second ID is also the name of a property that every object inherits.
   const named = { ...agentState().decisions[0], id: 'constructor', statement: 'Payments stay in one module.' }
@@ -523,12 +541,20 @@ test('a repository that is only selected blocks Build until it is saved or put b
   await expect(page.getByRole('alert')).toContainText('The server is busy.')
   await expect(repository).toHaveValue('shop')
   await expect(build).toBeDisabled()
+  // After a conflict, the latest draft shows its own repository and nothing waits.
+  server.add('int_agent', server.state('int_agent'), 4)
+  await page.getByRole('button', { name: 'Use this repository' }).click()
+  await page.getByRole('button', { name: 'Show the latest draft' }).click()
+  await expect(repository).toHaveValue('bakery')
+  await expect(build).toBeEnabled()
+  await repository.selectOption('shop')
+  await expect(build).toBeDisabled()
   await page.getByRole('button', { name: 'Use this repository' }).click()
   await expect(build).toBeEnabled()
   await expect(page.getByText(/^In shop\./)).toBeVisible()
   await build.click()
   await expect(page).toHaveURL(/\/requirements/)
-  expect(server.writes.at(-1)?.body).toMatchObject({ expected_revision: 2, review_digest: 'digest-2-3' })
+  expect(server.writes.at(-1)?.body).toMatchObject({ expected_revision: 5, review_digest: 'digest-5-3' })
 })
 
 test('a lost right to build closes the review and forgets what was accepted', async ({ page }) => {

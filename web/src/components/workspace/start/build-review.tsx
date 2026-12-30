@@ -91,6 +91,8 @@ export function BuildReview({
     setAnswer(undefined)
     setAccepted(new Set())
     setRefused([])
+    // The repository field goes with the review and comes back at the saved name.
+    setPicked(undefined)
   }, [])
 
   // `reading` asks for one more read of the same revision.

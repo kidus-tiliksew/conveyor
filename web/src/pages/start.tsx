@@ -748,7 +748,11 @@ function Step({
               value=""
               busy={busy}
               action="Start"
-              onChoose={(repository) => void commit(emptyInterview('existing', repository), 'Repository', repository)}
+              onChoose={async (repository) => {
+                // The goal question of new code has the same ID and other choices.
+                if (await commit(emptyInterview('existing', repository), 'Repository', repository))
+                  onSaved(goalQuestion('new').id)
+              }}
             />
           </div>
         )}
