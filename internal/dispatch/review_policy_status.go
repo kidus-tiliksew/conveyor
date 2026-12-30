@@ -14,7 +14,6 @@ package dispatch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -82,10 +81,10 @@ func (d *Dispatcher) EvaluatePolicyAtHead(ctx context.Context, task core.Task, h
 	if err != nil {
 		return PolicyEvaluation{}, err
 	}
-	recorded := approvingAgentReviewsAt(events, head)
+	recorded := store.ApprovingAgentReviewsAt(events, head)
 	evaluation := PolicyEvaluation{
 		Enforced: true, Head: head, Tier: approvals.Tier, Approvals: approvals,
-		RequiredAgentReviews: max(approvals.Requirements.AgentReviews, 1), RecordedAgentReviews: recorded,
+		RequiredAgentReviews: store.RequiredAgentReviews(approvals.Requirements), RecordedAgentReviews: recorded,
 	}
 	evaluation.Met = head != "" && approvals.Status.Satisfied && recorded >= evaluation.RequiredAgentReviews
 	return evaluation, nil
@@ -132,100 +131,6 @@ func (d *Dispatcher) observedMergeBypass(ctx context.Context, task core.Task, gi
 		RequiredAgentReviews: evaluation.RequiredAgentReviews, RecordedAgentReviews: evaluation.RecordedAgentReviews,
 		MissingAgentReviews: evaluation.MissingAgentReviews(),
 	}, nil
-}
-
-// approvingAgentReviewsAt counts the approving seats of the latest settled
-// review round when that round approved head, and 0 otherwise: a round that
-// requested changes, or approved another head, leaves head without review.
-//
-// A proven clean rebase moves an approval to a head that no round reviewed.
-// Its review.refresh_skipped event names both heads, and the count follows
-// such events back, newest first, to the round that approved the first head of
-// the chain (req-risk-based-review AC-8.9). The chain must be unbroken: an
-// event for another head, a malformed one, or any bounce or other skip after
-// the round answers 0. One newer than the rebase counts too, because it ends
-// what the rebase carried. A skip with any other reason is no evidence. Only the
-// seats of a real round are counted, and no human approval is read here, so
-// none carries (AC-8.6).
-func approvingAgentReviewsAt(events []core.Event, head string) int {
-	if head == "" {
-		return 0
-	}
-	followed, broken := false, false
-	for i := len(events) - 1; i >= 0; i-- {
-		switch events[i].Kind {
-		case "review.refresh_skipped":
-			var skip struct {
-				Reason       string `json:"reason_code"`
-				ApprovedHead string `json:"approved_head"`
-				NewHead      string `json:"new_head"`
-			}
-			if json.Unmarshal(events[i].Payload, &skip) != nil {
-				return 0
-			}
-			if skip.Reason != store.RefreshReasonCleanRebase {
-				if followed {
-					return 0
-				}
-				broken = true
-				continue
-			}
-			if broken || skip.NewHead != head || skip.ApprovedHead == "" || skip.ApprovedHead == head {
-				return 0
-			}
-			head, followed = skip.ApprovedHead, true
-		case "review.advisory_polish_fast_closed":
-			var closed struct {
-				BaselineSHA string `json:"baseline_sha"`
-				HeadSHA     string `json:"head_sha"`
-			}
-			if json.Unmarshal(events[i].Payload, &closed) != nil {
-				return 0
-			}
-			if broken || closed.HeadSHA != head || closed.BaselineSHA == "" {
-				return 0
-			}
-			head, followed = closed.BaselineSHA, true
-		case "pipeline.bounced":
-			if followed {
-				return 0
-			}
-			broken = true
-		case "review.round_completed":
-			var round struct {
-				Verdict         string `json:"verdict"`
-				ApprovedHeadSHA string `json:"approved_head_sha"`
-				Reviews         []struct {
-					ReviewSeat        int    `json:"review_seat"`
-					Verdict           string `json:"verdict"`
-					ReviewedCommitSHA string `json:"reviewed_commit_sha"`
-				} `json:"reviews"`
-				CarriedSeats []core.CarriedSeatApproval `json:"carried_seats"`
-			}
-			if json.Unmarshal(events[i].Payload, &round) != nil || round.Verdict != "approve" || round.ApprovedHeadSHA != head {
-				return 0
-			}
-			count := 0
-			countedSeats := make(map[int]bool, len(round.Reviews)+len(round.CarriedSeats))
-			for _, review := range round.Reviews {
-				if review.Verdict == "approve" && (review.ReviewedCommitSHA == "" || review.ReviewedCommitSHA == head) {
-					count++
-					if review.ReviewSeat > 0 {
-						countedSeats[review.ReviewSeat] = true
-					}
-				}
-			}
-			for _, cs := range round.CarriedSeats {
-				if cs.SeatIndex < 1 || strings.TrimSpace(cs.ApprovedHeadSHA) == "" || countedSeats[cs.SeatIndex] {
-					continue
-				}
-				countedSeats[cs.SeatIndex] = true
-				count++
-			}
-			return count
-		}
-	}
-	return 0
 }
 
 // ratedHead is the head of the task's latest path rating: the head its

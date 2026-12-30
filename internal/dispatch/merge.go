@@ -83,24 +83,7 @@ func (d *Dispatcher) reviewedHeadFromEvents(ctx context.Context, taskID string) 
 	if err != nil {
 		return "", &reviewedHeadReadError{taskID: taskID, err: err}
 	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Kind != "review.round_completed" && events[i].Kind != "review.completed" {
-			continue
-		}
-		var payload struct {
-			ApprovedHeadSHA   string `json:"approved_head_sha"`
-			ReviewedCommitSHA string `json:"reviewed_commit_sha"`
-		}
-		if json.Unmarshal(events[i].Payload, &payload) == nil {
-			if payload.ApprovedHeadSHA != "" {
-				return payload.ApprovedHeadSHA, nil
-			}
-			if payload.ReviewedCommitSHA != "" {
-				return payload.ReviewedCommitSHA, nil
-			}
-		}
-	}
-	return "", nil
+	return store.LatestReviewedHead(events), nil
 }
 
 // observedMergeExpectedHead is the head an observed forge merge must match.
@@ -489,7 +472,7 @@ func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Conf
 	if err != nil {
 		return false, err
 	}
-	if approvingAgentReviewsAt(events, task.ApprovedHeadSHA) < atNew.RequiredAgentReviews {
+	if store.ApprovingAgentReviewsAt(events, task.ApprovedHeadSHA) < atNew.RequiredAgentReviews {
 		return false, nil
 	}
 	paths := rated.paths

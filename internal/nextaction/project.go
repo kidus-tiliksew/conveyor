@@ -479,6 +479,7 @@ func varsFor(in Input, row built) Vars {
 	}
 	if row.kind == KindReviewBounceLimit {
 		vars.Attempts = in.BounceCount
+		vars.AgentApprovalNeeded = in.AgentReviews.Short()
 	}
 	for i, blocker := range in.Blockers {
 		if i > 0 {

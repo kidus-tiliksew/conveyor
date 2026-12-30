@@ -100,11 +100,9 @@ func ReviewSourcedBounceLimit(source string) bool {
 	return source == "" || source == ReviewOutputInvalidSource
 }
 
-// NextActionUnreviewedApproveRefusal is the one predicate that refuses an
-// approve at a gate no review reached. The review route and the next action
-// both call it with the awaiting task and the recorded gate source, so the
-// offer and the route agree (component-next-action invariant 7;
-// req-operator-next-action AC-1.4). It returns ApproveWithoutReviewRefusal,
+// NextActionUnreviewedApproveRefusal refuses an approve at a gate no review
+// reached. NextActionApproveRefusal applies it for the review route and the
+// next action, with the awaiting task and the recorded gate source. It returns ApproveWithoutReviewRefusal,
 // or empty when the predicate admits the approve:
 //
 //   - At review_bounce_limit, an approve is admitted only when the recorded
@@ -132,6 +130,47 @@ func NextActionUnreviewedApproveRefusal(task Task, gateSource string) string {
 		return ApproveWithoutReviewRefusal
 	}
 	return ""
+}
+
+// AgentApprovalNeededCode is the refusal code of an approve at the review
+// bounce limit while the enforced risk rules still need an agent approval. The
+// review route answers 409 with it, and the next action states it in
+// details.refusals.
+const AgentApprovalNeededCode = "agent_approval_needed"
+
+// AgentApprovalNeededRefusal is the plain sentence of AgentApprovalNeededCode.
+const AgentApprovalNeededRefusal = "The task still needs agent approval. You can ask for changes or reject the task."
+
+// AgentReviewCount is what an enforcing task's head needs and has in approving
+// agent reviews. The zero value belongs to a task that needs no such count.
+type AgentReviewCount struct {
+	Required int
+	Recorded int
+}
+
+// Short reports whether the head lacks an approving agent review it needs.
+func (c AgentReviewCount) Short() bool { return c.Recorded < c.Required }
+
+// NextActionApproveRefusal is the one predicate that refuses an approve at a
+// gate review did not approve. The review route and the next action both call
+// it, so a person is never offered an approve that the route refuses. It
+// returns the refusal's sentence and code, both empty when it admits the
+// approve.
+//
+// A gate no review reached refuses first, as NextActionUnreviewedApproveRefusal
+// states. At a review-sourced bounce limit, an enforcing task whose head lacks
+// agent approvals is refused too: the merge policy would refuse every later
+// merge of that head, and an approved task cannot be sent back for changes.
+// Missing human approvals refuse nothing here, because people can still give
+// them after the approve.
+func NextActionApproveRefusal(task Task, gateSource string, reviews AgentReviewCount) (text, code string) {
+	if text := NextActionUnreviewedApproveRefusal(task, gateSource); text != "" {
+		return text, ApproveWithoutReviewCode
+	}
+	if task.State == TaskAwaiting && task.GateKind == GateKindReviewBounceLimit && reviews.Short() {
+		return AgentApprovalNeededRefusal, AgentApprovalNeededCode
+	}
+	return "", ""
 }
 
 // NextActionSupersessionRefusal refuses an approve when the gate was entered

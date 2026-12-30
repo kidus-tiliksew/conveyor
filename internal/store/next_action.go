@@ -141,6 +141,14 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 	if err != nil {
 		return nil, err
 	}
+	// Only the question, choices, and refusals read the agent review count,
+	// and a compact read states none of them.
+	agentReviews := map[string]core.AgentReviewCount{}
+	if !opts.CompactOnly {
+		if agentReviews, err = readAgentReviewCounts(ctx, st, tasks, histories); err != nil {
+			return nil, err
+		}
+	}
 	planRiskOrders, err := readAssemblerPlanRiskOrders(ctx, st, tasks, specs)
 	if err != nil {
 		return nil, err
@@ -166,6 +174,7 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 		input.Blocks = dependencies.blocks[task.ID]
 
 		input.CheckStatus = checkStatuses[task.ID]
+		input.AgentReviews = agentReviews[task.ID]
 		if approvals, ok := riskApprovals[task.ID]; ok {
 			input.RiskHumanApprovals = approvals.Required
 			input.RiskApprovals = &approvals
@@ -1005,28 +1014,41 @@ func recordedFindingDispute(events []core.Event) *nextaction.FindingDisputeDetai
 // intervention (component-next-action invariant 7).
 var ErrApproveWithoutReview = errors.New(core.ApproveWithoutReviewRefusal)
 
-// UnreviewedApproveRefusal applies core.NextActionUnreviewedApproveRefusal to
-// an awaiting task with the gate source the next action folds, read through
-// the same ListNextActionHistory, so the review route refuses exactly the
-// approve the next action withholds. It returns ErrApproveWithoutReview when
-// the predicate refuses, and the read's error when the source cannot be read;
-// it writes nothing.
-func UnreviewedApproveRefusal(ctx context.Context, st NextActionInputStore, task core.Task) error {
+// ErrAgentApprovalNeeded refuses an approve at the review bounce limit while an
+// enforcing task's head lacks agent approvals. The review route answers 409
+// with core.AgentApprovalNeededCode and records no intervention.
+var ErrAgentApprovalNeeded = errors.New(core.AgentApprovalNeededRefusal)
+
+// ApproveRefusal applies core.NextActionApproveRefusal to an awaiting task
+// with the gate source and the agent review count that the next action reads,
+// so the review route refuses exactly the approve the next action withholds.
+// It returns ErrApproveWithoutReview or ErrAgentApprovalNeeded when the
+// predicate refuses, and the read's error when an input cannot be read. It
+// writes nothing.
+func ApproveRefusal(ctx context.Context, st ApproveRefusalStore, task core.Task) error {
 	if task.State != core.TaskAwaiting {
 		return nil
 	}
-	source := ""
+	source, reviews := "", core.AgentReviewCount{}
 	if task.GateKind == core.GateKindReviewBounceLimit {
 		histories, err := st.ListNextActionHistory(ctx, []string{task.ID})
 		if err != nil {
 			return err
 		}
-		source = histories[task.ID].GateSource
+		counts, err := readAgentReviewCounts(ctx, st, []core.Task{task}, histories)
+		if err != nil {
+			return err
+		}
+		source, reviews = histories[task.ID].GateSource, counts[task.ID]
 	}
-	if core.NextActionUnreviewedApproveRefusal(task, source) != "" {
+	switch _, code := core.NextActionApproveRefusal(task, source, reviews); code {
+	case "":
+		return nil
+	case core.AgentApprovalNeededCode:
+		return ErrAgentApprovalNeeded
+	default:
 		return ErrApproveWithoutReview
 	}
-	return nil
 }
 
 // recordedGateSource is the string source of the latest event among

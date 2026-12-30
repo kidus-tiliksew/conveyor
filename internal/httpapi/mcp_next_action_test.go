@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -189,6 +191,52 @@ func TestMCPGetTaskStatusTriageRetryParity(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(action.Question), "review") || strings.Contains(strings.ToLower(action.Question), "changes") {
 		t.Fatalf("question %q uses a review word", action.Question)
+	}
+}
+
+// The agent tool, the task route, and the Inbox state one answer for an
+// enforcing task that review sent back until the limit: two choices, and the
+// refusal of the approve that the review route answers.
+func TestMCPGetTaskStatusAgentApprovalNeededParity(t *testing.T) {
+	f := newGovernanceAuthFixture(t)
+	userToken := f.user("usr_limit", core.WorkspaceRoleContributor)
+	id := "agent-approval-needed"
+	requireOKHTTP(t, f.store.CreateTask(f.ctx, core.Task{ID: id, Workspace: governanceWorkspace, Repo: "conveyor", State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: "head", CreatedAt: time.Now().UTC(),
+		SetupContract: config.PolicyContract{Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}}}))
+	requireOKHTTP(t, f.store.AppendEvent(f.ctx, core.Event{TaskID: id, Kind: "pipeline.bounce_limit", Payload: core.JSONPayload(map[string]any{"window": 3, "max_bounces": 3})}))
+	_, err := taskops.New(f.store).Perform(f.ctx, id, taskops.Command{Kind: core.TaskStageBounceLimit, RecoveryStage: core.StageImplement, ProjectStages: true})
+	requireOKHTTP(t, err)
+	text, isErr := f.call(userToken, "get_task_status", map[string]any{"workspace_id": governanceWorkspace, "task_id": id})
+	if isErr {
+		t.Fatalf("status read refused: %s", text)
+	}
+	rest := f.rest(userToken, "/v1/tasks/"+id+"/next-action?workspace_id="+governanceWorkspace)
+	if got, want := decodeJSON(t, []byte(text)), decodeJSON(t, rest); !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCP and REST next actions differ:\nmcp=%s\nrest=%s", text, rest)
+	}
+	var action nextaction.NextAction
+	requireOKHTTP(t, json.Unmarshal([]byte(text), &action))
+	var inbox struct {
+		Items []struct {
+			Band       string              `json:"band"`
+			Task       *core.Task          `json:"task"`
+			NextAction *nextaction.Compact `json:"next_action"`
+		} `json:"items"`
+	}
+	listed := f.rest(userToken, "/v1/next-actions?workspace_id="+governanceWorkspace)
+	requireOKHTTP(t, json.Unmarshal(listed, &inbox))
+	found := false
+	for _, item := range inbox.Items {
+		if item.Task != nil && item.Task.ID == id && item.NextAction != nil {
+			found = item.Band == "decisions" && item.NextAction.Kind == action.Kind && item.NextAction.Label == action.Label
+		}
+	}
+	if !found || strings.Contains(action.Question, "Approve") {
+		t.Fatalf("inbox=%s status=%+v, want one statement without Approve", listed, action)
+	}
+	want := []nextaction.Refusal{{Choice: "approve", Text: core.AgentApprovalNeededRefusal, Code: core.AgentApprovalNeededCode}}
+	if len(action.Choices) != 2 || action.Choices[0].ID != "redirect" || action.Choices[1].ID != "reject" || !reflect.DeepEqual(action.Details.Refusals, want) {
+		t.Fatalf("choices=%+v refusals=%+v", action.Choices, action.Details.Refusals)
 	}
 }
 

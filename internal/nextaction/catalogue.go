@@ -39,12 +39,15 @@ type Vars struct {
 	// Approvals is an enforcing task's approval shortfall, or nil
 	// (req-risk-based-review AC-11.1).
 	Approvals *RiskApprovals
-	Blockers  string
-	Branch    string
-	Base      string
-	Version   int
-	State     string
-	Next      string
+	// AgentApprovalNeeded reports a review bounce limit that withholds
+	// Approve, so its question does not offer it.
+	AgentApprovalNeeded bool
+	Blockers            string
+	Branch              string
+	Base                string
+	Version             int
+	State               string
+	Next                string
 	// Dependents is the titles of blocks joined as a list, empty when nothing
 	// waits on the task (feature-operator-next-action NA-4).
 	Dependents string
@@ -667,10 +670,14 @@ func decisionWording(text func(string) func(Vars) string) {
 		return "Merge the pull request?"
 	}, nil)
 	set(KindReviewBounceLimit, func(v Vars) string {
-		if v.Attempts > 0 {
-			return fmt.Sprintf("Review bounced %d times. Approve, ask for changes, or reject?", v.Attempts)
+		acts := "Approve, ask for changes, or reject?"
+		if v.AgentApprovalNeeded {
+			acts = "Ask for changes, or reject?"
 		}
-		return "Review reached the bounce limit. Approve, ask for changes, or reject?"
+		if v.Attempts > 0 {
+			return fmt.Sprintf("Review bounced %d times. %s", v.Attempts, acts)
+		}
+		return "Review reached the bounce limit. " + acts
 	}, text("The task stays at the human gate."))
 }
 

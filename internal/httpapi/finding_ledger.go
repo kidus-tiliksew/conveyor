@@ -129,8 +129,7 @@ func (s *Server) adjudicateTaskFindings(w http.ResponseWriter, r *http.Request) 
 				}
 				var invalidTransition *core.ErrInvalidTransition
 				switch {
-				case errors.Is(intErr, store.ErrApproveWithoutReview):
-					writeApproveWithoutReview(w)
+				case writeApproveRefusal(w, intErr):
 				case errors.As(intErr, &invalidTransition), errors.Is(intErr, dispatch.ErrReviewedHeadUnavailable), isOperationRefusal(intErr):
 					http.Error(w, intErr.Error(), http.StatusConflict)
 				case github.ErrorCategory(intErr) != "" && !errors.Is(intErr, store.ErrBackendOperation):
@@ -151,9 +150,8 @@ func (s *Server) adjudicateTaskFindings(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		} else {
-			if refErr := store.UnreviewedApproveRefusal(r.Context(), s.Store, task); refErr != nil {
-				if errors.Is(refErr, store.ErrApproveWithoutReview) {
-					writeApproveWithoutReview(w)
+			if refErr := store.ApproveRefusal(r.Context(), s.Store, task); refErr != nil {
+				if writeApproveRefusal(w, refErr) {
 					return
 				}
 				writeStoreFailure(w, r, refErr)

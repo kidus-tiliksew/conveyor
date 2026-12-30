@@ -599,6 +599,56 @@ func TestUnreviewedApproveRefusal(t *testing.T) {
 	}
 }
 
+// An enforcing task at a review bounce limit loses Approve while its head lacks
+// an agent approval, and its question offers only the two acts that remain. A
+// gate no review reached keeps its own refusal, and no other gate reads the
+// count.
+func TestApproveNeedsAgentApprovalAtTheReviewLimit(t *testing.T) {
+	caps := map[core.Capability]bool{core.CapabilityOperateGates: true}
+	short := core.AgentReviewCount{Required: 2, Recorded: 1}
+	for _, tc := range []struct {
+		name    string
+		gate    core.GateKind
+		source  string
+		reviews core.AgentReviewCount
+		code    string
+	}{
+		{"no agent approval", core.GateKindReviewBounceLimit, "", core.AgentReviewCount{Required: 1}, core.AgentApprovalNeededCode},
+		{"too few agent approvals", core.GateKindReviewBounceLimit, core.ReviewOutputInvalidSource, short, core.AgentApprovalNeededCode},
+		{"enough agent approvals", core.GateKindReviewBounceLimit, "", core.AgentReviewCount{Required: 2, Recorded: 2}, ""},
+		{"no count", core.GateKindReviewBounceLimit, "", core.AgentReviewCount{}, ""},
+		{"planning limit", core.GateKindReviewBounceLimit, "spec.output_invalid", short, core.ApproveWithoutReviewCode},
+		{"job failure", core.GateKindJobFailure, "", short, core.ApproveWithoutReviewCode},
+		{"plan approval", core.GateKindPlanApproval, "", short, ""},
+		{"merge approval", core.GateKindMergeApproval, "", short, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Input{Task: core.Task{ID: "t", State: core.TaskAwaiting, GateKind: tc.gate}, Capabilities: caps, GateSource: tc.source, AgentReviews: tc.reviews, BounceCount: 3}
+			text, code := core.NextActionApproveRefusal(in.Task, tc.source, tc.reviews)
+			if code != tc.code || (text == "") != (code == "") {
+				t.Fatalf("refusal=%q code=%q, want code %q", text, code, tc.code)
+			}
+			if tc.gate != core.GateKindReviewBounceLimit {
+				return
+			}
+			got := Project(in)
+			offered := slices.ContainsFunc(got.Choices, func(choice Choice) bool { return choice.ID == "approve" })
+			if offered != (code == "") || strings.Contains(got.Question, "Approve") != offered {
+				t.Fatalf("choices=%+v question=%q, want approve offered=%t", got.Choices, got.Question, code == "")
+			}
+			if offered {
+				return
+			}
+			if want := []Refusal{{Choice: "approve", Text: text, Code: code}}; !reflect.DeepEqual(got.Details.Refusals, want) {
+				t.Fatalf("refusals=%+v, want %+v", got.Details.Refusals, want)
+			}
+			if len(got.Choices) != 2 || got.Choices[0].ID != "redirect" || got.Choices[1].ID != "reject" {
+				t.Fatalf("choices=%+v, want redirect and reject", got.Choices)
+			}
+		})
+	}
+}
+
 // TestRetrySummaryCarriesNoTime proves a scheduled retry's summary keeps the
 // attempt number and carries no RFC 3339 time, while the time stays the
 // statement's deadline (component-next-action invariants 14, 17, 18).

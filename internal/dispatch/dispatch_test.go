@@ -20,6 +20,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -3648,6 +3649,63 @@ func TestHandleInterventionRefusesApproveWithoutReview(t *testing.T) {
 			}
 			if after, _ := st.ListEvents(ctx, task.ID); len(after) != len(before) {
 				t.Fatalf("events grew from %d to %d on a refused approve", len(before), len(after))
+			}
+		})
+	}
+}
+
+// The dispatcher refuses, without the route's check, an approve that leaves an
+// enforcing task short of agent approvals, and starts no merge or work. The
+// same task approves once a round approves its head, although the policy still
+// needs people.
+func TestHandleInterventionRefusesApproveWithoutAgentApproval(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("approved=%t", approved), func(t *testing.T) {
+			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+			st := store.NewMemory()
+			table := riskpolicy.DefaultTable()
+			table.Low.HumanApprovals = 1
+			task := core.Task{ID: "agent-approval", Workspace: "demo", Repo: "conveyor", PolicyVersion: 1, State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: "head", CreatedAt: time.Now(),
+				SetupContract: config.PolicyContract{Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: table}}}
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			job := core.Job{ID: task.ID + "-review-1", TaskID: task.ID, Stage: core.StageReview, State: core.JobDone}
+			if err := st.CreateJob(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			round := map[string]any{"verdict": "changes_requested", "reviewed_commit_sha": "head", "reviews": []map[string]any{{"review_seat": 1, "verdict": "approve", "reviewed_commit_sha": "head"}}}
+			if approved {
+				round["verdict"], round["approved_head_sha"] = "approve", "head"
+			}
+			for _, event := range []core.Event{
+				{TaskID: task.ID, Kind: "review.round_completed", Payload: core.JSONPayload(round)},
+				{TaskID: task.ID, Kind: "pipeline.bounce_limit", Payload: core.JSONPayload(map[string]any{"window": 3, "max_bounces": 3})},
+			} {
+				if err := st.AppendEvent(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gated, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskStageBounceLimit, RecoveryStage: core.StageImplement, ProjectStages: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _ := st.ListEvents(ctx, task.ID)
+			err = New(st, &config.Config{Workspace: "demo"}, nil).HandleIntervention(ctx, gated.Task, job, core.Intervention{TaskID: task.ID, JobID: job.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+			current, getErr := st.GetTask(ctx, task.ID)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if approved {
+				if err != nil || current.State != core.TaskApproved || current.ApprovedHeadSHA != "head" {
+					t.Fatalf("err=%v task=%+v, want the approve accepted", err, current)
+				}
+				return
+			}
+			after, _ := st.ListEvents(ctx, task.ID)
+			orders, _ := st.ListWorkOrdersForTasks(ctx, []string{task.ID})
+			if !errors.Is(err, store.ErrAgentApprovalNeeded) || current.State != core.TaskAwaiting || current.GateKind != core.GateKindReviewBounceLimit || current.ApprovedHeadSHA != "" || len(after) != len(before) || len(orders) != 0 {
+				t.Fatalf("err=%v task=%+v events=%d->%d orders=%v, want a refusal that writes nothing", err, current, len(before), len(after), orders)
 			}
 		})
 	}
