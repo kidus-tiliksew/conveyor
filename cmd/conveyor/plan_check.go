@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,6 +239,7 @@ func (c *planChecker) checkRequirement(item PlanItem, hasTasks bool, taskCitatio
 		}
 		c.warnSize(item.ID, core.SizeKindRequirement, core.SizeContent{Markdown: document.Markdown, Statements: document.Statements})
 		c.checkShortDocRequirement(item, document)
+		c.checkRequirementMetadata(item, document)
 	}
 	base, baseOK := c.checkRevisionBase(item)
 	if err != nil || !hasTasks || (item.Mode == PlanModeRevise && !baseOK) {
@@ -270,6 +272,124 @@ func (c *planChecker) checkRequirement(item PlanItem, hasTasks bool, taskCitatio
 			c.fail(item.ID, "AC-1.7", "acceptance criterion %s is %s and no task item cites it", criterion.ID, change)
 		}
 	}
+}
+
+// Rule labels for the two metadata fields of a requirement item.
+const (
+	planRuleFormat       = "format"
+	planRuleReplacements = "legacy_replacements"
+)
+
+// checkRequirementMetadata checks the story shape and the replacement list as
+// far as the draft knows them. Push checks the list again against the server.
+func (c *planChecker) checkRequirementMetadata(item PlanItem, document pipeline.RequirementDocument) {
+	if item.Format == core.RequirementFormatStory {
+		if err := core.ValidateRequirementStory(document.Statements); err != nil {
+			c.fail(item.ID, planRuleFormat, "%v", err)
+		}
+		if err := pipeline.ValidateRequirementStoryBlock(document.Markdown); err != nil {
+			c.fail(item.ID, planRuleFormat, "%v", err)
+		}
+	}
+	if item.LegacyReplacements != nil {
+		if item.Mode == PlanModeCreate {
+			c.fail(item.ID, planRuleReplacements, "a new requirement has no old identifiers to replace; state the list on the revision that converts the old requirement")
+			return
+		}
+		if item.Format == core.RequirementFormatLegacy {
+			c.fail(item.ID, planRuleReplacements, "the list needs format: story")
+			return
+		}
+		for _, entry := range item.LegacyReplacements {
+			c.checkReplacement(item, document, entry)
+		}
+	}
+	if item.Mode != PlanModeRevise || item.Format != core.RequirementFormatStory {
+		return
+	}
+	mapped := map[string]int{}
+	for _, entry := range item.LegacyReplacements {
+		if mapped[entry.SourceID]++; mapped[entry.SourceID] == 2 {
+			c.fail(item.ID, planRuleReplacements, "names %s more than once", entry.SourceID)
+		}
+	}
+	required, complete := c.legacyIdentifiers(item)
+	for _, id := range required {
+		if mapped[id] == 0 {
+			c.fail(item.ID, planRuleReplacements, "has no entry for %s", id)
+		}
+	}
+	if complete {
+		for _, id := range planSortedKeys(mapped) {
+			if !slices.Contains(required, id) {
+				c.fail(item.ID, planRuleReplacements, "names %q, which no confirmed old version of the requirement has", id)
+			}
+		}
+	}
+}
+
+// legacyIdentifiers returns the old identifiers that a conversion must map.
+// complete is true when the draft records all of them. Without that record, a
+// base copy that cannot have the story format still shows the current ones.
+func (c *planChecker) legacyIdentifiers(item PlanItem) (ids []string, complete bool) {
+	if wave := c.draft.Migration; wave != nil && wave.Source == item.ID {
+		return wave.Inventory, true
+	}
+	base, err := planRequirementContent(planItemBaseText(item))
+	if err != nil || core.ValidateRequirementStory(base.Statements) == nil {
+		return nil, false
+	}
+	for _, statement := range base.Statements {
+		ids = append(ids, core.RequirementStatementIDs(statement)...)
+	}
+	return ids, false
+}
+
+// checkReplacement checks one entry. A target in the draft must have the
+// criterion. A target outside the draft waits for the server.
+func (c *planChecker) checkReplacement(item PlanItem, document pipeline.RequirementDocument, entry core.RequirementReplacement) {
+	_, statement := core.RequirementStatementNumber(entry.SourceID)
+	_, _, criterion := core.AcceptanceCriterionNumber(entry.SourceID)
+	switch {
+	case !statement && !criterion:
+		c.fail(item.ID, planRuleReplacements, "source_id %q is not one REQ-n or AC-n.m", entry.SourceID)
+		return
+	case !planParentPattern.MatchString(entry.TargetRequirementID):
+		c.fail(item.ID, planRuleReplacements, "the entry for %s needs one target_requirement_id", entry.SourceID)
+		return
+	case criterion && entry.TargetCriterionID == "":
+		c.fail(item.ID, planRuleReplacements, "the entry for criterion %s needs a target_criterion_id", entry.SourceID)
+		return
+	case statement && entry.TargetCriterionID != "":
+		c.fail(item.ID, planRuleReplacements, "the entry for statement %s takes no target_criterion_id", entry.SourceID)
+		return
+	}
+	if !criterion {
+		return
+	}
+	if entry.TargetRequirementID == item.ID {
+		base, err := planRequirementContent(planItemBaseText(item))
+		if c.draft.Migration == nil && err == nil && core.ValidateRequirementStory(base.Statements) == nil {
+			// The base can be converted already. Its list then stays valid when a
+			// later revision drops the criterion, and only the server knows that.
+			return
+		}
+	} else {
+		drafted := c.draft.Item(entry.TargetRequirementID)
+		if len(drafted) != 1 || drafted[0].Kind != PlanKindRequirement {
+			return
+		}
+		var err error
+		if document, err = planRequirementContent(drafted[0].Content); err != nil {
+			return
+		}
+	}
+	for _, held := range document.Statements {
+		if slices.ContainsFunc(held.AcceptanceCriteria, func(criterion core.AcceptanceCriterion) bool { return criterion.ID == entry.TargetCriterionID }) {
+			return
+		}
+	}
+	c.fail(item.ID, planRuleReplacements, "the entry for %s names %s, which %s does not have", entry.SourceID, entry.TargetCriterionID, entry.TargetRequirementID)
 }
 
 // checkRevisionBase applies AC-1.10. For a requirement it also parses the

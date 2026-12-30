@@ -6,6 +6,7 @@ package main
 // proposals, so an interrupted post is resolved by reading factory state back.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -208,11 +209,11 @@ type planDocumentRecovery struct {
 	// Ambiguous names every version that can be the lost post when the text
 	// fits more than one and at least one of them still waits.
 	Ambiguous []string
-	// Moved is a pending version with the item's text and another parent. It can
-	// be the lost post of the item before its parent changed, or the version of
-	// another person. MovedParent is its parent.
-	Moved       int
-	MovedParent string
+	// Moved is a pending version with the item's text and another parent, format,
+	// or replacement list. It can be the lost post of the item before that
+	// changed, or the version of another person. Difference says what differs.
+	Moved      int
+	Difference string
 }
 
 // recoverDocument resolves a requirement or System Design intent record by
@@ -225,17 +226,19 @@ type planDocumentRecovery struct {
 // version newer than every version the record names is then reported, because
 // it can be the lost post or a version of another person. The same text does
 // not identify the post either when two such versions hold it, because no
-// version names its author. The same holds for two versions with the text in
-// different places of the tree, whatever the record names.
+// version names its author. The same holds for any two versions that fit the
+// request while one of them waits, whatever the record names.
 func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, record PlanPushRecord, digest string) (planDocumentRecovery, error) {
 	type version struct {
 		number    int
 		content   string
 		parent    string
+		metadata  core.RequirementMetadata
 		closed    bool
 		dismissed bool
 	}
-	var versions, laterParents []version
+	var versions, laterConfirmed []version
+	var baseMetadata, currentMetadata core.RequirementMetadata
 	current, reopenable, wantParent, currentParent := 0, false, "", ""
 	switch item.Kind {
 	case PlanKindRequirement:
@@ -252,13 +255,16 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return planDocumentRecovery{}, fmt.Errorf("read requirement %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, entry.ParentID, entry.Confirmed || entry.Retired, entry.Retired})
+			versions = append(versions, version{entry.Version, entry.Content, entry.ParentID, entry.RequirementMetadata, entry.Confirmed || entry.Retired, entry.Retired})
 			// A revision that states no parent keeps the one of its base version.
 			if item.Mode == PlanModeRevise && entry.Version == item.BaseVersion {
-				wantParent = entry.ParentID
+				wantParent, baseMetadata = entry.ParentID, entry.RequirementMetadata
+			}
+			if entry.Version == current {
+				currentMetadata = entry.RequirementMetadata
 			}
 			if entry.Confirmed && entry.Version > item.BaseVersion {
-				laterParents = append(laterParents, version{number: entry.Version, parent: entry.ParentID})
+				laterConfirmed = append(laterConfirmed, version{number: entry.Version, parent: entry.ParentID, metadata: entry.RequirementMetadata})
 			}
 		}
 	case PlanKindSystemDesign:
@@ -275,25 +281,35 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 			return planDocumentRecovery{}, fmt.Errorf("read system design %s versions: %w", item.ID, err)
 		}
 		for _, entry := range listed {
-			versions = append(versions, version{entry.Version, entry.Content, "", entry.Confirmed || entry.Dismissed, entry.Dismissed})
+			versions = append(versions, version{entry.Version, entry.Content, "", core.RequirementMetadata{}, entry.Confirmed || entry.Dismissed, entry.Dismissed})
 		}
 	}
 	if item.ParentID != nil {
 		wantParent = *item.ParentID
 	}
 	want := planNormalizeContent(item.Kind, content)
-	// placed reports a version in the place that the request gives. Another
-	// person can confirm a move between the push's checks and its post. A
-	// revision without a parent then took that later parent.
-	placed := func(candidate version) bool {
-		if candidate.parent == wantParent {
-			return true
-		}
-		return item.Mode == PlanModeRevise && item.ParentID == nil && record.Digest == digest &&
-			slices.ContainsFunc(laterParents, func(later version) bool {
-				return later.number < candidate.number && later.parent == candidate.parent
+	// inherited reports a value that a revision can have taken from a version
+	// that another person confirmed between the push's checks and its post.
+	inherited := func(candidate version, same func(later version) bool) bool {
+		return item.Mode == PlanModeRevise && record.Digest == digest &&
+			slices.ContainsFunc(laterConfirmed, func(later version) bool {
+				return later.number < candidate.number && same(later)
 			})
 	}
+	inPlace := func(candidate version) bool {
+		return candidate.parent == wantParent || item.ParentID == nil &&
+			inherited(candidate, func(later version) bool { return later.parent == candidate.parent })
+	}
+	// The text alone cannot tell two conversions with other replacements apart.
+	mapped := func(candidate version) bool {
+		return planStatedMetadata(item, baseMetadata).matches(candidate.metadata) ||
+			inherited(candidate, func(later version) bool {
+				return planStatedMetadata(item, later.metadata).matches(candidate.metadata)
+			})
+	}
+	// placed reports a version with the place, the format, and the replacements
+	// that the request gives.
+	placed := func(candidate version) bool { return inPlace(candidate) && mapped(candidate) }
 	waits := func(candidate version) bool { return !candidate.closed && candidate.number > current }
 	// foreign reports a version that cannot be the lost post, so its text must
 	// not lead to its adoption: a waiting version that is older than one the
@@ -372,13 +388,20 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 		if placed(candidate) && !answered {
 			possible = append(possible, candidate)
 		}
-		if placed(candidate) && (!keeps || !waits(candidate) || candidate.parent == currentParent) {
+		// Confirming a version that holds an older value of a field that the item
+		// leaves out would undo another person's change.
+		upToDate := !waits(candidate) || (!keeps || candidate.parent == currentParent) &&
+			(item.Mode != PlanModeRevise || planStatedMetadata(item, currentMetadata).matches(candidate.metadata))
+		if placed(candidate) && upToDate {
 			adopted = max(adopted, candidate.number)
 		} else if waits(candidate) && !answered && candidate.number > moved.number {
 			moved = candidate
 		}
 	}
-	if slices.ContainsFunc(possible, waits) && slices.ContainsFunc(possible, func(other version) bool { return other.parent != possible[0].parent }) {
+	// No version names its author, so two that can both be the lost post stay
+	// apart until each pending one has its answer. Taking one could later dismiss
+	// the proposal of another person.
+	if len(possible) > 1 && slices.ContainsFunc(possible, waits) {
 		var ambiguous []string
 		for _, candidate := range possible {
 			state := "closed"
@@ -392,7 +415,11 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	// An unchanged item adopts only its own move. A changed one cannot tell
 	// whether the lost post is the version with the old parent.
 	if moved.number > 0 && (adopted == 0 || record.Digest != digest) {
-		return planDocumentRecovery{Moved: moved.number, MovedParent: moved.parent}, nil
+		difference := planParentPhrase(moved.parent)
+		if inPlace(moved) && (!keeps || moved.parent == currentParent) {
+			difference = "has another format or other legacy_replacements"
+		}
+		return planDocumentRecovery{Moved: moved.number, Difference: difference}, nil
 	}
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil
@@ -400,6 +427,37 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	// A dismissed draft does not hold its ID, so a create posts again and
 	// reopens it.
 	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && len(record.PendingVersions) == 0 && !reopenable}, nil
+}
+
+// planMetadata is the format and the replacements that a request results in.
+type planMetadata core.RequirementMetadata
+
+// planStatedMetadata returns what the item states, with the values of held for
+// each field that it leaves out.
+func planStatedMetadata(item PlanItem, held core.RequirementMetadata) planMetadata {
+	result := planMetadata(held)
+	if item.Format != "" {
+		result.Format = item.Format
+	}
+	if item.LegacyReplacements != nil {
+		result.LegacyReplacements = item.LegacyReplacements
+	}
+	return result
+}
+
+// matches compares the format and the target of each replacement. The server
+// sets target versions itself, so a different one is no difference.
+func (m planMetadata) matches(stored core.RequirementMetadata) bool {
+	if cmp.Or(m.Format, core.RequirementFormatLegacy) != cmp.Or(stored.Format, core.RequirementFormatLegacy) ||
+		len(m.LegacyReplacements) != len(stored.LegacyReplacements) {
+		return false
+	}
+	for _, entry := range m.LegacyReplacements {
+		if other, held := stored.Replacement(entry.SourceID); !held || !entry.SameTarget(other) {
+			return false
+		}
+	}
+	return true
 }
 
 // planDecisionEqual compares a server decision with the fields push sends.

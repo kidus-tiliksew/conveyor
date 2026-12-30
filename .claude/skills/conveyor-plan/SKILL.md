@@ -21,6 +21,12 @@ a requirement and a durable choice in a standard decision. Put a structural chan
 that takes several tasks or is hard to reverse in an architecture decision. You
 can still revise or retire an existing System Design, as the playbook describes.
 
+To convert an old requirement, use `conveyor plan migrate requirement`. To retire
+a System Design, use `conveyor plan migrate design`. Both only read the server and
+write local files. Push sends the prepared requirement drafts as proposals and
+refuses `--confirm` for them. A person confirms each wave and archives each design.
+Never do this work in a session that holds a work order.
+
 Non-negotiables, restated: every draft item reaches the factory only through
 `conveyor plan push`, never a proposal or task-creation endpoint. Before you
 push a draft, have a separate agent with a clean context review it for

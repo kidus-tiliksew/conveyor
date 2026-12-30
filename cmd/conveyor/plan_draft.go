@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -160,8 +161,14 @@ type PlanItem struct {
 	// item states none, so a revision keeps the confirmed parent. A pointer to
 	// "" makes the requirement a root.
 	ParentID *string
-	Decision PlanDecisionFields
-	Task     PlanTaskFields
+	// Format is the requirement format the item states. Empty means that the
+	// item states none, so a revision keeps the confirmed format.
+	Format core.RequirementFormat
+	// LegacyReplacements says where each old statement and criterion ID went.
+	// Nil means that the item states none.
+	LegacyReplacements []core.RequirementReplacement
+	Decision           PlanDecisionFields
+	Task               PlanTaskFields
 	// Invalid holds the first layout problem; an invalid item keeps its ID so
 	// citations to it resolve, but it has no request or digest.
 	Invalid error
@@ -176,6 +183,8 @@ type PlanDraft struct {
 	Items       []PlanItem
 	State       PlanState
 	OrphanPlans []string
+	// Migration is set on a draft that plan migrate prepared.
+	Migration *planMigrationWave
 }
 
 // Item returns the items carrying id; more than one means the ID is ambiguous.
@@ -207,7 +216,17 @@ type planDocumentFrontMatter struct {
 	Category    string `yaml:"category"`
 	// ParentID is a node so that a stated empty value, which removes the
 	// parent, stays apart from an omitted field, which keeps it.
-	ParentID yaml.Node `yaml:"parent_id"`
+	ParentID           yaml.Node              `yaml:"parent_id"`
+	Format             string                 `yaml:"format"`
+	LegacyReplacements []planReplacementField `yaml:"legacy_replacements"`
+}
+
+// planReplacementField is one replacement entry. It has no target version,
+// because the server records that at confirmation.
+type planReplacementField struct {
+	SourceID            string `yaml:"source_id"`
+	TargetRequirementID string `yaml:"target_requirement_id"`
+	TargetCriterionID   string `yaml:"target_criterion_id,omitempty"`
 }
 
 type planTaskFrontMatter struct {
@@ -288,6 +307,9 @@ func ReadPlanDraft(ctx context.Context, dir string) (*PlanDraft, []PlanDiagnosti
 		return nil, nil, err
 	}
 	draft.State = state
+	if draft.Migration, err = loadPlanMigrationWave(root); err != nil {
+		return nil, nil, err
+	}
 	return draft, diagnostics, nil
 }
 
@@ -465,6 +487,36 @@ func parsePlanDocumentItem(item *PlanItem, data []byte) error {
 		}
 		item.ParentID = &parent
 	}
+	return parsePlanRequirementMetadata(item, fields)
+}
+
+func parsePlanRequirementMetadata(item *PlanItem, fields planDocumentFrontMatter) error {
+	format := core.RequirementFormat(strings.TrimSpace(fields.Format))
+	if format == "" && fields.LegacyReplacements == nil {
+		return nil
+	}
+	if item.Kind != PlanKindRequirement {
+		return fmt.Errorf("format and legacy_replacements apply only to a requirement")
+	}
+	if format != "" && format != core.RequirementFormatLegacy && format != core.RequirementFormatStory {
+		return fmt.Errorf("front matter format must be legacy or story, not %q", fields.Format)
+	}
+	item.Format = format
+	if fields.LegacyReplacements == nil {
+		return nil
+	}
+	item.LegacyReplacements = make([]core.RequirementReplacement, 0, len(fields.LegacyReplacements))
+	for _, entry := range fields.LegacyReplacements {
+		item.LegacyReplacements = append(item.LegacyReplacements, core.RequirementReplacement{
+			SourceID:            strings.TrimSpace(entry.SourceID),
+			TargetRequirementID: strings.TrimSpace(entry.TargetRequirementID),
+			TargetCriterionID:   strings.TrimSpace(entry.TargetCriterionID),
+		})
+	}
+	// The server stores this order, so the order in the file changes no digest.
+	slices.SortStableFunc(item.LegacyReplacements, func(a, b core.RequirementReplacement) int {
+		return strings.Compare(a.SourceID, b.SourceID)
+	})
 	return nil
 }
 
@@ -647,6 +699,21 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 		// keeps the request and digest it had before requirement parents.
 		if item.ParentID != nil {
 			body["parent_id"] = *item.ParentID
+		}
+		// The format and the replacements follow the same rule.
+		if item.Format != "" {
+			body["format"] = string(item.Format)
+		}
+		if item.LegacyReplacements != nil {
+			entries := make([]any, 0, len(item.LegacyReplacements))
+			for _, entry := range item.LegacyReplacements {
+				fields := map[string]any{"source_id": entry.SourceID, "target_requirement_id": entry.TargetRequirementID}
+				if entry.TargetCriterionID != "" {
+					fields["target_criterion_id"] = entry.TargetCriterionID
+				}
+				entries = append(entries, fields)
+			}
+			body["legacy_replacements"] = entries
 		}
 		return PlanItemRequest{Method: "POST", Path: path, Body: body}, nil
 	case PlanKindSystemDesign:
