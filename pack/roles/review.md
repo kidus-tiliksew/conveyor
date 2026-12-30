@@ -142,6 +142,11 @@ Method:
   or another operator-only act, accept a pause-and-report checkpoint whose agent
   obligation ends when reached. This is a reasoned reviewer check, not a text
   parser.
+- Check each lasting engineering choice in the change against the diff and the
+  tests: the module that owns the behavior, its public contract, the first likely
+  limit under growth, the step that scales behind that contract, and the rejected
+  shortcut. A choice that makes callers change when traffic grows fails this
+  check. Ask for no infrastructure that the task does not need now.
 - Weigh correctness over style: broken behavior, hallucinated APIs, missing
   error handling, tests that do not actually test their criterion.
 

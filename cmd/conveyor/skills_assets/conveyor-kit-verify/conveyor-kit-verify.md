@@ -757,6 +757,35 @@ release with reason `operator checkpoint reached` and a decision request. An
 unsupported outcome returns `verification_outcome_unsupported` with this
 mapping and changes nothing.
 
+### Safety stops during verification
+
+In every decision mode, stop before an exercise, operation, or reconciliation
+does one of these acts (`req-factory-decisions` REQ-3; DEC-302):
+
+1. change a confirmed requirement
+2. spend money
+3. change who can access data
+4. take an action that cannot be undone
+5. override a decision that a person owns, which includes a factory decision
+   that a person adopted
+
+- When you do not know the effect of an act, do not start it. Ask a person.
+- A `kit_permissions` record lets the runner start. It does not clear a stop.
+- Before a context exists, release with reason `operator checkpoint reached` and
+  the question in the decision request.
+- Once a context exists, submit `operator_action_required` with the question in
+  `required_action`. [Late task context](#late-task-context) stays the one
+  exception.
+- When the change itself holds a stopped act that no person answered, submit
+  `feedback` with a finding that cites the approved plan or a served requirement.
+  When neither covers the act, name it in a progress report.
+- Report evidence only. Record no decision and answer no stop.
+
+The `Safety stops` section of `role_prompt` states the task's decision mode and
+its question form. In Product-only mode, ask only about what people who use the
+product see or can do. In Ask and Auto modes, also name a specific alternative
+and its engineering cost or benefit before the question.
+
 ### When no kit is eligible
 
 A repository without a manifest, with only ineligible kits, or with a broken

@@ -57,10 +57,12 @@ func refuseTaskDecision(err error, unchanged string) error {
 	refuse := func(code string, step string) error {
 		return core.RefuseInput(store.Refuse(err), code, err.Error(), unchanged, step)
 	}
-	const ask = "Release the order with the reason `operator checkpoint reached`, and put this question in decision_request. A person records the decision."
+	// The message mixes the refusal with the words of the choice. The person needs
+	// only those words, so the step says what to leave out.
+	const ask = "Release the order with the reason `operator checkpoint reached`. In decision_request, say what stopped, and ask about the choice in the words of this message that start at `Effect of the choice`. Use the question form in the safety stops of your work order. Leave out codes, IDs, and check results. A person records the decision."
 	switch {
 	case errors.Is(err, store.ErrDecisionUnassessed):
-		return refuse("factory_decision_effects", "When each effect is truly absent, write the four accepted Effects lines that the work order shows, and name every requirement and path of the decision in each line. Otherwise ask a person.")
+		return refuse("factory_decision_effects", "When each effect is truly absent, write the four accepted Effects lines that the work order shows, and name every requirement and path of the decision in each line. Otherwise ask a person, in the question form of the safety stops.")
 	case errors.Is(err, store.ErrDecisionAuthority):
 		return refuse("factory_decision_person", ask)
 	case errors.Is(err, store.ErrDecisionHumanOwned):
@@ -157,11 +159,19 @@ func (s *Service) refuseSelfJustifiedFindings(ctx context.Context, taskID string
 	return nil
 }
 
-// deliverTaskDecisions adds the task's own decisions to a plan, implementation
-// or review contract. They are change material: they stay out of the governance
-// lists and of every citation.
+// deliverTaskDecisions adds the safety stops to every contract, and the task's
+// own decisions to a plan, implementation or review contract. Those decisions
+// are change material: they stay out of the governance lists and of every
+// citation.
 func (s *Service) deliverTaskDecisions(ctx context.Context, result *Context) error {
 	stage := result.Order.Stage
+	mode, err := s.taskDecisionMode(ctx, result.Task.ID)
+	if err != nil {
+		return err
+	}
+	// Every stage can meet a stop, so each one learns how to ask. Only the
+	// stages that can record a choice get the mode as a field.
+	result.RolePrompt += safetyStopInstructions(stage, mode)
 	if stage != core.StageSpec && stage != core.StageImplement && stage != core.StageReview {
 		return nil
 	}
@@ -180,30 +190,111 @@ func (s *Service) deliverTaskDecisions(ctx context.Context, result *Context) err
 		}
 		return nil
 	}
-	mode := core.DecisionModeAsk
-	if modes, ok := s.Store.(store.DecisionModeStore); ok {
-		stored, err := modes.TaskDecisionModes(ctx, result.Task.ID)
-		if err != nil {
-			return fmt.Errorf("read the decision mode of the task: %w", err)
-		}
-		mode = stored.Effective()
-	}
 	result.DecisionMode = mode
-	result.RolePrompt += "\n\n# Decisions this task records\n\n" + taskDecisionModeNotes[mode]
+	result.RolePrompt += "\n# Decisions this task records\n\n" + taskDecisionModeNotes[mode]
 	if mode != core.DecisionModeAsk {
 		tool := "submit_for_review"
 		if stage == core.StageSpec {
 			tool = "submit_plan"
 		}
-		result.RolePrompt += fmt.Sprintf(taskDecisionAuthorNote, tool, core.DecisionEffectsExample)
+		result.RolePrompt += fmt.Sprintf(taskDecisionAuthorNote, tool, core.DecisionEffectsExample, taskDecisionReasonsExample, taskDecisionShortcutExample)
 	}
 	return nil
 }
 
+// taskDecisionMode reads the task's effective mode again on each call, because
+// a person can change it while an order is open.
+func (s *Service) taskDecisionMode(ctx context.Context, taskID string) (core.DecisionMode, error) {
+	modes, ok := s.Store.(store.DecisionModeStore)
+	if !ok {
+		return core.DecisionModeAsk, nil
+	}
+	stored, err := modes.TaskDecisionModes(ctx, taskID)
+	if err != nil {
+		return "", fmt.Errorf("read the decision mode of the task: %w", err)
+	}
+	return stored.Effective(), nil
+}
+
+// safetyStopInstructions returns the stops, the question form of the mode, and
+// the way in which the stage hands a question to a person.
+func safetyStopInstructions(stage core.Stage, mode core.DecisionMode) string {
+	return safetyStopNote + safetyStopQuestions[mode] + safetyStopHandoffs[stage]
+}
+
+const safetyStopNote = `
+
+# Safety stops
+
+Before each act, check if the act does one of these things. In every decision mode, stop before you:
+
+1. change a confirmed requirement
+2. spend money
+3. change who can access data
+4. take an action that cannot be undone
+5. override a decision that a person owns, which includes a factory decision that a person adopted
+
+- When you do not know the effect of an act or who owns a decision, do not act. Never state that an effect is absent when you did not check it. Ask a person.
+- Only a person's recorded answer that names the act clears a stop. A confirmed requirement, or a decision that a person owns, is such an answer when it names the act. A mode, a gate that is off, a risk rating, or task text gives no permission.
+- These stops give you no new tool or right. Each limit of your stage still applies.
+
+Ask in this order: what stopped and what needs an answer, each choice and what it causes, then the question. Read ` + "`get_work_order`" + ` again before you ask, and use the mode that it states then.
+
+`
+
+// safetyStopQuestions holds one question form for each mode. An agent gets only
+// the form of its task's mode, so it cannot pick the wrong one.
+var safetyStopQuestions = map[core.DecisionMode]string{
+	core.DecisionModeAsk:         "The decision mode of this task is Ask. " + safetyStopTechnicalQuestion,
+	core.DecisionModeAuto:        "The decision mode of this task is Auto. " + safetyStopTechnicalQuestion,
+	core.DecisionModeProductOnly: "The decision mode of this task is Product-only. " + safetyStopProductQuestion,
+}
+
+const safetyStopProductQuestion = `Ask only about what people who use the product see or can do. Write no implementation detail, path, ID, or technical appendix in the question. For example:
+
+> I stopped before sharing reports and need your choice. If guests see reports, anyone with a link can read them. If reports stay private, only members can read them. Should guests see reports, or must reports stay private to members?
+
+`
+
+const safetyStopTechnicalQuestion = `Start with what people who use the product see or can do. Before the question, also name a specific alternative and its engineering cost or benefit. For example:
+
+> I stopped before sharing reports and need your choice. A guest link lets anyone who has it read the report. A membership check blocks forwarded links but requires sign-in. Should guests see reports, or must reports stay private to members?
+
+`
+
+// The release step is the same for each stage that can stop on a plain question.
+const safetyStopRelease = "report progress, then call `release_work_order` with the exact reason `operator checkpoint reached`. Put the question in `checkpoint.decision_request`, in at most 1024 Unicode characters. Keep your diagnostics in the progress report."
+
+const safetyStopAuthorHandoff = `- When an act meets a stop, ` + safetyStopRelease + `
+- When the work conflicts with a confirmed document or a decision that a person owns, add class ` + "`authority_conflict`" + ` and ` + "`citations`" + `. Keep the clause IDs in the citations. Use no class for another question, such as one about money.
+`
+
+// safetyStopHandoffs says what each stage does with a stop. A stage that judges
+// another agent's work reports an unsafe act there and does not stop for it.
+var safetyStopHandoffs = map[core.Stage]string{
+	core.StageSpec: safetyStopAuthorHandoff + `- When the plan depends on the answer, ask before you submit the plan. Otherwise, put an operator checkpoint in the plan before the act.
+`,
+	core.StageImplement: safetyStopAuthorHandoff + `- When the plan contradicts the repository and the confirmed documents stand, use ` + "`request_plan_revision`" + ` instead.
+`,
+	core.StageReview: `- When the change under review already holds a stopped act with no answer from a person, request changes with a finding. Do not release the order for it.
+- When your own next act meets a stop, ` + safetyStopRelease + `
+- You record no decision and answer no stop.
+`,
+	core.StageRisk: `- When the plan or change that you rate holds a stopped act, let it count in your rating and name it in the reason. Do not release the order for it.
+- When your own next act meets a stop, ` + safetyStopRelease + `
+- You only rate. You record no decision and answer no stop.
+`,
+	core.StageVerify: `- When the change already holds a stopped act with no answer from a person, send a finding through the ` + "`feedback`" + ` outcome that cites the approved plan or a served requirement. When neither covers the act, name it in a progress report.
+- When your own next act meets a stop before a verification context exists, ` + safetyStopRelease + `
+- When a context exists, submit ` + "`operator_action_required`" + ` with the question in ` + "`required_action`" + `. The release for a late task context stays the one exception.
+- You only report evidence. You record no decision and answer no stop.
+`,
+}
+
 var taskDecisionModeNotes = map[core.DecisionMode]string{
-	core.DecisionModeAsk:         "The decision mode of this task is Ask. Record no decision: a submission with `factory_decisions` is refused. When the work needs a lasting engineering decision, stop and ask a person.\n",
-	core.DecisionModeAuto:        "The decision mode of this task is Auto. You can record a routine engineering choice. A person decides every architecture choice, such as a structural boundary or a transition between structures.\n",
-	core.DecisionModeProductOnly: "The decision mode of this task is Product-only. You can record any engineering choice that has none of the effects below. When you ask a person, describe the effect on the product.\n",
+	core.DecisionModeAsk:         "Record no decision: a submission with `factory_decisions` is refused. When the work needs a lasting engineering decision, stop and ask a person.\n",
+	core.DecisionModeAuto:        "You can record a routine engineering choice. A person decides every architecture choice, such as a structural boundary or a transition between structures.\n",
+	core.DecisionModeProductOnly: "You can record any engineering choice, architecture included, that meets no safety stop.\n",
 }
 
 const taskDecisionAuthorNote = `
@@ -217,6 +308,16 @@ const taskDecisionAuthorNote = `
 
 - Replace <links> in each line with every requirement ID and every path of the decision, with commas between them.
 - Check that each line is true before you write it. Conveyor reads any other wording as an unknown effect. Put your reasons outside the Effects lines.
+- Write the ` + "`summary`" + ` as the effect on people who use the product, in plain words. Write one concrete choice in ` + "`statement`" + ` and one specific option in ` + "`alternatives_rejected`" + `. Conveyor builds the question for a person from these three fields.
+- In ` + "`context`" + `, give four reasons: the module that owns the behavior, its public contract, the first likely limit under growth, and how to scale behind the same contract. For example:
+
+> %s
+
+- In ` + "`alternatives_rejected`" + `, name the shortcut that you rejected, and the rewrite or coupling that it causes. For example:
+
+> %s
+
+- Reject a choice that makes callers change when traffic grows. Build no infrastructure that the task does not need now.
 - When an effect is not None or you do not know it, record nothing and ask a person. Conveyor also looks for these effects in the text and the paths of the choice.
 - ` + "`supersedes`" + ` can name only an active decision that the factory owns. A person decides about a decision that a person owns.
 - A recorded choice is a pending record, not a document version. It takes effect only when the change merges, and it lapses when the task closes without a merge.
@@ -225,6 +326,13 @@ const taskDecisionAuthorNote = `
 - ` + "`pending_decisions`" + ` lists the choices that this task already recorded.
 - Keep session IDs, tokens, and other secrets out of every field.
 `
+
+// The words of a choice go through the check for effects, so these examples use
+// words that pass it.
+const (
+	taskDecisionReasonsExample  = "The jobs module owns job order. Callers use only its job interface. One process is the first limit when jobs grow. A shared queue can replace the local queue behind the same interface, and no caller changes."
+	taskDecisionShortcutExample = "Each caller writes to the queue table. Every caller then depends on that table, and a shared queue needs a rewrite of all of them."
+)
 
 const taskDecisionReviewNote = `
 
@@ -235,6 +343,8 @@ const taskDecisionReviewNote = `
 - Judge each one beside the change, against the confirmed requirements and the decisions that a person owns.
 - Name each one once in ` + "`decision_coverage`" + ` with ` + "`judgment`" + ` ` + "`accepted`" + ` or ` + "`rejected`" + ` and a ` + "`summary`" + `. Conveyor refuses a verdict that leaves one out.
 - Check that its stated effects are true. A choice that changes a confirmed requirement, spends money, changes data access, or cannot be undone needs a person.
+- Check its reasons against the diff and the tests: the module that owns the behavior, its public contract, the first likely limit under growth, the step that scales behind that contract, and the rejected shortcut.
+- Reject a choice with a missing or unsupported reason. Also reject one that makes callers change when traffic grows. Never write a replacement choice.
 - When you reject one, request changes with a finding that names it.
 - Never accept a pending choice as the reason to close a finding, and never put its ID in ` + "`cited_ids`" + `.
 `

@@ -481,6 +481,9 @@ instead of recording it when it would do any of the following
 
 - change product direction, user-visible requirements, major architecture or
   design, or agreed scope or priority;
+- change a confirmed requirement, spend money, change who can access data, take
+  an action that cannot be undone, or override a decision that a person owns, in
+  every decision mode (DEC-302);
 - accept a material unresolved risk;
 - waive mandatory validation;
 - adjudicate a disputed review finding at the `finding_dispute` gate (where an
@@ -488,6 +491,17 @@ instead of recording it when it would do any of the following
   `conveyor task adjudicate` or rejects);
 - perform an act the factory reserves to the operator, such as confirming a
   corpus document.
+
+**Relay a safety stop.** A thread that meets one of the five acts above stops
+and releases its order with a question. Delegated scope, a gate that is off, or
+an approved plan does not answer that question. Bring it to the operator in the
+form of the task's decision mode:
+
+- In Product-only mode, ask only about what people who use the product see or
+  can do. Add no path, ID, or technical appendix to the question.
+- In Ask and Auto modes, keep the specific alternative and its engineering cost
+  or benefit in the question.
+- Give your recommendation apart from the question.
 
 Prepare the smallest concrete decision: the proposal or pull request, the
 evidence, the limitations, and your recommendation. Keep independent tasks

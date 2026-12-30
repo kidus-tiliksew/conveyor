@@ -78,6 +78,13 @@ description holds detail, check each claim before you use it:
   an operator act.
 - Add verification notes only where they apply.
 
+Plan each lasting engineering choice with a clean module boundary. Name the
+module that owns the behavior, its public contract, the first likely limit under
+growth, and how to scale behind that contract. Compare the shortcut that you
+reject and the rewrite or coupling that it causes. Reject a choice that makes
+callers change when traffic grows. Plan no infrastructure that the task does not
+need now. Never plan past a stop in the delivered `Safety stops` section.
+
 Required plan shape:
 
 - `## What changes` — the first section, for the person who approves the

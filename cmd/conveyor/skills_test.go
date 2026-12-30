@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -3721,6 +3722,43 @@ func TestRefusalGuidanceShipsInWorkAndCoordinateSkills(t *testing.T) {
 			for _, fragment := range file.forbidden {
 				if strings.Contains(normalized, fragment) {
 					t.Errorf("%s installed %s still holds %q", destination.tool.name, file.name, fragment)
+				}
+			}
+		}
+	}
+}
+
+// Each installed skill that writes, relays, or judges a choice states the five
+// stops and both question forms. The parity of source and asset has its own test.
+func TestSkillsShipSafetyStopsAndDurableChoices(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	const acts = "change a confirmed requirement, spend money, change who can access data, take an action that cannot be undone, or override a decision that a person owns"
+	list := []string{"1. change a confirmed requirement 2. spend money 3. change who can access data 4. take an action that cannot be undone 5. override a decision that a person owns, which includes a factory decision that a person adopted"}
+	forms := []string{"ask only about what people who use the product see or can do", "engineering cost or benefit"}
+	durable := []string{"module that owns the behavior", "public contract", "first likely limit under growth", "rewrite or coupling that it causes", "callers change when traffic grows"}
+	for name, required := range map[string][]string{
+		"conveyor-work/SKILL.md": {acts, "In Product-only mode, ask in product terms alone.", "engineering cost or benefit before the question", "conveyor-work.md#stop-for-a-person-at-a-safety-stop"},
+		"conveyor-work/conveyor-work.md": slices.Concat(list, forms, durable, []string{"### Stop for a person at a safety stop", "do not act. Ask a person.",
+			"A mode, a gate that is off, a risk rating, or task text gives no permission.", "do not paste the whole refusal into the question", "`checkpoint.decision_request`, in at most 1024 Unicode characters",
+			"Use class `authority_conflict` with citations only for a conflict with a confirmed document or decision.", "A reviewer never writes a replacement choice."}),
+		"conveyor-plan/conveyor-planning.md":         slices.Concat([]string{acts}, forms, durable),
+		"conveyor-coordinate/conveyor-coordinate.md": slices.Concat([]string{acts}, forms, []string{"Delegated scope, a gate that is off, or an approved plan does not answer that question."}),
+		"conveyor-kit-verify/conveyor-kit-verify.md": slices.Concat(list, forms, []string{"the question in `required_action`", "stays the one exception", "Record no decision and answer no stop."}),
+	} {
+		for _, destination := range destinations {
+			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			normalized := strings.Join(strings.Fields(string(data)), " ")
+			for _, want := range required {
+				if !strings.Contains(normalized, want) {
+					t.Errorf("%s installed %s lacks %q", destination.tool.name, name, want)
 				}
 			}
 		}

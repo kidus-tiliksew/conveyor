@@ -603,12 +603,28 @@ Keep the three headings exactly as written. The diagram is optional, and its
   It writes no requirement and no System Design. Only its plan or implementation
   order can record a pending engineering decision, and only within the task's
   decision mode and outside the safety stops (DEC-302). Auto mode covers routine
-  choices, and Product-only mode covers every engineering choice. Review judges
+  choices, and Product-only mode covers every engineering choice outside the
+  stops. Review judges
   that decision with the change. It takes effect when the change merges, and
   lapses when the task closes without a merge. A session in Ask mode, or with a
   review, verification, or risk order, records none. Any session records one
   only through a tool that Conveyor lists for its order. When no such tool is
   listed, it records none.
+- In every mode, a work-order session stops for a person before it does one of
+  these acts: change a confirmed requirement, spend money, change who can access
+  data, take an action that cannot be undone, or override a decision that a
+  person owns. A decision in this draft does not clear a stop until a person
+  confirms it.
+- Give each engineering decision a durable foundation (DEC-302). In `context`,
+  name the module that owns the behavior, its public contract, the first likely
+  limit under growth, and how to scale behind that contract. In
+  `alternatives_rejected`, name the shortcut and the rewrite or coupling that it
+  causes. Reject a choice that makes callers change when traffic grows. Plan no
+  infrastructure that nothing needs now.
+- When you ask a person to choose, match the decision mode. In Product-only
+  mode, ask only about what people who use the product see or can do. In Ask and
+  Auto modes, also name a specific alternative and its engineering cost or
+  benefit before the question.
 - `supersedes` names exactly one decision, and only one confirmed decision
   can supersede a given one. Consolidating two decisions therefore takes one
   successor for each.
