@@ -22,7 +22,7 @@ a dashboard session and the workspace context that
 | `PATCH /v1/environments/{id}` | Any of `name`, `tracked_branches`, `github_environments`, `version_rule`, `timing_window_minutes`, `archived`, and `preview_url` | 200 with the environment row |
 | `PATCH /v1/environments/{id}/auto-fix` | `auto_fix_enabled`: `true` or `false`, and no other field | 200 with the environment row |
 | `POST /v1/environments/{id}/keys` | `label` | 201 with the key row and `value`, with `Cache-Control: no-store` |
-| `DELETE /v1/environments/{id}/keys/{key_id}` | None | 204 |
+| `DELETE /v1/environments/{id}/keys/{key_id}` | None. A body is refused with 400 | 204 |
 | `GET /v1/environments/suggestions` | None | 200 with an array of `{github_environment, repository, last_reported_at}`, ordered by name |
 | `POST /v1/environments/suggestions/ignore` | `github_environment` | 204 |
 
@@ -122,7 +122,8 @@ parts, and the refusal never repeats the link:
 - A host with more than one reading, such as `0x7f.1`.
 - Text that looks like a credential, such as `/token/abc123`. A segment after a
   word such as `token` or `password` is refused, unless it is an ordinary page
-  such as `reset` or `refresh`.
+  such as `reset` or `refresh`. A segment after such a page follows the same rule.
+- A `.` or `..` segment, because a browser removes it and opens another path.
 
 Conveyor never opens the link. Reads show it to people as untrusted text. A
 stored link that no longer passes these rules is left out of every read.
@@ -231,7 +232,9 @@ A request holds `request_id`, `kind`, `payload`, and, for every kind but
 Conveyor starts no deploy, installs no watcher, spends nothing, and changes no
 credential outside itself after an approval. `config_references` lists at most 20
 names of files or settings, never their values. No proposal can hold
-`auto_fix_enabled`, a key value, or a key hash.
+`auto_fix_enabled`, a key value, or a key hash. The server refuses text of a
+proposal or a decision reason that looks like a credential, before it stores
+anything.
 
 The same person's repeat of a `request_id` with the same content returns the stored
 proposal, also after a decision. The same `request_id` with other content answers

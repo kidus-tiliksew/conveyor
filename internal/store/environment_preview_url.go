@@ -17,16 +17,16 @@ const environmentPreviewURLMaxBytes = 2048
 var (
 	previewHostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	previewNumeric   = regexp.MustCompile(`^(0x[0-9a-f]*|[0-9]+)$`)
-	// previewCredentialShapes are well-known credentials that the shared
-	// redactor does not list.
-	previewCredentialShapes = regexp.MustCompile(`(AKIA|ASIA)[0-9A-Z]{16}|xox[a-z]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|[sr]k_(live|test)_[A-Za-z0-9]{10,}|hooks\.slack\.com/services/`)
+	// foreignCredentialShapes are well-known credentials of other services that
+	// the shared redactor does not list, and a user and password in a URL.
+	foreignCredentialShapes = regexp.MustCompile(`(AKIA|ASIA)[0-9A-Z]{16}|xox[a-z]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|[sr]k_(live|test)_[A-Za-z0-9]{10,}|hooks\.slack\.com/services/|://[^/\s@]*:[^/\s@]*@`)
 	// previewCredentialName finds text that ends in the name of a credential.
 	previewCredentialName = regexp.MustCompile(`(?i)(token|secret|passw(or)?d|passwd|pwd|credential|signature|api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?id)s?$`)
 	// previewCredentialPages are the ordinary pages that follow such a name. Any
 	// other segment there can be the credential itself.
 	previewCredentialPages = []string{"change", "confirm", "edit", "forgot", "help", "list", "new", "refresh", "reset", "settings"}
 	previewUserInfo        = regexp.MustCompile(`[^/]*:[^/]*@`)
-	previewOpaqueRun       = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
+	opaqueRun              = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
 )
 
 // NormalizeEnvironmentPreviewURL returns the stored form of a preview link, or
@@ -79,6 +79,13 @@ func NormalizeEnvironmentPreviewURL(value string) (string, error) {
 	decoded, ok := previewPath(path)
 	if !ok {
 		return refuse("preview_url must hold no ambiguous escape")
+	}
+	// A browser removes dot segments, so a link that holds one opens another path
+	// than the one that is checked here.
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return refuse("preview_url must hold no . or .. segment")
+		}
 	}
 	for _, text := range []string{value, authority, path, decoded} {
 		if checkEnvironmentSecret(field, text) != nil || previewHoldsCredential(text) {
@@ -166,25 +173,41 @@ func previewNamesCredential(text string) bool {
 		if segment == "" {
 			continue
 		}
-		if named && !slices.Contains(previewCredentialPages, strings.ToLower(segment)) {
+		page := slices.Contains(previewCredentialPages, strings.ToLower(segment))
+		if named && !page {
 			return true
 		}
 		if name, value, found := strings.Cut(segment, ":"); found && value != "" && previewCredentialName.MatchString(name) {
 			return true
 		}
-		named = previewCredentialName.MatchString(segment)
+		// A value can also follow the page, as a one-time token follows
+		// /password/reset, so the name stays in force there.
+		named = named || previewCredentialName.MatchString(segment)
 	}
 	return false
 }
 
-// previewHoldsCredential finds credential-like text that no known shape
-// covers: an embedded user and password, or a long run that mixes both cases
-// with digits, as random tokens do.
-func previewHoldsCredential(text string) bool {
-	if previewCredentialShapes.MatchString(text) || previewUserInfo.MatchString(text) {
+// holdsForeignCredentialShape checks the text as given and after one percent
+// decoding, as the shared check does. Every environment text passes it before a
+// write.
+func holdsForeignCredentialShape(text string) bool {
+	if foreignCredentialShapes.MatchString(text) {
 		return true
 	}
-	for _, run := range previewOpaqueRun.FindAllString(text, -1) {
+	decoded, err := url.PathUnescape(text)
+	return err == nil && foreignCredentialShapes.MatchString(decoded)
+}
+
+// previewHoldsCredential finds credential-like text in a link that no known
+// shape covers: an embedded user and password, or a random token.
+func previewHoldsCredential(text string) bool {
+	return previewUserInfo.MatchString(text) || holdsOpaqueToken(text)
+}
+
+// holdsOpaqueToken finds a long run that mixes both cases with digits, as random
+// tokens do.
+func holdsOpaqueToken(text string) bool {
+	for _, run := range opaqueRun.FindAllString(text, -1) {
 		if strings.ContainsFunc(run, unicode.IsUpper) && strings.ContainsFunc(run, unicode.IsLower) && strings.ContainsFunc(run, unicode.IsDigit) {
 			return true
 		}

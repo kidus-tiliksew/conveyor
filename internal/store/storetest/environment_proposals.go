@@ -127,6 +127,7 @@ func runEnvironmentProposals(t *testing.T, factory Factory) {
 		{"Rejection", runEnvironmentProposalRejection},
 		{"Repeats", runEnvironmentProposalRepeats},
 		{"Refusals", runEnvironmentProposalRefusals},
+		{"CredentialText", runEnvironmentProposalCredentials},
 		{"Stale", runEnvironmentProposalStale},
 		{"FailedEffects", runEnvironmentProposalFailedEffects},
 		{"ListAndIsolation", runEnvironmentProposalList},
@@ -440,6 +441,80 @@ func runEnvironmentProposalRefusals(t *testing.T, w environmentProposalCase) {
 	}
 	requireEnvironmentUnchanged(t, w.Fixture, before, "a refused proposal or decision")
 	w.stored(t, p)
+}
+
+// runEnvironmentProposalCredentials sends synthetic credentials in every text
+// that a person or an agent writes into a proposal. No refusal, record, or event
+// holds one.
+func runEnvironmentProposalCredentials(t *testing.T, w environmentProposalCase) {
+	environment, key := w.seed(t)
+	pending := w.propose(t, environmentProposalInputs(environment.ID, key.ID)[2])
+	before := environmentState(t, w.Fixture)
+	letters := strings.Repeat("abcde", 4)
+	for _, secret := range []string{
+		"glpat-" + letters, "ghp_" + letters + letters, "AKIA" + strings.Repeat("Q", 16), "npm_" + letters, "sk_live_" + letters, "xoxb-" + letters, key.Value,
+		"Zk3v9QpL7xRt2WbN8mYc4HfD",
+	} {
+		refused := func(what, field string, err error) {
+			t.Helper()
+			var refusal *store.EnvironmentFieldError
+			if !errors.As(err, &refusal) || refusal.Field != field || strings.Contains(err.Error(), secret) {
+				t.Errorf("%s with %s...: %v", what, secret[:4], err)
+			}
+		}
+		for i, c := range []struct {
+			index  int
+			field  string
+			change func(*store.EnvironmentProposalPayload)
+		}{
+			{2, "label", func(p *store.EnvironmentProposalPayload) { p.Label = secret }},
+			{4, "pipeline", func(p *store.EnvironmentProposalPayload) { p.Pipeline = secret }},
+			{4, "pipeline", func(p *store.EnvironmentProposalPayload) { p.Pipeline = "Deploy " + secret + " now" }},
+			{4, "config_references", func(p *store.EnvironmentProposalPayload) { p.ConfigReferences = []string{"ok", secret} }},
+			{5, "service", func(p *store.EnvironmentProposalPayload) { p.Service = secret }},
+		} {
+			in := environmentProposalInputs(environment.ID, key.ID)[c.index]
+			in.RequestID = fmt.Sprintf("credential-%d", i)
+			c.change(&in.Payload)
+			_, _, err := w.Backend.CreateEnvironmentProposal(w.proposer, in)
+			refused(c.field, c.field, err)
+		}
+		if !strings.HasPrefix(secret, "Zk3") {
+			// Names from Git and GitHub can look random, so only known shapes are
+			// refused there.
+			for field, change := range map[string]func(*store.EnvironmentProposalPayload){
+				"name":                func(p *store.EnvironmentProposalPayload) { p.Name = &secret },
+				"tracked_branches":    func(p *store.EnvironmentProposalPayload) { p.TrackedBranches = &map[string]string{"app": secret} },
+				"github_environments": func(p *store.EnvironmentProposalPayload) { p.GitHubEnvironments = &[]string{secret} },
+				"version_rule": func(p *store.EnvironmentProposalPayload) {
+					p.VersionRule = core.JSONPayload(store.EnvironmentVersionRule{Kind: store.EnvironmentCommitPattern, Text: secret + "-{commit}"})
+				},
+			} {
+				in := environmentProposalInputs(environment.ID, key.ID)[1]
+				in.RequestID = "credential-" + field
+				change(&in.Payload)
+				_, _, err := w.Backend.CreateEnvironmentProposal(w.proposer, in)
+				refused(field, field, err)
+			}
+		}
+		for _, state := range []store.EnvironmentProposalState{store.EnvironmentProposalApproved, store.EnvironmentProposalRejected} {
+			_, err := w.decide(pending, state, "Use "+secret+" for this.")
+			refused("reason", "reason", err)
+		}
+	}
+	_, err := w.decide(pending, store.EnvironmentProposalRejected, "See https://user:pass@example.test")
+	requireEnvironmentField(t, err, "reason")
+	requireEnvironmentUnchanged(t, w.Fixture, before, "a proposal with a credential")
+	w.stored(t, pending)
+	page, err := w.Backend.ListEnvironmentProposals(w.Context, store.EnvironmentProposalQuery{})
+	requireOK(t, err)
+	if page.Total != 1 {
+		t.Fatalf("%d proposals are stored, want the one without a credential", page.Total)
+	}
+	// Ordinary text with IDs and a commit passes.
+	if _, err := w.decide(pending, store.EnvironmentProposalRejected, "Note: ask ops@example.test. Replaced by "+key.ID+" in "+strings.Repeat("0a1b", 10)+", see task 261230-5f32c0."); err != nil {
+		t.Fatalf("ordinary reason: %v", err)
+	}
 }
 
 func runEnvironmentProposalStale(t *testing.T, w environmentProposalCase) {

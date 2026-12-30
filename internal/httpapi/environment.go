@@ -258,6 +258,17 @@ func (s *Server) revokeEnvironmentKey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The route takes no field. A body can name a work order or a session, so any
+	// body is refused before the write, also one that states no length.
+	body, err := readBoundedBody(w, r, environmentBodyLimit)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if len(body) > 0 {
+		writeEnvironmentError(w, r, environmentFieldRefusal("body", "this request takes no body"))
+		return
+	}
 	if err := backend.RevokeEnvironmentKey(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "key_id")); err != nil {
 		writeEnvironmentError(w, r, err)
 		return

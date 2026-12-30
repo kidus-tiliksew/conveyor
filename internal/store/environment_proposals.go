@@ -294,7 +294,24 @@ func checkEnvironmentPayloadFields(kind EnvironmentProposalKind, p EnvironmentPr
 	return nil
 }
 
+// checkEnvironmentProposalText refuses free text of a proposal that holds a
+// known credential or looks like a random token. Every reader of the workspace
+// sees this text. Names from Git and GitHub do not pass here, because a real
+// branch name can look random.
+func checkEnvironmentProposalText(field, value string) error {
+	if err := checkEnvironmentSecret(field, value); err != nil {
+		return err
+	}
+	if holdsOpaqueToken(value) {
+		return environmentFieldError(field, "%s must not hold a credential or other secret", field)
+	}
+	return nil
+}
+
 func normalizeEnvironmentSetup(field, name string, p *EnvironmentProposalPayload) (string, error) {
+	if err := checkEnvironmentProposalText(field, name); err != nil {
+		return "", err
+	}
 	name, err := normalizeEnvironmentText(field, name, environmentSetupNameMax)
 	if err != nil {
 		return "", err
@@ -310,8 +327,8 @@ func normalizeEnvironmentSetup(field, name string, p *EnvironmentProposalPayload
 		return "", environmentFieldError("config_references", "config_references must list at most %d references", environmentConfigReferenceCount)
 	}
 	for _, reference := range p.ConfigReferences {
-		if checkEnvironmentSecret("config_references", reference) != nil || previewHoldsCredential(reference) {
-			return "", environmentFieldError("config_references", "config_references must not hold a credential or other secret")
+		if err := checkEnvironmentProposalText("config_references", reference); err != nil {
+			return "", err
 		}
 		if len(reference) > environmentConfigReferenceMax || !environmentConfigReference.MatchString(reference) {
 			return "", environmentFieldError("config_references", "each of config_references must name a file or a setting, with at most %d letters, digits, and . _ / -", environmentConfigReferenceMax)
@@ -360,6 +377,9 @@ func normalizeEnvironmentProposal(in EnvironmentProposalInput) (EnvironmentPropo
 		}
 		in.Payload = EnvironmentProposalPayloadFromPatch(patch)
 	case EnvironmentProposalIssueKey:
+		if err := checkEnvironmentProposalText("label", in.Payload.Label); err != nil {
+			return none, err
+		}
 		label, err := NormalizeEnvironmentKeyLabel(in.Payload.Label)
 		if err != nil {
 			return none, err
@@ -532,7 +552,7 @@ func PrepareEnvironmentProposalDecision(ctx context.Context, decision Environmen
 		if err := checkEnvironmentText("reason", decision.Reason); err != nil {
 			return Actor{}, decision, err
 		}
-		if err := checkEnvironmentSecret("reason", decision.Reason); err != nil {
+		if err := checkEnvironmentProposalText("reason", decision.Reason); err != nil {
 			return Actor{}, decision, err
 		}
 		if utf8.RuneCountInString(decision.Reason) > environmentProposalReasonMax {

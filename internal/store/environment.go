@@ -357,7 +357,7 @@ func checkEnvironmentText(field, value string) error {
 // invariant 45).
 func checkEnvironmentSecret(field, value string) error {
 	clean, _ := redact.New(nil).Redact(value)
-	if clean != value || redact.HoldsCredentialShape(value) {
+	if clean != value || redact.HoldsCredentialShape(value) || holdsForeignCredentialShape(value) {
 		return environmentFieldError(field, "%s must not hold a credential or other secret", field)
 	}
 	return nil

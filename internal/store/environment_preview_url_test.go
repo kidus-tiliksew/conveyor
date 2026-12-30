@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
@@ -19,6 +21,7 @@ func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
 		"https://id-preview--6f9619ff-8b86-d011-b42d-00c04fc964ff.example.test/password-reset/a": "https://id-preview--6f9619ff-8b86-d011-b42d-00c04fc964ff.example.test/password-reset/a",
 		"https://example.test/token/refresh":                                                     "https://example.test/token/refresh",
 		"https://example.test/users/password/Reset":                                              "https://example.test/users/password/Reset",
+		"https://example.test/a..b/.well-known/x...":                                             "https://example.test/a..b/.well-known/x...",
 		"https://example.test/tokens/":                                                           "https://example.test/tokens/",
 		"http://token:8080/app/x":                                                                "http://token:8080/app/x",
 	} {
@@ -33,7 +36,7 @@ func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
 		"https://example.test?x", "https://example.test/#x", "https://example.test/a;b", "https://example.test/a=b", "https://example.test/a&b", "https://example.test\\evil", "https://example.test/a b", "https://example.test/\n", "https://example.test/\x00", "https://example.test/é",
 		"https://exa mple.test", "https://example..test", "https://-a.test", "https://ex_ample.test", "https://example.test.", "https://example.test:", "https://example.test:0", "https://example.test:65536", "https://example.test:80a", "https://1.2.3", "https://0x7f.1", "https://999.1.1.1", "https://[::1", "https://[fe80::1%25eth0]/",
 		"https://example.test/%", "https://example.test/%zz", "https://example.test/%2", "https://example.test/%2574", "https://example.test/%74oken", "https://example.test/%2f", "https://example.test/%3Ftoken", "https://example.test/%0a", "https://example.test/%ff", "https://example.test/%E2%80%AE", "https://example.test/%C2%85",
-		"https://example.test/" + token, "https://" + strings.ReplaceAll(token, "_", "-") + "0Aa.example.test", "https://example.test/cv_env_envkey_Ab3dE6gH9jK2mN5p_Ab3dE6gH9jK2mN5pQ8sT1vW4y", "https://example.test/token/abc123", "https://example.test/password/hunter", "https://example.test/token/ABCDEFabcdefABCDEFabcdef", "https://example.test/api-keys//hunter", "https://example.test/token/refresh/token/hunter", "https://example.test/password:hunter", "https://example.test/AKIAIOSFODNN7EXAMPLE", "https://example.test/s/Zk3v9QpL7xRt2WbN8mYc4HfD",
+		"https://example.test/" + token, "https://" + strings.ReplaceAll(token, "_", "-") + "0Aa.example.test", "https://example.test/cv_env_envkey_Ab3dE6gH9jK2mN5p_Ab3dE6gH9jK2mN5pQ8sT1vW4y", "https://example.test/token/abc123", "https://example.test/password/reset/../hunter", "https://example.test/a/./b", "https://example.test/..", "https://example.test/.", "https://example.test/password/%2e%2e/x", "https://example.test/password/reset/hunter", "https://example.test/token/new/list/hunter", "https://example.test/password/hunter", "https://example.test/token/ABCDEFabcdefABCDEFabcdef", "https://example.test/api-keys//hunter", "https://example.test/token/refresh/token/hunter", "https://example.test/password:hunter", "https://example.test/AKIAIOSFODNN7EXAMPLE", "https://example.test/s/Zk3v9QpL7xRt2WbN8mYc4HfD",
 		"https://example.test/" + strings.Repeat("a", 2048),
 	} {
 		got, err := NormalizeEnvironmentPreviewURL(value)
@@ -50,9 +53,14 @@ func TestNormalizeEnvironmentPreviewURL(t *testing.T) {
 
 // An unsafe link that an older or foreign writer stored reaches no reader.
 func TestUnsafeStoredPreviewURLIsLeftOut(t *testing.T) {
-	stored := "https://user:pass@example.test"
-	var environment Environment
-	if err := ApplyEnvironmentRow(&environment, []byte(`{}`), []byte(`[]`), nil, nil, &stored); err != nil || environment.PreviewURL != "" {
-		t.Fatalf("read %q, %v", environment.PreviewURL, err)
+	for _, stored := range []string{"https://user:pass@example.test", "https://example.test/password/reset/../hunter"} {
+		var environment Environment
+		if err := ApplyEnvironmentRow(&environment, []byte(`{}`), []byte(`[]`), nil, nil, &stored); err != nil || environment.PreviewURL != "" {
+			t.Fatalf("read %q, %v", environment.PreviewURL, err)
+		}
+		var proposal EnvironmentProposal
+		if err := proposal.ReadEnvironmentProposalPayload(core.JSONPayload(EnvironmentProposalPayload{PreviewURL: &stored})); err != nil || *proposal.Payload.PreviewURL != "" {
+			t.Fatalf("read proposal %q, %v", *proposal.Payload.PreviewURL, err)
+		}
 	}
 }

@@ -120,6 +120,46 @@ func TestEnvironmentPersonActsRefuseAgentContext(t *testing.T) {
 	}
 }
 
+// The key revocation takes no body, so one that names a work order or a session
+// is refused before the write, with or without a stated length.
+//
+// case: req-environments AC-8.1
+func TestEnvironmentKeyRevocationRefusesABody(t *testing.T) {
+	t.Parallel()
+	h := newEnvironmentHarness(t)
+	environment := h.create(`{"name":"Production"}`)
+	key := h.issue(environment.ID)
+	before := h.recorded()
+	send := func(body string, length int64) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodDelete, "/v1/environments/"+environment.ID+"/keys/"+key.ID, strings.NewReader(body))
+		request.ContentLength = length
+		request.Header.Set("Authorization", "Bearer "+h.manager())
+		request.Header.Set("X-Workspace-ID", "alpha")
+		return h.serve(request)
+	}
+	for _, body := range []string{`{"session_id":"s"}`, `{"work_order_id":"o"}`, `{"client_token":"t"}`, `{}`, `x`, ` `} {
+		for _, length := range []int64{int64(len(body)), -1} {
+			if response := send(body, length); response.Code != http.StatusBadRequest {
+				t.Errorf("body %q with length %d: %d %s", body, length, response.Code, response.Body)
+			}
+		}
+	}
+	for _, length := range []int64{environmentBodyLimit + 1, -1} {
+		if response := send(strings.Repeat("x", environmentBodyLimit+1), length); response.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("large body with length %d: %d", length, response.Code)
+		}
+	}
+	if _, err := h.st.CheckEnvironmentKey(t.Context(), key.Value); err != nil || h.recorded() != before {
+		t.Fatalf("a refused revocation changed the key or an event: %v", err)
+	}
+	if response := send("", -1); response.Code != http.StatusNoContent {
+		t.Fatalf("an empty body without a length: %d %s", response.Code, response.Body)
+	}
+	if _, err := h.st.CheckEnvironmentKey(t.Context(), key.Value); err == nil {
+		t.Fatal("the key still works after its revocation")
+	}
+}
+
 func (h *environmentHarness) companion() string {
 	h.t.Helper()
 	owner, err := h.st.VerifyPersonalAccessToken(h.ctx, h.manager())
@@ -211,18 +251,19 @@ func TestEnvironmentProposalRoutes(t *testing.T) {
 		status int
 		body   string
 	}{
-		"conflict":            {409, environmentProposalBody("r1", "issue_key", environment.ID, `{"label":"other"}`)},
-		"no kind":             {400, `{"request_id":"r2","payload":{}}`},
-		"unknown kind":        {400, environmentProposalBody("r2", "auto_fix", environment.ID, `{}`)},
-		"no payload":          {400, `{"request_id":"r2","kind":"issue_key"}`},
-		"list payload":        {400, environmentProposalBody("r2", "issue_key", environment.ID, `[]`)},
-		"key value":           {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","value":"`+secret+`"}`)},
-		"key value as a name": {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","`+secret+`":"y"}`)},
-		"repeated field":      {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","label":"y"}`)},
-		"unknown field":       {400, `{"request_id":"r2","kind":"issue_key","environment_id":"` + environment.ID + `","payload":{"label":"x"},"state":"approved"}`},
-		"script":              {400, environmentProposalBody("r2", "deploy_pipeline", environment.ID, `{"repository":"app","pipeline":"x","script":"rm"}`)},
-		"link with a secret":  {400, environmentProposalBody("r2", "update_environment", environment.ID, `{"preview_url":"https://u:`+secret+`@example.test"}`)},
-		"missing target":      {404, environmentProposalBody("r2", "issue_key", "env-000000-000000", `{"label":"x"}`)},
+		"conflict":                 {409, environmentProposalBody("r1", "issue_key", environment.ID, `{"label":"other"}`)},
+		"no kind":                  {400, `{"request_id":"r2","payload":{}}`},
+		"unknown kind":             {400, environmentProposalBody("r2", "auto_fix", environment.ID, `{}`)},
+		"no payload":               {400, `{"request_id":"r2","kind":"issue_key"}`},
+		"list payload":             {400, environmentProposalBody("r2", "issue_key", environment.ID, `[]`)},
+		"key value":                {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","value":"`+secret+`"}`)},
+		"key value as a name":      {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","`+secret+`":"y"}`)},
+		"repeated field":           {400, environmentProposalBody("r2", "issue_key", environment.ID, `{"label":"x","label":"y"}`)},
+		"unknown field":            {400, `{"request_id":"r2","kind":"issue_key","environment_id":"` + environment.ID + `","payload":{"label":"x"},"state":"approved"}`},
+		"credential as a pipeline": {400, environmentProposalBody("r2", "deploy_pipeline", environment.ID, `{"repository":"app","pipeline":"glpat-abcdeabcdeabcdeabcde"}`)},
+		"script":                   {400, environmentProposalBody("r2", "deploy_pipeline", environment.ID, `{"repository":"app","pipeline":"x","script":"rm"}`)},
+		"link with a secret":       {400, environmentProposalBody("r2", "update_environment", environment.ID, `{"preview_url":"https://u:`+secret+`@example.test"}`)},
+		"missing target":           {404, environmentProposalBody("r2", "issue_key", "env-000000-000000", `{"label":"x"}`)},
 	} {
 		if response := h.do(h.contributor(), http.MethodPost, environmentProposalsPath, c.body); response.Code != c.status || strings.Contains(response.Body.String(), secret) {
 			t.Errorf("%s: %d %s, want %d", name, response.Code, response.Body, c.status)

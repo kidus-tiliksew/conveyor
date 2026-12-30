@@ -908,7 +908,7 @@ func runEnvironmentKeySecrets(t *testing.T, x Fixture) {
 			}
 		}
 	}
-	for _, secret := range []string{key.Value, "x" + key.Value, token, percentEncoded(key.Value), "token=conformanceassigned0123456789"} {
+	for _, secret := range []string{key.Value, "x" + key.Value, token, percentEncoded(key.Value), "token=conformanceassigned0123456789", "glpat-" + strings.Repeat("ConfOrm", 3), percentEncoded("glpat-" + strings.Repeat("ConfOrm", 3)), "AKIA" + strings.Repeat("Q7", 8)} {
 		create := func(input store.EnvironmentInput) error {
 			if input.Name == "" {
 				input.Name = "Other"
