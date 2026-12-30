@@ -25,7 +25,7 @@ func withFallback(manifest, fallback string) string {
 }
 
 func eligibleContext(m *Manifest) SelectionContext {
-	return SelectionContext{Pins: kitPins(m.Kits[0]), Stage: "verify", ManifestRevision: "sha"}
+	return SelectionContext{Pins: KitPins(m.Kits[0]), Stage: "verify", ManifestRevision: "sha"}
 }
 
 // TestFallbackSelectionStates covers the receipt state of a declared fallback

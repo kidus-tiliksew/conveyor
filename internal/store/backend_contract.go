@@ -40,6 +40,7 @@ type Backend interface {
 	CrateStore
 	DecisionModeStore
 	InterviewStore
+	VerificationKitProposalStore
 	EnvironmentStore
 	FeedbackStore
 	ReportStore

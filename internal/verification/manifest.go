@@ -48,9 +48,21 @@ type DocumentPin struct {
 	DocumentID string `yaml:"document_id" json:"document_id"`
 	Version    int    `yaml:"version" json:"version"`
 }
+
+// CriterionPin names one acceptance criterion of one requirement version. A
+// criterion ID repeats across requirements, so the requirement is always part
+// of the identity.
+type CriterionPin struct {
+	DocumentID            string `yaml:"document_id" json:"document_id"`
+	Version               int    `yaml:"version" json:"version"`
+	AcceptanceCriterionID string `yaml:"acceptance_criterion_id" json:"acceptance_criterion_id"`
+}
 type GoverningPins struct {
 	Requirements  []DocumentPin `yaml:"requirements" json:"requirements"`
 	SystemDesigns []DocumentPin `yaml:"system_designs" json:"system_designs"`
+	// AcceptanceCriteria is omitted when empty, so a kit that pins no criterion
+	// keeps the digest it had before criteria could be pinned.
+	AcceptanceCriteria []CriterionPin `yaml:"acceptance_criteria,omitempty" json:"acceptance_criteria,omitempty"`
 }
 type Kit struct {
 	ID   string `yaml:"id" json:"id"`
@@ -656,6 +668,21 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 			seen[pin.DocumentID] = true
 		}
 	}
+	criteria := map[[2]string]bool{}
+	for i, pin := range k.GoverningPins.AcceptanceCriteria {
+		f := fmt.Sprintf("governing_pins.acceptance_criteria[%d]", i)
+		if strings.TrimSpace(pin.DocumentID) == "" || pin.Version <= 0 {
+			add(f, "document_id and positive version required")
+		}
+		if !validAC(pin.AcceptanceCriterionID) {
+			add(f+".acceptance_criterion_id", fmt.Sprintf("%q is not an acceptance criterion ID of the form AC-n.m", pin.AcceptanceCriterionID))
+		}
+		identity := [2]string{pin.DocumentID, pin.AcceptanceCriterionID}
+		if criteria[identity] {
+			add(f, "duplicate acceptance criterion pin")
+		}
+		criteria[identity] = true
+	}
 	if len(k.Exercises) == 0 {
 		add("exercises", "at least one exercise required")
 	}
@@ -861,10 +888,14 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 					found = true
 				}
 			}
+			// A pin of the criterion itself supports exactly that criterion.
+			for _, pin := range k.GoverningPins.AcceptanceCriteria {
+				found = found || Support(pin) == s
+			}
 			// Name each failed rule so the declaration can be corrected where it
 			// is wrong (req-verification-kits AC-1.3).
 			if !found {
-				add(f, fmt.Sprintf("support must name an AC within a declared requirement pin: document %q version %d matches no requirement pin this kit declares", s.DocumentID, s.Version))
+				add(f, fmt.Sprintf("support must name an AC within a declared requirement pin: document %q version %d matches no requirement pin this kit declares, and no acceptance criterion pin names this criterion", s.DocumentID, s.Version))
 			}
 			if !validAC(s.AcceptanceCriterionID) {
 				add(f+".acceptance_criterion_id", fmt.Sprintf("support must name an AC within a declared requirement pin: %q is not an acceptance criterion ID of the form AC-n.m", s.AcceptanceCriterionID))
@@ -942,6 +973,10 @@ func evidenceType(t string) bool {
 	}
 	return false
 }
+
+// ValidCriterionID reports whether s has the form AC-n.m.
+func ValidCriterionID(s string) bool { return validAC(s) }
+
 func validAC(s string) bool {
 	var req, ac int
 	var rest string

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 // VerificationRow is the backend-neutral relational binding. Body is the typed
@@ -399,6 +401,14 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 			v.ContextID = c.ContextID
 			if v.Receipt.SchemaVersion != 1 || v.Receipt.Stage != "verify" || !verificationEqual(v.Receipt.ContextPins, vc.GoverningPins) {
 				return out, ErrVerificationInvalid
+			}
+			// The runner trusts these criteria, so each one must belong to a
+			// requirement version that this context froze.
+			for _, pin := range v.Receipt.ContextCriteria {
+				if pin.Kind != verification.PinAcceptanceCriterion || !verification.ValidCriterionID(pin.AcceptanceCriterionID) ||
+					!slices.Contains(vc.GoverningPins, core.VerificationPin{Kind: verification.PinRequirement, DocumentID: pin.DocumentID, Version: pin.Version}) {
+					return out, ErrVerificationInvalid
+				}
 			}
 			fallbacks := 0
 			for _, subject := range v.Subjects {

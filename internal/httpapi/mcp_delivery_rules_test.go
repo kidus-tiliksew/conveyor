@@ -50,6 +50,8 @@ var fa2ddeReached = []struct {
 		GET /v1/workspaces/{workspace_id}/changes
 		GET /v1/workspaces/{workspace_id}/github-app
 		GET /v1/workspaces/{workspace_id}/verification-kits
+		GET /v1/workspaces/{workspace_id}/verification-kits/proposals
+		GET /v1/workspaces/{workspace_id}/verification-kits/proposals/{proposal_id}
 		GET /v1/workspaces/{workspace_id}/members
 		GET /v1/workspaces/{workspace_id}/companions/agents
 		GET /v1/workspaces/{workspace_id}/forum/subforums
@@ -202,6 +204,7 @@ var fa2ddeReached = []struct {
 		PUT /v1/workspaces/{workspace_id}/interviews/{id}
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/documents
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions
+		POST /v1/workspaces/{workspace_id}/verification-kits/proposals
 		POST /v1/requirements
 		POST /v1/requirements/{id}/versions
 		POST /v1/system-designs
@@ -282,6 +285,7 @@ var fa2ddeReached = []struct {
 		POST /v1/tasks/{id}/approvals
 		POST /v1/tasks/{id}/approvals/waive-author
 		POST /v1/crates/{id}/approve-plans
+		POST /v1/workspaces/{workspace_id}/verification-kits/proposals/{proposal_id}/decision
 		POST /v1/artifacts`},
 }
 

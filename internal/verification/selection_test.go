@@ -6,19 +6,19 @@ import (
 )
 
 func TestSelectionExactAuthoritativeSubset(t *testing.T) {
-	pins := []Pin{{PinRequirement, "req-example", 3}, {PinSystemDesign, "component-example", 2}}
+	pins := []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 3}, {Kind: PinSystemDesign, DocumentID: "component-example", Version: 2}}
 	tests := []struct {
 		name, stage, want, reason string
 		pins                      []Pin
 		mutate                    func(*Manifest)
 	}{
 		{name: "subset", stage: "verify", want: "eligible", pins: pins},
-		{name: "extra", stage: "verify", want: "eligible", pins: append(append([]Pin{}, pins...), Pin{PinRequirement, "extra", 1})},
+		{name: "extra", stage: "verify", want: "eligible", pins: append(append([]Pin{}, pins...), Pin{Kind: PinRequirement, DocumentID: "extra", Version: 1})},
 		{name: "missing", stage: "verify", want: "ineligible", reason: "pin_not_authoritative", pins: pins[:1]},
-		{name: "older kit pin drifts", stage: "verify", want: "eligible", reason: "pin_version_drift", pins: []Pin{{PinRequirement, "req-example", 4}, pins[1]}},
-		{name: "newer kit pin", stage: "verify", want: "ineligible", reason: "pin_version_mismatch", pins: []Pin{{PinRequirement, "req-example", 2}, pins[1]}},
+		{name: "older kit pin drifts", stage: "verify", want: "eligible", reason: "pin_version_drift", pins: []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 4}, pins[1]}},
+		{name: "newer kit pin", stage: "verify", want: "ineligible", reason: "pin_version_mismatch", pins: []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 2}, pins[1]}},
 		{name: "unconfirmed excluded from authority", stage: "verify", want: "ineligible", reason: "pin_not_authoritative", pins: pins[1:]},
-		{name: "kind mismatch", stage: "verify", want: "ineligible", reason: "pin_not_authoritative", pins: []Pin{{PinSystemDesign, "req-example", 3}, pins[1]}},
+		{name: "kind mismatch", stage: "verify", want: "ineligible", reason: "pin_not_authoritative", pins: []Pin{{Kind: PinSystemDesign, DocumentID: "req-example", Version: 3}, pins[1]}},
 		{name: "no pins", stage: "verify", want: "ineligible", reason: "no_governing_pins", pins: pins, mutate: func(m *Manifest) { m.Kits[0].GoverningPins = GoverningPins{}; m.Kits[0].Exercises[0].Supports = nil }},
 		{name: "excluded stage", stage: "review", want: "ineligible", reason: "stage_excluded", pins: pins},
 		{name: "invalid entry", stage: "verify", want: "invalid", reason: "invalid_entry", pins: pins, mutate: func(m *Manifest) { m.Kits[0].Path = "../escape" }},
@@ -50,7 +50,7 @@ func TestSelectionExactAuthoritativeSubset(t *testing.T) {
 }
 func TestSelectionReceiptOwnsExplanation(t *testing.T) {
 	m := fixtureManifest(t)
-	ctx := SelectionContext{Pins: []Pin{{PinRequirement, "req-example", 4}}, Stage: "verify", ManifestRevision: "exact-sha"}
+	ctx := SelectionContext{Pins: []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 4}}, Stage: "verify", ManifestRevision: "exact-sha"}
 	r := Evaluate(m, ctx, map[string][]TreeEntry{"sample": fixtureTree()})
 	ctx.Pins[0].Version = 99
 	m.Kits[0].GoverningPins.Requirements[0].Version = 99
@@ -63,7 +63,7 @@ func TestSelectionInvalidTreeAndSiblings(t *testing.T) {
 	second := m.Kits[0]
 	second.ID = "other"
 	m.Kits = append(m.Kits, second)
-	r := Evaluate(m, SelectionContext{Pins: kitPins(second), Stage: "verify"}, map[string][]TreeEntry{"other": fixtureTree()})
+	r := Evaluate(m, SelectionContext{Pins: KitPins(second), Stage: "verify"}, map[string][]TreeEntry{"other": fixtureTree()})
 	if len(r.Kits) != 2 || r.Kits[0].Eligibility != "invalid" || r.Kits[1].Eligibility != "eligible" || !r.Invalid() {
 		t.Fatalf("%+v", r)
 	}
@@ -82,8 +82,8 @@ func TestSelectionInvalidTreeAndSiblings(t *testing.T) {
 func TestSelectionPinVersionDrift(t *testing.T) {
 	// The fixture kit pins requirement req-example v3 and system design
 	// component-example v2.
-	req := func(v int) Pin { return Pin{PinRequirement, "req-example", v} }
-	design := func(v int) Pin { return Pin{PinSystemDesign, "component-example", v} }
+	req := func(v int) Pin { return Pin{Kind: PinRequirement, DocumentID: "req-example", Version: v} }
+	design := func(v int) Pin { return Pin{Kind: PinSystemDesign, DocumentID: "component-example", Version: v} }
 	drift := func(p Pin, authoritative int, message string) SelectionReason {
 		return SelectionReason{Code: ReasonPinVersionDrift, Pin: &p, Message: message}
 	}
@@ -100,7 +100,7 @@ func TestSelectionPinVersionDrift(t *testing.T) {
 		{name: "both pins older", context: []Pin{req(15), design(3)}, want: "eligible", reasons: []SelectionReason{drift(req(3), 15, "requirement req-example: kit pins v3, authoritative v15"), drift(design(2), 3, "system_design component-example: kit pins v2, authoritative v3")}},
 		{name: "newer pin", context: []Pin{req(2), design(2)}, want: "ineligible", reasons: []SelectionReason{exclude(ReasonPinVersionMismatch, req(3))}},
 		{name: "absent document", context: []Pin{design(2)}, want: "ineligible", reasons: []SelectionReason{exclude(ReasonPinNotAuthoritative, req(3))}},
-		{name: "kind mismatch", context: []Pin{{PinSystemDesign, "req-example", 9}, design(2)}, want: "ineligible", reasons: []SelectionReason{exclude(ReasonPinNotAuthoritative, req(3))}},
+		{name: "kind mismatch", context: []Pin{{Kind: PinSystemDesign, DocumentID: "req-example", Version: 9}, design(2)}, want: "ineligible", reasons: []SelectionReason{exclude(ReasonPinNotAuthoritative, req(3))}},
 		{name: "older and newer pins", context: []Pin{req(4), design(1)}, want: "ineligible", reasons: []SelectionReason{drift(req(3), 4, "requirement req-example: kit pins v3, authoritative v4"), exclude(ReasonPinVersionMismatch, design(2))}},
 	}
 	for _, tt := range tests {

@@ -2995,3 +2995,26 @@ func (w *isolationStderr) Write(p []byte) (int, error) {
 	}
 	return w.text.Write(p)
 }
+
+// The runner repeats the selection with the criteria that the receipt froze.
+func TestKitVerifyRunsCriterionPinnedKit(t *testing.T) {
+	files := kitisolation.Clean(kitisolation.Script)
+	for i := range files {
+		files[i].Body = strings.ReplaceAll(files[i].Body, "requirements: [{document_id: "+kitisolation.Requirement+", version: 1}]", "acceptance_criteria: [{document_id: "+kitisolation.Requirement+", version: 1, acceptance_criterion_id: AC-1.1}]")
+	}
+	for _, frozen := range []bool{true, false} {
+		r := newIsolationRun(t, files)
+		pins := []verification.Pin{{Kind: verification.PinRequirement, DocumentID: kitisolation.Requirement, Version: 1}, {Kind: verification.PinAcceptanceCriterion, DocumentID: kitisolation.Requirement, Version: 1, AcceptanceCriterionID: "AC-1.1"}}
+		receipt, err := validateLocalKits(t.Context(), r.v.root, "verify", pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !frozen {
+			receipt.ContextCriteria = nil
+		}
+		r.freeze(receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+		if err := r.verify(); (err == nil) != frozen || (len(r.ran()) == 2) != frozen {
+			t.Fatalf("criteria in the receipt %t: %v ran %v\n%s", frozen, err, r.ran(), r.output.String())
+		}
+	}
+}

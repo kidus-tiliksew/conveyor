@@ -113,6 +113,8 @@ var f41292Capabilities = map[string]core.Capability{
 	"get_interview":    core.CapabilityProposeDocuments,
 	"list_interviews":  core.CapabilityProposeDocuments,
 	"save_interview":   core.CapabilityProposeDocuments,
+
+	"propose_verification_kit": core.CapabilityProposeDocuments,
 }
 
 // f41292Check is one workspace authorization and its answer.

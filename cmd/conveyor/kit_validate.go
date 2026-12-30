@@ -49,27 +49,39 @@ func kitValidateCmd() *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&stage, "stage", "verify", "stage to evaluate")
-	command.Flags().StringArrayVar(&rawPins, "pin", nil, "authoritative kind:document_id:version (repeat; kind is requirement or system_design)")
+	command.Flags().StringArrayVar(&rawPins, "pin", nil, "authoritative kind:document_id:version (repeat; kind is requirement or system_design), or acceptance_criterion:document_id:version:AC-n.m")
 	return command
 }
 func parseKitPins(raw []string) ([]verification.Pin, error) {
 	pins := []verification.Pin{}
-	seen := map[string]bool{}
+	seen := map[verification.Pin]bool{}
 	for _, s := range raw {
 		parts := strings.Split(s, ":")
-		if len(parts) != 3 {
+		criterion := parts[0] == verification.PinAcceptanceCriterion
+		if criterion && len(parts) != 4 {
+			return nil, fmt.Errorf("--pin %q: expected acceptance_criterion:document_id:version:AC-n.m", s)
+		}
+		if !criterion && len(parts) != 3 {
 			return nil, fmt.Errorf("--pin %q: expected kind:document_id:version", s)
 		}
 		version, err := strconv.Atoi(parts[2])
-		if err != nil || version <= 0 || strings.TrimSpace(parts[1]) == "" || (parts[0] != verification.PinRequirement && parts[0] != verification.PinSystemDesign) {
-			return nil, fmt.Errorf("--pin %q: require requirement/system_design, document ID and positive version", s)
+		if err != nil || version <= 0 || strings.TrimSpace(parts[1]) == "" || (!criterion && parts[0] != verification.PinRequirement && parts[0] != verification.PinSystemDesign) {
+			return nil, fmt.Errorf("--pin %q: require requirement/system_design/acceptance_criterion, document ID and positive version", s)
 		}
-		key := parts[0] + ":" + parts[1]
+		pin := verification.Pin{Kind: parts[0], DocumentID: parts[1], Version: version}
+		if criterion {
+			pin.AcceptanceCriterionID = parts[3]
+			if !verification.ValidCriterionID(pin.AcceptanceCriterionID) {
+				return nil, fmt.Errorf("--pin %q: %q is not an acceptance criterion ID of the form AC-n.m", s, parts[3])
+			}
+		}
+		key := pin
+		key.Version = 0
 		if seen[key] {
-			return nil, fmt.Errorf("--pin %q: duplicate document identity", s)
+			return nil, fmt.Errorf("--pin %q: duplicate document or criterion identity", s)
 		}
 		seen[key] = true
-		pins = append(pins, verification.Pin{Kind: parts[0], DocumentID: parts[1], Version: version})
+		pins = append(pins, pin)
 	}
 	return pins, nil
 }
@@ -92,9 +104,12 @@ func localKitGit(ctx context.Context, root string, args ...string) ([]byte, erro
 // its receipt is incomplete.
 var errKitInvalidEntries = errors.New("kit manifest contains invalid entries")
 
+// validateLocalKits takes document pins and acceptance criterion pins in one
+// list, as the command line gives them.
 func validateLocalKits(ctx context.Context, input, stage string, pins []verification.Pin) (verification.SelectionReceipt, error) {
+	documents, criteria := verification.SplitPins(pins)
 	failed := func(err error) (verification.SelectionReceipt, error) {
-		return verification.SelectionReceipt{SchemaVersion: 1, ContextPins: pins, Stage: stage, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{{Path: input, Message: err.Error()}}}, err
+		return verification.SelectionReceipt{SchemaVersion: 1, ContextPins: documents, Stage: stage, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{{Path: input, Message: err.Error()}}}, err
 	}
 	manifestPath, err := filepath.Abs(input)
 	if err != nil {
@@ -166,7 +181,7 @@ func validateLocalKits(ctx context.Context, input, stage string, pins []verifica
 	if err := localFallbackTree(ctx, root, sha, m.Fallback); err != nil {
 		m.Fallback.Diagnostics = append(m.Fallback.Diagnostics, verification.Diagnostic{Path: "manifest.fallback", Message: err.Error()})
 	}
-	receipt := verification.Evaluate(m, verification.SelectionContext{Pins: pins, Stage: stage, ManifestRevision: "working-tree:sha256:" + hex.EncodeToString(manifestHash.Sum(nil)), SourceRevision: sha}, trees)
+	receipt := verification.Evaluate(m, verification.SelectionContext{Pins: documents, Criteria: criteria, Stage: stage, ManifestRevision: "working-tree:sha256:" + hex.EncodeToString(manifestHash.Sum(nil)), SourceRevision: sha}, trees)
 	if receipt.Invalid() {
 		return receipt, errKitInvalidEntries
 	}

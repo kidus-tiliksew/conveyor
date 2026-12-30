@@ -456,6 +456,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("Crates", func(t *testing.T) { runCrates(t, factory) })
 	run("DecisionModes", func(t *testing.T) { runDecisionModes(t, factory) })
 	run("Interviews", func(t *testing.T) { runInterviews(t, factory) })
+	run("VerificationKitProposals", func(t *testing.T) { runVerificationKitProposals(t, factory) })
 	run("Environments", func(t *testing.T) { runEnvironments(t, factory) })
 	run("ReplyLinks", func(t *testing.T) { runReplyLinks(t, factory) })
 	run("Companions", func(t *testing.T) { runCompanions(t, factory) })
