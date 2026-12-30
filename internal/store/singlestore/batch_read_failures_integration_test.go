@@ -98,7 +98,7 @@ func newBatchReadSeed(t *testing.T, st *Store) batchReadSeed {
 		ok(err)
 		_, err = st.UpdateTaskContext(human, id, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: []string{batchReadRequirement}, DesignIDs: []string{batchReadDesign}}})
 		ok(err)
-		ok(st.AppendEvent(s.ctx, core.Event{TaskID: id, Kind: "review.round_completed", ActorRole: core.ActorSystem, Payload: core.JSONPayload(map[string]any{"verdict": "changes_requested", "reviewed_commit_sha": "sha"})}))
+		ok(st.AppendEvent(s.ctx, core.Event{TaskID: id, Kind: "review.completed", ActorRole: core.ActorSystem, Payload: core.JSONPayload(map[string]any{"verdict": "changes_requested", "reviewed_commit_sha": "sha"})}))
 		// Two openings each, so the newest one differs from the list.
 		for number := 1; number <= 2; number++ {
 			ok(st.AppendEvent(s.ctx, core.Event{TaskID: id, Kind: "pull_request.opened", ActorRole: core.ActorSystem, Payload: core.JSONPayload(map[string]any{"number": number})}))
@@ -238,7 +238,7 @@ func (s batchReadSeed) reads(t *testing.T) []batchRead {
 		return 1
 	})
 	reference := []store.TaskMapRequirementRef{{ID: batchReadRequirement, Title: "Batch read"}}
-	rounds := kinds("review.round_completed")
+	reviewed := kinds("review.completed")
 	opened, delivered := kinds("pull_request.opened"), kinds("task.context_requirement_added")
 	proposals := func(t *testing.T, got any) {
 		t.Helper()
@@ -260,7 +260,7 @@ func (s batchReadSeed) reads(t *testing.T) []batchRead {
 	call, empty = byTaskIDs(tasks, (*Store).ListAgentReviewEvidence)
 	add("ListAgentReviewEvidence", "events", call, empty, map[string][]core.Event{}, func(t *testing.T, got any) {
 		t.Helper()
-		batchEqual(rounds)(t, batchEventIDs(got.(map[string][]core.Event)))
+		batchEqual(reviewed)(t, batchEventIDs(got.(map[string][]core.Event)))
 	})
 	call, empty = byTaskIDs(tasks, (*Store).ListTaskHeads)
 	add("ListTaskHeads", "tasks", call, empty, map[string]store.TaskHead{}, batchEqual(map[string]store.TaskHead{s.first: heads[0], s.second: heads[1]}))
