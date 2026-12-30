@@ -2,7 +2,7 @@
 
 A Companion connection lets an external agent runtime (a companion) work in
 one workspace with a scoped bearer token. A workspace operator creates the
-connection, grants it a subset of three capabilities, and can rotate or
+connection, grants it a subset of four capabilities, and can rotate or
 revoke it at any time. The companion registers its agents, reads an events
 feed, and can receive signed webhooks. This page is the HTTP and webhook
 contract. The confirmed design is `component-companions` version 2, and the
@@ -28,10 +28,13 @@ requirements are `req-companion-connections` and
 Every request with a Companion token checks, on that request, that the
 connection is not revoked and that its owning operator is an active account
 that holds `operator` in the workspace. A failed check answers 401 and runs
-nothing. A connection may hold only `forum_participate`, `claim_work`, and
-`request_changes`. A Companion token is refused on every route except the
-three Companion routes below, the five Forum routes of [Forum](forum.md), and
-`/mcp`. It is refused on every operator, gate, task-creation, membership, and
+nothing. A connection may hold only `forum_participate`, `claim_work`,
+`request_changes`, and `run_interviews`. An operator adds each one, and a
+connection made before `run_interviews` existed does not hold it. A Companion
+token is refused on every route except the three Companion routes below, the
+five Forum routes of [Forum](forum.md), the six
+[interview routes](#requirement-interviews), and `/mcp`. A request that also
+carries a dashboard session or a person's token gets no authority from it. It is refused on every operator, gate, task-creation, membership, and
 document-proposal route. On `/mcp`, a Companion reaches only the tools that
 [the MCP reference](mcp.md#companion-connections) lists. An act a Companion token
 authenticates records a `companion` actor with `companion_id`,
@@ -195,6 +198,64 @@ refusal with its own message); 404 `workspace_not_found` when the token's worksp
 is not the path workspace; 413 `body_too_large` above the body bound; 500
 `credential verification failed` (plain text) when the token read fails, and
 500 `internal_error` for any other backend failure, with no partial data.
+
+## Requirement interviews
+
+A requirement interview is one saved draft that the dashboard, a local agent,
+and a Companion share. Each of them reads and saves the same record. The
+routes and the [MCP tools](mcp.md#requirement-interviews) run the same checks.
+
+A person needs `propose_documents`, for a read too. A Companion needs
+`run_interviews` and no work-order claim. A person without the permission gets
+the concealed 404, and a Companion without the grant gets 403 `forbidden`.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `POST /v1/workspaces/{id}/interviews` | `{"state":S}` | 201 `I` at revision 1 |
+| `GET /v1/workspaces/{id}/interviews` | optional `limit` (1 to 100, default 25) and `offset` | 200 `{"items":[...],"total":n,"limit":n,"offset":n}`, last saved first, without the states |
+| `GET /v1/workspaces/{id}/interviews/{interviewID}` | none | 200 `I` |
+| `PUT /v1/workspaces/{id}/interviews/{interviewID}` | `{"expected_revision":n,"state":S}` | 200 `I` at revision n+1 |
+| `GET /v1/workspaces/{id}/interviews/{interviewID}/documents` | none, `kind`, `kind` with `document_id`, or `query` with an optional `kind` | 200 with the active requirements and designs |
+| `GET /v1/workspaces/{id}/interviews/{interviewID}/decisions` | none, `decision_id`, or `query` | 200 with the active decisions |
+
+An interview `I` holds `id`, `workspace_id`, `revision`, `created_at`,
+`updated_at`, `state`, and `undecided_topics`. The server reads
+`undecided_topics` from the skipped questions, so a client never sends it.
+
+A state `S` holds every field below. A save replaces the whole state, so a
+field that is absent, null where null is not allowed, or unknown is refused.
+An empty list removes what the list held.
+
+| Field | Value |
+| --- | --- |
+| `project_kind` | `new` or `existing` |
+| `repository` | the repository name, or an empty string |
+| `existing_behavior` | a summary of what the project does now |
+| `preservation_notes` | a list of the behaviors that must stay |
+| `questions` | a list of `id`, `topic`, `text`, `choices` (each `id` and `text`), `status`, and `answer` |
+| `current_question_id` | the ID of a `pending` question, or null |
+| `requirements` | a list of `id`, `parent_id` (null for a root), `text`, and `acceptance_criteria` (each `id` and `text`) |
+| `decisions` | a list of `id`, `statement`, `rationale`, `requirement_ids`, `storage_notes`, and `dependency_notes` |
+| `proposed_mode` | null, or `mode` (`ask`, `auto`, `product_only`) and `scope` (`workspace`, `crate`) |
+
+A question's `status` is `pending`, `answered`, or `skipped`. An `answered`
+question has an `answer` with either `choice_id` or `text`, and the other is
+null. Any other question has a null `answer`. IDs are the client's own, and
+are unique in their list. The tree has at most 12 levels, a text at most
+16 KiB, and a state at most 512 KiB. Text and order return exactly as sent,
+except that Conveyor replaces credentials and secret-like values. An ID that
+looks like a credential is refused.
+
+Refusals: 400 `invalid_request` or `invalid_interview`; 404
+`interview_not_found`, also for an interview of another workspace; 404
+`not_found` for a document or decision that is absent, pending, archived, or
+historical; 409 `interview_conflict` when another client saved first. After a
+409, read the interview again and apply the change to that state. A refused
+save changes nothing and records no event.
+
+An interview only proposes. A saved mode or decision takes no effect until a
+person confirms it. Conveyor refuses a Companion token on every route that
+confirms a document or decision, sets a decision mode, or creates a task.
 
 ## Dashboard
 

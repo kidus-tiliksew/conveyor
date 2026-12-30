@@ -52,6 +52,10 @@ const (
 	// maintainers and higher hold it (req-accounts-and-membership AC-2.8).
 	CapabilityForumParticipate Capability = "forum_participate"
 	CapabilityForumModerate    Capability = "forum_moderate"
+	// RunInterviews lets a Companion connection work on requirement interviews
+	// and read active documents and decisions for them, without a claim. No
+	// role holds it: a person needs propose_documents for the same acts.
+	CapabilityRunInterviews Capability = "run_interviews"
 )
 
 // roleCapabilities is the single role-to-capability decision table (REQ-8,
@@ -108,7 +112,7 @@ var roleCapabilities = map[WorkspaceRole]map[Capability]bool{
 // connection: it may hold only a subset of these capabilities
 // (req-companion-connections AC-2.1; component-companions invariant 1;
 // DEC-165(9)).
-var companionCapabilities = []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges}
+var companionCapabilities = []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges, CapabilityRunInterviews}
 
 // companionStages are the stage names a Companion connection's
 // allowed_stages may name. The name plan selects work orders whose stage is

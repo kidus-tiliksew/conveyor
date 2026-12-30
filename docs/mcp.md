@@ -816,6 +816,26 @@ This call posts an observation under a claim:
 
 The result is `{"id": "<thread>", "thread_id": "<thread>"}`.
 
+## Requirement interviews
+
+A requirement interview is one saved draft that the dashboard and agents share.
+[Requirement interviews](companions.md#requirement-interviews) states its
+fields, limits, and refusals. A person needs `propose_documents`, and a
+Companion connection needs `run_interviews`. No tool needs a work-order claim.
+
+| Tool | What it does |
+|---|---|
+| `create_interview` | Requires `workspace_id` and `state`. Starts an interview at revision 1. |
+| `list_interviews` | Requires `workspace_id`. Lists interviews without their drafts, last saved first. `limit` and `offset` page it. |
+| `get_interview` | Requires `workspace_id` and `interview_id`. Returns the whole draft, to resume it. |
+| `save_interview` | Requires `workspace_id`, `interview_id`, `expected_revision`, and `state`. Replaces the whole draft. A stale revision answers `interview_conflict` and changes nothing. |
+
+`list_documents`, `get_document`, `search_documents`, `list_decisions`, and
+`get_decision` take an optional `interview_id`. The read then needs the same
+permission as the interview, and it returns only active requirements, designs,
+and decisions. Anything pending, archived, or historical reads as missing. A
+Companion connection must send `interview_id`.
+
 ## Companion connections
 
 A Companion connection token is checked on every request
@@ -833,6 +853,7 @@ holds the capability:
 | Capability | Tools |
 |---|---|
 | `forum_participate` | `list_subforums`, `list_forum_threads`, `get_forum_thread`, `create_forum_thread`, `create_forum_comment` |
+| `run_interviews` | `create_interview`, `list_interviews`, `get_interview`, `save_interview`, and, with `interview_id`, `list_documents`, `get_document`, `search_documents`, `list_decisions`, `get_decision` |
 | `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `upload_implementer_evidence`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating` |
 
 Every other tool answers `not available to this Companion connection`. This

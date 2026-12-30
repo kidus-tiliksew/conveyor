@@ -514,6 +514,9 @@ func (s *Server) Handler() http.Handler {
 		// other Forum route takes a person's capability through the human
 		// guards, which refuse a Companion token (forum_auth.go).
 		s.mountForumRoutes(r)
+		// Requirement interviews, for a person who can propose documents and for a
+		// Companion token that holds run_interviews.
+		s.mountInterviewRoutes(r)
 		// A person's own subscription on a Forum thread: both acts admit a
 		// person's credential only, with view_workspace, and the PUT
 		// carries the session's mutation proof
@@ -1159,6 +1162,11 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) authenticateUserCredential(r *http.Request) (core.AuthenticatedCredential, error) {
+	// A Companion token beside a person's credential gives no person's
+	// authority, in any Authorization value and however its scheme is written.
+	if carriesCompanionToken(r) {
+		return core.AuthenticatedCredential{}, core.ErrInvalidCredential
+	}
 	provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok {
 		return core.AuthenticatedCredential{}, core.ErrInvalidCredential
@@ -1167,7 +1175,9 @@ func (s *Server) authenticateUserCredential(r *http.Request) (core.Authenticated
 }
 
 func (s *Server) authenticateHumanCredential(w http.ResponseWriter, r *http.Request) (core.AuthenticatedCredential, error) {
-	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	// A request that carries a Companion token never falls through to the
+	// session beside it.
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || carriesCompanionToken(r) {
 		credential, err := s.authenticateUserCredential(r)
 		if err == nil && credential.Method == "" {
 			credential.Method = core.CredentialMethodBearer

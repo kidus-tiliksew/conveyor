@@ -177,7 +177,7 @@ func (h *forumHarness) order(id string) core.WorkOrder {
 // TestMCPCompanionToolPolicyCoversInventory holds the Companion tool set to
 // the published inventory: one static tools/list with unique names, the
 // capability table, and the Companion policy name exactly the same tools,
-// every policy row is never, forum_participate, or claim_work, and the
+// every policy row is never, forum_participate, claim_work, or run_interviews, and the
 // allowed rows are exactly the tools of component-mcp-protocol v48
 // invariant 43. A missing, zero, or unknown row fails closed.
 func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
@@ -189,8 +189,8 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 		}
 		listed[name] = true
 	}
-	if len(listed) != 63 {
-		t.Fatalf("tools/list holds %d tools, want 63", len(listed))
+	if len(listed) != 67 {
+		t.Fatalf("tools/list holds %d tools, want 67", len(listed))
 	}
 	for name := range listed {
 		if _, ok := mcpCapabilities[name]; !ok {
@@ -211,7 +211,7 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 			t.Fatalf("Companion policy row %q names no listed tool", name)
 		}
 		switch access {
-		case mcpCompanionNever, mcpCompanionForum, mcpCompanionClaim:
+		case mcpCompanionNever, mcpCompanionForum, mcpCompanionClaim, mcpCompanionInterview:
 		default:
 			t.Fatalf("Companion policy row %q has value %q", name, access)
 		}
@@ -225,6 +225,9 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 	}
 	for _, name := range []string{"claim_work_order", "renew_work_order", "release_work_order", "get_work_order", "refresh_work_order_context", "read_review_material", "read_artifact", "report_progress", "report_usage", "upload_transcript", "upload_implementer_evidence", "submit_plan", "request_plan_revision", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating"} {
 		want[name] = core.CapabilityClaimWork
+	}
+	for _, name := range []string{"create_interview", "list_interviews", "get_interview", "save_interview", "list_documents", "get_document", "search_documents", "list_decisions", "get_decision"} {
+		want[name] = core.CapabilityRunInterviews
 	}
 	if fmt.Sprint(allowed) != fmt.Sprint(want) {
 		t.Fatalf("Companion tool set = %v, want %v", allowed, want)
@@ -329,7 +332,7 @@ func TestMCPCompanionCredentialAdmission(t *testing.T) {
 }
 
 // TestMCPCompanionToolTableEveryGrant walks every listed tool with every
-// combination of the three Companion grants. A tool outside the tool set,
+// combination of the four Companion grants. A tool outside the tool set,
 // and a listed tool whose capability the connection lacks, answers exactly
 // "not available to this Companion connection" and changes no order,
 // thread, or event, even when the arguments name a live claim. A tool in
@@ -342,7 +345,7 @@ func TestMCPCompanionToolTableEveryGrant(t *testing.T) {
 	personOrder := h.claim(ownerUser, "", "table-person-session")
 	thread := h.thread(h.operator(), "Table", "Table body")
 	threadID := thread["id"].(string)
-	grants := []string{"forum_participate", "claim_work", "request_changes"}
+	grants := []string{"forum_participate", "claim_work", "request_changes", "run_interviews"}
 	type snapshot struct {
 		order  core.WorkOrder
 		events int
