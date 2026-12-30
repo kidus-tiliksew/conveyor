@@ -286,6 +286,28 @@ func fullInterviewLists(state InterviewState) InterviewState {
 	return state
 }
 
+// LocalIDs returns the ID of every question, choice, requirement, criterion and
+// decision. A valid state's links name only these.
+func (s InterviewState) LocalIDs() []string {
+	var ids []string
+	for _, question := range s.Questions {
+		ids = append(ids, question.ID)
+		for _, choice := range question.Choices {
+			ids = append(ids, choice.ID)
+		}
+	}
+	for _, node := range s.Requirements {
+		ids = append(ids, node.ID)
+		for _, criterion := range node.AcceptanceCriteria {
+			ids = append(ids, criterion.ID)
+		}
+	}
+	for _, decision := range s.Decisions {
+		ids = append(ids, decision.ID)
+	}
+	return ids
+}
+
 // MapText returns a copy with f applied to every text that a person or an agent
 // wrote. IDs, choices of a fixed set and the order stay as they are.
 func (s InterviewState) MapText(f func(string) string) InterviewState {

@@ -71,14 +71,14 @@ func (s *Server) runMCPInterview(ctx context.Context, name string, args map[stri
 	case mcpInterviewGet:
 		return s.readInterview(ctx, id)
 	}
-	raw, err := json.Marshal(args["state"])
+	raw, _, err := mcpRawArgument(args, "state")
 	if err != nil {
-		return nil, interviewArgumentError("state must be an object")
+		return nil, err
 	}
 	if name == mcpInterviewCreate {
 		return s.startInterview(ctx, raw)
 	}
-	revision, err := mcpWholeNumber(args, "expected_revision", 0, 1, 1<<53)
+	revision, err := mcpWholeNumber(args, "expected_revision", 0, 1, math.MaxInt64)
 	if err != nil {
 		return nil, err
 	}
@@ -86,16 +86,47 @@ func (s *Server) runMCPInterview(ctx context.Context, name string, args map[stri
 }
 
 func mcpWholeNumber(args map[string]any, field string, absent, low, high int64) (int64, error) {
+	raw, supplied, err := mcpRawArgument(args, field)
+	if !supplied || err != nil {
+		return absent, err
+	}
+	return exactWholeNumber(field, raw, low, high)
+}
+
+// mcpRawArgument returns an argument's JSON. handleMCP keeps the bytes that the
+// client sent, and a direct caller's value is encoded here.
+func mcpRawArgument(args map[string]any, field string) ([]byte, bool, error) {
 	value, supplied := args[field]
 	if !supplied {
-		return absent, nil
+		return nil, false, nil
 	}
-	var number float64
+	if raw, ok := value.(json.RawMessage); ok {
+		return raw, true, nil
+	}
 	raw, err := json.Marshal(value)
-	if err != nil || json.Unmarshal(raw, &number) != nil || value == nil || number != math.Trunc(number) || number < float64(low) || number > float64(high) {
-		return 0, interviewArgumentError(fmt.Sprintf("%s must be a whole number from %d to %d", field, low, high))
+	if err != nil {
+		return nil, true, interviewArgumentError(field + " is not valid JSON")
 	}
-	return int64(number), nil
+	return raw, true, nil
+}
+
+// keepRawInterviewArguments puts back the client's own bytes for the arguments
+// that the decoded call has already changed: a decoded number is rounded, and a
+// decoded text has lost each half of a surrogate pair. The interview checks then
+// judge what the client sent, as they do on the REST routes.
+func keepRawInterviewArguments(params json.RawMessage, arguments map[string]any) error {
+	var raw struct {
+		Arguments map[string]json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &raw); err != nil {
+		return err
+	}
+	for _, name := range []string{"state", "expected_revision", "limit", "offset"} {
+		if _, supplied := arguments[name]; supplied {
+			arguments[name] = raw.Arguments[name]
+		}
+	}
+	return nil
 }
 
 // mcpInterviewError gives a refusal the code that the REST route answers.

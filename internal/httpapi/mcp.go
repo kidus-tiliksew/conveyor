@@ -140,6 +140,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if isMCPInterviewTool(call.Name) {
+			if err := keepRawInterviewArguments(request.Params, call.Arguments); err != nil {
+				response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}
+				break
+			}
+		}
 		if call.Name == "report_usage" {
 			if err := mcpExactUsageArguments(request.Params, call.Arguments); err != nil {
 				response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}

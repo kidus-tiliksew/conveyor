@@ -192,8 +192,10 @@ var credentialPatternSources = []string{
 	// because ordinary text such as a task-<id> name would match sk-. A
 	// crate's reply link value, cv_reply_<link id>_<secret>, belongs to no
 	// person and is covered the same way (component-reply-links invariant 3;
-	// req-security-boundaries AC-2.8).
-	`cv_(?:pat|agent|session|signin|oac|oat|ort|env|reply)_[A-Za-z0-9_-]{16,}`,
+	// req-security-boundaries AC-2.8). A Companion connection token,
+	// cv_cmp_<connection id>_<secret>, is covered too, because its connection
+	// can paste it into any text that it writes.
+	`cv_(?:pat|agent|session|signin|oac|oat|ort|env|reply|cmp)_[A-Za-z0-9_-]{16,}`,
 	// A bearer credential of any other shape. A 64-hex value stays allowed
 	// alone, because artifact IDs and content digests have that shape.
 	`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}`,

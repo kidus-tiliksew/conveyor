@@ -243,7 +243,8 @@ question has an `answer` with either `choice_id` or `text`, and the other is
 null. Any other question has a null `answer`. IDs are the client's own, and
 are unique in their list. The tree has at most 12 levels, a text at most
 16 KiB, and a state at most 512 KiB. Text and order return exactly as sent,
-except that Conveyor replaces credentials and secret-like values.
+except that Conveyor replaces credentials and secret-like values. An ID that
+looks like a credential is refused.
 
 Refusals: 400 `invalid_request` or `invalid_interview`; 404
 `interview_not_found`, also for an interview of another workspace; 404

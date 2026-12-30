@@ -173,16 +173,142 @@ func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
 	}
 }
 
+// Both transports give one interview a state, and return the answer's status
+// code or error text.
+func (h *forumHarness) interviewWriters(person, companion, id string) map[string]func(state map[string]any) (string, bool) {
+	return map[string]func(map[string]any) (string, bool){
+		"HTTP": func(state map[string]any) (string, bool) {
+			response := h.do(person, http.MethodPut, interviewsPath+"/"+id, interviewRequest(h.t, map[string]any{"expected_revision": h.interviewRevision(id), "state": state}))
+			return response.Body.String(), response.Code == http.StatusOK
+		},
+		"MCP": func(state map[string]any) (string, bool) {
+			answer := h.mcpCall(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "expected_revision": h.interviewRevision(id), "state": state})
+			return answer.raw, !answer.isError && answer.rpcError == nil
+		},
+	}
+}
+
+func (h *forumHarness) storedInterview(id string) core.Interview {
+	h.t.Helper()
+	stored, err := h.st.GetInterview(store.WithWorkspace(h.system, "alpha"), id)
+	requireOKHTTP(h.t, err)
+	return stored
+}
+
+func (h *forumHarness) interviewRevision(id string) int64 {
+	h.t.Helper()
+	return h.storedInterview(id).Revision
+}
+
 func TestInterviewStoresNoCredential(t *testing.T) {
 	h := newMCPForumHarness(t)
-	const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	_, companion := h.interviewCompanion("Interviewer", "run_interviews")
+	const github = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	holds := func(secret string) bool {
+		raw, err := json.Marshal(h.storedInterview(id))
+		requireOKHTTP(t, err)
+		return strings.Contains(string(raw), secret)
+	}
+	// entry returns one object of a list in the state.
+	entry := func(state map[string]any, list string, index int) map[string]any {
+		return state[list].([]any)[index].(map[string]any)
+	}
+	for transport, save := range h.interviewWriters(h.operator(), companion, id) {
+		// Every text loses the credential, a live Companion token too.
+		for _, secret := range []string{github, companion} {
+			state := interviewStateMap(t)
+			text := "Deploys with " + secret
+			state["repository"], state["existing_behavior"], state["preservation_notes"] = text, text, []any{text}
+			for _, field := range []string{"topic", "text"} {
+				entry(state, "questions", 0)[field] = text
+			}
+			entry(state, "questions", 0)["choices"].([]any)[0].(map[string]any)["text"] = text
+			entry(state, "questions", 2)["answer"].(map[string]any)["text"] = text
+			entry(state, "requirements", 0)["text"] = text
+			entry(state, "requirements", 0)["acceptance_criteria"].([]any)[0].(map[string]any)["text"] = text
+			for _, field := range []string{"statement", "rationale", "storage_notes", "dependency_notes"} {
+				entry(state, "decisions", 0)[field] = text
+			}
+			reply, ok := save(state)
+			if !ok || strings.Contains(reply, secret) || holds(secret) {
+				t.Fatalf("%s: saved %v, and the reply or the record holds the credential: %s", transport, ok, reply)
+			}
+			if stored := h.storedInterview(id).State; !strings.HasPrefix(stored.ExistingBehavior, "Deploys with [REDACTED") || len(stored.Decisions[0].RequirementIDs) != 2 {
+				t.Fatalf("%s: stored %+v", transport, stored)
+			}
+		}
+		// An ID in any list is refused, so no link ever breaks.
+		before, events := h.storedInterview(id), len(h.interviewEvents())
+		for place, edit := range map[string]func(map[string]any){
+			"question": func(s map[string]any) { entry(s, "questions", 1)["id"] = github },
+			"current":  func(s map[string]any) { entry(s, "questions", 3)["id"], s["current_question_id"] = github, github },
+			"choice":   func(s map[string]any) { entry(s, "questions", 0)["choices"].([]any)[0].(map[string]any)["id"] = github },
+			"requirement": func(s map[string]any) {
+				entry(s, "requirements", 1)["id"], entry(s, "requirements", 0)["parent_id"], entry(s, "decisions", 0)["requirement_ids"] = github, github, []any{github}
+			},
+			"criterion": func(s map[string]any) {
+				entry(s, "requirements", 0)["acceptance_criteria"].([]any)[0].(map[string]any)["id"] = github
+			},
+			"decision": func(s map[string]any) { entry(s, "decisions", 0)["id"] = github },
+		} {
+			state := interviewStateMap(t)
+			edit(state)
+			if reply, ok := save(state); ok || !strings.Contains(reply, "an ID in the state looks like a credential") || strings.Contains(reply, github) {
+				t.Errorf("%s %s ID: saved %v: %s", transport, place, ok, reply)
+			}
+		}
+		if after := h.storedInterview(id); !reflect.DeepEqual(after, before) || len(h.interviewEvents()) != events {
+			t.Fatalf("%s: a refused ID changed the interview or its events", transport)
+		}
+	}
+	// A new interview runs the same checks.
 	state := interviewStateMap(t)
-	state["existing_behavior"] = "Deploys with " + secret
-	created := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
-	stored, err := h.st.GetInterview(store.WithWorkspace(h.system, "alpha"), created["id"].(string))
-	requireOKHTTP(t, err)
-	if strings.Contains(stored.State.ExistingBehavior, secret) || !strings.HasPrefix(stored.State.ExistingBehavior, "Deploys with ") {
-		t.Fatalf("stored text = %q", stored.State.ExistingBehavior)
+	entry(state, "decisions", 0)["id"] = github
+	h.want(http.StatusBadRequest, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
+	h.mcpRefused(companion, "create_interview", map[string]any{"workspace_id": "alpha", "state": state}, "invalid_interview: ")
+}
+
+// The tool judges the bytes that the client sent. A decoded call has already
+// lost half a surrogate pair and rounded a fraction.
+func TestMCPInterviewChecksRawArguments(t *testing.T) {
+	h := newMCPForumHarness(t)
+	_, companion := h.interviewCompanion("Interviewer", "run_interviews")
+	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	before, events := h.storedInterview(id), len(h.interviewEvents())
+	state := interviewRequest(t, interviewStateMap(t))
+	call := func(tool, arguments string) mcpAnswer {
+		return h.mcpRaw(companion, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":{"workspace_id":"alpha",`+arguments+`}}}`)
+	}
+	save := func(revision, state string) mcpAnswer {
+		return call("save_interview", `"interview_id":"`+id+`","expected_revision":`+revision+`,"state":`+state)
+	}
+	text := func(with string) string { return strings.Replace(state, "Keep the URLs.", with, 1) }
+	for name, c := range map[string]struct {
+		answer mcpAnswer
+		want   string
+	}{
+		"high half":            {save("1", text(`\ud83d`)), "invalid_interview: "},
+		"low half":             {save("1", text(`\ude00 x`)), "invalid_interview: "},
+		"new with half":        {call("create_interview", `"state":`+text(`\ud83d`)), "invalid_interview: "},
+		"bytes not UTF-8":      {save("1", text("\xff")), "invalid_interview: "},
+		"fraction that rounds": {save("1.00000000000000001", state), "expected_revision must be a whole number"},
+		"small fraction":       {save("0.99999999999999999", state), "expected_revision must be a whole number"},
+		"null revision":        {save("null", state), "expected_revision must be a whole number"},
+		"text revision":        {save(`"1"`, state), "expected_revision must be a whole number"},
+		"large revision":       {save("99999999999999999999", state), "expected_revision must be a whole number"},
+		"page limit":           {call("list_interviews", `"limit":1.00000000000000001`), "limit must be a whole number"},
+	} {
+		if !c.answer.isError || !strings.Contains(c.answer.text, c.want) {
+			t.Errorf("%s: %s, want %q", name, c.answer.raw, c.want)
+		}
+	}
+	if after := h.storedInterview(id); !reflect.DeepEqual(after, before) || len(h.interviewEvents()) != events {
+		t.Fatalf("a refused call changed the interview or its events: %+v", after)
+	}
+	// A whole pair is one character, and it is saved.
+	if answer := save("1", text(`\ud83d\ude00`)); answer.isError || h.storedInterview(id).State.PreservationNotes[1] != "\U0001F600" {
+		t.Fatalf("whole pair: %s", answer.raw)
 	}
 }
 

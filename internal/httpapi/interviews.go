@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -204,6 +205,13 @@ func (s *Server) parseInterviewRequestState(ctx context.Context, raw []byte) (co
 	if err != nil {
 		return core.InterviewState{}, err
 	}
+	// A replaced ID would break the links to it, so an ID that looks like a
+	// credential is refused.
+	for _, id := range state.LocalIDs() {
+		if clean, _ := redactor.Redact(id); clean != id {
+			return core.InterviewState{}, fmt.Errorf("%w: an ID in the state looks like a credential", core.ErrInterviewInvalid)
+		}
+	}
 	return state.MapText(func(text string) string {
 		clean, _ := redactor.Redact(text)
 		return clean
@@ -275,9 +283,9 @@ func (s *Server) putInterview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var revision int64
-	if json.Unmarshal(fields["expected_revision"], &revision) != nil || revision < 1 {
-		writeInterviewError(w, r, interviewArgumentError("expected_revision must be a whole number of at least 1"))
+	revision, err := exactWholeNumber("expected_revision", fields["expected_revision"], 1, math.MaxInt64)
+	if err != nil {
+		writeInterviewError(w, r, err)
 		return
 	}
 	view, err := s.saveInterview(r.Context(), chi.URLParam(r, "id"), revision, fields["state"])
@@ -286,6 +294,16 @@ func (s *Server) putInterview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+// exactWholeNumber reads the literal that the client sent. It goes through no
+// float, which would round a fraction to a whole number.
+func exactWholeNumber(field string, raw []byte, low, high int64) (int64, error) {
+	value, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || value < low || value > high {
+		return 0, interviewArgumentError(fmt.Sprintf("%s must be a whole number from %d to %d", field, low, high))
+	}
+	return value, nil
 }
 
 func interviewPageQuery(r *http.Request) (limit, offset int, err error) {
