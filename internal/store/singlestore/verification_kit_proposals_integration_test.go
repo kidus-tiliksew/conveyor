@@ -26,7 +26,7 @@ func TestVerificationKitProposalsIntegration(t *testing.T) {
 	}
 	exec(`DROP TABLE verification_kit_proposals`)
 	for range 2 {
-		exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=85`)
+		exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=86`)
 		if err := st.migrate(ctx); err != nil {
 			t.Fatal(err)
 		}

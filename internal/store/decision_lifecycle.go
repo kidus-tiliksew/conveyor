@@ -647,7 +647,7 @@ func planTaskDecisions(ctx context.Context, rows DecisionRows, taskID string, pr
 				}
 			}
 			recorded[i].ID = id
-			if recorded[i], err = writeFactoryDecision(rows, recorded[i]); err != nil {
+			if recorded[i], err = writeNewDecision(rows, recorded[i]); err != nil {
 				return nil, err
 			}
 		}
@@ -685,6 +685,40 @@ func ActivateInitialDecision(ctx context.Context, rows DecisionRows, decision co
 	return activateDecision(ctx, rows, decision, "build_started")
 }
 
+// recordReviewedDecision stores a draft decision that the acting person reviewed
+// and puts it into effect as theirs. A draft that an agent wrote keeps the
+// factory as its author, as an adoption does.
+func recordReviewedDecision(ctx context.Context, rows DecisionRows, decision core.Decision, author core.DecisionParty) (core.Decision, error) {
+	decision, err := prepareDecision(decision, author)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if decision.ID, err = rows.NextDecisionID(); err != nil {
+		return core.Decision{}, err
+	}
+	if err = CheckDecisionRequirements(rows, decision); err != nil {
+		return core.Decision{}, err
+	}
+	if decision, err = writeNewDecision(rows, decision); err != nil {
+		return core.Decision{}, err
+	}
+	actor, now := ActorFromContext(ctx).ID, decisionNow()
+	if author == core.DecisionFactory {
+		decision.OwnerKind, decision.AdoptedBy, decision.AdoptedAt = core.DecisionHuman, actor, now
+		if err = rows.AppendDecisionEvent(DecisionAdoptedEvent, decisionEventPayload(decision, map[string]any{"adopted_by": actor})); err != nil {
+			return core.Decision{}, err
+		}
+	}
+	decision.Status, decision.Lifecycle, decision.ConfirmedBy, decision.ConfirmedAt = core.DecisionConfirmed, core.DecisionActive, actor, now
+	if err = rows.SaveDecision(decision); err != nil {
+		return core.Decision{}, err
+	}
+	if err = rows.AppendDecisionEvent("decision.confirmed", map[string]any{"workspace_id": decision.Workspace, "decision_id": decision.ID, "confirmed_by": actor, "supersedes": ""}); err != nil {
+		return core.Decision{}, err
+	}
+	return decision, rows.RecomputeSweep(decision)
+}
+
 // insertFactoryDecision takes its locks in the order of a person's proposal: the
 // number, the replaced decision, then the requirements. Another order could
 // leave the two writers waiting for each other.
@@ -697,7 +731,7 @@ func insertFactoryDecision(rows DecisionRows, decision core.Decision) (core.Deci
 	if err = checkFactoryDecision(rows, decision); err != nil {
 		return core.Decision{}, err
 	}
-	return writeFactoryDecision(rows, decision)
+	return writeNewDecision(rows, decision)
 }
 
 func checkFactoryDecision(rows DecisionRows, decision core.Decision) error {
@@ -713,7 +747,7 @@ func checkFactoryDecision(rows DecisionRows, decision core.Decision) error {
 	return CheckDecisionRequirements(rows, decision)
 }
 
-func writeFactoryDecision(rows DecisionRows, decision core.Decision) (core.Decision, error) {
+func writeNewDecision(rows DecisionRows, decision core.Decision) (core.Decision, error) {
 	decision.CreatedAt = decisionNow()
 	decision, err := rows.InsertDecision(decision)
 	if err != nil {

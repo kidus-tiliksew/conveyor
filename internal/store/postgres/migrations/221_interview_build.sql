@@ -1,35 +1,20 @@
--- One proposed verification kit and the single decision of a person on it. The ID
--- is the digest of the proposal's repository, commit, kit, kit digest and text, so
--- an approval covers that content only. targets and kit are JSON kept as text, so
--- the reader gets the bytes that were stored. Only the decision columns change,
--- and only while state is pending. An existing kit gets no row here.
-CREATE TABLE IF NOT EXISTS verification_kit_proposals (
-    workspace_id text NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    id text NOT NULL CHECK (id <> ''),
-    repository text NOT NULL CHECK (repository <> ''),
-    source_sha text NOT NULL CHECK (source_sha <> ''),
-    kit_id text NOT NULL CHECK (kit_id <> ''),
-    kit_digest text NOT NULL CHECK (length(kit_digest) = 64),
-    scenario text NOT NULL CHECK (btrim(scenario) <> ''),
-    expected_result text NOT NULL CHECK (btrim(expected_result) <> ''),
-    targets text NOT NULL,
-    kit text NOT NULL,
-    proposed_by text NOT NULL CHECK (proposed_by <> ''),
+-- The receipt of an interview's one Build. The primary key admits one Build for
+-- each interview. result holds the created IDs, so a repeated request gets the
+-- first answer and creates nothing.
+CREATE TABLE IF NOT EXISTS interview_builds (
+    workspace_id text NOT NULL,
+    interview_id text NOT NULL,
+    revision bigint NOT NULL CHECK (revision >= 1),
+    request_fingerprint text NOT NULL CHECK (request_fingerprint <> ''),
+    actor_id text NOT NULL CHECK (actor_id <> ''),
+    result jsonb NOT NULL CHECK (jsonb_typeof(result) = 'object'),
     created_at timestamptz NOT NULL,
-    state text NOT NULL CHECK (state IN ('pending', 'approved', 'rejected')),
-    decided_by text NOT NULL DEFAULT '',
-    decided_at timestamptz,
-    decision_reason text NOT NULL DEFAULT '',
-    PRIMARY KEY (workspace_id, id),
-    CHECK ((state = 'pending') = (decided_at IS NULL)),
-    CHECK ((state = 'pending') = (decided_by = ''))
+    PRIMARY KEY (workspace_id, interview_id),
+    FOREIGN KEY (workspace_id, interview_id) REFERENCES requirement_interviews(workspace_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS verification_kit_proposals_baseline_idx ON verification_kit_proposals (workspace_id, repository, kit_digest, kit_id);
-CREATE INDEX IF NOT EXISTS verification_kit_proposals_state_idx ON verification_kit_proposals (workspace_id, state, created_at DESC, id);
-
--- The event rule keeps every kind that migration 220 admits and adds the three
--- writes of a kit proposal. NOT VALID keeps the table lock from scanning stored rows.
+-- The event rule keeps every kind that migration 220 admits and adds the Build of
+-- an interview. NOT VALID keeps the table lock from scanning stored rows.
 ALTER TABLE events DROP CONSTRAINT IF EXISTS events_scope_check;
 ALTER TABLE events ADD CONSTRAINT events_scope_check CHECK (
   task_id IS NOT NULL OR (kind IN ('artifact.metadata_repaired',
@@ -62,7 +47,6 @@ ALTER TABLE events ADD CONSTRAINT events_scope_check CHECK (
     'forum.thread_created','forum.thread_updated','forum.comment_created',
     'forum.link_added','forum.link_removed','forum.thread_graduated',
     'decision_mode.changed',
-    'interview.created','interview.saved',
-    'verification_kit.proposed','verification_kit.approved','verification_kit.rejected'
+    'interview.created','interview.saved','interview.built'
   ) AND job_id IS NULL)
 ) NOT VALID;

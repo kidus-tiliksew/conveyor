@@ -10,7 +10,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
-const kitProposalsMigrationVersion = 221
+const kitProposalsMigrationVersion = 222
 
 // TestVerificationKitProposalsMigrationIntegration upgrades a stored workspace, keeps the
 // values that the table refuses out of it, and proves that a failed event takes
