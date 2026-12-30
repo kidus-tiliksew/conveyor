@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,7 +16,10 @@ const (
 	technicalAllowed  = "You can ask product, safety, and technical questions."
 	architectureOnly  = "You can ask product, safety, and architecture questions."
 	productOnlyBefore = "Ask only product and safety questions now. Agree on a decision mode before any technical question."
-	putAside          = "When the mode does not permit the question, do not ask it. Keep it in questions as pending"
+	checkFirst        = "Before you show it, compare it and its choices with the decision mode above."
+	putAside          = "When the mode does not permit the question, do not show it. Keep it in questions as pending, and name a permitted question in current_question_id."
+	askPermitted      = "Only when the mode permits the question, ask it again as it is written, with its choices."
+	askAgain          = "Ask it again as it is written, with its choices."
 	modeSkipped       = "When the person skips the mode, leave proposed_mode null, stay on product and safety topics"
 	alternativeCost   = "name one alternative and its engineering cost or benefit"
 	draftNothing      = "Draft no technical decision until the person agrees on a decision mode."
@@ -49,13 +54,13 @@ func TestInterviewPromptFollowsTheMode(t *testing.T) {
 		core.InterviewModeCrate:     "The person proposed this mode for the crate,",
 	}
 	modes := map[core.DecisionMode]struct{ want, never []string }{
-		core.DecisionModeAsk:         {[]string{technicalAllowed, alternativeCost, "The person confirms every decision"}, []string{technicalBan, architectureOnly, putAside}},
-		core.DecisionModeAuto:        {[]string{architectureOnly, alternativeCost, putAside}, []string{technicalBan, technicalAllowed}},
-		core.DecisionModeProductOnly: {[]string{technicalBan, "Ask only product and safety questions.", "Do not ask the person about them.", putAside}, []string{technicalAllowed, architectureOnly, alternativeCost, "after the person made the choice"}},
+		core.DecisionModeAsk:         {[]string{technicalAllowed, alternativeCost, "The person confirms every decision", askAgain}, []string{technicalBan, architectureOnly, checkFirst, putAside, askPermitted}},
+		core.DecisionModeAuto:        {[]string{architectureOnly, alternativeCost, checkFirst, putAside, askPermitted}, []string{technicalBan, technicalAllowed, askAgain}},
+		core.DecisionModeProductOnly: {[]string{technicalBan, "Ask only product and safety questions.", "Do not ask the person about them.", checkFirst, putAside, askPermitted}, []string{askAgain, technicalAllowed, architectureOnly, alternativeCost, "after the person made the choice"}},
 	}
-	// The fixture has a question that waits, so each case is also a change of
-	// mode under a question that an earlier mode permitted.
-	state := storetest.FullInterviewState()
+	// A schema question waits, so each case is also a change of mode under a
+	// question that only Ask mode permits.
+	state := schemaQuestionState()
 	for mode, c := range modes {
 		for scope, text := range scopes {
 			state.ProposedMode = &core.InterviewModeProposal{Mode: mode, Scope: scope}
@@ -71,12 +76,59 @@ func TestInterviewPromptFollowsTheMode(t *testing.T) {
 
 	state.ProposedMode = nil
 	absent := interviewPrompt(state)
-	expectPrompt(t, "no mode", absent, append([]string{productOnlyBefore, modeSkipped, draftNothing, putAside, "It is never an answer that the person gave."}, stops...),
-		[]string{technicalAllowed, architectureOnly, alternativeCost, foundations[0]})
+	expectPrompt(t, "no mode", absent, append([]string{productOnlyBefore, modeSkipped, draftNothing, checkFirst, putAside, askPermitted, "It is never an answer that the person gave."}, stops...),
+		[]string{askAgain, technicalAllowed, architectureOnly, alternativeCost, foundations[0]})
 	// A skipped mode question leaves the same limits.
 	state.Questions = append(state.Questions, core.InterviewQuestion{ID: "q-mode", Topic: "Decision mode", Text: "Who decides?", Status: core.InterviewQuestionSkipped})
 	if skipped := interviewPrompt(state); skipped != absent {
 		t.Errorf("a skipped mode changed the prompt:\n%s", skipped)
+	}
+}
+
+// schemaQuestionState is an Ask draft whose waiting question is technical.
+func schemaQuestionState() core.InterviewState {
+	state := storetest.FullInterviewState()
+	state.ProposedMode = &core.InterviewModeProposal{Mode: core.DecisionModeAsk, Scope: core.InterviewModeCrate}
+	question := &state.Questions[3]
+	question.Topic, question.Text = "Order tables", "Which schema should hold the orders?"
+	question.Choices = []core.InterviewChoice{{ID: "one", Text: "One wide table"}, {ID: "two", Text: "Two linked tables"}}
+	return state
+}
+
+// A change from Ask to Product-only leaves a schema question waiting. The
+// prompt puts it aside before any instruction to repeat a question, and the
+// question stays in the draft.
+//
+// case: req-requirement-interview AC-4.1
+func TestInterviewModeChangePutsTechnicalQuestionAside(t *testing.T) {
+	h := newMCPForumHarness(t)
+	_, companion := h.interviewCompanion("Interviewer", "run_interviews")
+	person := h.tokens[core.WorkspaceRoleContributor]
+	send := func(state core.InterviewState) map[string]any {
+		raw, err := core.EncodeInterviewState(state)
+		requireOKHTTP(t, err)
+		var sent map[string]any
+		requireOKHTTP(t, json.Unmarshal(raw, &sent))
+		return sent
+	}
+	state := schemaQuestionState()
+	created := h.want(http.StatusCreated, person, http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": send(state)}))
+	expectPrompt(t, "Ask", created["interview_prompt"].(string), []string{askAgain}, []string{putAside})
+
+	state.ProposedMode.Mode = core.DecisionModeProductOnly
+	id := created["id"].(string)
+	h.mcpOK(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "expected_revision": 1, "state": send(state)})
+	resumed := h.want(http.StatusOK, person, http.MethodGet, interviewsPath+"/"+id, "")
+	question := state.Questions[3]
+	prompt := resumed["interview_prompt"].(string)
+	expectPrompt(t, "Product-only", prompt, []string{technicalBan, checkFirst, putAside, askPermitted},
+		[]string{askAgain, question.Topic, question.Text, question.Choices[0].Text, question.Choices[1].Text})
+	check, aside, repeat := strings.Index(prompt, checkFirst), strings.Index(prompt, putAside), strings.Index(prompt, "as it is written")
+	if check < 0 || aside < check || repeat < aside {
+		t.Errorf("the prompt repeats the question before it checks the mode:\n%s", prompt)
+	}
+	if !reflect.DeepEqual(resumed["state"], any(send(state))) {
+		t.Errorf("the draft lost its history: %v", resumed["state"])
 	}
 }
 
@@ -88,7 +140,7 @@ func TestInterviewPromptFollowsTheProjectAndQuestion(t *testing.T) {
 		askStay  = "ask which of these behaviors must stay"
 		keep     = "Keep both unless the person changes them."
 		outcome  = "Start with the people who will use the product and the outcome that they want."
-		waits    = "Ask it again as it is written, with its choices."
+		waits    = "A question waits for its answer."
 		first    = "No question was asked yet."
 		none     = "No question waits for an answer."
 	)

@@ -120,14 +120,18 @@ grow from first launch to high traffic without a rewrite (REQ-7, AC-7.1):
 1. To resume, list the interviews and let the person choose one. Read it, and
    restore everything from its state (AC-6.1): questions, answers, skips,
    requirements, preserved behaviors, mode, and decisions.
-2. Ask the question that `current_question_id` names. Without one, continue with
-   the most important open topic. Do not repeat an answered question.
-3. When a save answers `interview_conflict`, read the interview again. Apply only
+2. Before you show the question that `current_question_id` names, compare it and
+   its choices with the current mode. When the mode does not permit it, do not show
+   it. Put it aside as [Agree on the decision mode](#agree-on-the-decision-mode)
+   describes. Ask it again only when the mode permits it.
+3. When no question waits, continue with the most important open topic. Do not
+   repeat an answered question.
+4. When a save answers `interview_conflict`, read the interview again. Apply only
    your own change, and keep the other edits. Ask the person when both changed the
    same text.
-4. When a save answers `interview_built`, stop. The interview cannot change after
+5. When a save answers `interview_built`, stop. The interview cannot change after
    its Build.
-5. When the person stops, save first. Then give a summary, the open topics, and
+6. When the person stops, save first. Then give a summary, the open topics, and
    the interview ID to resume with.
 
 ### Example: a new project in Product-only mode

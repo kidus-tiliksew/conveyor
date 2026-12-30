@@ -92,11 +92,16 @@ func interviewNextQuestionPrompt(state core.InterviewState) string {
 	const heading = "## Next question\n\n"
 	switch {
 	case state.CurrentQuestionID != nil:
-		text := heading + `A question waits for its answer. current_question_id names it. Ask it again as it is written, with its choices.`
-		if state.ProposedMode == nil || state.ProposedMode.Mode != core.DecisionModeAsk {
-			text += ` First compare it with the decision mode above. When the mode does not permit the question, do not ask it. Keep it in questions as pending, and name a permitted question in current_question_id.`
+		const waiting = heading + `A question waits for its answer. current_question_id names it. `
+		if state.ProposedMode != nil && state.ProposedMode.Mode == core.DecisionModeAsk {
+			return waiting + `Ask it again as it is written, with its choices.`
 		}
-		return text
+		// The question can come from a mode that permitted more, so the check
+		// comes before any instruction to repeat it.
+		return waiting + `Before you show it, compare it and its choices with the decision mode above.
+
+- When the mode does not permit the question, do not show it. Keep it in questions as pending, and name a permitted question in current_question_id.
+- Only when the mode permits the question, ask it again as it is written, with its choices.`
 	case len(state.Questions) == 0:
 		return heading + `No question was asked yet. Follow the project section above for the first one.`
 	default:

@@ -3814,6 +3814,8 @@ func TestPlanSkillShipsRequirementInterview(t *testing.T) {
 			"Never ask a stack, schema, or architecture question.",
 			"The default of a workspace is not an answer from the person.",
 			"Reject storage that a restart erases, skipped migrations, and shared tenant data without isolation.",
+			"Before you show the question that `current_question_id` names, compare it and its choices with the current mode. When the mode does not permit it, do not show it.",
+			"Ask it again only when the mode permits it.",
 			"When a save answers `interview_conflict`, read the interview again.",
 		},
 	}

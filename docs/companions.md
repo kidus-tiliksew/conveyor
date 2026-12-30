@@ -305,7 +305,8 @@ To resume:
 1. Find the interview with `list_interviews`, and let the person choose it.
 2. Read it with `get_interview`. The answer holds the whole draft, also when
    another client saved it last.
-3. Follow its `interview_prompt`. When a question waits, the prompt says so.
+3. Follow its `interview_prompt`. When a question waits, check that the decision
+   mode permits it before you show it again.
 4. Save with the `revision` that you read, and take the new prompt from the
    response.
 
