@@ -97,6 +97,49 @@ type InterviewDecision struct {
 	RequirementIDs  []string `json:"requirement_ids"`
 	StorageNotes    string   `json:"storage_notes"`
 	DependencyNotes string   `json:"dependency_notes"`
+	// A draft from before the fields below omits them. An absent field states
+	// nothing, so Build never reads it as evidence that a choice is safe.
+	Kind                 DecisionKind              `json:"kind,omitempty"`
+	Summary              string                    `json:"summary,omitempty"`
+	AlternativesRejected string                    `json:"alternatives_rejected,omitempty"`
+	Effects              *InterviewDecisionEffects `json:"effects,omitempty"`
+	TargetState          string                    `json:"target_state,omitempty"`
+	TransitionRules      string                    `json:"transition_rules,omitempty"`
+	RollbackPlan         string                    `json:"rollback_plan,omitempty"`
+}
+
+// InterviewDecisionEffects holds one line for each effect that could need a
+// person, in the words of DecisionEffectsExample. A line names requirements by
+// their draft IDs.
+type InterviewDecisionEffects struct {
+	Requirements     string `json:"requirements,omitempty"`
+	Cost             string `json:"cost,omitempty"`
+	DataAccess       string `json:"data_access,omitempty"`
+	IrreversibleActs string `json:"irreversible_acts,omitempty"`
+}
+
+// texts returns every optional text of the decision with its field name.
+func (d *InterviewDecision) texts() []interviewDecisionText {
+	texts := []interviewDecisionText{
+		{"summary", &d.Summary}, {"alternatives_rejected", &d.AlternativesRejected},
+		{"target_state", &d.TargetState}, {"transition_rules", &d.TransitionRules}, {"rollback_plan", &d.RollbackPlan},
+	}
+	if d.Effects != nil {
+		texts = append(texts, d.Effects.texts()...)
+	}
+	return texts
+}
+
+func (e *InterviewDecisionEffects) texts() []interviewDecisionText {
+	return []interviewDecisionText{
+		{"effects.requirements", &e.Requirements}, {"effects.cost", &e.Cost},
+		{"effects.data_access", &e.DataAccess}, {"effects.irreversible_acts", &e.IrreversibleActs},
+	}
+}
+
+type interviewDecisionText struct {
+	field string
+	text  *string
 }
 
 // InterviewModeProposal is only a proposal. No mode changes until a person
@@ -139,6 +182,9 @@ type Interview struct {
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	State       InterviewState `json:"state"`
+	// DecisionAuthors names who wrote each draft decision, by its draft ID. The
+	// store keeps it from the credential of each save. No client can write it.
+	DecisionAuthors map[string]DecisionParty `json:"-"`
 }
 
 func (i Interview) Summary() InterviewSummary {
@@ -192,7 +238,8 @@ func ParseInterviewState(raw []byte) (InterviewState, error) {
 	return state, nil
 }
 
-// completeInterviewJSON requires every field of t in raw, by its exact name.
+// completeInterviewJSON requires every field of t in raw, by its exact name. A
+// field that older clients do not know is marked omitempty and can be absent.
 // Only a pointer field can be null.
 func completeInterviewJSON(raw json.RawMessage, t reflect.Type, path string) error {
 	null := strings.TrimSpace(string(raw)) == "null"
@@ -221,17 +268,22 @@ func completeInterviewJSON(raw json.RawMessage, t reflect.Type, path string) err
 		if json.Unmarshal(raw, &fields) != nil {
 			return interviewInvalid("%s must be an object", path)
 		}
+		known := 0
 		for index := range t.NumField() {
-			name := t.Field(index).Tag.Get("json")
+			name, option, _ := strings.Cut(t.Field(index).Tag.Get("json"), ",")
 			value, present := fields[name]
+			if !present && option == "omitempty" {
+				continue
+			}
 			if !present {
 				return interviewInvalid("%s.%s is required", path, name)
 			}
+			known++
 			if err := completeInterviewJSON(value, t.Field(index).Type, path+"."+name); err != nil {
 				return err
 			}
 		}
-		if len(fields) != t.NumField() {
+		if len(fields) != known {
 			return interviewInvalid("%s holds an unknown field", path)
 		}
 	case reflect.String:
@@ -259,13 +311,66 @@ func EncodeInterviewState(state InterviewState) ([]byte, error) {
 	return raw, nil
 }
 
-// DecodeInterviewState reads a stored state. Each call returns its own copy.
-func DecodeInterviewState(raw []byte) (InterviewState, error) {
-	var state InterviewState
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return InterviewState{}, fmt.Errorf("decode stored interview state: %w", err)
+// storedInterview is the one value that a store keeps for a draft. A build that
+// does not know the authors ignores them.
+type storedInterview struct {
+	InterviewState
+	DecisionAuthors map[string]DecisionParty `json:"decision_authors,omitempty"`
+}
+
+// EncodeStoredInterview returns the stored form of a checked state with the
+// authors of its decisions.
+func EncodeStoredInterview(state InterviewState, authors map[string]DecisionParty) ([]byte, error) {
+	if _, err := EncodeInterviewState(state); err != nil {
+		return nil, err
 	}
-	return fullInterviewLists(state), nil
+	return json.Marshal(storedInterview{InterviewState: fullInterviewLists(state), DecisionAuthors: authors})
+}
+
+// DecodeStoredInterview reads a stored draft into i. Each call gives its own
+// copy.
+func (i *Interview) DecodeStoredInterview(raw []byte) error {
+	var stored storedInterview
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return fmt.Errorf("decode stored interview state: %w", err)
+	}
+	i.State, i.DecisionAuthors = fullInterviewLists(stored.InterviewState), stored.DecisionAuthors
+	if i.DecisionAuthors == nil {
+		i.DecisionAuthors = map[string]DecisionParty{}
+	}
+	return nil
+}
+
+// DecodeInterviewState reads the draft of a stored interview without its authors.
+func DecodeInterviewState(raw []byte) (InterviewState, error) {
+	var interview Interview
+	err := interview.DecodeStoredInterview(raw)
+	return interview.State, err
+}
+
+// AttributeDecisions names the author of each decision of next, which writer
+// saves over previous. An agent that writes any text of a decision is its
+// author from then on, so a person's later edit never hides that history. A
+// decision that was stored without an author stays without one until its text
+// changes.
+func AttributeDecisions(previous Interview, next InterviewState, writer DecisionParty) map[string]DecisionParty {
+	prior := map[string]InterviewDecision{}
+	for _, decision := range previous.State.Decisions {
+		prior[decision.ID] = decision
+	}
+	authors := map[string]DecisionParty{}
+	for _, decision := range next.Decisions {
+		old, existed := prior[decision.ID]
+		author := previous.DecisionAuthors[decision.ID]
+		switch {
+		case !existed, writer == DecisionFactory && !reflect.DeepEqual(old, decision):
+			author = writer
+		}
+		if author != "" {
+			authors[decision.ID] = author
+		}
+	}
+	return authors
 }
 
 // fullInterviewLists copies each list, so a caller's state never changes.
@@ -282,6 +387,10 @@ func fullInterviewLists(state InterviewState) InterviewState {
 	state.Decisions = append([]InterviewDecision{}, state.Decisions...)
 	for i := range state.Decisions {
 		state.Decisions[i].RequirementIDs = append([]string{}, state.Decisions[i].RequirementIDs...)
+		if effects := state.Decisions[i].Effects; effects != nil {
+			copied := *effects
+			state.Decisions[i].Effects = &copied
+		}
 	}
 	return state
 }
@@ -337,6 +446,9 @@ func (s InterviewState) MapText(f func(string) string) InterviewState {
 		decision := &s.Decisions[i]
 		decision.Statement, decision.Rationale = f(decision.Statement), f(decision.Rationale)
 		decision.StorageNotes, decision.DependencyNotes = f(decision.StorageNotes), f(decision.DependencyNotes)
+		for _, optional := range decision.texts() {
+			*optional.text = f(*optional.text)
+		}
 	}
 	return s
 }
@@ -529,6 +641,7 @@ func checkInterviewDecisions(decisions []InterviewDecision, requirements intervi
 			func() error { return checkInterviewText(path+".rationale", decision.Rationale, false) },
 			func() error { return checkInterviewText(path+".storage_notes", decision.StorageNotes, false) },
 			func() error { return checkInterviewText(path+".dependency_notes", decision.DependencyNotes, false) },
+			func() error { return checkInterviewDecisionDetails(path, decision) },
 		); err != nil {
 			return err
 		}
@@ -538,6 +651,29 @@ func checkInterviewDecisions(decisions []InterviewDecision, requirements intervi
 				return interviewInvalid("%s.requirement_ids[%d] must name one requirement of the tree once", path, j)
 			}
 			linked[id] = true
+		}
+	}
+	return nil
+}
+
+func checkInterviewDecisionDetails(path string, decision InterviewDecision) error {
+	switch decision.Kind {
+	case "", DecisionStandard, DecisionArchitecture:
+	default:
+		return interviewInvalid("%s.kind must be standard or architecture", path)
+	}
+	for _, optional := range decision.texts() {
+		if err := checkInterviewText(path+"."+optional.field, *optional.text, false); err != nil {
+			return err
+		}
+	}
+	if decision.Effects != nil {
+		// Each effect becomes one line of the decision, and a second line could
+		// pass for a statement about another effect.
+		for _, effect := range decision.Effects.texts() {
+			if strings.ContainsAny(*effect.text, "\r\n") {
+				return interviewInvalid("%s.%s must be one line", path, effect.field)
+			}
 		}
 	}
 	return nil

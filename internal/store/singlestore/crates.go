@@ -242,59 +242,67 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 	if err != nil {
 		return store.Crate{}, err
 	}
-	crate := store.Crate{
-		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
-		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
-	}
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		crate.Branch = input.Branch
-		if input.Branch != nil || input.AutoBranch {
-			// The branch claim comes before requirement row locks (matching
-			// UpdateCrate) and before the new crate's own state claim,
-			// which no other transaction can hold yet, so the order makes
-			// no cycle (component-crates invariant 43).
-			if err := claimCrateBranches(ctx, tx, ws); err != nil {
-				return err
-			}
-		}
-		if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
-			return err
-		}
-		if input.AutoBranch && input.Branch == nil {
-			taken, err := crateBranchesTx(ctx, tx, ws)
-			if err != nil {
-				return err
-			}
-			if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
-				return err
-			}
-		}
-		key := crateStateKey(ws, crate.ID)
-		if _, err := claimKey(ctx, tx, key); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at,branch) VALUES (?,?,?,?,?,?,?,?)`,
-			ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt, nullableDate(crate.Branch)); err != nil {
-			return err
-		}
-		if err := replaceCrateRequirementsTx(ctx, tx, ws, crate.ID, crate.RequirementIDs); err != nil {
-			return err
-		}
-		if err := setClaim(ctx, tx, key, string(store.CrateOpen)); err != nil {
-			return err
-		}
-		if crate.Branch != nil {
-			if err := recordCrateBranch(ctx, tx, ws, crate.ID, crate.Branch); err != nil {
-				return err
-			}
-		}
-		return insertWorkspaceEvent(ctx, tx, core.Event{Kind: store.CrateCreatedEvent, At: crate.CreatedAt, Payload: store.CrateCreatedPayload(crate)})
-	})
+	crate := newCrate(actor, ws, input)
+	err = s.withTx(ctx, func(tx *sql.Tx) error { return createCrateTx(ctx, tx, input, &crate) })
 	if err != nil {
 		return store.Crate{}, err
 	}
 	store.ApplyCrateCounts(&crate, nil)
 	return crate, nil
+}
+
+func newCrate(actor store.Actor, ws string, input store.CrateInput) store.Crate {
+	return store.Crate{
+		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
+		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
+	}
+}
+
+// createCrateTx stores a crate from newCrate and sets its branch.
+func createCrateTx(ctx context.Context, tx *sql.Tx, input store.CrateInput, crate *store.Crate) error {
+	ws := crate.Workspace
+	crate.Branch = input.Branch
+	if input.Branch != nil || input.AutoBranch {
+		// The branch claim comes before requirement row locks (matching
+		// UpdateCrate) and before the new crate's own state claim,
+		// which no other transaction can hold yet, so the order makes
+		// no cycle.
+		if err := claimCrateBranches(ctx, tx, ws); err != nil {
+			return err
+		}
+	}
+	if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
+		return err
+	}
+	if input.AutoBranch && input.Branch == nil {
+		taken, err := crateBranchesTx(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
+			return err
+		}
+	}
+	key := crateStateKey(ws, crate.ID)
+	if _, err := claimKey(ctx, tx, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at,branch) VALUES (?,?,?,?,?,?,?,?)`,
+		ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt, nullableDate(crate.Branch)); err != nil {
+		return err
+	}
+	if err := replaceCrateRequirementsTx(ctx, tx, ws, crate.ID, crate.RequirementIDs); err != nil {
+		return err
+	}
+	if err := setClaim(ctx, tx, key, string(store.CrateOpen)); err != nil {
+		return err
+	}
+	if crate.Branch != nil {
+		if err := recordCrateBranch(ctx, tx, ws, crate.ID, crate.Branch); err != nil {
+			return err
+		}
+	}
+	return insertWorkspaceEvent(ctx, tx, core.Event{Kind: store.CrateCreatedEvent, At: crate.CreatedAt, Payload: store.CrateCreatedPayload(*crate)})
 }
 
 // UpdateCrate implements store.CrateStore. It holds the crate's state claim,

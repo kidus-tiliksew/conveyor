@@ -119,6 +119,9 @@ var admissionClasses = []admissionClass{
 		PUT /v1/workspaces/{workspace_id}/interviews/{id}
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/documents
 		GET /v1/workspaces/{workspace_id}/interviews/{id}/decisions`},
+	{name: "member who builds an interview", admits: "token, session", routes: `
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/build
+		POST /v1/workspaces/{workspace_id}/interviews/{id}/build`},
 	{name: "member's token", admits: "token", routes: `
 		GET /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/worktree-cleanup`},

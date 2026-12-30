@@ -100,28 +100,8 @@ func (s *Store) SetDecisionMode(ctx context.Context, target store.DecisionModeTa
 		if err := s.lockDecisionPolicyChangeTx(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, decisionModeReserve, ws, string(target.Scope), target.ID); err != nil {
+		if err := writeDecisionModeTx(ctx, tx, target, mode); err != nil {
 			return err
-		}
-		var stored sql.NullString
-		if err := tx.QueryRowContext(ctx, decisionModeLock, ws, string(target.Scope), target.ID).Scan(&stored); err != nil {
-			return err
-		}
-		if old := core.DecisionMode(stored.String); old != mode {
-			if _, err := tx.ExecContext(ctx, decisionModeUpdate, nullString(string(mode)), ws, string(target.Scope), target.ID); err != nil {
-				return err
-			}
-			event := store.DecisionModeEvent(target, old, mode)
-			insert := insertWorkspaceEvent
-			if event.TaskID != "" {
-				insert = taskEvent
-			}
-			if err := insert(ctx, tx, event); err != nil {
-				return err
-			}
-			if err := store.RequireNarrowedConfirmations(ctx, &decisionRows{ctx: ctx, tx: tx}, ""); err != nil {
-				return err
-			}
 		}
 		modes, err := read()
 		saved = store.ProjectDecisionMode(target.Scope, modes)
@@ -136,4 +116,34 @@ func (s *Store) SetDecisionMode(ctx context.Context, target store.DecisionModeTa
 		return store.DecisionModeSetting{}, err
 	}
 	return saved, nil
+}
+
+// writeDecisionModeTx stores a level's own choice with its event. The caller
+// holds the policy locks and has checked the target.
+func writeDecisionModeTx(ctx context.Context, tx *sql.Tx, target store.DecisionModeTarget, mode core.DecisionMode) error {
+	ws := documentWorkspace(ctx)
+	if _, err := tx.ExecContext(ctx, decisionModeReserve, ws, string(target.Scope), target.ID); err != nil {
+		return err
+	}
+	var stored sql.NullString
+	if err := tx.QueryRowContext(ctx, decisionModeLock, ws, string(target.Scope), target.ID).Scan(&stored); err != nil {
+		return err
+	}
+	if old := core.DecisionMode(stored.String); old != mode {
+		if _, err := tx.ExecContext(ctx, decisionModeUpdate, nullString(string(mode)), ws, string(target.Scope), target.ID); err != nil {
+			return err
+		}
+		event := store.DecisionModeEvent(target, old, mode)
+		insert := insertWorkspaceEvent
+		if event.TaskID != "" {
+			insert = taskEvent
+		}
+		if err := insert(ctx, tx, event); err != nil {
+			return err
+		}
+		if err := store.RequireNarrowedConfirmations(ctx, &decisionRows{ctx: ctx, tx: tx}, ""); err != nil {
+			return err
+		}
+	}
+	return nil
 }

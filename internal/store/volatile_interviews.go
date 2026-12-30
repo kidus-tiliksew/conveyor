@@ -20,11 +20,11 @@ type memoryInterview struct {
 }
 
 func (row memoryInterview) interview() (core.Interview, error) {
-	state, err := core.DecodeInterviewState(row.stored)
-	if err != nil {
+	interview := core.Interview{ID: row.summary.ID, WorkspaceID: row.summary.WorkspaceID, Revision: row.summary.Revision, CreatedAt: row.summary.CreatedAt, UpdatedAt: row.summary.UpdatedAt}
+	if err := interview.DecodeStoredInterview(row.stored); err != nil {
 		return core.Interview{}, err
 	}
-	return core.Interview{ID: row.summary.ID, WorkspaceID: row.summary.WorkspaceID, Revision: row.summary.Revision, CreatedAt: row.summary.CreatedAt, UpdatedAt: row.summary.UpdatedAt, State: state}, nil
+	return interview, nil
 }
 
 // CreateInterview implements InterviewStore.
@@ -107,10 +107,11 @@ func (m *volatileMemory) SaveInterview(ctx context.Context, id string, expectedR
 	if !ok {
 		return core.Interview{}, InterviewNotFound(id)
 	}
-	if row.summary.Revision != expectedRevision {
-		return core.Interview{}, ErrInterviewConflict
+	_, built := m.interviewBuilds[key]
+	interview, err := write.Replace(id, row.stored, row.summary.Revision, expectedRevision, built, row.summary.CreatedAt)
+	if err != nil {
+		return core.Interview{}, err
 	}
-	interview := write.Replace(id, expectedRevision, row.summary.CreatedAt)
 	m.interviews[key] = memoryInterview{interview.Summary(), write.Stored}
 	m.appendEventLocked(ctx, InterviewEvent(InterviewSavedEvent, interview))
 	return interview, nil

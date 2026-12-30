@@ -235,8 +235,20 @@ An empty list removes what the list held.
 | `questions` | a list of `id`, `topic`, `text`, `choices` (each `id` and `text`), `status`, and `answer` |
 | `current_question_id` | the ID of a `pending` question, or null |
 | `requirements` | a list of `id`, `parent_id` (null for a root), `text`, and `acceptance_criteria` (each `id` and `text`) |
-| `decisions` | a list of `id`, `statement`, `rationale`, `requirement_ids`, `storage_notes`, and `dependency_notes` |
+| `decisions` | a list of `id`, `statement`, `rationale`, `requirement_ids`, `storage_notes`, and `dependency_notes`, with the optional fields below |
 | `proposed_mode` | null, or `mode` (`ask`, `auto`, `product_only`) and `scope` (`workspace`, `crate`) |
+
+A decision can also hold `kind` (`standard` or `architecture`), `summary`,
+`alternatives_rejected`, and `effects`. An `architecture` decision needs
+`target_state`, `transition_rules`, and `rollback_plan` before a Build. Leave a
+field out when nothing states it. `effects` holds one line for each of
+`requirements`, `cost`, `data_access`, and `irreversible_acts`. Only the lines
+below rule an effect out. Each line names every ID of `requirement_ids`:
+
+- `None. No confirmed requirement changes for r-1, r-2.`
+- `None. No money is spent for r-1, r-2.`
+- `None. Nobody gains or loses access to data for r-1, r-2.`
+- `None. A later commit restores the present state without loss for r-1, r-2.`
 
 A question's `status` is `pending`, `answered`, or `skipped`. An `answered`
 question has an `answer` with either `choice_id` or `text`, and the other is
@@ -249,13 +261,60 @@ looks like a credential is refused.
 Refusals: 400 `invalid_request` or `invalid_interview`; 404
 `interview_not_found`, also for an interview of another workspace; 404
 `not_found` for a document or decision that is absent, pending, archived, or
-historical; 409 `interview_conflict` when another client saved first. After a
-409, read the interview again and apply the change to that state. A refused
+historical; 409 `interview_conflict` when another client saved first; 409
+`interview_built` after a Build. After an `interview_conflict`, read the interview again and apply the change to that state. A refused
 save changes nothing and records no event.
 
 An interview only proposes. A saved mode or decision takes no effect until a
 person confirms it. Conveyor refuses a Companion token on every route that
 confirms a document or decision, sets a decision mode, or creates a task.
+
+### Build
+
+Build turns a reviewed interview into confirmed documents and queued tasks. It
+runs once for each interview. Only a signed-in person with `confirm_documents`
+and `create_tasks` can read the review or build. A person without both gets the
+concealed 404. A Companion token gets 401, and no MCP tool builds.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `GET /v1/workspaces/{id}/interviews/{interviewID}/build` | none | 200 `{"status":"review","review":R,"result":null}`, or `{"status":"built","review":null,"result":B}` after a Build |
+| `POST /v1/workspaces/{id}/interviews/{interviewID}/build` | the six fields below | 201 with the result `B`, or 200 with the same result for the same request again |
+
+The review `R` shows everything that the Build does:
+
+- `requirements` holds each new document with its ID, parent, text, and
+  numbered statements. Parents come first.
+- `decisions` holds each decision with its `author_kind`, its requirements, and
+  what the draft leaves out in `not_stated`.
+- `inherited` applies when the Build sets no mode. `proposed` applies when it
+  sets the proposed mode. For a decision, each one states if the factory can
+  decide, and otherwise the reason and the question for a person.
+- `tasks` holds one task for each top requirement, with its approvals under
+  each mode.
+- `problems` names what stops the Build. An empty list means that the draft is
+  ready.
+
+| Field | Value |
+| --- | --- |
+| `expected_revision` | `revision` of the review |
+| `review_digest` | `review_digest` of the review |
+| `requirement_refs` | the `ref` of every requirement in the review |
+| `decision_refs` | the `ref` of every decision in the review |
+| `human_reviewed_decision_ids` | the `local_id` of each decision that the person takes as their own |
+| `mode` | the proposed `mode` and `scope`, or null to keep the workspace's mode |
+
+The person owns each decision in `human_reviewed_decision_ids`. The factory owns
+every other decision, and the Build accepts one only when the mode and the
+safety rules allow it. A `crate` mode creates one crate for the new tasks. The
+risk policy and the approvals that an operator turned on still apply.
+
+The Build does everything or nothing. Refusals: 400 `invalid_request`,
+`invalid_references`, or `invalid_mode`; 409 `interview_not_ready` or
+`decision_needs_person`, each with `problems`; 409 `interview_build_stale` when
+the interview, the workspace settings, or the workspace mode changed after the
+review; 409 `interview_built` for another request after a Build. After
+`interview_build_stale`, read the review again and show it to the person.
 
 ## Dashboard
 

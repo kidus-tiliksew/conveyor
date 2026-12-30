@@ -20,7 +20,8 @@ const (
 	interviewSelect    = `SELECT revision, state::text, created_at, updated_at FROM requirement_interviews WHERE workspace_id=$1 AND id=$2`
 	interviewCount     = `SELECT COUNT(*) FROM requirement_interviews WHERE workspace_id=$1`
 	interviewPage      = `SELECT id, revision, project_kind, repository, created_at, updated_at FROM requirement_interviews WHERE workspace_id=$1 ORDER BY updated_at DESC, id LIMIT $2 OFFSET $3`
-	interviewLock      = `SELECT revision, created_at FROM requirement_interviews WHERE workspace_id=$1 AND id=$2 FOR UPDATE`
+	interviewLock      = `SELECT revision, state::text, created_at, updated_at FROM requirement_interviews WHERE workspace_id=$1 AND id=$2 FOR UPDATE`
+	interviewBuilt     = `SELECT EXISTS(SELECT 1 FROM interview_builds WHERE workspace_id=$1 AND interview_id=$2)`
 	interviewUpdate    = `UPDATE requirement_interviews SET revision=revision+1, project_kind=$4, repository=$5, state=$6, updated_at=$7 WHERE workspace_id=$1 AND id=$2 AND revision=$3`
 )
 
@@ -92,8 +93,7 @@ func (s *Store) GetInterview(ctx context.Context, id string) (core.Interview, er
 		return core.Interview{}, notFound(err, "interview %s", id)
 	}
 	interview.CreatedAt, interview.UpdatedAt = interview.CreatedAt.UTC(), interview.UpdatedAt.UTC()
-	var err error
-	interview.State, err = core.DecodeInterviewState([]byte(stored))
+	err := interview.DecodeStoredInterview([]byte(stored))
 	return interview, err
 }
 
@@ -108,12 +108,19 @@ func (s *Store) SaveInterview(ctx context.Context, id string, expectedRevision i
 	var interview core.Interview
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var revision int64
-		var createdAt time.Time
-		if err := tx.QueryRow(ctx, interviewLock, write.Workspace, id).Scan(&revision, &createdAt); err != nil {
+		var stored string
+		var createdAt, updatedAt time.Time
+		if err := tx.QueryRow(ctx, interviewLock, write.Workspace, id).Scan(&revision, &stored, &createdAt, &updatedAt); err != nil {
 			return notFound(err, "interview %s", id)
 		}
-		if revision != expectedRevision {
-			return store.ErrInterviewConflict
+		// A Build holds the same row lock until its receipt is stored.
+		var built bool
+		if err := tx.QueryRow(ctx, interviewBuilt, write.Workspace, id).Scan(&built); err != nil {
+			return err
+		}
+		var err error
+		if interview, err = write.Replace(id, []byte(stored), revision, expectedRevision, built, createdAt); err != nil {
+			return err
 		}
 		changed, err := tx.Exec(ctx, interviewUpdate, write.Workspace, id, expectedRevision, string(write.State.ProjectKind), write.State.Repository, write.Stored, write.At)
 		if err != nil {
@@ -122,7 +129,6 @@ func (s *Store) SaveInterview(ctx context.Context, id string, expectedRevision i
 		if changed.RowsAffected() != 1 {
 			return store.ErrInterviewConflict
 		}
-		interview = write.Replace(id, expectedRevision, createdAt)
 		return insertWorkspaceEvent(ctx, q, store.InterviewEvent(store.InterviewSavedEvent, interview))
 	})
 	if err != nil {

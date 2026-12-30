@@ -193,6 +193,9 @@ var fa2ddeReached = []struct {
 		GET /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/worktree-cleanup
 		POST /v1/tasks/{id}/review-rounds/{round}/summaries`},
+	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityConfirmDocuments, core.CapabilityCreateTasks}, `
+		GET /v1/workspaces/{workspace_id}/interviews/{id}/build
+		POST /v1/workspaces/{workspace_id}/interviews/{id}/build`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityRequestChanges}, `
 		POST /v1/tasks/{id}/request-changes`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityProposeDocuments}, `
