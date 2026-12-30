@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // DecisionEffectsHeading is the heading in a decision's context under which its
@@ -158,23 +159,27 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 	}
 	// The rejected alternatives are not part of the choice, so their words do
 	// not count against it.
-	choice := strings.Join(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, other...), "\n")
+	choice := decisionSentences(append([]string{d.Summary, d.Statement, prose, d.TargetState, d.TransitionRules, d.RollbackPlan}, other...)...)
 	for _, match := range decisionStopText {
-		if match.pattern.MatchString(choice) {
+		if slices.ContainsFunc(choice, match.pattern.MatchString) {
 			stop(match.stop)
 		}
 	}
 	for _, mention := range decisionMentionText {
-		if found := mention.pattern.FindString(choice); found != "" {
-			gap("its text says %q, which leaves the effect %q open", found, mention.label)
+		for _, text := range choice {
+			if found := mention.pattern.FindString(text); found != "" {
+				gap("its text says %q, which leaves the effect %q open", found, mention.label)
+			}
 		}
 	}
-	for _, phrase := range decisionOverridePhrase.FindAllString(choice, -1) {
-		for _, id := range decisionTokenPattern.FindAllString(phrase, -1) {
-			// The store checks who owns the decision that Supersedes names. Any
-			// other one is overridden without that check.
-			if id != d.Supersedes {
-				stop(DecisionStopHumanOwned)
+	for _, text := range choice {
+		for _, phrase := range decisionOverridePhrase.FindAllString(text, -1) {
+			for _, id := range decisionTokenPattern.FindAllString(phrase, -1) {
+				// The store checks who owns the decision that Supersedes names. Any
+				// other one is overridden without that check.
+				if id != d.Supersedes {
+					stop(DecisionStopHumanOwned)
+				}
 			}
 		}
 	}
@@ -200,8 +205,217 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 	return policy
 }
 
+var (
+	decisionBlankLines = regexp.MustCompile(`\n(?:[\t\v\f\r\p{Zs}]*\n)+`)
+	decisionLineWrap   = regexp.MustCompile(`[\t\v\f\r\p{Zs}]*\n[\t\v\f\r\p{Zs}]*`)
+)
+
+// decisionSentences returns the sentences of each field in order, each on one
+// line. An author can wrap a sentence anywhere, so a single line break must not
+// hide an effect. Words from two fields, paragraphs or sentences never state an
+// effect together, so they stay apart.
+func decisionSentences(fields ...string) []string {
+	var sentences []string
+	for _, field := range fields {
+		field = strings.Trim(strings.ReplaceAll(field, "\r\n", "\n"), "\n")
+		for _, paragraph := range decisionBlankLines.Split(field, -1) {
+			sentences = append(sentences, splitDecisionSentences(decisionLineWrap.ReplaceAllString(paragraph, " "))...)
+		}
+	}
+	return sentences
+}
+
+// decisionQuotes maps each mark that closes a quote or an aside to the mark that
+// opens it.
+var decisionQuotes = map[rune]rune{'"': '"', '”': '“', '’': '‘', '\'': '\'', '»': '«', ')': '(', ']': '[', '`': '`'}
+
+// decisionQuoteLead is how much text before a quoted question is read with it.
+// It leaves room for the words of a match and the distance between them.
+const decisionQuoteLead = 200
+
+// splitDecisionSentences returns the sentences of one line. A period ends a
+// match everywhere. A question or exclamation mark ends a sentence only before a
+// space, so that one in a URL does not. Inside quotes or parentheses, as in the
+// name of a button, it belongs to the sentence around them: a split there would
+// hide an effect which that sentence states.
+//
+// A quoted question can still come before a new sentence, and its words must not
+// join that one. The text around the quote can be one sentence in either case,
+// and nothing here can tell. So the quote with the text before it is one result,
+// and the text around it is another, with the quoted words masked at the same length.
+func splitDecisionSentences(line string) []string {
+	var sentences []string
+	text := []rune(line)
+	enclosed := enclosedDecisionText(text)
+	start := 0
+	for i, mark := range text {
+		asks := mark == '?' || mark == '!'
+		open := -1
+		if asks {
+			open = quotedQuestion(text, start, i)
+		}
+		if open >= 0 {
+			end := i + 1
+			for end < len(text) && isDecisionQuote(text[end]) {
+				end++
+			}
+			// The whole sentence again for each quote would make a long text
+			// slow to read.
+			from := max(start, open-decisionQuoteLead)
+			for from > start && !unicode.IsSpace(text[from-1]) {
+				from--
+			}
+			sentences = append(sentences, string(text[from:end]))
+			for masked := open + 1; masked <= i; masked++ {
+				text[masked] = '_'
+			}
+		}
+		if mark == '.' || asks && !enclosed[i] && blankDecisionText(text, i+1) {
+			sentences = append(sentences, string(text[start:i+1]))
+			start = i + 1
+		}
+	}
+	return append(sentences, string(text[start:]))
+}
+
+// enclosedDecisionText reports for each position whether a quote or an aside can
+// hold it. A stray mark, or a mark inside code, makes an exact pairing
+// impossible. So a position is free only if no kind of mark is on both sides of
+// it, or if the marks of that kind balance on each side alone. In any other case
+// the answer is yes: that keeps the words together, and a false match costs one
+// question.
+func enclosedDecisionText(text []rune) []bool {
+	enclosed := make([]bool, len(text))
+	for closer, opener := range decisionQuotes {
+		// Each scan reports for a position whether a mark of this kind comes
+		// earlier in the scan, and whether one of those has no partner.
+		scan := func(forward bool) (seen, open []bool) {
+			seen, open = make([]bool, len(text)), make([]bool, len(text))
+			// Runs of backticks pair by length. Every other mark has length 1.
+			waiting, total, found := map[int]int{}, 0, false
+			for step := range text {
+				i := step
+				if !forward {
+					i = len(text) - 1 - step
+				}
+				seen[i], open[i] = found, total > 0
+				starts, ends, length := text[i] == opener, text[i] == closer, 1
+				switch closer {
+				case '`':
+					if i > 0 && text[i-1] == '`' {
+						continue
+					}
+					for i+length < len(text) && text[i+length] == '`' {
+						length++
+					}
+				case '’', '\'':
+					// An apostrophe looks the same. A quote opens only at the
+					// start of a word and closes only at the end of one.
+					starts = starts && !wordDecisionText(text, i-1) && !blankDecisionText(text, i+1)
+					ends = ends && !wordDecisionText(text, i+1) && !blankDecisionText(text, i-1)
+				}
+				if !forward {
+					starts, ends = ends, starts
+				}
+				if ends && waiting[length] > 0 {
+					waiting[length]--
+					total--
+				} else if starts {
+					waiting[length]++
+					total++
+				}
+				found = found || starts
+			}
+			return seen, open
+		}
+		seenBefore, openBefore := scan(true)
+		seenAfter, openAfter := scan(false)
+		for i := range text {
+			if seenBefore[i] && seenAfter[i] && (openBefore[i] || openAfter[i]) {
+				enclosed[i] = true
+			}
+		}
+	}
+	return enclosed
+}
+
+func wordDecisionText(text []rune, i int) bool {
+	return i >= 0 && i < len(text) && (unicode.IsLetter(text[i]) || unicode.IsDigit(text[i]))
+}
+
+// blankDecisionText treats both ends of the text as a space.
+func blankDecisionText(text []rune, i int) bool {
+	return i < 0 || i >= len(text) || unicode.IsSpace(text[i])
+}
+
+// decisionSpeech holds the words that introduce a quoted sentence, unlike the
+// words that lead to a quoted name.
+var decisionSpeech = func() map[string]bool {
+	words := map[string]bool{}
+	for _, word := range strings.Fields("ask asks asked say says said reply replies replied answer answers answered respond responds responded " +
+		"exclaim exclaims exclaimed shout shouts shouted wonder wonders wondered print prints printed show shows showed display displays displayed") {
+		words[word] = true
+	}
+	return words
+}()
+
+// quotedQuestion returns the index of the mark that opens a quote, when the mark
+// at last ends a whole question or exclamation in that quote and a new sentence
+// can follow. Otherwise it returns -1. The name of a button or a channel can look
+// the same, so the words before the quote must introduce speech. A quote with
+// nothing or a colon before it needs more than one word. When in doubt the answer
+// is -1, which keeps the words together.
+func quotedQuestion(text []rune, start, last int) int {
+	next := last + 1
+	for next < len(text) && isDecisionQuote(text[next]) {
+		next++
+	}
+	if next == last+1 || next == len(text) || !unicode.IsSpace(text[next]) {
+		return -1
+	}
+	for next < len(text) && (unicode.IsSpace(text[next]) || isDecisionQuote(text[next])) {
+		next++
+	}
+	if next == len(text) || !unicode.IsUpper(text[next]) {
+		return -1
+	}
+	// The nearest opening mark leaves out the fewest words.
+	open := last - 1
+	for open >= start && (text[open] != decisionQuotes[text[last+1]] || text[open] == '\'' && wordDecisionText(text, open-1)) {
+		open--
+	}
+	if open < start {
+		return -1
+	}
+	before := open
+	for before > start && (unicode.IsSpace(text[before-1]) || text[before-1] == ',' || isDecisionQuote(text[before-1])) {
+		before--
+	}
+	if before == start || text[before-1] == ':' {
+		if slices.ContainsFunc(text[open:last], unicode.IsSpace) {
+			return open
+		}
+		return -1
+	}
+	word := before
+	for word > start && unicode.IsLetter(text[word-1]) {
+		word--
+	}
+	if decisionSpeech[strings.ToLower(string(text[word:before]))] {
+		return open
+	}
+	return -1
+}
+
+func isDecisionQuote(mark rune) bool {
+	_, closes := decisionQuotes[mark]
+	return closes || strings.ContainsRune("“‘«([", mark)
+}
+
 // splitDecisionEffects returns the value of each effect line under an Effects
-// heading and the rest of the context. A line inside a fence is an example.
+// heading and the rest of the context. A line inside a fence is an example. A
+// blank line takes the place of each effect line, so that the text before and
+// after it does not read as one sentence.
 func splitDecisionEffects(context string) (map[string][]string, string) {
 	stated, rest := map[string][]string{}, []string{}
 	fence, inside := "", false
@@ -221,6 +435,7 @@ func splitDecisionEffects(context string) (map[string][]string, string) {
 			} else if effect := decisionEffectLine.FindStringSubmatch(line); inside && effect != nil {
 				label := strings.ToLower(effect[1])
 				stated[label] = append(stated[label], strings.TrimSpace(effect[2]))
+				rest = append(rest, "")
 				continue
 			}
 		}
