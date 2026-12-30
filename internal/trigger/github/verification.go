@@ -27,10 +27,6 @@ type VerificationDiscovery struct {
 	Manifest       *verification.Manifest              `json:"manifest,omitempty"`
 	Trees          map[string][]verification.TreeEntry `json:"trees,omitempty"`
 	MetadataHashes map[string]string                   `json:"metadata_hashes,omitempty"`
-	// Entries is the whole tree of the commit by path, also without a manifest.
-	// The merge guard reads files there that no kit of this commit declares. It
-	// never leaves the process.
-	Entries map[string]verification.TreeEntry `json:"-"`
 }
 
 func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, workspace, slug, revision string) VerificationDiscovery {
@@ -112,7 +108,6 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 		}
 		entries[e.Path] = verification.TreeEntry{Path: e.Path, Mode: e.Mode, BlobOID: e.SHA}
 	}
-	d.Entries = entries
 	m, exists := entries[".conveyor/kits/manifest.yaml"]
 	if !exists {
 		d.State = "no_manifest"

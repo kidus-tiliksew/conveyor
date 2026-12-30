@@ -38,9 +38,18 @@ const (
 	kitChangeUnchangedApproval = "Conveyor recorded no approval of the kit change."
 	kitChangeApprovedKits      = "The pull request changes or removes approved verification checks: "
 
-	// kitBaseMoved is the reason of a hold that a merge of the base branch into
-	// the pull request ends.
-	kitBaseMoved = "base_moved"
+	// kitMergePending is the reason of a hold while GitHub has no test merge of
+	// the current base branch and head, and kitMergeConflict of one that has
+	// none because the two conflict.
+	kitMergePending  = "merge_result_pending"
+	kitMergeConflict = "conflicting"
+	// kitMergeResultReads bounds the reads of a test merge that GitHub still
+	// makes. The waits between them grow by kitMergeResultWait.
+	kitMergeResultReads = 3
+	kitMergeResultWait  = 200 * time.Millisecond
+
+	// kitChangesUnreadFailure is the fixed text that the wait for a retry shows.
+	kitChangesUnreadFailure = "The comparison with the approved verification checks failed."
 
 	kitChangesReadLimit = 30 * time.Second
 	maxKitSnapshots     = 16
@@ -158,12 +167,7 @@ func (d *Dispatcher) kitSnapshot(ctx context.Context, workspace, githubRepo, sha
 		return verification.KitSnapshot{}, &kitReadError{reason: "no_app"}
 	}
 	found := d.DiscoverKits(ctx, githubRepo, sha)
-	snapshot := verification.KitSnapshot{Revision: sha, ManifestHash: found.ManifestHash, Manifest: found.Manifest, Trees: found.Trees, Files: map[string]string{}}
-	for path, entry := range found.Entries {
-		if entry.Mode != "040000" {
-			snapshot.Files[path] = entry.Mode + " " + entry.BlobOID
-		}
-	}
+	snapshot := verification.KitSnapshot{Revision: sha, ManifestHash: found.ManifestHash, Manifest: found.Manifest, Trees: found.Trees}
 	switch {
 	case ctx.Err() != nil:
 		return verification.KitSnapshot{}, &kitReadError{reason: "transport", err: ctx.Err()}
@@ -181,57 +185,62 @@ func (d *Dispatcher) kitSnapshot(ctx context.Context, workspace, githubRepo, sha
 	return snapshot, nil
 }
 
-// kitPair names the commits that decide a merge. base and fork are what the
-// approval binds: the base commit that the submission recorded and the commit
-// that the head branched from. tip is the base branch as it is now, which is
-// what the merge would change.
-type kitPair struct{ base, fork, tip string }
+// kitMergeResult names the two commits that the guard compares: the base branch
+// and what the merge makes of it.
+type kitMergeResult struct{ base, result string }
 
-// kitComparisonPair resolves the commits of one pull request. A head without a
-// record, or a base branch that now gives another branch point, binds that
-// branch point, so a later commit on the base branch does not void a decision.
-func (d *Dispatcher) kitComparisonPair(ctx context.Context, githubRepo string, task core.Task, events []core.Event, pr github.PullRequest) (kitPair, error) {
+// readKitMergeResult finds the merge of an open pull request that GitHub
+// already made as a test. Conveyor asks GitHub for the same kind of merge, so
+// its tree is what would land, whatever Git does with a rename or with edits on
+// both sides. The test merge counts only when it combines this head with the
+// base branch as it is now. GitHub makes it again after either one moves, and
+// a new read of the pull request asks for that.
+func (d *Dispatcher) readKitMergeResult(ctx context.Context, githubRepo string, task core.Task, pr github.PullRequest) (kitMergeResult, error) {
+	none := kitMergeResult{}
 	if pr.HeadSHA == "" {
-		return kitPair{}, &kitReadError{reason: "head_unknown"}
+		return none, &kitReadError{reason: "head_unknown"}
 	}
-	if d.MergeBase == nil || d.KitBaseHead == nil {
-		return kitPair{}, &kitReadError{reason: "no_app"}
+	if d.CommitParents == nil || d.KitBaseHead == nil || d.MergeBase == nil {
+		return none, &kitReadError{reason: "no_app"}
 	}
-	fork := func(base string) (string, error) {
-		found, err := d.MergeBase(ctx, githubRepo, base, pr.HeadSHA)
+	head := pr.HeadSHA
+	for attempt := 0; ; attempt++ {
+		if pr.Mergeable == "CONFLICTING" && !pr.Merged {
+			return none, &kitReadError{reason: kitMergeConflict}
+		}
+		if pr.MergeCommitSHA != "" && (pr.Merged || pr.Mergeable != "UNKNOWN") {
+			parents, err := d.CommitParents(ctx, githubRepo, pr.MergeCommitSHA)
+			if err != nil {
+				return none, &kitReadError{reason: "comparison_unread", err: err}
+			}
+			if pr.Merged && len(parents) > 0 {
+				return kitMergeResult{parents[0], pr.MergeCommitSHA}, nil
+			}
+			tip, state := d.KitBaseHead(ctx, githubRepo, cmp.Or(pr.BaseRef, task.BaseBranch))
+			if state != "present" {
+				return none, &kitReadError{reason: cmp.Or(state, "unavailable")}
+			}
+			if slices.Equal(parents, []string{tip, head}) {
+				return kitMergeResult{tip, pr.MergeCommitSHA}, nil
+			}
+		}
+		if attempt == kitMergeResultReads-1 {
+			return none, &kitReadError{reason: kitMergePending}
+		}
+		select {
+		case <-ctx.Done():
+			return none, &kitReadError{reason: "transport", err: ctx.Err()}
+		case <-time.After(time.Duration(attempt+1) * kitMergeResultWait):
+		}
+		again, err := d.ViewPullRequest(ctx, githubRepo, task.Branch)
 		if err != nil {
-			return "", &kitReadError{reason: "comparison_unread", err: err}
+			return none, &kitReadError{reason: "pull_request_unread", err: err}
 		}
-		return found, nil
-	}
-	pair := kitPair{base: store.RecordedHeadBase(events, pr.HeadSHA), tip: pr.BaseSHA}
-	if !pr.Merged {
-		// GitHub can keep naming the base commit of the last push, so the
-		// branch itself says what the merge would change.
-		sha, state := d.KitBaseHead(ctx, githubRepo, cmp.Or(pr.BaseRef, task.BaseBranch))
-		if state != "present" {
-			return kitPair{}, &kitReadError{reason: cmp.Or(state, "unavailable")}
+		if again.HeadSHA != head {
+			return none, &kitReadError{reason: "head_moved"}
 		}
-		pair.tip = sha
+		pr = again
 	}
-	if pair.tip == "" {
-		return kitPair{}, &kitReadError{reason: "base_unknown"}
-	}
-	var err error
-	if pair.fork, err = fork(pair.tip); err != nil || pair.base == pair.tip {
-		return pair, err
-	}
-	if pair.base != "" {
-		recorded, err := fork(pair.base)
-		if err != nil {
-			return kitPair{}, err
-		}
-		if recorded == pair.fork {
-			return pair, nil
-		}
-	}
-	pair.base = pair.fork
-	return pair, nil
 }
 
 // kitContract is one approved source of protection with its identity.
@@ -295,48 +304,46 @@ func (d *Dispatcher) compareKitsForMerge(ctx context.Context, kits store.Verific
 	change := store.VerificationKitChange{WorkspaceID: workspace, Repository: task.Repo, TaskID: task.ID, PullRequest: pr.Number, HeadSHA: pr.HeadSHA, ApprovalIDs: []string{}, Changes: []verification.KitChange{}}
 	ctx, cancel := context.WithTimeout(ctx, kitChangesReadLimit)
 	defer cancel()
-	pair, err := d.kitComparisonPair(ctx, githubRepo, task, events, pr)
+	merge, err := d.readKitMergeResult(ctx, githubRepo, task, pr)
 	if err != nil {
 		return change, err
 	}
-	change.BaseSHA, change.MergeBaseSHA = pair.base, pair.fork
-	var commits verification.KitComparison
-	if commits.Fork, err = d.kitSnapshot(ctx, workspace, githubRepo, pair.fork); err != nil {
+	// The branch point and the recorded base stay the same while other work
+	// reaches the base branch, so such work does not void a decision.
+	if change.MergeBaseSHA, err = d.MergeBase(ctx, githubRepo, merge.base, change.HeadSHA); err != nil {
+		return change, &kitReadError{reason: "comparison_unread", err: err}
+	}
+	change.BaseSHA = cmp.Or(store.RecordedHeadBase(events, pr.HeadSHA), change.MergeBaseSHA)
+	base, err := d.kitSnapshot(ctx, workspace, githubRepo, merge.base)
+	if err != nil {
 		return change, err
 	}
-	if commits.Base, err = d.kitSnapshot(ctx, workspace, githubRepo, pair.tip); err != nil {
-		return change, err
-	}
-	if commits.Head, err = d.kitSnapshot(ctx, workspace, githubRepo, change.HeadSHA); err != nil {
+	result, err := d.kitSnapshot(ctx, workspace, githubRepo, merge.result)
+	if err != nil {
 		return change, err
 	}
 	// Most pull requests touch no approved kit, and this pass needs no approved
 	// commit to tell.
-	touched := []string{}
+	protected := map[string]verification.KitProtection{}
 	for _, approval := range approvals {
-		if slices.Contains(touched, approval.KitID) {
-			continue
-		}
-		found, err := commits.Compare(map[string]verification.KitProtection{approval.KitID: {Whole: true}})
-		var unsettled *verification.UnsettledKitError
-		if err != nil && !errors.As(err, &unsettled) {
-			return change, err
-		}
-		if err != nil || len(found) > 0 {
-			touched = append(touched, approval.KitID)
-		}
+		protected[approval.KitID] = verification.KitProtection{Whole: true}
 	}
-	if len(touched) == 0 {
-		return change, nil
+	touched, err := verification.CompareKits(base, result, protected)
+	if err != nil || len(touched) == 0 {
+		return change, err
 	}
 	merged, err := kits.MergedVerificationKitChanges(ctx, task.Repo)
 	if err != nil {
 		return change, err
 	}
-	protected := map[string]verification.KitProtection{}
+	protected = map[string]verification.KitProtection{}
 	sources := map[string][]kitContract{}
-	for _, id := range touched {
-		whole, contracts, err := d.protectKit(ctx, workspace, githubRepo, id, commits.Base, approvals, merged)
+	for _, candidate := range touched {
+		id := candidate.KitID
+		if _, done := protected[id]; done {
+			continue
+		}
+		whole, contracts, err := d.protectKit(ctx, workspace, githubRepo, id, base, approvals, merged)
 		if err != nil {
 			return change, err
 		}
@@ -348,15 +355,9 @@ func (d *Dispatcher) compareKitsForMerge(ctx context.Context, kits store.Verific
 		}
 		protected[id], sources[id] = protection, contracts
 	}
-	found, err := commits.Compare(protected)
-	var unsettled *verification.UnsettledKitError
-	if errors.As(err, &unsettled) {
-		return change, &kitReadError{reason: kitBaseMoved, err: unsettled}
-	}
-	if err != nil {
+	if change.Changes, err = verification.CompareKits(base, result, protected); err != nil {
 		return change, err
 	}
-	change.Changes = found
 	for _, difference := range change.Changes {
 		for _, source := range sources[difference.KitID] {
 			if source.contract == nil || protected[difference.KitID].Whole || source.contract.Covers(difference) {
@@ -433,9 +434,15 @@ func (d *Dispatcher) kitChanges(ctx context.Context, task core.Task, githubRepo 
 
 func (c VerificationKitChanges) unavailable(reason string) VerificationKitChanges {
 	c.State, c.Reason = KitChangesUnavailable, reason
-	if reason == kitBaseMoved {
-		c.Message = "The base branch and the pull request both changed the same part of an approved verification check, so Conveyor cannot tell what would merge."
-		c.NextStep = core.OperatorStep("Ask the agent to merge the base branch into the pull request and submit it again.", "conveyor task status "+c.TaskID)
+	mergeBase := core.OperatorStep("Ask the agent to merge the base branch into the pull request and submit it again.", "conveyor task status "+c.TaskID)
+	switch reason {
+	case kitMergePending:
+		c.Message = "GitHub has not finished its test merge with the current base branch, so Conveyor cannot compare the approved verification checks yet."
+		c.NextStep = core.FactoryStep("Conveyor reads the test merge again at its next read or merge attempt.")
+		return c
+	case kitMergeConflict:
+		c.Message = "The pull request has a merge conflict with its base branch, so Conveyor cannot compare the approved verification checks."
+		c.NextStep = mergeBase
 		return c
 	}
 	if reason == "no_pull_request" {
@@ -478,7 +485,10 @@ func (c VerificationKitChanges) refusal(unchanged string) *core.Refusal {
 // refuseKitChangesLocked is the last check of an approved task's merge before
 // anything reaches GitHub. It ignores the task's gates, because no setting
 // turns this protection off.
-func (d *Dispatcher) refuseKitChangesLocked(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest) error {
+//
+// An automatic merge without evidence counts as an unanswered read of the pull
+// request, so the task has a retry and a deadline and does not wait unseen.
+func (d *Dispatcher) refuseKitChangesLocked(ctx context.Context, task core.Task, act mergeAct, githubRepo string, pr github.PullRequest) error {
 	changes, err := d.kitChanges(ctx, task, githubRepo, pr)
 	if err != nil || !changes.Held() {
 		return err
@@ -486,7 +496,15 @@ func (d *Dispatcher) refuseKitChangesLocked(ctx context.Context, task core.Task,
 	if err := d.recordKitChangeHold(ctx, changes); err != nil {
 		return err
 	}
-	return changes.refusal(mergeUnchangedMerge)
+	refusal := changes.refusal(mergeUnchangedMerge)
+	if changes.State == KitChangesUnavailable && unreadPullRequestApplies(task, act) {
+		failure := kitChangesUnreadFailure
+		if changes.Reason == kitMergePending {
+			failure = pullRequestMergeabilityUnknown
+		}
+		return d.recordUnreadPullRequest(ctx, task, act, failure, refusal)
+	}
+	return refusal
 }
 
 // recordKitChangeHold puts one entry per change on the task's timeline, so a

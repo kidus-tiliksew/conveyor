@@ -1671,7 +1671,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	if err := d.refuseUnsettledDecisions(ctx, current); err != nil {
 		return err
 	}
-	if err := d.refuseKitChangesLocked(ctx, current, repo.GitHub, pr); err != nil {
+	if err := d.refuseKitChangesLocked(ctx, current, act, repo.GitHub, pr); err != nil {
 		return err
 	}
 	prospective := ""

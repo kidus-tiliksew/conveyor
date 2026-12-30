@@ -195,9 +195,7 @@ func (s *Server) discoverRepositoryKits(ctx context.Context, workspace string, r
 		d = s.appClient().DiscoverVerification(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, sha)
 		switch d.State {
 		case "present", "no_manifest", "malformed":
-			// Content at a commit is immutable; failures are never cached. The
-			// inventory reads only the kits, so the memo drops the whole tree.
-			d.Entries = nil
+			// Content at a commit is immutable; failures are never cached.
 			s.verificationKitMemo.put(key, d)
 		}
 	}

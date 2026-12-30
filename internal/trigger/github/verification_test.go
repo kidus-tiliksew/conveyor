@@ -92,12 +92,12 @@ kits:
 					if r.URL.Query().Get("recursive") != "1" {
 						t.Error("tree not recursive")
 					}
-					entries := []map[string]string{{"path": "docs/README.md", "mode": "100644", "type": "blob", "sha": blobSHA}}
+					entries := []map[string]string{}
 					if mode != "no_manifest" {
 						entries = append(entries, map[string]string{"path": ".conveyor/kits/manifest.yaml", "mode": "100644", "type": "blob", "sha": blobSHA}, map[string]string{"path": ".conveyor/kits/fixture", "mode": "040000", "type": "tree", "sha": treeSHA}, map[string]string{"path": ".conveyor/kits/fixture/check.sh", "mode": "100755", "type": "blob", "sha": sha})
 					}
 					if mode == "invalid_tree" {
-						entries[1]["path"] = "../manifest.yaml"
+						entries[0]["path"] = "../manifest.yaml"
 					}
 					json.NewEncoder(w).Encode(map[string]any{"sha": treeSHA, "truncated": mode == "truncated", "tree": entries})
 				case "/repos/org/repo/git/blobs/" + blobSHA:
@@ -132,13 +132,6 @@ kits:
 			}
 			if got.State != expected {
 				t.Fatalf("state %q want %q", got.State, expected)
-			}
-			// A reader can find a file that no kit declares, also without a manifest.
-			if (mode == "present" || mode == "no_manifest") && got.Entries["docs/README.md"].BlobOID != blobSHA {
-				t.Fatalf("tree entries %v", got.Entries)
-			}
-			if raw, err := json.Marshal(got); err != nil || strings.Contains(string(raw), "README") {
-				t.Fatalf("the whole tree leaves the process: %s, %v", raw, err)
 			}
 			if mode == "present" {
 				if got.ManifestHash == "" || string(got.ManifestBytes) != manifest || len(got.Trees["fixture"]) != 1 {

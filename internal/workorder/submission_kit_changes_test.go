@@ -35,10 +35,11 @@ func TestSubmissionReportsAHeldKitChange(t *testing.T) {
 	f.service.Dispatcher.KitApprovals = approvedKitStore{approved: []store.VerificationKitProposal{{ID: "vkp_one", DecidedAt: &at, State: store.VerificationKitApproved,
 		VerificationKitProposalInput: store.VerificationKitProposalInput{Repository: f.task.Repo, KitID: "checkout", SourceSHA: strings.Repeat("c", 40), KitDigest: strings.Repeat("1", 64)}}}}
 	f.service.Dispatcher.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
-		return github.PullRequest{Number: 1, State: "open", BaseSHA: base, HeadSHA: head}, nil
+		return github.PullRequest{Number: 1, State: "open", BaseSHA: base, MergeCommitSHA: head, HeadSHA: head}, nil
 	}
 	f.service.Dispatcher.MergeBase = func(context.Context, string, string, string) (string, error) { return base, nil }
 	f.service.Dispatcher.KitBaseHead = func(context.Context, string, string) (string, string) { return base, "present" }
+	f.service.Dispatcher.CommitParents = func(context.Context, string, string) ([]string, error) { return []string{base, head}, nil }
 	f.service.Dispatcher.DiscoverKits = func(_ context.Context, _, sha string) github.VerificationDiscovery {
 		switch sha {
 		case base:

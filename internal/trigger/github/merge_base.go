@@ -35,3 +35,36 @@ func mergeBase(ctx context.Context, repo, base, head string, run ghRunner) (stri
 	}
 	return comparison.MergeBaseCommit.SHA, nil
 }
+
+// CommitParents returns the parents of one commit in their order. A merge
+// commit names the branch that it merged into first.
+func CommitParents(ctx context.Context, repo, sha string) ([]string, error) {
+	return commitParents(ctx, repo, sha, gh)
+}
+
+func commitParents(ctx context.Context, repo, sha string, run ghRunner) ([]string, error) {
+	if !fullCommitID(sha) {
+		return nil, fmt.Errorf("parents of %q: a full commit ID is required", sha)
+	}
+	raw, err := run(ctx, "api", "repos/"+repo+"/git/commits/"+sha)
+	if err != nil {
+		return nil, fmt.Errorf("parents of %s: %w", sha, forgeCallError(err))
+	}
+	var commit struct {
+		SHA     string `json:"sha"`
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	if json.Unmarshal(raw, &commit) != nil || commit.SHA != sha || len(commit.Parents) == 0 {
+		return nil, fmt.Errorf("parents of %s: %w", sha, forgeResponseError("missing or malformed parents"))
+	}
+	parents := []string{}
+	for _, parent := range commit.Parents {
+		if !fullCommitID(parent.SHA) {
+			return nil, fmt.Errorf("parents of %s: %w", sha, forgeResponseError("malformed parent"))
+		}
+		parents = append(parents, parent.SHA)
+	}
+	return parents, nil
+}

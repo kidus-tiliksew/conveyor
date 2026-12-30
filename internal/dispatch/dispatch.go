@@ -133,10 +133,13 @@ type Dispatcher struct {
 	MergeBase    func(ctx context.Context, repo, base, head string) (string, error)
 	// KitBaseHead reads the commit that a base branch names now and the state
 	// of that read, which is present when it has one.
-	KitBaseHead  func(ctx context.Context, repo, branch string) (sha, state string)
-	kitSnapshots kitSnapshotCache
-	memoryQueue  chan queuedTask
-	durableQueue bool
+	KitBaseHead func(ctx context.Context, repo, branch string) (sha, state string)
+	// CommitParents reads the parents of a commit. The merge guard uses it to
+	// tell which two commits GitHub's test merge combines.
+	CommitParents func(ctx context.Context, repo, sha string) ([]string, error)
+	kitSnapshots  kitSnapshotCache
+	memoryQueue   chan queuedTask
+	durableQueue  bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -162,6 +165,13 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 			return "", err
 		}
 		return github.MergeBase(forgeCtx, repo, base, head)
+	}
+	d.CommitParents = func(ctx context.Context, repo, sha string) ([]string, error) {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		return github.CommitParents(forgeCtx, repo, sha)
 	}
 	d.KitBaseHead = func(ctx context.Context, repo, branch string) (string, string) {
 		workspace, _ := store.WorkspaceFromContext(ctx)

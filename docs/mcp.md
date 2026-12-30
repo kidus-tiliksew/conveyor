@@ -877,9 +877,9 @@ as `approved` or `not_approved`.
 
 A pull request that changes or removes approved kit content does not merge until
 a person approves that exact change. No workspace setting turns this off. New
-kits, new exercises and new files need no approval. The comparison covers the
-whole pull request, from its merge base to its head, against the approved kits
-of the base branch as it is now.
+kits, new exercises and new files need no approval. The comparison is between
+the base branch as it is now and the test merge that GitHub makes of the pull
+request, so it covers a rename and edits on both sides.
 
 | Route under `/v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes` | What it does |
 |---|---|
@@ -887,9 +887,9 @@ of the base branch as it is now.
 | `POST /approval` | Takes `decision` (`approve`), `base_sha`, `head_sha`, `change_digest`, and an optional `reason`. It needs the `operate_gates` capability and refuses a request that names a work order or a session. |
 
 `unavailable` means that Conveyor could not read the evidence. It holds the
-merge, and the next read compares again. With the reason `base_moved`, the base
-branch and the pull request both changed the same approved part. Merge the base
-branch into the pull request and submit it again. A new commit, a new approval of the kit
+merge, and the next read compares again. The reason `merge_result_pending` means
+that GitHub has no test merge of the current base branch yet, and `conflicting`
+that it cannot make one. A new commit, a new approval of the kit
 or another difference has another `change_digest`, so an earlier approval does
 not cover it. This approval is not a merge approval, and it does not approve the
 scenario of a new check. While the hold stands, `merge_readiness.state` is

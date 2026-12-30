@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,27 @@ func TestMergeBaseReadsOnlyACompleteAnswer(t *testing.T) {
 		})
 		if got != c.want || (err == nil) != (c.want != "") {
 			t.Errorf("%s: %q, %v", c.name, got, err)
+		}
+	}
+}
+
+func TestCommitParentsKeepsTheirOrder(t *testing.T) {
+	sha, base, head := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	read := func(body string) ([]string, error) {
+		return commitParents(context.Background(), "org/app", sha, func(_ context.Context, args ...string) ([]byte, error) {
+			if args[1] != "repos/org/app/git/commits/"+sha {
+				t.Errorf("asks for %s", args[1])
+			}
+			return []byte(body), nil
+		})
+	}
+	got, err := read(`{"sha":"` + sha + `","parents":[{"sha":"` + base + `"},{"sha":"` + head + `"}]}`)
+	if err != nil || !slices.Equal(got, []string{base, head}) {
+		t.Fatal(got, err)
+	}
+	for _, body := range []string{`{"sha":"` + sha + `"}`, `{"sha":"` + sha + `","parents":[{"sha":"b"}]}`, `{"sha":"` + base + `","parents":[{"sha":"` + base + `"}]}`, `x`} {
+		if got, err := read(body); err == nil {
+			t.Errorf("%s reads as %v", body, got)
 		}
 	}
 }

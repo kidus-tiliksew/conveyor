@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -33,25 +32,6 @@ type KitSnapshot struct {
 	ManifestHash string
 	Manifest     *Manifest
 	Trees        map[string][]TreeEntry
-	// Files maps every path of the commit to its Git mode and blob ID. It also
-	// holds the files that no kit of this commit declares.
-	Files map[string]string
-}
-
-// KitComparison names the three commits that decide a merge. Git keeps what
-// Base holds, apart from what Head changed since Fork.
-type KitComparison struct{ Fork, Base, Head KitSnapshot }
-
-// UnsettledKitError reports a protected part that the base branch and the head
-// both changed. Git can combine the two, so nobody can tell from these commits
-// what would merge.
-type UnsettledKitError struct {
-	KitID string
-	Item  KitItem
-}
-
-func (e *UnsettledKitError) Error() string {
-	return "the base branch and the pull request both changed " + e.Item.Kind + " " + e.Item.Name + " of kit " + e.KitID
 }
 
 // KitItem names one part of a kit.
@@ -209,253 +189,51 @@ func (s KitSnapshot) KitAt(id string) (contract KitContract, digest string, foun
 	return copies[id][0].contract, copies[id][0].digest, true, nil
 }
 
-// Compare lists every way in which the merge would change or remove protected
-// content of the base, in a stable order. A kit that the base does not declare
-// has nothing to protect. Added kits, exercises and files are not differences.
-func (c KitComparison) Compare(protected map[string]KitProtection) ([]KitChange, error) {
+// CompareKits lists every way in which head changes or removes protected
+// content of base, in a stable order. For a merge, base is the base branch and
+// head the tree that the merge gives, so whatever Git does with a rename or
+// with edits on both sides is part of the comparison. A kit that base does not declare has
+// nothing to protect. Added kits, exercises and files are not differences.
+func CompareKits(base, head KitSnapshot, protected map[string]KitProtection) ([]KitChange, error) {
 	changes := []KitChange{}
 	if len(protected) == 0 {
 		return changes, nil
 	}
-	unreadable := func(id, name string) KitChange {
-		return KitChange{KitID: id, Kind: KitItemManifest, Name: name, Change: KitChangeUnreadable, Before: c.Base.ManifestHash, After: c.Head.ManifestHash}
-	}
-	if c.Base.ManifestHash != "" && c.Base.Manifest == nil {
+	if base.ManifestHash != "" && base.Manifest == nil {
 		// Nobody can tell which kits this base declares, so every approved kit
 		// counts as at risk until a person decides.
 		for id := range protected {
-			changes = append(changes, unreadable(id, "base"))
+			changes = append(changes, KitChange{KitID: id, Kind: KitItemManifest, Name: "base", Change: KitChangeUnreadable, Before: base.ManifestHash, After: head.ManifestHash})
 		}
 		return sortKitChanges(changes), nil
 	}
-	fork, err := c.Fork.copies()
+	before, err := base.copies()
 	if err != nil {
 		return nil, err
 	}
-	base, err := c.Base.copies()
+	after, err := head.copies()
 	if err != nil {
 		return nil, err
 	}
-	head, err := c.Head.copies()
-	if err != nil {
-		return nil, err
-	}
-	// A head that keeps the manifest of the fork declares nothing itself.
-	untouched := c.Fork.ManifestHash == c.Head.ManifestHash
-	for _, id := range slices.Sorted(maps.Keys(protected)) {
-		protection := protected[id]
-		if len(base[id]) == 0 || !protection.protects(base[id]) {
+	for id, protection := range protected {
+		if !protection.protects(before[id]) || len(before[id]) == 0 {
 			continue
 		}
-		if !untouched && (c.Head.ManifestHash != "" && c.Head.Manifest == nil || c.Fork.ManifestHash != "" && c.Fork.Manifest == nil) {
-			changes = append(changes, unreadable(id, "head"))
+		if head.ManifestHash != "" && head.Manifest == nil {
+			changes = append(changes, KitChange{KitID: id, Kind: KitItemManifest, Name: "head", Change: KitChangeUnreadable, Before: base.ManifestHash, After: head.ManifestHash})
 			continue
 		}
-		kit := kitMerge{id: id, protection: protection, fork: fork[id], base: base[id], head: head[id], forkFiles: c.Fork.Files, headFiles: c.Head.Files}
-		if len(head[id]) == 1 && head[id][0].kit.Path == base[id][0].kit.Path {
-			kit.checked = true
-			kit.broken = len(fork[id]) == 1 && !fork[id][0].invalid && head[id][0].invalid
-		}
-		if untouched {
-			// Whatever both commits declare, the merge keeps the base's entry.
-			kit.fork, kit.head = base[id], base[id]
-		}
-		found, err := kit.compare()
-		if err != nil {
-			return nil, err
-		}
-		changes = append(changes, found...)
+		changes = append(changes, compareKit(id, before[id], after[id], protection)...)
 	}
 	return sortKitChanges(changes), nil
 }
 
-// kitMerge is one kit of the base with what the other two commits hold of it.
-type kitMerge struct {
-	id                   string
-	protection           KitProtection
-	fork, base, head     []kitCopy
-	forkFiles, headFiles map[string]string
-	// checked says that the head declares the kit in this folder itself, and
-	// broken that the head made it invalid there.
-	checked, broken bool
-}
-
-// settle decides one part. changed is true when the merge replaces the base's
-// value with the head's.
-func (k kitMerge) settle(item KitItem, fork, base, head string) (changed bool, err error) {
-	switch {
-	case head == fork || head == base:
-		return false, nil
-	case fork != base:
-		return false, &UnsettledKitError{k.id, item}
-	}
-	return true, nil
-}
-
-func (k kitMerge) whole(change, before, after string) []KitChange {
-	return []KitChange{{KitID: k.id, Kind: KitItemKit, Name: k.id, Change: change, Before: before, After: after}}
-}
-
-func (k kitMerge) compare() ([]KitChange, error) {
-	if len(k.fork) > 0 && len(k.head) == 0 {
-		return k.whole(KitChangeRemoved, declarationsHash(k.base), ""), nil
-	}
-	if len(k.fork) > 1 || len(k.base) > 1 || len(k.head) > 1 {
-		// With a repeated ID no copy is the kit, so only an identical set of
-		// entries counts as unchanged. Their files are compared below.
-		from, to := declarationsHash(k.base), declarationsHash(k.head)
-		changed, err := k.settle(KitItem{KitItemKit, k.id}, declarationsHash(k.fork), from, to)
-		if err != nil {
-			return nil, err
-		}
-		if changed {
-			return k.whole(KitChangeEdited, from, to), nil
-		}
-		changes := []KitChange{}
-		for _, base := range k.base {
-			one := k
-			one.base, one.fork, one.head = []kitCopy{base}, []kitCopy{base}, []kitCopy{base}
-			found, err := one.compare()
-			if err != nil {
-				return nil, err
-			}
-			changes = append(changes, found...)
-		}
-		return changes, nil
-	}
-	base := k.base[0]
-	var fork, head kitCopy
-	if len(k.fork) == 1 {
-		fork = k.fork[0]
-	}
-	if len(k.head) == 1 {
-		head = k.head[0]
-	}
-	changes := []KitChange{}
-	add := func(item KitItem, before, after, renamedTo string) {
-		change := KitChange{KitID: k.id, Kind: item.Kind, Name: item.Name, Change: KitChangeEdited, Before: before, After: after, RenamedTo: renamedTo}
-		if after == "" {
-			change.Change = KitChangeRemoved
-		}
-		changes = append(changes, change)
-	}
-
-	// The manifest entry. An optional field that the base leaves out was
-	// approved as absent.
-	items := map[KitItem]bool{}
-	for item := range base.contract {
-		items[item] = true
-	}
-	for item := range head.contract {
-		if item.Kind == KitItemField {
-			items[item] = true
-		}
-	}
-	for item := range items {
-		if item.Kind == KitItemFile || len(k.head) == 0 || !k.protection.holds(item, base.contract[item]) {
-			continue
-		}
-		changed, err := k.settle(item, fork.contract[item], base.contract[item], head.contract[item])
-		if err != nil {
-			return nil, err
-		}
-		if changed {
-			add(item, base.contract[item], head.contract[item], "")
-		}
-	}
-
-	// The files under the folder that the base's kit uses now. The other two
-	// commits can hold them for another kit, or for none. Only a head that
-	// moves the folder itself is read at its own folder.
-	forkFolder, headFolder := base.kit.Path+"/", base.kit.Path+"/"
-	if len(k.head) == 1 && fork.kit.Path == base.kit.Path && head.kit.Path != fork.kit.Path {
-		headFolder = head.kit.Path + "/"
-	}
-	for item, before := range base.contract {
-		if item.Kind != KitItemFile || !k.protection.holds(item, before) {
-			continue
-		}
-		after := k.headFiles[headFolder+item.Name]
-		changed, err := k.settle(item, k.forkFiles[forkFolder+item.Name], before, after)
-		if err != nil {
-			return nil, err
-		}
-		if !changed {
-			continue
-		}
-		renamedTo := ""
-		if after == "" {
-			renamedTo = k.renamed(forkFolder, headFolder, before)
-		}
-		add(item, before, after, renamedTo)
-	}
-
-	// The runner runs exercises in the declared order. New ones can stand
-	// between approved ones, but approved ones keep their order.
-	if len(k.head) == 1 {
-		order := func(kit Kit) string {
-			kept := slices.DeleteFunc(exerciseIDs(kit), func(name string) bool {
-				item := KitItem{KitItemExercise, name}
-				value := base.contract[item]
-				return value == "" || fork.contract[item] == "" || head.contract[item] == "" || !k.protection.holds(item, value)
-			})
-			encoded, _ := json.Marshal(kept)
-			return contentHash(encoded)
-		}
-		item := KitItem{KitItemOrder, k.id}
-		changed, err := k.settle(item, order(fork.kit), order(base.kit), order(head.kit))
-		if err != nil {
-			return nil, err
-		}
-		if changed {
-			add(item, order(base.kit), order(head.kit), "")
-		}
-	}
-	if len(changes) == 0 && !base.invalid && k.breaksKit(forkFolder) {
-		// An addition that makes the kit invalid stops its approved checks.
-		return k.whole(KitChangeEdited, "valid", "invalid"), nil
-	}
-	return changes, nil
-}
-
-// breaksKit reports an addition that can make the kit invalid: one that did so
-// in the head's own declaration, or a link or submodule in the kit's folder,
-// which a head that does not declare the kit never had checked.
-func (k kitMerge) breaksKit(folder string) bool {
-	if k.checked {
-		return k.broken
-	}
-	for path, value := range k.headFiles {
-		link := strings.HasPrefix(value, "120000 ") || strings.HasPrefix(value, "160000 ")
-		if name, inside := strings.CutPrefix(path, folder); inside && link && k.forkFiles[path] == "" && k.base[0].contract[KitItem{KitItemFile, name}] != value {
-			return true
-		}
-	}
-	return false
-}
-
-// renamed finds the first added file of the kit that holds the removed file's
-// bytes and mode.
-func (k kitMerge) renamed(forkFolder, headFolder, value string) string {
-	found := ""
-	for path, candidate := range k.headFiles {
-		name, inside := strings.CutPrefix(path, headFolder)
-		if inside && candidate == value && k.forkFiles[forkFolder+name] == "" && (found == "" || name < found) {
-			found = name
-		}
-	}
-	return found
-}
-
-// declarationsHash covers the manifest entries of a kit ID, without files.
-func declarationsHash(copies []kitCopy) string {
+func copiesHash(copies []kitCopy) string {
 	parts := [][]byte{}
 	for _, c := range copies {
 		items := []string{}
 		for item, value := range c.contract {
-			if item.Kind != KitItemFile {
-				items = append(items, item.Kind+"\x00"+item.Name+"\x00"+value)
-			}
+			items = append(items, item.Kind+"\x00"+item.Name+"\x00"+value)
 		}
 		slices.Sort(items)
 		encoded, _ := json.Marshal(items)
@@ -471,6 +249,82 @@ func exerciseIDs(kit Kit) []string {
 		ids = append(ids, exercise.ID)
 	}
 	return ids
+}
+
+func compareKit(id string, before, after []kitCopy, protection KitProtection) []KitChange {
+	if len(after) == 0 {
+		return []KitChange{{KitID: id, Kind: KitItemKit, Name: id, Change: KitChangeRemoved, Before: copiesHash(before)}}
+	}
+	if len(before) > 1 || len(after) > 1 {
+		// With a repeated ID no copy is the kit, so only an identical set of
+		// copies counts as unchanged.
+		if from, to := copiesHash(before), copiesHash(after); from != to {
+			return []KitChange{{KitID: id, Kind: KitItemKit, Name: id, Change: KitChangeEdited, Before: from, After: to}}
+		}
+		return nil
+	}
+	from, to := before[0], after[0]
+	holds := func(item KitItem) bool {
+		return protection.holds(item, from.contract[item])
+	}
+	items := map[KitItem]bool{}
+	for item := range from.contract {
+		items[item] = true
+	}
+	for item := range to.contract {
+		// An optional field that the base leaves out was approved as absent.
+		if item.Kind == KitItemField {
+			items[item] = true
+		}
+	}
+	changes := []KitChange{}
+	for item := range items {
+		old, now := from.contract[item], to.contract[item]
+		if old == now || !holds(item) {
+			continue
+		}
+		change := KitChange{KitID: id, Kind: item.Kind, Name: item.Name, Change: KitChangeEdited, Before: old, After: now}
+		if now == "" {
+			change.Change = KitChangeRemoved
+			if item.Kind == KitItemFile {
+				change.RenamedTo = renamedFile(from.contract, to.contract, old)
+			}
+		}
+		changes = append(changes, change)
+	}
+	// The runner runs exercises in the declared order. New ones can stand
+	// between approved ones, but approved ones keep their order.
+	order := func(kit Kit) string {
+		kept := slices.DeleteFunc(exerciseIDs(kit), func(name string) bool {
+			item := KitItem{KitItemExercise, name}
+			return from.contract[item] == "" || to.contract[item] == "" || !holds(item)
+		})
+		encoded, _ := json.Marshal(kept)
+		return contentHash(encoded)
+	}
+	if old, now := order(from.kit), order(to.kit); old != now {
+		changes = append(changes, KitChange{KitID: id, Kind: KitItemOrder, Name: id, Change: KitChangeEdited, Before: old, After: now})
+	}
+	if !from.invalid && to.invalid && len(changes) == 0 {
+		// An addition that makes the kit invalid stops its approved checks.
+		changes = append(changes, KitChange{KitID: id, Kind: KitItemKit, Name: id, Change: KitChangeEdited, Before: "valid", After: "invalid"})
+	}
+	return changes
+}
+
+// renamedFile finds the first added file that holds the removed file's bytes
+// and mode.
+func renamedFile(from, to KitContract, value string) string {
+	found := ""
+	for item, candidate := range to {
+		if item.Kind != KitItemFile || candidate != value || from[item] != "" {
+			continue
+		}
+		if found == "" || item.Name < found {
+			found = item.Name
+		}
+	}
+	return found
 }
 
 func sortKitChanges(changes []KitChange) []KitChange {

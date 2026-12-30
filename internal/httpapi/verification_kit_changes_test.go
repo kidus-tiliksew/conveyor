@@ -33,8 +33,9 @@ func TestVerificationKitChangeRoutes(t *testing.T) {
 	d.ConfigProvider = func(ctx context.Context) (*config.Config, error) { return h.server.ConfigProvider(ctx) }
 	d.WorkspaceGitHubApps, d.GitHubApps = h.st, h.server.GitHubApps
 	d.MergeBase = func(_ context.Context, _, base, _ string) (string, error) { return base, nil }
+	d.CommitParents = func(context.Context, string, string) ([]string, error) { return []string{h.headA, h.headB}, nil }
 	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
-		return github.PullRequest{Number: 9, State: "open", BaseSHA: h.headA, HeadSHA: h.headB}, nil
+		return github.PullRequest{Number: 9, State: "open", BaseSHA: h.headA, MergeCommitSHA: h.headB, HeadSHA: h.headB}, nil
 	}
 	h.server.OnReadKitChanges, h.server.OnApproveKitChanges = d.ReadVerificationKitChanges, d.ApproveVerificationKitChanges
 
