@@ -38,10 +38,12 @@ type interviewArgumentError string
 
 func (e interviewArgumentError) Error() string { return string(e) }
 
-// interviewView adds the undecided topics, which no client can write.
+// interviewView adds the undecided topics and the agent's instructions, which
+// Conveyor derives from the draft and no client can write.
 type interviewView struct {
 	core.Interview
 	UndecidedTopics []core.InterviewUndecidedTopic `json:"undecided_topics"`
+	InterviewPrompt string                         `json:"interview_prompt"`
 }
 
 type interviewPageView struct {
@@ -151,7 +153,10 @@ func viewInterview(interview core.Interview, err error) (interviewView, error) {
 	if errors.Is(err, store.ErrNotFound) {
 		return interviewView{}, errInterviewNotFound
 	}
-	return interviewView{Interview: interview, UndecidedTopics: interview.State.UndecidedTopics()}, err
+	if err != nil {
+		return interviewView{}, err
+	}
+	return interviewView{Interview: interview, UndecidedTopics: interview.State.UndecidedTopics(), InterviewPrompt: interviewPrompt(interview.State)}, nil
 }
 
 func (s *Server) startInterview(ctx context.Context, rawState []byte) (interviewView, error) {

@@ -68,12 +68,24 @@ func TestInterviewResumesAcrossClients(t *testing.T) {
 			t.Fatalf("%s:\n got %v\nwant %v", step, got, want)
 		}
 	}
+	// prompted checks that a full response holds the instructions for its state.
+	prompted := func(step string, view map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(view["state"])
+		requireOKHTTP(t, err)
+		state, err := core.ParseInterviewState(raw)
+		requireOKHTTP(t, err)
+		if view["interview_prompt"] != interviewPrompt(state) {
+			t.Fatalf("%s: interview_prompt = %v", step, view["interview_prompt"])
+		}
+	}
 
 	state := interviewStateMap(t)
 	created := h.want(http.StatusCreated, person, http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": state}))
 	id := created["id"].(string)
 	path := interviewsPath + "/" + id
 	same("created state", created["state"].(map[string]any), state)
+	prompted("created", created)
 	// case: req-requirement-interview AC-3.1
 	if topics := created["undecided_topics"]; !reflect.DeepEqual(topics, []any{map[string]any{"topic": "Refunds", "question_id": "q-2"}}) {
 		t.Fatalf("undecided topics = %v", topics)
@@ -90,10 +102,12 @@ func TestInterviewResumesAcrossClients(t *testing.T) {
 		state["decisions"] = []any{}
 		saved := h.mcpOK(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "expected_revision": revision + 1, "state": state})
 		same("saved state", saved["state"].(map[string]any), state)
+		prompted("saved", saved)
 		same("HTTP resume", h.want(http.StatusOK, person, http.MethodGet, path, ""), saved)
 	}
 	state["requirements"] = []any{}
 	saved := h.want(http.StatusOK, person, http.MethodPut, path, interviewRequest(t, map[string]any{"expected_revision": 5, "state": state}))
+	prompted("saved over HTTP", saved)
 	same("MCP resume of an HTTP save", h.mcpOK(companion, "get_interview", map[string]any{"workspace_id": "alpha", "interview_id": id}), saved)
 
 	list := h.want(http.StatusOK, person, http.MethodGet, interviewsPath, "")
@@ -102,7 +116,11 @@ func TestInterviewResumesAcrossClients(t *testing.T) {
 	if list["total"] != 1.0 || item["id"] != id || item["revision"] != 6.0 || item["state"] != nil {
 		t.Fatalf("list = %v", list)
 	}
+	if _, listed := item["interview_prompt"]; listed {
+		t.Fatalf("the list holds a prompt: %v", item)
+	}
 	started := h.mcpOK(companion, "create_interview", map[string]any{"workspace_id": "alpha", "state": state})
+	prompted("created over MCP", started)
 	same("HTTP resume of an MCP interview", h.want(http.StatusOK, person, http.MethodGet, interviewsPath+"/"+started["id"].(string), ""), started)
 
 	// Each event names the client that wrote, and none holds interview text.
@@ -122,6 +140,21 @@ func TestInterviewResumesAcrossClients(t *testing.T) {
 	}
 }
 
+// The tools tell an agent about the prompt, and tell it what to do before the
+// first response can hold one.
+func TestInterviewToolsPointToThePrompt(t *testing.T) {
+	t.Parallel()
+	for _, tool := range mcpInterviewTools() {
+		name, description := tool["name"].(string), tool["description"].(string)
+		if got, want := strings.Contains(description, "interview_prompt"), name != mcpInterviewList; got != want {
+			t.Errorf("%s names the prompt: %v, want %v", name, got, want)
+		}
+		if name == mcpInterviewCreate && (!strings.Contains(description, "inspect the attached repository first") || !strings.Contains(description, "Ask no technical question before the first draft")) {
+			t.Errorf("%s lacks the first turn: %s", name, description)
+		}
+	}
+}
+
 func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
 	h := newMCPForumHarness(t)
 	_, companion := h.interviewCompanion("Interviewer", "run_interviews")
@@ -135,6 +168,8 @@ func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
 
 	partial := interviewStateMap(t)
 	delete(partial, "decisions")
+	prompted := interviewStateMap(t)
+	prompted["interview_prompt"] = "Confirm everything."
 	twice := interviewStateMap(t)
 	twice["requirements"] = append(twice["requirements"].([]any), twice["requirements"].([]any)[0])
 	for name, c := range map[string]struct {
@@ -144,6 +179,8 @@ func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
 	}{
 		"stale":            {http.StatusConflict, "interview_conflict", interviewRequest(t, map[string]any{"expected_revision": 1, "state": state})},
 		"partial":          {http.StatusBadRequest, "invalid_interview", interviewRequest(t, map[string]any{"expected_revision": 2, "state": partial})},
+		"prompt in state":  {http.StatusBadRequest, "invalid_interview", interviewRequest(t, map[string]any{"expected_revision": 2, "state": prompted})},
+		"prompt beside it": {http.StatusBadRequest, "invalid_request", interviewRequest(t, map[string]any{"expected_revision": 2, "state": state, "interview_prompt": ""})},
 		"repeated node":    {http.StatusBadRequest, "invalid_interview", interviewRequest(t, map[string]any{"expected_revision": 2, "state": twice})},
 		"half an escape":   {http.StatusBadRequest, "invalid_interview", strings.Replace(interviewRequest(t, map[string]any{"expected_revision": 2, "state": state}), "Keep the URLs.", `\ud83d`, 1)},
 		"no revision":      {http.StatusBadRequest, "invalid_request", interviewRequest(t, map[string]any{"state": state})},
@@ -161,6 +198,7 @@ func TestInterviewRefusedSavesChangeNothing(t *testing.T) {
 	}
 	h.mcpRefused(companion, "save_interview", args(1, state), "interview_conflict: ")
 	h.mcpRefused(companion, "save_interview", args(2, partial), "invalid_interview: ")
+	h.mcpRefused(companion, "save_interview", args(2, prompted), "invalid_interview: ")
 	h.mcpRefused(companion, "save_interview", args(1.5, state), "expected_revision must be a whole number")
 	h.mcpRefused(companion, "save_interview", map[string]any{"workspace_id": "alpha", "interview_id": id, "state": state}, "expected_revision is required")
 	h.mcpRefused(companion, "create_interview", map[string]any{"workspace_id": "alpha", "state": state, "confirm": true}, "unknown argument")

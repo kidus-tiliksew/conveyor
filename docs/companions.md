@@ -219,8 +219,10 @@ the concealed 404, and a Companion without the grant gets 403 `forbidden`.
 | `GET /v1/workspaces/{id}/interviews/{interviewID}/decisions` | none, `decision_id`, or `query` | 200 with the active decisions |
 
 An interview `I` holds `id`, `workspace_id`, `revision`, `created_at`,
-`updated_at`, `state`, and `undecided_topics`. The server reads
-`undecided_topics` from the skipped questions, so a client never sends it.
+`updated_at`, `state`, `undecided_topics`, and `interview_prompt`. The server
+reads `undecided_topics` from the skipped questions and writes `interview_prompt`
+for the agent that runs the interview. Both are read-only. A client never sends
+them, and the list of interviews leaves both out.
 
 A state `S` holds every field below. A save replaces the whole state, so a
 field that is absent, null where null is not allowed, or unknown is refused.
@@ -268,6 +270,45 @@ save changes nothing and records no event.
 An interview only proposes. A saved mode or decision takes no effect until a
 person confirms it. Conveyor refuses a Companion token on every route that
 confirms a document or decision, sets a decision mode, or creates a task.
+
+### Run an interview as an agent
+
+Every answer that holds an interview `I` carries an `interview_prompt`. It tells
+the agent how to run the next turn: the project kind, the decision mode, the
+question that waits, and the safety stops. Conveyor writes it from fixed text and
+selects the parts by the state. It repeats no text of the draft. The prompt is
+guidance. Conveyor checks permissions on each request, whatever an agent does.
+
+Follow the newest prompt before each turn. Send back only `state`.
+
+To start:
+
+1. Agree with the person on the workspace and on `project_kind`.
+2. For an `existing` project, read the attached repository first and change
+   nothing. Put what it does now in `existing_behavior`. Without access to the
+   repository, stop and report that.
+3. Create the interview with `create_interview` or `POST`. Ask no technical
+   question before that. Send `proposed_mode` as null unless the person already
+   chose a mode. A first state for a new project is:
+
+```json
+{"project_kind": "new", "repository": "", "existing_behavior": "",
+ "preservation_notes": [], "questions": [], "current_question_id": null,
+ "requirements": [], "decisions": [], "proposed_mode": null}
+```
+
+4. Follow `interview_prompt` of the response. Save the first question as `pending`
+   and name it in `current_question_id`. Then show it to the person.
+
+To resume:
+
+1. Find the interview with `list_interviews`, and let the person choose it.
+2. Read it with `get_interview`. The answer holds the whole draft, also when
+   another client saved it last.
+3. Follow its `interview_prompt`. When a question waits, check that the decision
+   mode permits it before you show it again.
+4. Save with the `revision` that you read, and take the new prompt from the
+   response.
 
 ### Build
 

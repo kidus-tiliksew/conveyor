@@ -823,6 +823,12 @@ A requirement interview is one saved draft that the dashboard and agents share.
 fields, limits, and refusals. A person needs `propose_documents`, and a
 Companion connection needs `run_interviews`. No tool needs a work-order claim.
 
+`create_interview`, `get_interview`, and `save_interview` also return
+`interview_prompt`, the instructions for the agent's next turn. Follow the newest
+one before each turn, and send back only `state`.
+[Run an interview as an agent](companions.md#run-an-interview-as-an-agent) shows
+a start and a resume.
+
 | Tool | What it does |
 |---|---|
 | `create_interview` | Requires `workspace_id` and `state`. Starts an interview at revision 1. |
