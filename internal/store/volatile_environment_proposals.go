@@ -39,6 +39,9 @@ func (m *volatileMemory) environmentProposalViewLocked(p EnvironmentProposal) (E
 
 // CreateEnvironmentProposal implements EnvironmentProposalStore.
 func (m *volatileMemory) CreateEnvironmentProposal(ctx context.Context, in EnvironmentProposalInput) (EnvironmentProposal, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return EnvironmentProposal{}, false, err
+	}
 	p, err := PrepareEnvironmentProposal(ctx, workspaceOrDefault(ctx, ""), in)
 	if err != nil {
 		return EnvironmentProposal{}, false, err
@@ -103,6 +106,9 @@ func (m *volatileMemory) GetEnvironmentProposal(ctx context.Context, id string) 
 // write checks everything before it stores anything, so a refused effect leaves
 // the proposal pending.
 func (m *volatileMemory) DecideEnvironmentProposal(ctx context.Context, decision EnvironmentProposalDecision) (EnvironmentProposalOutcome, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return EnvironmentProposalOutcome{}, err
+	}
 	actor, decision, err := PrepareEnvironmentProposalDecision(ctx, decision)
 	if err != nil {
 		return EnvironmentProposalOutcome{}, err
