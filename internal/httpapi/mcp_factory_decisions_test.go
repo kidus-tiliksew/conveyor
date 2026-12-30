@@ -246,7 +246,7 @@ func TestSafetyStopQuestionReleasesWithoutClass(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"In Product-only mode, ask only about what people who use the product see or can do", "In Ask and Auto modes, also name a specific alternative and its engineering cost or benefit before the question"} {
+	for _, want := range []string{"In Product-only mode, ask only about what people who use the product see or can do", "In Ask and Auto, also name a specific alternative and its engineering cost or benefit before the question"} {
 		if !strings.Contains(decisionRequestSchema["description"].(string), want) {
 			t.Errorf("the question field lacks %q", want)
 		}

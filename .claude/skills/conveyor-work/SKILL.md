@@ -43,7 +43,7 @@ be undone, or override a decision that a person owns. When you do not know the
 effect or the owner, do not act. In Product-only mode, ask in product terms
 alone. In Ask and Auto modes, also name a specific alternative and its
 engineering cost or benefit before the question. Follow
-[Stop for a person at a safety stop](conveyor-work.md#stop-for-a-person-at-a-safety-stop).
+the playbook section "Stop for a person at a safety stop".
 Give each lasting engineering choice a clean module boundary that scales without
 a rewrite of its callers.
 

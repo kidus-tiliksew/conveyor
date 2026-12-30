@@ -776,6 +776,9 @@ does one of these acts (`req-factory-decisions` REQ-3; DEC-302):
 - Once a context exists, submit `operator_action_required` with the question in
   `required_action`. [Late task context](#late-task-context) stays the one
   exception.
+- A failed attempt alone does not support `operator_action_required`. When only
+  its retry is stopped, do not start the retry. Submit `feedback` that names the
+  failure and holds the question. The next implementation order receives it.
 - When the change itself holds a stopped act that no person answered, submit
   `feedback` with a finding that cites the approved plan or a served requirement.
   When neither covers the act, name it in a progress report.

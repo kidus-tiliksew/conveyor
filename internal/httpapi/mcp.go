@@ -1265,7 +1265,7 @@ var decisionRequestSchema = map[string]any{
 // checkpointQuestionGuidance states how a stopped session asks its question.
 // It is guidance only. No validator reads it, and an accepted question proves
 // nothing about the act.
-const checkpointQuestionGuidance = "Say what stopped, then each choice and what it causes, then the question. In Product-only mode, ask only about what people who use the product see or can do, with no implementation detail, path, or ID. In Ask and Auto modes, also name a specific alternative and its engineering cost or benefit before the question. Keep refusal codes and diagnostics in report_progress."
+const checkpointQuestionGuidance = "Say what stopped, then each choice and what it causes, then the question. In Product-only mode, ask only about what people who use the product see or can do, with no implementation detail, path, or ID. In Ask and Auto, also name a specific alternative and its engineering cost or benefit before the question. Keep refusal codes and diagnostics in report_progress."
 
 // timelineFirstSentenceGuidance is the one sentence that states the
 // first-sentence rules of timeline text. It stays under 40 words

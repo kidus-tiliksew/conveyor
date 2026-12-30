@@ -287,6 +287,7 @@ var safetyStopHandoffs = map[core.Stage]string{
 	core.StageVerify: `- When the change already holds a stopped act with no answer from a person, send a finding through the ` + "`feedback`" + ` outcome that cites the approved plan or a served requirement. When neither covers the act, name it in a progress report.
 - When your own next act meets a stop before a verification context exists, ` + safetyStopRelease + `
 - When a context exists, submit ` + "`operator_action_required`" + ` with the question in ` + "`required_action`" + `. The release for a late task context stays the one exception.
+- When only the retry of a failed attempt is stopped, do not start it. Submit ` + "`feedback`" + ` that names the failure and holds the question.
 - You only report evidence. You record no decision and answer no stop.
 `,
 }

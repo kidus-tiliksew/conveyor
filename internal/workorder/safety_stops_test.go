@@ -34,7 +34,7 @@ func TestEveryStageDeliversSafetyStops(t *testing.T) {
 		core.StageImplement: {"`operator checkpoint reached`", "1024 Unicode characters", "`authority_conflict`", "`request_plan_revision` instead"},
 		core.StageReview:    {"`operator checkpoint reached`", "request changes with a finding", "You record no decision and answer no stop."},
 		core.StageRisk:      {"`operator checkpoint reached`", "You only rate."},
-		core.StageVerify:    {"`operator checkpoint reached`", "submit `operator_action_required` with the question in `required_action`", "late task context stays the one exception", "You only report evidence."},
+		core.StageVerify:    {"`operator checkpoint reached`", "submit `operator_action_required` with the question in `required_action`", "late task context stays the one exception", "When only the retry of a failed attempt is stopped, do not start it. Submit `feedback`", "You only report evidence."},
 	}
 	for _, stage := range fixReportStages() {
 		for _, test := range []struct {

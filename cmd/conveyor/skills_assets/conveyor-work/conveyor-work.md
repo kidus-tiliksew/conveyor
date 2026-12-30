@@ -591,7 +591,8 @@ give each choice and what it causes. Then ask.
   requires sign-in."
 
 When Conveyor refuses a choice, do not paste the whole refusal into the
-question. Use its words from `Effect of the choice` on. Report the code, the
+question. Use its words from `Effect of the choice` on. When the refusal has no such words,
+write the question from the choice that you sent. Report the code, the
 unchanged state, and the next step to your reader, as
 [When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes.
 
@@ -602,7 +603,7 @@ unchanged state, and the next step to your reader, as
 | Plan or implementation | Report progress. Release with the reason `operator checkpoint reached` and the question in `checkpoint.decision_request`, in at most 1024 Unicode characters. |
 | Review | Request changes with a finding when the change already holds a stopped act that no person answered. Release as above only for your own next act. |
 | Risk | Rate the plan or change, and name the stopped act in the reason. Release as above only for your own next act. |
-| Verification | Release as above before a context exists. After that, submit `operator_action_required`, as the `conveyor-kit-verify` skill describes. |
+| Verification | Release as above before a context exists. After that, submit `operator_action_required`, or `feedback` when only the retry of a failed attempt is stopped, as the `conveyor-kit-verify` skill describes. |
 
 Use class `authority_conflict` with citations only for a conflict with a
 confirmed document or decision. A question about money, for example, has no
