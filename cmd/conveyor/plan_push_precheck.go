@@ -6,13 +6,18 @@ package main
 // the whole layer before its first post.
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 var planDecisionTokenPattern = regexp.MustCompile(`\bDEC-[1-9][0-9]*\b`)
@@ -301,6 +306,9 @@ func (p *planPusher) checkParent(ctx context.Context, item PlanItem, actions map
 		case held.Archived:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which is archived", parent)
 			return nil
+		case p.draft.Migration != nil && held.CurrentVersion == 0:
+			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version; a person must confirm the parent before this wave", parent)
+			return nil
 		case p.opts.Confirm && !inDraft && held.CurrentVersion == 0:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version, so --confirm cannot confirm this item", parent)
 			return nil
@@ -395,8 +403,9 @@ func (p *planPusher) checkDocument(ctx context.Context, item PlanItem) error {
 		}
 		if err := core.ValidateRequirementRevision(requirement.StatementHighWaterMark, issued, document.Statements); err != nil {
 			p.refuse(item.ID, "AC-3.12", "%v", err)
+			return nil
 		}
-		return nil
+		return p.checkRequirementReplacements(ctx, item, document, versions)
 	}
 	design, found, err := p.api.systemDesign(ctx, item.ID)
 	if err != nil {
@@ -415,6 +424,67 @@ func (p *planPusher) checkDocument(ctx context.Context, item PlanItem) error {
 	}
 	p.checkBaseContent(item, contents)
 	return nil
+}
+
+// checkRequirementReplacements applies the server's own conversion rules
+// before the first post. Each destination must be confirmed already, because
+// the server only finds a wrong criterion or place in a confirmed one.
+func (p *planPusher) checkRequirementReplacements(ctx context.Context, item PlanItem, document pipeline.RequirementDocument, versions []core.RequirementVersion) error {
+	if item.Format == "" && item.LegacyReplacements == nil {
+		return nil
+	}
+	versions = slices.Clone(versions)
+	slices.SortFunc(versions, func(a, b core.RequirementVersion) int { return cmp.Compare(a.Version, b.Version) })
+	state := store.RequirementMetadataStateOf(versions)
+	version := core.RequirementVersion{
+		RequirementID: item.ID, Content: document.Markdown, Statements: document.Statements,
+		RequirementMetadata: core.RequirementMetadata{Format: item.Format, LegacyReplacements: slices.Clone(item.LegacyReplacements)},
+	}
+	err := store.ResolveRequirementMetadata(&version, state)
+	var readErr error
+	if err == nil {
+		err = store.ValidateRequirementMetadata(&version, state, true, func(id string) (store.RequirementMetadataNode, error) {
+			node, err := p.metadataNode(ctx, id)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				readErr = err
+			}
+			return node, err
+		})
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if err != nil {
+		p.refuse(item.ID, planRuleReplacements, "%v", err)
+	}
+	return nil
+}
+
+// metadataNode reads what the conversion rules need to know about a target.
+func (p *planPusher) metadataNode(ctx context.Context, id string) (store.RequirementMetadataNode, error) {
+	requirements, err := p.loadRequirements(ctx)
+	if err != nil {
+		return store.RequirementMetadataNode{}, err
+	}
+	requirement, held := requirements[id]
+	if !held {
+		return store.RequirementMetadataNode{}, store.ErrNotFound
+	}
+	node := store.RequirementMetadataNode{ParentID: requirement.ParentID, Archived: requirement.Archived, CurrentVersion: requirement.CurrentVersion}
+	if requirement.CurrentVersion == 0 {
+		return node, nil
+	}
+	versions, err := p.api.requirementVersions(ctx, id)
+	if err != nil {
+		return node, fmt.Errorf("read requirement %s versions: %w", id, err)
+	}
+	for _, version := range versions {
+		if version.Version == requirement.CurrentVersion {
+			node.Format, node.Statements = version.Format, version.Statements
+			return node, nil
+		}
+	}
+	return node, fmt.Errorf("the server holds no version v%d of requirement %s", requirement.CurrentVersion, id)
 }
 
 // checkRevisedDocument applies the AC-3.12 missing and archived rules and the

@@ -398,7 +398,8 @@ Statement schema:
   behavior that proves the story in a criterion (DEC-303(1)). A second story
   goes in a second requirement.
 - The format still accepts a statement without a story. A confirmed requirement
-  with several statements keeps that form until a revision converts it.
+  with several statements keeps that form until a revision converts it, as
+  [Convert an old requirement](#convert-an-old-requirement) describes.
 - When splitting a document, keep the most-cited capability in place so its
   identifiers and their citations stay valid; moved statements get fresh
   identifiers in their new document.
@@ -416,6 +417,99 @@ Statement schema:
   overview and its section in the requirement's prose. `conveyor plan push`
   sends no `derived_from` field, so a pushed requirement mints no provenance
   edge; never add one by posting outside push.
+
+### Convert an old requirement
+
+An old requirement can hold several statements. A converted one holds one user
+story with criteria. Convert one requirement at a time, and only when the operator
+asks for it. Every other requirement and design stays as it is
+(`req-requirement-trees` REQ-6; DEC-307).
+
+This is planning work with the person's own credential. A session that holds a
+work order never does it (`req-task-authority-boundary` REQ-1).
+
+1. Run `conveyor plan migrate requirement <id> <dir>`. Use a directory outside
+   every Git working tree, or one that the repository ignores. The command only
+   reads the server. It writes `<dir>/<id>.worksheet.yaml`.
+2. Read the inventory in the worksheet. It lists each statement and criterion
+   that a confirmed version ever had. An old citation can name any of them.
+3. Agree with the operator on one story or a small tree. Keep one story when one
+   outcome covers the text. Split only when the text holds separate outcomes.
+4. Write each story under `stories`. The first story keeps the old ID and its
+   place in the tree. Each other story needs a new `id` and a `parent_id`.
+5. Put each inventory ID under `replaces` exactly once. A story replaces a
+   `REQ-n`. A criterion replaces an `AC-n.m`. A row with `place` needs your own
+   choice, because the command cannot tell what replaced it.
+6. Run `conveyor plan migrate requirement <id> <dir> --prepare`. It works offline.
+   It prints each open point and writes no draft until none remains.
+7. Show the operator `<dir>/<id>.preview.md` and each new story, and run the
+   [fresh-eyes review](#run-a-fresh-eyes-review). The command proves that each ID
+   has a place. Only a person can judge that the place is right.
+8. Push `<dir>/<id>/wave-1` with `conveyor plan push <wave-dir> --layer
+   requirements`. Give the operator each pending ID and version. Push the next
+   wave only after a person confirms the last one. The old requirement goes in
+   the last wave.
+
+For example, `req-billing` has `REQ-1`, `REQ-2`, `AC-1.1`, and `AC-2.1`. The
+payment part becomes its own requirement:
+
+```yaml
+stories:
+  - id: req-billing
+    title: Invoices
+    prose: Customers see what they owe.
+    statement_id: REQ-1
+    user_story:
+      as_a: customer
+      i_want: to see my invoices
+      so_that: I know what I owe
+    statement: A customer can see every invoice.
+    replaces: [REQ-1]
+    criteria:
+      - id: AC-1.1
+        statement: When a customer opens billing, the page shall list each invoice.
+        replaces: [AC-1.1]
+  - id: req-billing-payment
+    parent_id: req-billing
+    title: Payment
+    prose: Customers pay without help.
+    statement_id: REQ-1
+    user_story:
+      as_a: customer
+      i_want: to pay an invoice online
+      so_that: I do not need to call
+    statement: A customer can pay an invoice online.
+    replaces: [REQ-2]
+    criteria:
+      - id: AC-1.1
+        statement: When a customer pays, the page shall show a receipt.
+        replaces: [AC-2.1]
+```
+
+Here `wave-1` holds `req-billing-payment` and `wave-2` holds `req-billing`. After
+both confirmations, a lookup of `AC-2.1` in `req-billing` gives `AC-1.1` of
+`req-billing-payment`. The command writes that mapping, so do not write a second
+table by hand.
+
+- **The conversion stops halfway.** Nothing is lost. The old requirement stays
+  active until its last wave is confirmed. Run the same push again. It finds an
+  interrupted post and never posts an unchanged item twice.
+- **A person dismisses a proposal.** Correct the worksheet, run `--prepare`, and
+  push that wave again.
+- **The old requirement changed.** Push refuses the wave. Run the first command
+  again. It lists each change and leaves the worksheet alone. Correct the stories,
+  set `base_version` to the new version, and run it once more.
+- **You remove a pushed story.** Run `conveyor plan drop <wave-dir> <id>` first.
+  `--prepare` refuses to forget a pushed proposal.
+- **Edit only the worksheet.** `--prepare` refuses to replace a draft file that
+  somebody changed.
+- **Do not add `--confirm`.** Push refuses it for these drafts. Each confirmation
+  is a separate act of a person, as
+  [Decide pushed proposals](#decide-pushed-proposals) describes.
+
+`--prepare` writes two front matter fields that any requirement item can state.
+`format: story` asks for the story checks. `legacy_replacements` holds the mapping,
+and it applies only to a revision. An item without them keeps its digest.
 
 ## Existing System Designs
 
@@ -509,25 +603,53 @@ A design stays active until each of its rules has a new home or is retired on
 purpose (DEC-304(3)). Retire a feature design when its change is done
 (DEC-194(4)).
 
-1. List every rule of the current confirmed version in a reference document.
-   Record one destination for each rule (`req-short-documents` REQ-5):
-   - an acceptance criterion, with its requirement and AC ID;
-   - a decision, with its DEC-n;
-   - code with tests, with the test that proves it; or
-   - retired, with the reason that nobody needs the rule.
-2. Propose the requirements and decisions that receive rules. File a task for each
-   rule that needs code or a test. A task revises no design.
-3. Wait until each receiving document is confirmed and each of those tasks is
-   merged. Then check the list again. A rule with no recorded destination keeps
-   the design active.
-4. Find each active decision that the design cites. Tell the operator which of
-   them name no requirement and no code path. Conveyor lists the same decisions
-   in a warning when the design is archived. The warning blocks nothing
-   (DEC-304(4); `req-task-authority-boundary` AC-6.1).
-5. Give the operator the list and the dashboard link to the design, and ask them
-   to archive it. Archiving is their act. They can name the live requirements and
-   designs that replace it. The archive names no decision as a successor, so keep
-   those in the list.
+1. Run `conveyor plan migrate design <id> <dir>`. It only reads the server. It
+   writes `<dir>/<id>.checklist.yaml` with a row for each rule, paragraph, and
+   block of the current confirmed version (DEC-307).
+2. Record one destination for each rule under `outcomes` (`req-short-documents`
+   REQ-5). Split a compound rule into several outcomes, and name each part in
+   `part`:
+   - `requirement`, with its ID and criterion, for a promise that people can see;
+   - `decision`, with its DEC-n, for a durable choice;
+   - `code`, with the path, the test that proves it, and the evidence. Add the
+     task when a task brings the code; or
+   - `retired`, with the reason that nobody needs the rule.
+3. Propose the requirements and decisions that receive rules, in an ordinary
+   draft. A decision states its reasons and rejected alternatives. An architecture
+   decision also states its transition and its rollback. File a task for each rule
+   that needs code or a test. A task revises no design.
+4. Read the design once more against the rows. Then set `coverage_reviewed` to
+   `true`. The command cannot judge that a destination keeps the whole meaning.
+5. Run the command again. It checks that each criterion and decision is in effect
+   and that each named task is merged. It lists each open point, and it keeps your
+   text. A rule with no recorded destination keeps the design active. When the design has a newer version, rows with the same text keep their
+   outcomes and you review the coverage again.
+6. Tell the operator about each decision under `unlinked_decisions`. The design
+   cites it, and it names no requirement and no code path. Conveyor lists the same
+   decisions when the design is archived. The warning blocks nothing (DEC-304(4);
+   `req-task-authority-boundary` AC-6.1). When `decision_links` is `unavailable`,
+   the list is unknown, not empty. Run the command again.
+7. When no point is open, give the operator the checklist and the dashboard link
+   that the command prints, and ask them to archive the design. Archiving is their
+   act. They can name the live requirements and designs that replace it. The
+   archive names no decision as a successor. Upload the checklist as a reference
+   document so that the destinations stay readable.
+
+For example, the rule "The queue keeps order, and a person can stop it" has two
+parts:
+
+```yaml
+outcomes:
+  - part: order
+    to: code
+    path: internal/queue
+    test: TestQueueKeepsOrder
+    evidence: CI run 1234 passed
+  - part: stop
+    to: requirement
+    id: req-queue-control
+    criterion: AC-1.2
+```
 
 An archived design stays readable, and an operator can restore it at its last
 confirmed version.

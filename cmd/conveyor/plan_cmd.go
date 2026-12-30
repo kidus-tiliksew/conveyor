@@ -22,9 +22,10 @@ func planCmd() *cobra.Command {
 		Long: "Work with a local planning draft: a git-ignored directory of requirement, decision, System Design, and task items.\n" +
 			"check, approve, and status run offline. A local approval confirms nothing.\n" +
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs approve before push. Other items push directly after check passes.\n" +
-			"push posts one checked layer as unconfirmed proposals and tasks. An operator confirms them.",
+			"push posts one checked layer as unconfirmed proposals and tasks. An operator confirms them.\n" +
+			"migrate reads one confirmed document and writes local files that help you convert or retire it.",
 	}
-	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd(), planDropCmd())
+	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd(), planDropCmd(), planMigrateCmd())
 	return command
 }
 
@@ -185,7 +186,7 @@ func planPushCmd() *cobra.Command {
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs conveyor plan approve at its current digest. Other items need no approval.\n" +
 			"Any refused item stops the whole layer before its first post. A rerun recovers an interrupted post from factory state.\n" +
 			"A real push saves a new draft_id when the draft has none. --dry-run uses a placeholder and writes no state.\n" +
-			"By default, push calls no confirm or dismiss route. With --confirm, push confirms each posted or recovered proposal after posting it. --dry-run applies every check, prints each request, and posts nothing.",
+			"By default, push calls no confirm or dismiss route. With --confirm, push confirms each posted or recovered proposal after posting it. A migration draft refuses --confirm. --dry-run applies every check, prints each request, and posts nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runPlanPush(cmd.Context(), args[0], options, newPlanAPI(), cmd.OutOrStdout())

@@ -127,6 +127,9 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 	if err != nil {
 		return err
 	}
+	if opts.Confirm && draft.migrates() {
+		return fmt.Errorf("plan push: --confirm does not apply to a migration draft; push the proposals first, and a person then confirms each one; nothing posted")
+	}
 	failures := 0
 	for _, diagnostic := range append(diagnostics, checked...) {
 		if !diagnostic.Warning {
@@ -286,6 +289,9 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 			}
 		}
 	}
+	if err := p.checkMigrationSource(ctx, entries); err != nil {
+		return nil, err
+	}
 	return entries, nil
 }
 
@@ -348,7 +354,7 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		switch {
 		case recovery.Moved > 0:
 			entry.Action = planActionRefused
-			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer, and pending %s v%d has its text but %s, so it can be that push with a different place in the tree; confirm or dismiss v%d first, then push again", item.ID, recovery.Moved, planParentPhrase(recovery.MovedParent), recovery.Moved)
+			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer, and pending %s v%d has its text but %s, so it can be that push before the item changed; confirm or dismiss v%d first, then push again", item.ID, recovery.Moved, recovery.Difference, recovery.Moved)
 		case recovery.Unclaimed > 0:
 			entry.Action = planActionRefused
 			p.refuse(item.ID, "AC-3.13", "an earlier push of this item got no recorded answer and the item changed since, so pending %s v%d can be that push; restore the earlier text and push again to recover it, or, when v%d is not from this draft, let its owner confirm or dismiss it first", item.ID, recovery.Unclaimed, recovery.Unclaimed)
@@ -753,6 +759,11 @@ func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, bod
 		if parent, stated := body["parent_id"]; stated {
 			postBody["parent_id"] = parent
 		}
+		for _, name := range []string{"format", "legacy_replacements"} {
+			if value, stated := body[name]; stated {
+				postBody[name] = value
+			}
+		}
 	}
 	if p.opts.DryRun {
 		return p.printDryRun(entry, path, false, postBody, "", nil)
@@ -772,8 +783,15 @@ func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, bod
 	if want := entry.Item.ParentID; want != nil && *want != "" {
 		// A server from before requirement parents accepts the post and drops the
 		// parent. The intent record stays, so the next push reports the version.
-		if stored := planAnswerParent(isVersionPost, answer); stored != *want {
+		if stored := planAnswerVersion(isVersionPost, answer).ParentID; stored != *want {
 			return fmt.Errorf("plan push: %s: the factory stored %s v%d, but it %s instead of parent %s; dismiss v%d, upgrade the server if it is older than this command, and push again", entry.Item.ID, serverID, version, planParentPhrase(stored), *want, version)
+		}
+	}
+	if entry.Item.Format != "" || entry.Item.LegacyReplacements != nil {
+		// A server from before these fields accepts the post and drops them.
+		stored := planAnswerVersion(isVersionPost, answer).RequirementMetadata
+		if !planStatedMetadata(entry.Item, stored).matches(stored) {
+			return fmt.Errorf("plan push: %s: the factory stored %s v%d without the format or the replacements of this item; dismiss v%d, upgrade the server if it is older than this command, and push again", entry.Item.ID, serverID, version, version)
 		}
 	}
 	record.Phase, record.ServerID, record.Version = PlanPushPosted, serverID, version
@@ -788,19 +806,19 @@ func planParentPhrase(parent string) string {
 	return "has parent " + parent
 }
 
-// planAnswerParent reads the parent of the version in a requirement answer that
+// planAnswerVersion reads the version in a requirement answer that
 // planDocumentAnswer accepted.
-func planAnswerParent(isVersionPost bool, answer json.RawMessage) string {
+func planAnswerVersion(isVersionPost bool, answer json.RawMessage) core.RequirementVersion {
 	var version core.RequirementVersion
 	if isVersionPost {
 		_ = json.Unmarshal(answer, &version)
-		return version.ParentID
+		return version
 	}
 	var created struct {
 		Version core.RequirementVersion `json:"version"`
 	}
 	_ = json.Unmarshal(answer, &created)
-	return created.Version.ParentID
+	return created.Version
 }
 
 // planDocumentAnswer reads the server ID and version from a create answer
