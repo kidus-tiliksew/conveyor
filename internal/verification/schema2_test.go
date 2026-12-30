@@ -95,7 +95,7 @@ func TestSchema2Refusals(t *testing.T) {
 			if len(m.Kits) != 1 || len(m.Kits[0].Diagnostics) == 0 {
 				t.Fatalf("entry not invalid: %+v", m.Kits)
 			}
-			r := Evaluate(m, SelectionContext{Pins: []Pin{{PinRequirement, "req-example", 3}, {PinSystemDesign, "component-example", 2}}, Stage: "verify"}, map[string][]TreeEntry{"sample": fixtureTree()})
+			r := Evaluate(m, SelectionContext{Pins: []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 3}, {Kind: PinSystemDesign, DocumentID: "component-example", Version: 2}}, Stage: "verify"}, map[string][]TreeEntry{"sample": fixtureTree()})
 			if r.Kits[0].Eligibility != "invalid" {
 				t.Fatalf("eligibility = %s", r.Kits[0].Eligibility)
 			}
@@ -194,7 +194,7 @@ func TestDigestGoldenSchema2(t *testing.T) {
 
 // AC-10.3: descriptions never enter eligibility.
 func TestDescriptionOnlyEditKeepsSelection(t *testing.T) {
-	pins := []Pin{{PinRequirement, "req-example", 3}, {PinSystemDesign, "component-example", 2}}
+	pins := []Pin{{Kind: PinRequirement, DocumentID: "req-example", Version: 3}, {Kind: PinSystemDesign, DocumentID: "component-example", Version: 2}}
 	evaluate := func(input string, stage string) SelectionReceipt {
 		return Evaluate(parseV2(t, input), SelectionContext{Pins: pins, Stage: stage, ManifestRevision: "sha"}, map[string][]TreeEntry{"sample": fixtureTree()})
 	}

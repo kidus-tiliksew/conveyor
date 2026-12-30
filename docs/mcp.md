@@ -836,6 +836,37 @@ permission as the interview, and it returns only active requirements, designs,
 and decisions. Anything pending, archived, or historical reads as missing. A
 Companion connection must send `interview_id`.
 
+## Verification kit proposals
+
+`propose_verification_kit` asks a person to approve one kit of a pushed commit.
+The caller needs `propose_documents`. A Companion connection cannot call it.
+Every argument is a required string: `workspace_id`, `repository`, `source_sha`,
+`kit_id`, `kit_digest`, `scenario`, and `expected_result`.
+
+- Write `scenario` and `expected_result` in plain English, with at most 4,000
+  characters each.
+- `source_sha` is the full commit ID. `kit_digest` is the digest that
+  `conveyor kit validate` prints for the kit at that commit.
+- Conveyor reads the kit at that commit and runs nothing. It refuses an invalid
+  kit, another digest, and a pin that no active confirmed document holds.
+- The result holds the proposal in the `pending` state and a `created` field. An
+  identical call returns the stored proposal, also after a decision.
+
+No tool approves or rejects a proposal. A person who can decide gates does that
+over REST:
+
+| Route under `/v1/workspaces/{workspace_id}/verification-kits/proposals` | What it does |
+|---|---|
+| `GET` | Lists proposals, newest first. `state`, `repository`, `limit`, and `offset` narrow it. |
+| `POST` | Proposes a kit with the same fields as the tool, without `workspace_id`. |
+| `GET /{proposal_id}` | Reads one proposal with its pinned text and its kit entry. |
+| `POST /{proposal_id}/decision` | Takes `decision` (`approve` or `reject`), `kit_digest`, and an optional `reason`. It refuses a request that names a work order or a session. |
+
+A proposal takes one decision. An approval covers one exact kit digest with one
+exact text. A changed kit needs a new proposal. Approval changes no kit selection
+and accepts no criterion or task. The kit inventory shows each kit's `approval`
+as `approved` or `not_approved`.
+
 ## Companion connections
 
 A Companion connection token is checked on every request

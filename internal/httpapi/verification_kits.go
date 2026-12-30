@@ -58,13 +58,20 @@ type kitRegistryKit struct {
 	Pins        []kitRegistryPin          `json:"pins"`
 	Diagnostics []verification.Diagnostic `json:"diagnostics"`
 	Exercises   []kitRegistryExercise     `json:"exercises"`
+	Approval    *kitRegistryApproval      `json:"approval,omitempty"`
 }
 
 type kitRegistryPin struct {
-	Kind           string `json:"kind"`
-	DocumentID     string `json:"document_id"`
-	Version        int    `json:"version"`
-	Status         string `json:"status"`
+	Kind       string `json:"kind"`
+	DocumentID string `json:"document_id"`
+	Version    int    `json:"version"`
+	// AcceptanceCriterionID is set for an acceptance criterion pin, whose
+	// document and version name the requirement that holds the criterion.
+	AcceptanceCriterionID string `json:"acceptance_criterion_id,omitempty"`
+	Status                string `json:"status"`
+	// Reason is criterion_missing when the requirement resolves and the
+	// criterion is not in it.
+	Reason         string `json:"reason,omitempty"`
 	CurrentVersion int    `json:"current_version,omitempty"`
 }
 
@@ -106,14 +113,10 @@ func (s *Server) getWorkspaceVerificationKits(w http.ResponseWriter, r *http.Req
 		appStoreFailure(w, r, "workspace_config_failed", err)
 		return
 	}
-	connected := false
-	if s.WorkspaceGitHubApps != nil {
-		status, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(r.Context(), workspace)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			appStoreFailure(w, r, "github_app_status_failed", err)
-			return
-		}
-		connected = err == nil && status.Connected && status.InstallationID > 0
+	connected, err := s.kitAppConnected(r.Context(), workspace)
+	if err != nil {
+		appStoreFailure(w, r, "github_app_status_failed", err)
+		return
 	}
 	result := kitRegistryResponse{Repositories: make([]kitRegistryRepository, len(cfg.Repos))}
 	pins := newKitPinResolver(s.Store)
@@ -143,6 +146,9 @@ func (s *Server) getWorkspaceVerificationKits(w http.ResponseWriter, r *http.Req
 					break
 				}
 			}
+			if err == nil {
+				err = s.applyKitApprovals(ctx, repo.Name, out.Kits)
+			}
 			if err != nil || ctx.Err() != nil {
 				out = kitRegistryUnavailable(repo, out.CommitSHA, "transport")
 			}
@@ -152,6 +158,19 @@ func (s *Server) getWorkspaceVerificationKits(w http.ResponseWriter, r *http.Req
 	wg.Wait()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
+}
+
+// kitAppConnected reports whether the workspace has an installed GitHub App to
+// read repositories with.
+func (s *Server) kitAppConnected(ctx context.Context, workspace string) (bool, error) {
+	if s.WorkspaceGitHubApps == nil {
+		return false, nil
+	}
+	status, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(ctx, workspace)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && status.Connected && status.InstallationID > 0, err
 }
 
 func kitRegistryUnavailable(repo config.Repo, sha, reason string) kitRegistryRepository {
@@ -164,17 +183,23 @@ func (s *Server) readRepositoryKits(ctx context.Context, workspace string, repo 
 	if state != "present" {
 		return kitRegistryUnavailable(repo, "", kitRegistryReason(ctx, state))
 	}
+	d := s.discoverRepositoryKits(ctx, workspace, repo, sha)
+	return projectRepositoryKits(repo, sha, d, kitRegistryReason(ctx, d.State))
+}
+
+// discoverRepositoryKits reads the kits at one full commit through the memo.
+func (s *Server) discoverRepositoryKits(ctx context.Context, workspace string, repo config.Repo, sha string) github.VerificationDiscovery {
 	key := kitRegistryKey{workspace: workspace, repository: strings.ToLower(repo.GitHub), sha: sha}
 	d, ok := s.verificationKitMemo.get(key)
 	if !ok {
-		d = client.DiscoverVerification(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, sha)
+		d = s.appClient().DiscoverVerification(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, sha)
 		switch d.State {
 		case "present", "no_manifest", "malformed":
 			// Content at a commit is immutable; failures are never cached.
 			s.verificationKitMemo.put(key, d)
 		}
 	}
-	return projectRepositoryKits(repo, sha, d, kitRegistryReason(ctx, d.State))
+	return d
 }
 
 // kitRegistryReason maps discovery states onto the registry's unavailable reasons
@@ -256,11 +281,8 @@ func projectRepositoryKits(repo config.Repo, sha string, d github.VerificationDi
 
 func projectKit(k verification.Kit) kitRegistryKit {
 	kit := kitRegistryKit{ID: k.ID, Name: k.Name, Version: k.Version, Description: k.Description, Path: k.Path, Stages: []string{}, Pins: []kitRegistryPin{}, Diagnostics: []verification.Diagnostic{}, Exercises: []kitRegistryExercise{}}
-	for _, p := range k.GoverningPins.Requirements {
-		kit.Pins = append(kit.Pins, kitRegistryPin{Kind: verification.PinRequirement, DocumentID: p.DocumentID, Version: p.Version})
-	}
-	for _, p := range k.GoverningPins.SystemDesigns {
-		kit.Pins = append(kit.Pins, kitRegistryPin{Kind: verification.PinSystemDesign, DocumentID: p.DocumentID, Version: p.Version})
+	for _, p := range verification.KitPins(k) {
+		kit.Pins = append(kit.Pins, kitRegistryPin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version, AcceptanceCriterionID: p.AcceptanceCriterionID})
 	}
 	seen := map[string]bool{}
 	for _, e := range k.Exercises {
@@ -293,28 +315,19 @@ func nonNil[T any](v []T) []T {
 type kitPinResolver struct {
 	store        store.Store
 	mu           sync.Mutex
-	requirements map[string]kitDocumentVersions
-	designs      map[string]kitDocumentVersions
-}
-
-// kitDocumentVersions records a document's served state: its current confirmed
-// version and each version's status other than current.
-type kitDocumentVersions struct {
-	found    bool
-	archived bool
-	current  int
-	versions map[int]string // "confirmed", "pending" or "retired"
+	requirements map[string]store.VerificationKitDocument
+	designs      map[string]store.VerificationKitDocument
 }
 
 func newKitPinResolver(st store.Store) *kitPinResolver {
-	return &kitPinResolver{store: st, requirements: map[string]kitDocumentVersions{}, designs: map[string]kitDocumentVersions{}}
+	return &kitPinResolver{store: st, requirements: map[string]store.VerificationKitDocument{}, designs: map[string]store.VerificationKitDocument{}}
 }
 
 // document is safe for the concurrent repository workers. Concurrent misses may
 // read the same document twice; the cached value is identical either way.
 // ErrNotFound means the document is absent; any other read failure is returned
 // and never cached, so it cannot masquerade as an unresolved pin.
-func (p *kitPinResolver) document(ctx context.Context, kind, id string) (kitDocumentVersions, error) {
+func (p *kitPinResolver) document(ctx context.Context, kind, id string) (store.VerificationKitDocument, error) {
 	cache := p.requirements
 	if kind == verification.PinSystemDesign {
 		cache = p.designs
@@ -325,54 +338,40 @@ func (p *kitPinResolver) document(ctx context.Context, kind, id string) (kitDocu
 	if ok {
 		return d, nil
 	}
-	d = kitDocumentVersions{versions: map[int]string{}}
+	d = store.VerificationKitDocument{}
 	if p.store != nil {
 		var err error
 		switch kind {
-		case verification.PinRequirement:
+		case verification.PinRequirement, verification.PinAcceptanceCriterion:
 			var doc core.Requirement
 			if doc, err = p.store.GetRequirement(ctx, id); err == nil {
-				d.found, d.archived, d.current = true, doc.Archived, doc.CurrentVersion
+				d.Found = true
 				var versions []core.RequirementVersion
 				if versions, err = p.store.ListRequirementVersions(ctx, id); err == nil {
-					for _, v := range versions {
-						d.versions[v.Version] = versionStatus(v.Confirmed, v.Retired)
-					}
+					d = store.RequirementKitDocument(doc, versions)
 				}
 			}
 		case verification.PinSystemDesign:
 			var doc core.SystemDesign
 			if doc, err = p.store.GetSystemDesign(ctx, id); err == nil {
-				d.found, d.archived, d.current = true, doc.Archived, doc.CurrentVersion
+				d.Found = true
 				var versions []core.SystemDesignVersion
 				if versions, err = p.store.ListSystemDesignVersions(ctx, id); err == nil {
-					for _, v := range versions {
-						d.versions[v.Version] = versionStatus(v.Confirmed, v.Dismissed)
-					}
+					d = store.SystemDesignKitDocument(doc, versions)
 				}
 			}
 		}
-		if err != nil && !(errors.Is(err, store.ErrNotFound) && !d.found) {
-			return kitDocumentVersions{}, err
+		if err != nil && !(errors.Is(err, store.ErrNotFound) && !d.Found) {
+			return store.VerificationKitDocument{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return kitDocumentVersions{}, err
+		return store.VerificationKitDocument{}, err
 	}
 	p.mu.Lock()
 	cache[id] = d
 	p.mu.Unlock()
 	return d, nil
-}
-
-func versionStatus(confirmed, withdrawn bool) string {
-	switch {
-	case confirmed:
-		return "confirmed"
-	case withdrawn:
-		return "retired"
-	}
-	return "pending"
 }
 
 // kitStatusOrder is the registry precedence among pin statuses
@@ -386,9 +385,9 @@ func (p *kitPinResolver) apply(ctx context.Context, kit *kitRegistryKit) error {
 		if err != nil {
 			return err
 		}
-		pin.Status = pinStatus(d, pin.Version)
+		pin.Status, pin.Reason = d.PinStatus(verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version, AcceptanceCriterionID: pin.AcceptanceCriterionID})
 		if pin.Status == "behind" {
-			pin.CurrentVersion = d.current
+			pin.CurrentVersion = d.Current
 		}
 	}
 	if kit.Status == "invalid" {
@@ -407,24 +406,6 @@ func (p *kitPinResolver) apply(ctx context.Context, kit *kitRegistryKit) error {
 		}
 	}
 	return nil
-}
-
-func pinStatus(d kitDocumentVersions, version int) string {
-	if !d.found || d.archived || version <= 0 {
-		return "unresolved"
-	}
-	if d.current > 0 && version == d.current {
-		return "current"
-	}
-	switch d.versions[version] {
-	case "confirmed":
-		if version < d.current {
-			return "behind"
-		}
-	case "pending":
-		return "pending"
-	}
-	return "unresolved"
 }
 
 // kitRegistryMemo is a bounded LRU of discovery results keyed by exact commit.

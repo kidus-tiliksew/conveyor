@@ -9,12 +9,44 @@ type Pin struct {
 	Kind       string `json:"kind"`
 	DocumentID string `json:"document_id"`
 	Version    int    `json:"version"`
+	// AcceptanceCriterionID is set only for PinAcceptanceCriterion. DocumentID
+	// and Version then name the requirement version that holds the criterion.
+	AcceptanceCriterionID string `json:"acceptance_criterion_id,omitempty"`
 }
 
 const (
-	PinRequirement  = "requirement"
-	PinSystemDesign = "system_design"
+	PinRequirement         = "requirement"
+	PinSystemDesign        = "system_design"
+	PinAcceptanceCriterion = "acceptance_criterion"
 )
+
+// pinIdentity is what a pin names, without its version.
+type pinIdentity struct{ kind, document, criterion string }
+
+func (p Pin) identity() pinIdentity {
+	return pinIdentity{p.Kind, p.DocumentID, p.AcceptanceCriterionID}
+}
+
+// label names the pinned target in a selection message.
+func (p Pin) label() string {
+	if p.AcceptanceCriterionID == "" {
+		return p.Kind + " " + p.DocumentID
+	}
+	return p.Kind + " " + p.DocumentID + " " + p.AcceptanceCriterionID
+}
+
+// SplitPins separates document pins from acceptance criterion pins.
+func SplitPins(pins []Pin) (documents, criteria []Pin) {
+	documents = []Pin{}
+	for _, p := range pins {
+		if p.Kind == PinAcceptanceCriterion {
+			criteria = append(criteria, p)
+		} else {
+			documents = append(documents, p)
+		}
+	}
+	return documents, criteria
+}
 
 // Selection reason codes (component-verification-kit-contract, Public surfaces).
 const (
@@ -32,7 +64,11 @@ const (
 type SelectionContext struct {
 	// Pins must come from the authoritative snapshot. Pending/unconfirmed pins
 	// are not members of this set; the evaluator never upgrades them to authority.
-	Pins             []Pin  `json:"pins"`
+	Pins []Pin `json:"pins"`
+	// Criteria lists each acceptance criterion that a governing requirement
+	// version holds, at that version. It is separate from Pins, because a
+	// governing requirement does not prove that a criterion is still in it.
+	Criteria         []Pin  `json:"criteria,omitempty"`
 	Stage            string `json:"stage"`
 	ManifestRevision string `json:"manifest_revision"`
 	SourceRevision   string `json:"source_revision,omitempty"`
@@ -58,13 +94,18 @@ type KitReceipt struct {
 	Reasons     []SelectionReason `json:"reasons"`
 }
 type SelectionReceipt struct {
-	SchemaVersion    int          `json:"schema_version"`
-	ManifestRevision string       `json:"manifest_revision"`
-	SourceRevision   string       `json:"source_revision,omitempty"`
-	ContextPins      []Pin        `json:"context_pins"`
-	Stage            string       `json:"stage"`
-	Kits             []KitReceipt `json:"kits"`
-	Diagnostics      []Diagnostic `json:"diagnostics"`
+	SchemaVersion    int    `json:"schema_version"`
+	ManifestRevision string `json:"manifest_revision"`
+	SourceRevision   string `json:"source_revision,omitempty"`
+	ContextPins      []Pin  `json:"context_pins"`
+	// ContextCriteria holds the governing criteria that a kit of this manifest
+	// pins, so the runner can repeat the selection from the receipt alone. It is
+	// omitted when no kit pins a governing criterion, which keeps the bytes of
+	// every other receipt.
+	ContextCriteria []Pin        `json:"context_criteria,omitempty"`
+	Stage           string       `json:"stage"`
+	Kits            []KitReceipt `json:"kits"`
+	Diagnostics     []Diagnostic `json:"diagnostics"`
 	// Fallback is present only when the manifest declares one
 	// (component-verification-kit-contract "Receipt").
 	Fallback *FallbackReceipt `json:"fallback,omitempty"`
@@ -84,13 +125,18 @@ func (r SelectionReceipt) Invalid() bool {
 	}
 	return false
 }
-func kitPins(k Kit) []Pin {
+
+// KitPins lists every document and criterion that a kit pins.
+func KitPins(k Kit) []Pin {
 	pins := []Pin{}
 	for _, p := range k.GoverningPins.Requirements {
-		pins = append(pins, Pin{PinRequirement, p.DocumentID, p.Version})
+		pins = append(pins, Pin{Kind: PinRequirement, DocumentID: p.DocumentID, Version: p.Version})
 	}
 	for _, p := range k.GoverningPins.SystemDesigns {
-		pins = append(pins, Pin{PinSystemDesign, p.DocumentID, p.Version})
+		pins = append(pins, Pin{Kind: PinSystemDesign, DocumentID: p.DocumentID, Version: p.Version})
+	}
+	for _, p := range k.GoverningPins.AcceptanceCriteria {
+		pins = append(pins, Pin{Kind: PinAcceptanceCriterion, DocumentID: p.DocumentID, Version: p.Version, AcceptanceCriterionID: p.AcceptanceCriterionID})
 	}
 	return pins
 }
@@ -118,22 +164,36 @@ func Evaluate(m *Manifest, context SelectionContext, trees map[string][]TreeEntr
 	if strings.TrimSpace(context.Stage) == "" {
 		r.Diagnostics = append(r.Diagnostics, Diagnostic{"context.stage", "required"})
 	}
-	authoritative := map[string]int{}
+	authoritative := map[pinIdentity]int{}
 	for i, p := range context.Pins {
-		if (p.Kind != PinRequirement && p.Kind != PinSystemDesign) || p.DocumentID == "" || p.Version <= 0 {
+		if (p.Kind != PinRequirement && p.Kind != PinSystemDesign) || p.DocumentID == "" || p.Version <= 0 || p.AcceptanceCriterionID != "" {
 			r.Diagnostics = append(r.Diagnostics, Diagnostic{fmt.Sprintf("context.pins[%d]", i), "invalid authoritative pin"})
 		}
-		if _, duplicate := authoritative[p.Kind+"\x00"+p.DocumentID]; duplicate {
+		if _, duplicate := authoritative[p.identity()]; duplicate {
 			r.Diagnostics = append(r.Diagnostics, Diagnostic{fmt.Sprintf("context.pins[%d]", i), "duplicate authoritative document identity"})
 		}
-		authoritative[p.Kind+"\x00"+p.DocumentID] = p.Version
+		authoritative[p.identity()] = p.Version
 	}
+	for i, p := range context.Criteria {
+		field := fmt.Sprintf("context.criteria[%d]", i)
+		if p.Kind != PinAcceptanceCriterion || p.DocumentID == "" || p.Version <= 0 || !validAC(p.AcceptanceCriterionID) {
+			r.Diagnostics = append(r.Diagnostics, Diagnostic{field, "invalid authoritative criterion"})
+		}
+		if _, duplicate := authoritative[p.identity()]; duplicate {
+			r.Diagnostics = append(r.Diagnostics, Diagnostic{field, "duplicate authoritative criterion identity"})
+		}
+		if version, held := authoritative[pinIdentity{kind: PinRequirement, document: p.DocumentID}]; held && version != p.Version {
+			r.Diagnostics = append(r.Diagnostics, Diagnostic{field, "criterion version differs from its authoritative requirement version"})
+		}
+		authoritative[p.identity()] = p.Version
+	}
+	r.ContextCriteria = pinnedCriteria(m, context.Criteria)
 	counts := map[string]int{}
 	for _, k := range m.Kits {
 		counts[k.ID]++
 	}
 	for i, k := range m.Kits {
-		entry := KitReceipt{KitID: k.ID, Pins: kitPins(k), Eligibility: "ineligible", Reasons: []SelectionReason{}}
+		entry := KitReceipt{KitID: k.ID, Pins: KitPins(k), Eligibility: "ineligible", Reasons: []SelectionReason{}}
 		ds := append([]Diagnostic{}, k.Diagnostics...)
 		ds = append(ds, validateKit(k, fmt.Sprintf("manifest.kits[%d]", i), nil)...)
 		if counts[k.ID] > 1 {
@@ -173,14 +233,14 @@ func Evaluate(m *Manifest, context SelectionContext, trees map[string][]TreeEntr
 			}
 			for _, p := range entry.Pins {
 				pin := p
-				version, held := authoritative[p.Kind+"\x00"+p.DocumentID]
+				version, held := authoritative[p.identity()]
 				switch {
 				case !held:
 					entry.Reasons = append(entry.Reasons, SelectionReason{Code: ReasonPinNotAuthoritative, Pin: &pin})
 				case p.Version > version:
 					entry.Reasons = append(entry.Reasons, SelectionReason{Code: ReasonPinVersionMismatch, Pin: &pin})
 				case p.Version < version:
-					entry.Reasons = append(entry.Reasons, SelectionReason{Code: ReasonPinVersionDrift, Pin: &pin, Message: fmt.Sprintf("%s %s: kit pins v%d, authoritative v%d", p.Kind, p.DocumentID, p.Version, version)})
+					entry.Reasons = append(entry.Reasons, SelectionReason{Code: ReasonPinVersionDrift, Pin: &pin, Message: fmt.Sprintf("%s: kit pins v%d, authoritative v%d", p.label(), p.Version, version)})
 				}
 			}
 			if !entry.StageMatch {
@@ -198,4 +258,22 @@ func Evaluate(m *Manifest, context SelectionContext, trees map[string][]TreeEntr
 	}
 	r.Fallback = evaluateFallback(m, r)
 	return r
+}
+
+// pinnedCriteria returns the governing criteria that some kit pins, at any
+// version, in their given order.
+func pinnedCriteria(m *Manifest, criteria []Pin) []Pin {
+	pinned := map[pinIdentity]bool{}
+	for _, k := range m.Kits {
+		for _, p := range KitPins(k) {
+			pinned[p.identity()] = true
+		}
+	}
+	var out []Pin
+	for _, p := range criteria {
+		if pinned[p.identity()] {
+			out = append(out, p)
+		}
+	}
+	return out
 }

@@ -457,6 +457,51 @@ func TestKitPathCheckMatchesCheckout(t *testing.T) {
 		t.Fatalf("the paths do not reach every answer: %v", seen)
 	}
 }
+
+// The command and the server share one evaluator, so the same pins give the
+// same answer. A criterion pin never stands in for its requirement, or the
+// other way round.
+func TestKitValidateCriterionPins(t *testing.T) {
+	root, manifest := kitCLIRepo(t)
+	criterion := strings.Replace(cliKitManifest, "requirements: [{document_id: req-sample, version: 1}]", "acceptance_criteria: [{document_id: req-sample, version: 2, acceptance_criterion_id: AC-1.2}]", 1)
+	if err := os.WriteFile(manifest, []byte(criterion), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ pins, eligibility, reason string }{
+		{"acceptance_criterion:req-sample:2:AC-1.2", "eligible", ""},
+		{"requirement:req-sample:2 acceptance_criterion:req-sample:2:AC-1.2", "eligible", ""},
+		{"acceptance_criterion:req-sample:3:AC-1.2", "eligible", "pin_version_drift"},
+		{"acceptance_criterion:req-sample:1:AC-1.2", "ineligible", "pin_version_mismatch"},
+		{"requirement:req-sample:2 acceptance_criterion:req-sample:2:AC-1.1", "ineligible", "pin_not_authoritative"},
+		{"requirement:req-sample:2", "ineligible", "pin_not_authoritative"},
+		{"acceptance_criterion:req-other:2:AC-1.2", "ineligible", "pin_not_authoritative"},
+	} {
+		args := []string{root}
+		for _, pin := range strings.Fields(tc.pins) {
+			args = append(args, "--pin", pin)
+		}
+		r, err := runKitCLI(t, args...)
+		if err != nil || len(r.Kits) != 1 || r.Kits[0].Eligibility != tc.eligibility || (tc.reason == "") != (len(r.Kits[0].Reasons) == 0) {
+			t.Errorf("%s: %+v %v", tc.pins, r, err)
+			continue
+		}
+		if tc.reason != "" && (r.Kits[0].Reasons[0].Code != tc.reason || r.Kits[0].Reasons[0].Pin.AcceptanceCriterionID != "AC-1.2") {
+			t.Errorf("%s: %+v", tc.pins, r.Kits[0].Reasons)
+		}
+	}
+	for _, pins := range [][]string{
+		{"acceptance_criterion:req:1"}, {"acceptance_criterion:req:1:"}, {"acceptance_criterion:req:1:REQ-1"}, {"acceptance_criterion::1:AC-1.1"}, {"acceptance_criterion:req:0:AC-1.1"},
+		{"requirement:req:1:AC-1.1"}, {"acceptance_criterion:req:1:AC-1.1", "acceptance_criterion:req:2:AC-1.1"},
+	} {
+		if _, err := parseKitPins(pins); err == nil {
+			t.Errorf("%v accepted", pins)
+		}
+	}
+	if pins, err := parseKitPins([]string{"acceptance_criterion:req:1:AC-1.1", "acceptance_criterion:req:1:AC-1.2", "acceptance_criterion:other:1:AC-1.1"}); err != nil || len(pins) != 3 {
+		t.Errorf("distinct criteria: %v %v", pins, err)
+	}
+}
+
 func TestKitValidatePins(t *testing.T) {
 	for _, pin := range []string{"req-sample:1", "unknown:req:1", "requirement::1", "requirement:req:0", "requirement:req:no"} {
 		if _, err := parseKitPins([]string{pin}); err == nil {

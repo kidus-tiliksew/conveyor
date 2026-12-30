@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -477,6 +478,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	for i, p := range pins {
 		selectionPins[i] = verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version}
 	}
+	criteria := verificationCriteria(o.ServedRequirementSnapshot)
 	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ContextPins: selectionPins, Stage: "verify", ManifestRevision: o.HeadSHA, SourceRevision: o.HeadSHA, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
 	vc := store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, RequestDigest: scopeHash, GoverningPins: pins, Discovery: []json.RawMessage{}}
 	seenRepos, seenKits := map[string]bool{}, map[string]string{}
@@ -497,7 +499,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		if d.State == "no_manifest" {
 			manifest = &verification.Manifest{SchemaVersion: 1, Kits: []verification.Kit{}}
 		}
-		receipt := verification.Evaluate(manifest, verification.SelectionContext{Pins: selectionPins, Stage: "verify", ManifestRevision: source.SHA, SourceRevision: source.SHA}, d.Trees)
+		receipt := verification.Evaluate(manifest, verification.SelectionContext{Pins: selectionPins, Criteria: criteria, Stage: "verify", ManifestRevision: source.SHA, SourceRevision: source.SHA}, d.Trees)
 		kitDefectsOnly := verificationKitDefectsOnly(d, receipt)
 		if d.State != "present" && d.State != "no_manifest" {
 			summary := "discovery." + source.Repository
@@ -547,6 +549,11 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 			}
 		}
 		selection.Receipt.Kits = append(selection.Receipt.Kits, receipt.Kits...)
+		for _, pin := range receipt.ContextCriteria {
+			if !slices.Contains(selection.Receipt.ContextCriteria, pin) {
+				selection.Receipt.ContextCriteria = append(selection.Receipt.ContextCriteria, pin)
+			}
+		}
 		selection.Receipt.Diagnostics = append(selection.Receipt.Diagnostics, receipt.Diagnostics...)
 		discovery, _ := json.Marshal(struct {
 			Repository string `json:"repository"`
@@ -576,6 +583,27 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		return nil, err
 	}
 	return b.ReadVerification(ctx, a, result.ID)
+}
+
+// verificationCriteria lists the acceptance criteria that the order's frozen
+// requirement versions hold. It reads no live document, so a later confirmation
+// cannot change a frozen selection. An entry that an older snapshot stored
+// without a usable identity is left out, because no kit can pin it.
+func verificationCriteria(served []core.ServedRequirementContext) []verification.Pin {
+	pins, seen := []verification.Pin{}, map[verification.Pin]bool{}
+	for _, requirement := range served {
+		for _, statement := range requirement.Statements {
+			for _, criterion := range statement.AcceptanceCriteria {
+				pin := verification.Pin{Kind: verification.PinAcceptanceCriterion, DocumentID: requirement.ID, Version: requirement.Version, AcceptanceCriterionID: criterion.ID}
+				if !verification.ValidCriterionID(criterion.ID) || seen[pin] {
+					continue
+				}
+				seen[pin] = true
+				pins = append(pins, pin)
+			}
+		}
+	}
+	return pins
 }
 
 // verificationKitDefectsOnly reports whether a malformed discovery is explained

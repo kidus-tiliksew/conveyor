@@ -1201,6 +1201,11 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	for _, p := range vc.GoverningPins {
 		pins = append(pins, verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version})
 	}
+	// The receipt froze the criteria that kits pin. Without them, a kit that
+	// pins only a criterion looks ineligible in the checkout.
+	for _, selection := range v.snapshot.Selections {
+		pins = append(pins, selection.Receipt.ContextCriteria...)
+	}
 	fallback := subject.Subject.Kind == "fallback"
 	if fallback {
 		// The checkout must still declare the frozen fallback, selected at the

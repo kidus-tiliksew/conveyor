@@ -517,6 +517,9 @@ func (s *Server) Handler() http.Handler {
 		// Requirement interviews, for a person who can propose documents and for a
 		// Companion token that holds run_interviews.
 		s.mountInterviewRoutes(r)
+		// Verification kit proposals: a person reads and proposes, and only a
+		// person who can decide gates approves or rejects.
+		s.mountVerificationKitProposalRoutes(r)
 		// A person's own subscription on a Forum thread: both acts admit a
 		// person's credential only, with view_workspace, and the PUT
 		// carries the session's mutation proof

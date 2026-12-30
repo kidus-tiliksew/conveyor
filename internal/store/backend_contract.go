@@ -41,6 +41,7 @@ type Backend interface {
 	DecisionModeStore
 	InterviewStore
 	InterviewBuildStore
+	VerificationKitProposalStore
 	EnvironmentStore
 	FeedbackStore
 	ReportStore
