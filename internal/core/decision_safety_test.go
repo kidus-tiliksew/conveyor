@@ -273,12 +273,21 @@ func TestAssessDecisionSafetyKeepsSentencesApart(t *testing.T) {
 // toward the distance that a match can span.
 func TestAssessDecisionSafetyKeepsMatchBounds(t *testing.T) {
 	for text, stopped := range map[string]bool{
+		"Guests using the \"Ready? Go\" option can read every file.":  true,
+		"Guests using the “Ready! Go”\noption can read every file.":   true,
+		"Guests using the `Ready? Go` option can read every file.":    true,
+		"Guests (are they ready? Yes) can read every file.":           true,
+		"The reader says \"Hi guests. Bye\" and can read every file.": false,
+		"The \"Ready? Go\" option greets guests! Read every file.":    false,
+		// A list can finish the sentence that opens it.
+		"Guests can:\n- read every file":                       true,
 		"Guests open /files?view=all to read them.":            true,
 		"Guests\n" + strings.Repeat("x", 58) + "\nread files.": true,
 		"Guests\n" + strings.Repeat("x", 59) + "\nread files.": false,
 	} {
 		policy := AssessDecisionSafety(readerDecision(func(d *Decision) { d.Statement = text }), "app")
-		if slices.Contains(policy.Stops, DecisionStopDataAccess) != stopped {
+		policy.Modes = DecisionModes{Task: DecisionModeProductOnly}
+		if slices.Contains(policy.Stops, DecisionStopDataAccess) != stopped || stopped && policy.Refusal("") == "" {
 			t.Errorf("%q: policy=%+v", text, policy)
 		}
 	}

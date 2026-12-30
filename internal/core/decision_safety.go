@@ -207,9 +207,10 @@ func AssessDecisionSafety(d Decision, repository string) DecisionPolicy {
 var (
 	decisionBlankLines = regexp.MustCompile(`\n(?:[\t\v\f\r\p{Zs}]*\n)+`)
 	decisionLineWrap   = regexp.MustCompile(`[\t\v\f\r\p{Zs}]*\n[\t\v\f\r\p{Zs}]*`)
-	// A question or exclamation mark inside a word, as in a URL, ends nothing.
-	// Splitting there would hide an effect that the sentence states.
-	decisionSentenceEnd = regexp.MustCompile(`\.|[?!](?:[\t\v\f\r\p{Zs}]|$)`)
+	// A question or exclamation mark ends nothing inside a word, as in a URL, or
+	// inside quotes or parentheses, as in the name of a button. Splitting there
+	// would hide an effect that the sentence around it states.
+	decisionSentenceEnd = regexp.MustCompile("\"[^\"]*\"|“[^”]*”|`[^`]*`|\\([^()]*\\)" + `|\.|[?!](?:[\t\v\f\r\p{Zs}]|$)`)
 )
 
 // decisionSentences returns the sentences of each field in order, each on one
@@ -223,7 +224,13 @@ func decisionSentences(fields ...string) []string {
 		for _, paragraph := range decisionBlankLines.Split(field, -1) {
 			line := decisionLineWrap.ReplaceAllString(paragraph, " ")
 			// The line holds no other line break, so one can mark each end.
-			marked := decisionSentenceEnd.ReplaceAllString(line, "${0}\n")
+			marked := decisionSentenceEnd.ReplaceAllStringFunc(line, func(found string) string {
+				if strings.HasPrefix(found, "?") || strings.HasPrefix(found, "!") {
+					return found + "\n"
+				}
+				// A period ends a match everywhere, also inside quotes.
+				return strings.ReplaceAll(found, ".", ".\n")
+			})
 			sentences = append(sentences, strings.Split(marked, "\n")...)
 		}
 	}
