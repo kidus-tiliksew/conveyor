@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -218,6 +219,7 @@ func TestPlanMigratePrepareRefusesAnInvalidWorksheet(t *testing.T) {
 		"wrong parent":       {func(w *planWorksheet) { w.Stories[2].ParentID = "req-top" }, "is not below req-billing"},
 		"no parent":          {func(w *planWorksheet) { w.Stories[2].ParentID = "" }, "needs a parent_id"},
 		"renamed root":       {func(w *planWorksheet) { w.Stories[0].ID = "req-new" }, "must keep the id req-billing"},
+		"base copy name":     {func(w *planWorksheet) { w.Stories[2].ID = "req-pay.base" }, "names a base copy"},
 		"repeated story":     {func(w *planWorksheet) { w.Stories[2].ID = "req-pay" }, "two stories have the id req-pay"},
 	} {
 		var sheet planWorksheet
@@ -379,7 +381,10 @@ func TestPlanMigrateRefusesAStaleSource(t *testing.T) {
 }
 
 func TestPlanMigratePrepareKeepsWorkOutsideTheWorksheet(t *testing.T) {
-	s, dir := startMigration(t)
+	s, dir := planMigrateServer(t), filepath.Join(newPlanDraftDir(t), "[billing]")
+	if out, err := migrateRequirement(t, dir); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
 	sheet := splitWorksheet(t, dir)
 	mustPrepare(t, dir)
 	item := filepath.Join(dir, "req-billing", "wave-1", "requirements", "req-pay.md")
@@ -409,8 +414,15 @@ func TestPlanMigratePrepareKeepsWorkOutsideTheWorksheet(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	mustPrepare(t, dir)
-	if waves, _ := filepath.Glob(filepath.Join(dir, "req-billing", "wave-*", "requirements", "*.md")); len(waves) != 2 {
-		t.Fatalf("files=%v, want the root and its base copy", waves)
+	var files []string
+	_ = filepath.WalkDir(filepath.Join(dir, "req-billing"), func(path string, entry fs.DirEntry, _ error) error {
+		if strings.HasSuffix(path, ".md") {
+			files = append(files, filepath.Base(path))
+		}
+		return nil
+	})
+	if !slices.Equal(files, []string{"req-billing.base.md", "req-billing.md"}) {
+		t.Fatalf("files=%v, want the root and its base copy", files)
 	}
 	s.takePosts()
 	mustPushPlan(t, filepath.Join(dir, "req-billing", "wave-1"), PlanLayerRequirements)
@@ -510,6 +522,7 @@ func TestPlanCheckRequirementMetadata(t *testing.T) {
 		"a list on a creation": {"mode: create\nformat: story\n" + full, story, "has no old identifiers"},
 		"no list":              {"mode: revise\nbase_version: 1\nformat: story\n", story, "has no entry for AC-1.1"},
 		"a missing criterion":  {"mode: revise\nbase_version: 1\nformat: story\n" + strings.Replace(full, "target_criterion_id: AC-1.1", "target_criterion_id: AC-1.9", 1), story, "names AC-1.9, which req-area does not have"},
+		"a statement target":   {"mode: revise\nbase_version: 1\nformat: story\n" + strings.Replace(full, "target_criterion_id: AC-1.1", "target_criterion_id: REQ-1", 1), story, "names REQ-1, which req-area does not have"},
 		"a repeated source":    {"mode: revise\nbase_version: 1\nformat: story\n" + full + "  - {source_id: REQ-1, target_requirement_id: req-area}\n", story, "names REQ-1 more than once"},
 	} {
 		root := newPlanDraftDir(t)
@@ -522,7 +535,14 @@ func TestPlanCheckRequirementMetadata(t *testing.T) {
 			t.Fatalf("%s: err=%v, want %q in\n%s", name, err, tc.want, out)
 		}
 	}
+	// A converted requirement can drop a criterion that its list names.
 	root := newPlanDraftDir(t)
+	writePlanFile(t, root, "requirements/req-area.md", "---\nmode: revise\nbase_version: 2\nformat: story\n"+full+"---\n"+strings.ReplaceAll(story, "AC-1.1", "AC-1.2"))
+	writePlanFile(t, root, "requirements/req-area"+planBaseSuffix, story)
+	if lines, err := checkPlanLines(t, root); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(lines, "\n"))
+	}
+	root = newPlanDraftDir(t)
 	writePlanParentItem(t, root, PlanModeRevise, "req-item")
 	draft, _, err := ReadPlanDraft(t.Context(), root)
 	if err != nil {
@@ -684,6 +704,46 @@ func TestPlanMigrateDesignChecklist(t *testing.T) {
 	}
 	if posts := s.takePosts(); len(posts) != 0 {
 		t.Fatalf("migrate posted %v", posts)
+	}
+}
+
+// Text that only looks like the end of a code block must not hide what follows.
+func TestPlanChecklistRowsKeepACodeBlockWhole(t *testing.T) {
+	rows := planChecklistRows("component-a", 1, "# A\n\n```\none\n    ```\n# two\n```\n\nAfter.")
+	if len(rows) != 2 || !strings.Contains(rows[0].Text, "# two") || rows[1].Text != "After." {
+		t.Fatalf("rows=%+v", rows)
+	}
+}
+
+// A conversion written by hand waits for its parent like a prepared one.
+func TestPlanPushHandWrittenConversionWaitsForItsParent(t *testing.T) {
+	s, dir := startMigration(t)
+	s.propose("req-new-area", planParentText("req-new-area"), false)
+	sheet := readWorksheet(t, dir)
+	sheet.Stories = []planStory{planTestStory("req-billing", "", "Billing", []string{"REQ-1", "REQ-2", "REQ-3"},
+		planStoryCriterion{"AC-1.1", "The page shall list invoices.", []string{"AC-1.1", "AC-2.1", "AC-2.2"}})}
+	writeWorksheet(t, dir, sheet)
+	mustPrepare(t, dir)
+	wave := filepath.Join(dir, "req-billing", "wave-1")
+	if err := os.Remove(planMigrationWavePath(wave)); err != nil {
+		t.Fatal(err)
+	}
+	item := filepath.Join(wave, "requirements", "req-billing.md")
+	text, err := os.ReadFile(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(item, []byte(strings.Replace(string(text), "mode: revise", "mode: revise\nparent_id: req-new-area", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := pushPlan(t, wave, PlanLayerRequirements); err == nil || !strings.Contains(out, "a person must confirm the parent") {
+		t.Fatalf("err=%v\n%s", err, out)
+	}
+	if out, err := pushPlan(t, wave, PlanLayerRequirements, "--confirm"); err == nil || !strings.Contains(err.Error(), "does not apply to a migration draft") {
+		t.Fatalf("err=%v\n%s", err, out)
+	}
+	if posts := s.takePosts(); len(posts) != 0 {
+		t.Fatalf("a refused conversion posted %v", posts)
 	}
 }
 

@@ -367,7 +367,14 @@ func (c *planChecker) checkReplacement(item PlanItem, document pipeline.Requirem
 	if !criterion {
 		return
 	}
-	if entry.TargetRequirementID != item.ID {
+	if entry.TargetRequirementID == item.ID {
+		base, err := planRequirementContent(planItemBaseText(item))
+		if c.draft.Migration == nil && err == nil && core.ValidateRequirementStory(base.Statements) == nil {
+			// The base can be converted already. Its list then stays valid when a
+			// later revision drops the criterion, and only the server knows that.
+			return
+		}
+	} else {
 		drafted := c.draft.Item(entry.TargetRequirementID)
 		if len(drafted) != 1 || drafted[0].Kind != PlanKindRequirement {
 			return
@@ -378,7 +385,7 @@ func (c *planChecker) checkReplacement(item PlanItem, document pipeline.Requirem
 		}
 	}
 	for _, held := range document.Statements {
-		if slices.Contains(core.RequirementStatementIDs(held), entry.TargetCriterionID) {
+		if slices.ContainsFunc(held.AcceptanceCriteria, func(criterion core.AcceptanceCriterion) bool { return criterion.ID == entry.TargetCriterionID }) {
 			return
 		}
 	}

@@ -311,6 +311,8 @@ func (w planWorksheet) waves() ([][]planStory, []string) {
 		case !planMigrationIDPattern.MatchString(story.ID):
 			problems = append(problems, fmt.Sprintf("story %d has id %q, which is not one requirement ID", index+1, story.ID))
 			continue
+		case strings.HasSuffix(story.ID+".md", planBaseSuffix):
+			problems = append(problems, fmt.Sprintf("%s ends in .base, which names a base copy in a draft; choose another id", story.ID))
 		case index == 0 && story.ID != w.Source:
 			problems = append(problems, fmt.Sprintf("the first story must keep the id %s", w.Source))
 		case index == 0 && story.ParentID != "":
@@ -539,12 +541,16 @@ func (w planPreparedWave) write() error {
 // now. It refuses when a file was changed by hand, and when a file that would go
 // has a push record, because its proposal would lose its draft.
 func planStaleWaveFiles(root string, waves []planPreparedWave) ([]string, error) {
-	existing, err := filepath.Glob(filepath.Join(root, "wave-*"))
-	if err != nil {
+	existing, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	var stale []string
-	for _, dir := range existing {
+	for _, entry := range existing {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "wave-") {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
 		index := slices.IndexFunc(waves, func(wave planPreparedWave) bool { return wave.root == dir })
 		next := map[string][]byte{}
 		if index >= 0 {

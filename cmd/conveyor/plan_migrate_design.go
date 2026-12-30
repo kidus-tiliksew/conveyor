@@ -206,7 +206,8 @@ func planChecklistRows(id string, version int, content string) []planChecklistRo
 	for _, line := range strings.Split(content, "\n") {
 		if fence != "" {
 			block = append(block, line)
-			if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
+			// A marker with more than three spaces before it is text of the block.
+			if match := planChecklistFencePattern.FindStringSubmatch(line); match != nil && strings.HasPrefix(match[1], fence) && strings.Trim(strings.TrimSpace(line), fence[:1]) == "" {
 				fence = ""
 			}
 			continue

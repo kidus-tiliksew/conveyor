@@ -306,8 +306,8 @@ func (p *planPusher) checkParent(ctx context.Context, item PlanItem, actions map
 		case held.Archived:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which is archived", parent)
 			return nil
-		case p.draft.Migration != nil && held.CurrentVersion == 0:
-			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version; a person must confirm the parent before this wave", parent)
+		case p.draft.migrates() && held.CurrentVersion == 0:
+			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version; a person must confirm the parent before this conversion continues", parent)
 			return nil
 		case p.opts.Confirm && !inDraft && held.CurrentVersion == 0:
 			p.refuse(item.ID, planRuleParent, "names parent %s, which has no confirmed version, so --confirm cannot confirm this item", parent)
