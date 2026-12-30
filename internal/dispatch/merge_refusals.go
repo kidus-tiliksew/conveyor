@@ -137,6 +137,11 @@ func GateNotReadyRefusal(e *ErrGateMergeNotReady, taskID string, act MergeAct) *
 	case "CONFLICTING":
 		return core.NewRefusal(e, MergeConflictingCode, "The pull request has a merge conflict with its base branch.", unchanged,
 			core.OperatorStep(mergeConflictRequestChanges, "conveyor task request-changes "+taskID+" -f <feedback>"))
+	case MergeReadinessKitChanges:
+		if e.Kits != nil {
+			refusal := e.Kits.refusal(unchanged)
+			return core.NewRefusal(e, refusal.Code, refusal.Message, refusal.Unchanged, refusal.NextStep)
+		}
 	case "MERGED":
 		return core.NewRefusal(e, MergeAlreadyMergedCode, "The pull request is already merged.", unchanged, mergeStatusStep(taskID))
 	case "MERGED_HEAD_MISMATCH":

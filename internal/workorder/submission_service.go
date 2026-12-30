@@ -77,6 +77,13 @@ func (s *Service) SubmitForReviewWithOptions(ctx context.Context, id, session, h
 	err = s.Store.WithTaskSideEffectLock(lockCtx, order.TaskID, func(ctx context.Context) error {
 		var submitErr error
 		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, opts)
+		if submitErr == nil && result != nil && s.Dispatcher != nil {
+			// The session learns now that the merge will wait for a person. The
+			// submission stands either way.
+			if held := s.Dispatcher.SubmittedKitChanges(ctx, order.TaskID); held != nil {
+				result["verification_kit_changes"] = held
+			}
+		}
 		return submitErr
 	})
 	if err == nil && s.Dispatcher != nil {

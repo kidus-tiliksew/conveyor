@@ -224,13 +224,13 @@ func (d *Dispatcher) recordApprovalLocked(ctx context.Context, current core.Task
 		}
 		return evaluation, &RiskApprovalPending{Evaluation: evaluation, Reason: status.ProspectiveReason}
 	}
-	state, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
+	state, kits, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
 	if err != nil {
 		return evaluation, err
 	}
 	if state != "MERGEABLE" {
 		cause, causeErr := d.gateUnknownCause(ctx, current, pr, state)
-		return evaluation, &ErrGateMergeNotReady{State: state, Cause: cause, causeErr: causeErr}
+		return evaluation, &ErrGateMergeNotReady{State: state, Cause: cause, Kits: kits, causeErr: causeErr}
 	}
 	if evaluation.ReviewRound < 1 || evaluation.Head == "" || evaluation.Head != pr.HeadSHA {
 		return evaluation, &ErrGateMergeNotReady{State: "STALE"}

@@ -123,8 +123,17 @@ type Dispatcher struct {
 	// branchUpdates remembers the branch updates GitHub accepted, so that a
 	// tight retry does not ask again for the same head (AC-4.5).
 	branchUpdates branchUpdateCooldown
-	memoryQueue   chan queuedTask
-	durableQueue  bool
+	// KitApprovals reads the approved verification kits. New takes it from the
+	// store.
+	KitApprovals store.VerificationKitProposalStore
+	// DiscoverKits reads the kits that one commit declares, and MergeBase the
+	// commit that a head branched from. The merge guard compares approved kits
+	// with them. Injectable for tests.
+	DiscoverKits func(ctx context.Context, repo, revision string) github.VerificationDiscovery
+	MergeBase    func(ctx context.Context, repo, base, head string) (string, error)
+	kitSnapshots kitSnapshotCache
+	memoryQueue  chan queuedTask
+	durableQueue bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -139,6 +148,18 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		Now: func() time.Time { return time.Now().UTC() },
 	}
 	d.RedactionSecrets, _ = st.(redact.SecretSource)
+	d.KitApprovals, _ = st.(store.VerificationKitProposalStore)
+	d.DiscoverKits = func(ctx context.Context, repo, revision string) github.VerificationDiscovery {
+		workspace, _ := store.WorkspaceFromContext(ctx)
+		return d.appClient().DiscoverVerification(ctx, d.WorkspaceGitHubApps, workspace, repo, revision)
+	}
+	d.MergeBase = func(ctx context.Context, repo, base, head string) (string, error) {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return "", err
+		}
+		return github.MergeBase(forgeCtx, repo, base, head)
+	}
 	d.SubmissionPR = func(ctx context.Context, repo, branch string) (github.SubmissionPullRequest, error) {
 		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
 		if err != nil {
@@ -2014,7 +2035,7 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 		// readiness read (component-submission-merge invariant 65). A crate
 		// branch update that GitHub accepted leaves readiness pending until the
 		// new head arrives (AC-4.5).
-		if err := d.MergeApprovedTaskAutomatically(ctx, current); err != nil && !checkStatusDeferred(err) && !errors.Is(err, store.ErrRiskApprovalsRequired) && !errors.Is(err, ErrPolicyStatusUnpublished) && !errors.Is(err, ErrMergeReadinessPending) {
+		if err := d.MergeApprovedTaskAutomatically(ctx, current); err != nil && !checkStatusDeferred(err) && !errors.Is(err, store.ErrRiskApprovalsRequired) && !errors.Is(err, ErrPolicyStatusUnpublished) && !errors.Is(err, ErrMergeReadinessPending) && !errors.Is(err, ErrKitChangeHeld) {
 			return err
 		} else if err != nil {
 			log.Printf("[task %s] automatic merge after approval: %v", task.ID, err)
