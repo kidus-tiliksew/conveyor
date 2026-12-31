@@ -24,6 +24,7 @@ import { ReplyPage } from './pages/reply'
 import { RequirementsPage } from './pages/requirements'
 import { SettingsPage } from './pages/settings'
 import { SignInPage } from './pages/sign-in'
+import { StartPage, validateStartSearch } from './pages/start'
 import { SystemDesignPage } from './pages/system-design'
 import { TaskFullPage } from './pages/task-full'
 import { WorkspacePage } from './pages/workspace'
@@ -221,6 +222,14 @@ const systemDesignRoute = createRoute({
   }),
   component: SystemDesignPage,
 })
+// The Start interview fills the screen, but stays inside the workspace address
+// and the signed-in shell. `interview` names the saved draft to resume.
+const startRoute = createRoute({
+  getParentRoute: () => workspaceLayoutRoute,
+  path: '/start',
+  validateSearch: validateStartSearch,
+  component: StartPage,
+})
 // The Decisions surface and each decision's page
 // (req-document-operating-surfaces REQ-7, REQ-8).
 const decisionsRoute = createRoute({
@@ -330,6 +339,7 @@ const routeTree = rootRoute.addChildren([
     activityRedirectRoute,
     workspaceRoute,
     requirementsRoute,
+    startRoute,
     systemDesignRoute,
     decisionsRoute,
     decisionDetailRoute,

@@ -3,12 +3,14 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
@@ -53,7 +55,7 @@ func TestEnvironmentMigrationIntegration(t *testing.T) {
 		_, err := st.pool.Exec(ctx, `INSERT INTO events(workspace_id,kind,actor_id,actor_role,payload_json) VALUES('environments',$1,'system','system','{}')`, kind)
 		return err
 	}
-	for _, kind := range []string{store.EnvironmentCreatedEvent, store.EnvironmentUpdatedEvent, store.EnvironmentArchivedEvent, store.EnvironmentRestoredEvent, store.EnvironmentKeyIssuedEvent, store.EnvironmentKeyRevokedEvent, store.EnvironmentSuggestionIgnoredEvent, store.CrateCreatedEvent, "config.updated"} {
+	for _, kind := range []string{store.EnvironmentCreatedEvent, store.EnvironmentUpdatedEvent, store.EnvironmentArchivedEvent, store.EnvironmentRestoredEvent, store.EnvironmentKeyIssuedEvent, store.EnvironmentKeyRevokedEvent, store.EnvironmentSuggestionIgnoredEvent, store.EnvironmentProposedEvent, store.EnvironmentProposalApprovedEvent, store.EnvironmentProposalRejectedEvent, store.CrateCreatedEvent, "config.updated"} {
 		if err := insertEvent(kind); err != nil {
 			t.Fatalf("kind %s refused: %v", kind, err)
 		}
@@ -139,5 +141,74 @@ func TestEnvironmentAuditFailureRollsBackIntegration(t *testing.T) {
 	var ignored int
 	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM environment_suggestions`).Scan(&ignored); err != nil || ignored != 0 {
 		t.Fatalf("suggestion rows=%d err=%v, want none", ignored, err)
+	}
+}
+
+const environmentProposalsMigrationVersion = 223
+
+// TestEnvironmentProposalsMigrationIntegration upgrades a stored environment,
+// keeps the values that the tables refuse out of them, and proves that a failed
+// event takes a decision, its key, and its proposal back with it.
+func TestEnvironmentProposalsMigrationIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, environmentProposalsMigrationVersion-1)
+	ctx := store.WithActor(store.WithWorkspace(t.Context(), "environments"), store.Actor{ID: "user:usr-environments", Role: core.ActorHuman})
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "environments"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO environments(workspace_id,id,name,name_fold,tracked_branches,github_environments,timing_window_minutes,created_by,created_at) VALUES('environments','env-stored','Stored',$1,'{}','[]',60,'system',now())`, store.EnvironmentFold("Stored")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		// The second pass is a repeated startup.
+		if err := migrateControlPlaneToVersion(ctx, st.pool, environmentProposalsMigrationVersion); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, err := st.ListEnvironments(ctx, store.EnvironmentListQuery{})
+	if err != nil || len(records) != 1 || records[0].PreviewURL != "" || records[0].AutoFixEnabled {
+		t.Fatalf("upgraded environments = %+v, %v", records, err)
+	}
+	var link *string
+	if err := st.pool.QueryRow(ctx, `SELECT preview_url FROM environments WHERE id='env-stored'`).Scan(&link); err != nil || link != nil {
+		t.Fatalf("upgraded link = %v, %v", link, err)
+	}
+	digest := strings.Repeat("1", 64)
+	for name, args := range map[string][]any{
+		"kind":                {"environments", "envp_a", "delete", "env-stored", "{}", digest, "pending", "", nil, ""},
+		"no target":           {"environments", "envp_a", "issue_key", nil, "{}", digest, "pending", "", nil, ""},
+		"target of a create":  {"environments", "envp_a", "create_environment", "env-stored", "{}", digest, "pending", "", nil, ""},
+		"missing target":      {"environments", "envp_a", "issue_key", "env-missing", "{}", digest, "pending", "", nil, ""},
+		"list payload":        {"environments", "envp_a", "issue_key", "env-stored", "[]", digest, "pending", "", nil, ""},
+		"digest":              {"environments", "envp_a", "issue_key", "env-stored", "{}", "abc", "pending", "", nil, ""},
+		"undecided approval":  {"environments", "envp_a", "issue_key", "env-stored", "{}", digest, "approved", "", nil, ""},
+		"decision on pending": {"environments", "envp_a", "issue_key", "env-stored", "{}", digest, "pending", "user:a", time.Now(), ""},
+		"result on rejection": {"environments", "envp_a", "issue_key", "env-stored", "{}", digest, "rejected", "user:a", time.Now(), "envkey_a"},
+		"workspace":           {"missing", "envp_a", "create_environment", nil, "{}", digest, "pending", "", nil, ""},
+	} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO environment_proposals (workspace_id, id, kind, environment_id, payload, request_digest, proposed_by, created_at, state, decided_by, decided_at, result_key_id) VALUES ($1, $2, $3, $4, $5::text::jsonb, $6, 'user:a', now(), $7, $8, $9, $10)`, args...); err == nil {
+			t.Errorf("%s: the table took the row", name)
+		}
+	}
+	proposed, _, err := st.CreateEnvironmentProposal(ctx, store.EnvironmentProposalInput{RequestID: "issue", Kind: store.EnvironmentProposalIssueKey, EnvironmentID: "env-stored", Payload: store.EnvironmentProposalPayload{Label: "watcher"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The key's own event passes and the decision's event fails, so the failure
+	// comes after every write of the effect.
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE events ADD CONSTRAINT proposal_events_refused CHECK (kind NOT IN ('environment.proposed', 'environment.proposal_approved')) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateEnvironmentProposal(ctx, store.EnvironmentProposalInput{RequestID: "other", Kind: store.EnvironmentProposalIssueKey, EnvironmentID: "env-stored", Payload: store.EnvironmentProposalPayload{Label: "other"}}); err == nil {
+		t.Fatal("a proposal without its event succeeded")
+	}
+	if outcome, err := st.DecideEnvironmentProposal(ctx, store.EnvironmentProposalDecision{ProposalID: proposed.ID, Digest: proposed.Digest, State: store.EnvironmentProposalApproved}); err == nil || outcome.Key != nil {
+		t.Fatal("a decision without its event succeeded")
+	}
+	stored, err := st.ListEnvironmentRecords(ctx, store.EnvironmentListQuery{})
+	if err != nil || len(stored) != 1 || len(stored[0].Keys) != 0 {
+		t.Fatalf("after failed events: %+v, %v", stored, err)
+	}
+	if page, err := st.ListEnvironmentProposals(ctx, store.EnvironmentProposalQuery{}); err != nil || page.Total != 1 || page.Items[0].State != store.EnvironmentProposalPending {
+		t.Fatalf("after failed events: %+v, %v", page, err)
 	}
 }

@@ -98,9 +98,10 @@ func TestMCPListEnvironments(t *testing.T) {
 	refusalAs(t, h.server.Handler(), viewer, "list_environments", map[string]any{"workspace_id": "alpha"})
 }
 
-// TestMCPHasOneEnvironmentTool proves that no MCP tool creates or edits an
-// environment or a key, and that the one read is declared read-only.
-func TestMCPHasOneEnvironmentTool(t *testing.T) {
+// TestMCPEnvironmentToolsChangeNoEnvironment proves that no MCP tool creates or
+// edits an environment or a key. The two reads are declared read-only, and the
+// one other tool stores a proposal that waits for a person.
+func TestMCPEnvironmentToolsChangeNoEnvironment(t *testing.T) {
 	t.Parallel()
 	h := newEnvironmentHarness(t)
 	response := h.do(h.manager(), http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
@@ -120,15 +121,16 @@ func TestMCPHasOneEnvironmentTool(t *testing.T) {
 	decodeEnvironmentBody(t, response, &envelope)
 	found := 0
 	for _, tool := range envelope.Result.Tools {
-		if !strings.Contains(tool.Name, "environment") {
+		if !strings.Contains(tool.Name, "environment") || tool.Name == mcpProposeEnvironmentChange {
 			continue
 		}
 		found++
-		if tool.Name != "list_environments" || !tool.Annotations["readOnlyHint"] || tool.Annotations["destructiveHint"] || !slices.Equal(tool.InputSchema.Required, []string{"workspace_id"}) || len(tool.InputSchema.Properties) != 4 || tool.InputSchema.AdditionalProperties {
+		properties := map[string]int{"list_environments": 4, mcpListEnvironmentProposals: 5}[tool.Name]
+		if properties == 0 || !tool.Annotations["readOnlyHint"] || tool.Annotations["destructiveHint"] || !slices.Equal(tool.InputSchema.Required, []string{"workspace_id"}) || len(tool.InputSchema.Properties) != properties || tool.InputSchema.AdditionalProperties {
 			t.Fatalf("environment tool = %+v", tool)
 		}
 	}
-	if found != 1 {
-		t.Fatalf("%d environment tools, want one", found)
+	if found != 2 {
+		t.Fatalf("%d environment reads, want two", found)
 	}
 }

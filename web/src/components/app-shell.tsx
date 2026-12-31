@@ -433,6 +433,12 @@ function isCratesPath(pathname: string) {
 }
 
 // The two Forum routes, the only place Forum reads refresh from the stream.
+// The Start interview shows one question at a time, so it takes the whole
+// screen. Its own bar holds the way back.
+function isStartPath(pathname: string) {
+  return /^\/start\/?$/.test(workspacePagePath(pathname))
+}
+
 function isForumPath(pathname: string) {
   const path = workspacePagePath(pathname)
   return path === '/forum' || path.startsWith('/forum/')
@@ -590,6 +596,15 @@ function AuthenticatedAppShell() {
 function ShellFrame({ wide }: { wide: boolean }) {
   const { workspace, mainRef } = useWorkspaceSelection()
   const signOutRequest = useSignOutRequest()
+  // An address outside the memberships keeps the rail, which offers the way out.
+  const onStart = useRouterState({ select: (state) => isStartPath(state.location.pathname) })
+  if (onStart && workspace) {
+    return (
+      <main ref={mainRef} className="h-dvh overflow-hidden bg-background outline-none">
+        <Outlet />
+      </main>
+    )
+  }
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background lg:flex-row lg:bg-rail">
       {wide ? (

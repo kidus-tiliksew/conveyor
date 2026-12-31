@@ -121,7 +121,11 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 			overview[kind] = page
 		}
 	}
-	writeJSON(w, 200, map[string]any{"head_sha": core.VerifyStageHead(task), "current_context_id": current, "contexts": contexts, "overview": overview})
+	response := map[string]any{"head_sha": core.VerifyStageHead(task), "current_context_id": current, "contexts": contexts, "overview": overview}
+	if previews := s.verificationTaskPreviews(r.Context(), task.Repo); len(previews) > 0 {
+		response["environment_previews"] = previews
+	}
+	writeJSON(w, 200, response)
 }
 
 func (s *Server) getTaskVerificationPage(w http.ResponseWriter, r *http.Request) {

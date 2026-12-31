@@ -9,7 +9,7 @@ import { CreateWorkspaceForm } from './create-workspace-form'
 // workspace data, so it opens over the shell alone, and every "create
 // workspace" affordance links here. Closing returns to the previous address,
 // or resolves the unscoped home for a direct visit; creating opens the new
-// workspace's Board. A direct visit follows the same creation right as those
+// workspace's Start interview, which a person can skip to reach the Board. A direct visit follows the same creation right as those
 // affordances: the form renders only once the unscoped read allows it, so a
 // caller without the right sees why instead of a form that can only fail
 // (component-web-dashboard).

@@ -115,6 +115,9 @@ var f41292Capabilities = map[string]core.Capability{
 	"save_interview":   core.CapabilityProposeDocuments,
 
 	"propose_verification_kit": core.CapabilityProposeDocuments,
+
+	"propose_environment_change": core.CapabilityProposeDocuments,
+	"list_environment_proposals": core.CapabilityViewWorkspace,
 }
 
 // f41292Check is one workspace authorization and its answer.
@@ -675,25 +678,26 @@ func TestMCPAdmissionF41292Revoke(t *testing.T) {
 
 // f41292ReadArgs holds valid arguments for every read tool, written by hand.
 var f41292ReadArgs = map[string]map[string]any{
-	"get_board":             {},
-	"get_crate":             {"crate_id": "crate"},
-	"get_decision":          {"decision_id": "DEC-1"},
-	"get_document":          {"kind": "system_design", "document_id": "component-read"},
-	"get_lineage":           {"root_type": "task", "root_id": "task"},
-	"get_task":              {"task_id": "task"},
-	"get_task_context":      {"task_id": "task"},
-	"list_crates":           {},
-	"list_decisions":        {},
-	"list_document_events":  {"kind": "system_design", "document_id": "component-read"},
-	"list_documents":        {"kind": "system_design"},
-	"list_environments":     {},
-	"list_feedback_reports": {},
-	"list_operator_inbox":   {},
-	"list_repositories":     {},
-	"list_task_events":      {"task_id": "task"},
-	"list_tasks":            {},
-	"list_workspaces":       {},
-	"search_documents":      {"query": "read"},
+	"get_board":                  {},
+	"get_crate":                  {"crate_id": "crate"},
+	"get_decision":               {"decision_id": "DEC-1"},
+	"get_document":               {"kind": "system_design", "document_id": "component-read"},
+	"get_lineage":                {"root_type": "task", "root_id": "task"},
+	"get_task":                   {"task_id": "task"},
+	"get_task_context":           {"task_id": "task"},
+	"list_crates":                {},
+	"list_decisions":             {},
+	"list_document_events":       {"kind": "system_design", "document_id": "component-read"},
+	"list_documents":             {"kind": "system_design"},
+	"list_environments":          {},
+	"list_environment_proposals": {},
+	"list_feedback_reports":      {},
+	"list_operator_inbox":        {},
+	"list_repositories":          {},
+	"list_task_events":           {"task_id": "task"},
+	"list_tasks":                 {},
+	"list_workspaces":            {},
+	"search_documents":           {"query": "read"},
 }
 
 // f41292MemberTrap counts the two membership calls a read may make. Any other
