@@ -505,7 +505,7 @@ func (l *workspaceLifecycle) polled(context.Context) ([]string, error) {
 func (l *workspaceLifecycle) pollIssues(poll func(context.Context)) func(context.Context) {
 	return func(ctx context.Context) {
 		id, _ := store.WorkspaceFromContext(ctx)
-		_ = l.background(id, func(ctx context.Context) error {
+		_ = l.background(ctx, id, func(ctx context.Context) error {
 			poll(ctx)
 			return nil
 		})
@@ -513,18 +513,22 @@ func (l *workspaceLifecycle) pollIssues(poll func(context.Context)) func(context
 }
 
 // background runs one piece of work in the workspace's current run. It does
-// nothing for a workspace that does not run here or that is archived now.
-func (l *workspaceLifecycle) background(id string, work func(context.Context) error) error {
+// nothing for a workspace that does not run here or that is archived now. The work
+// ends with the run and also with ctx, which holds the caller's own time limit.
+func (l *workspaceLifecycle) background(ctx context.Context, id string, work func(context.Context) error) error {
 	run := l.use(id)
 	if run == nil {
 		return nil
 	}
 	defer run.work.Done()
-	ctx, open, err := l.accept(run.ctx, id)
+	bounded, cancel := context.WithCancel(run.ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	accepted, open, err := l.accept(bounded, id)
 	if err != nil || !open {
 		return err
 	}
-	return store.RunWorkspaceWork(store.WithWorkspace(ctx, id), work)
+	return store.RunWorkspaceWork(store.WithWorkspace(accepted, id), work)
 }
 
 // defaultWorkspaceStore is what a server start reads of its default workspace.

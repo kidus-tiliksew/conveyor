@@ -133,12 +133,13 @@ func (s *Subscription) deliver(n Notice) {
 	}
 }
 
-// merge folds two notices for the same subscriber. A wildcard wins, and two
+// merge folds two notices for the same subscriber. A wildcard wins, two
+// workspaces become every workspace so that neither is lost, and two
 // deadlines keep the earlier known time; an unknown time means "re-read now".
 func merge(pending, next Notice) Notice {
 	out := pending
-	if next.Workspace == "" {
-		out.Workspace = ""
+	if next.Workspace != out.Workspace {
+		out.Workspace, out.TaskID = "", ""
 	}
 	if next.TaskID != out.TaskID {
 		out.TaskID = ""

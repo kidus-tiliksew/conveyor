@@ -2100,3 +2100,25 @@ func (g *gateRig) dispatchesPerIntake() int {
 	}
 	return 0
 }
+
+// Background work ends at the caller's own time limit, although its workspace
+// still runs, and the caller learns that it did not finish.
+func TestBackgroundWorkKeepsTheCallersLimit(t *testing.T) {
+	r := newLifecycleRig(t, rigOptions{})
+	r.awaitRunning()
+	limited, cancel := context.WithTimeout(r.ctx, 10*time.Millisecond)
+	defer cancel()
+	err := r.lifecycle.background(limited, "alpha", func(ctx context.Context) error {
+		if workspace, _ := store.WorkspaceFromContext(ctx); workspace != "alpha" {
+			t.Errorf("workspace=%q", workspace)
+		}
+		received(t, "the end of the limited work", ctx.Done())
+		return ctx.Err()
+	})
+	if err == nil || store.WorkspaceWorkOver(err) {
+		t.Fatalf("err=%v, want the ended limit and no archive", err)
+	}
+	if err := r.lifecycle.background(r.ctx, "alpha", func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		t.Fatalf("the workspace stopped with the work: %v", err)
+	}
+}

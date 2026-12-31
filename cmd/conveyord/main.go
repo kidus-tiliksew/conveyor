@@ -456,7 +456,7 @@ func main() {
 		workspaces.fallback = gitHubFallback
 		workspaces.started = fixes.wake
 		go fixes.run(ctx, func(ctx context.Context, workspace string) (next time.Time, err error) {
-			err = workspaces.background(workspace, func(ctx context.Context) error {
+			err = workspaces.background(ctx, workspace, func(ctx context.Context) error {
 				next, err = srv.RunAutomaticFixes(ctx, time.Now().UTC())
 				return err
 			})

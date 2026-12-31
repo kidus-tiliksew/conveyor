@@ -53,6 +53,29 @@ func TestAutoFixRunner(t *testing.T) {
 	expect("task change", "alpha", answer{})
 	hub.Publish(changes.Notice{Kind: changes.Workspace})
 	expect("change of every workspace", "alpha", answer{})
+	// Two workspaces change while a pass runs. Both get theirs.
+	runner.wake("beta")
+	select {
+	case <-passes:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no pass of the second workspace")
+	}
+	hub.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Workspace})
+	hub.Publish(changes.Notice{Workspace: "beta", Kind: changes.Workspace})
+	answers <- answer{}
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case got := <-passes:
+			seen[got] = true
+			answers <- answer{}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("passes=%v, want both workspaces", seen)
+		}
+	}
+	if !seen["alpha"] || !seen["beta"] {
+		t.Fatalf("passes=%v, want both workspaces", seen)
+	}
 	hub.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Deadline})
 	select {
 	case got := <-passes:
