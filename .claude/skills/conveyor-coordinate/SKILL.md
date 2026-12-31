@@ -44,6 +44,8 @@ reports an unavailable host, harness, or model as a blocker. Threads never write
 a stage preference. The coordinator records only
 routine decisions within the scope the operator delegated, with the operator's
 own credential, and brings product, scope, risk, validation-waiver,
-finding-dispute, and operator-reserved decisions to the operator. The first sentence of every
+finding-dispute, and operator-reserved decisions to the operator. It never decides an environment
+proposal and never changes an automatic fix policy: a workspace manager does
+both outside work-order and Companion sessions. The first sentence of every
 progress message, decision reason, and review summary says in plain language
 what happened and what happens next, with no internal identifiers.

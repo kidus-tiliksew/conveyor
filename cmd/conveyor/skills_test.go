@@ -17,6 +17,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/releaseinfo"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	embeddedpack "github.com/kidus-tiliksew/conveyor/pack"
 )
 
@@ -3749,6 +3750,57 @@ func TestSkillsShipSafetyStopsAndDurableChoices(t *testing.T) {
 		"conveyor-plan/conveyor-planning.md":         slices.Concat([]string{acts, "A document or decision that describes an act does not clear a stop, also after a person confirms it."}, forms, durable),
 		"conveyor-coordinate/conveyor-coordinate.md": slices.Concat([]string{acts}, forms, []string{"Delegated scope, a gate that is off, or an approved plan does not answer that question."}),
 		"conveyor-kit-verify/conveyor-kit-verify.md": slices.Concat(list, forms, []string{"the question in `required_action`", "stays the one exception", "A mention is not consent.", "explicit recorded answer that authorizes this specific act clears a stop", "covers only the scope that the person intended", "An answer for one run does not cover a retry.", "When only its retry is stopped, do not start the retry.", "Record no decision and answer no stop."}),
+	} {
+		for _, destination := range destinations {
+			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			normalized := strings.Join(strings.Fields(string(data)), " ")
+			for _, want := range required {
+				if !strings.Contains(normalized, want) {
+					t.Errorf("%s installed %s lacks %q", destination.tool.name, name, want)
+				}
+			}
+		}
+	}
+}
+
+// Each installed skill that can propose an environment change states who decides
+// it, that consent runs nothing, and that no key value reaches an agent.
+func TestSkillsShipEnvironmentProposalLimits(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	playbook := []string{
+		"### Propose an environment, a deploy pipeline, or a watcher",
+		"`list_environments`", "`list_environment_proposals`", "`propose_environment_change`", "`request_id`",
+		"Never approve or dismiss a proposal, and never call the decision route or the automatic fix route.",
+		"outside a work-order session and outside a Companion connection",
+		"- spending", "external credential", "production deploy",
+		"names of files or settings, never their values",
+		"**Consent is not execution.**",
+		"The policy is off in a new environment.",
+		"A message from a reply link never starts one.",
+		"a person's merge approval",
+		"Agents only read reports and links.",
+	}
+	// Every kind that the server takes has a row in the table.
+	for _, kind := range store.EnvironmentProposalKinds {
+		playbook = append(playbook, "| `"+string(kind)+"` |")
+	}
+	for name, required := range map[string][]string{
+		"conveyor-work/conveyor-work.md": playbook,
+		"conveyor-work/SKILL.md":         {"Never decide a proposal or change the automatic fix policy.", "Consent runs nothing, and no key value enters a prompt or a message."},
+		"conveyor-coordinate/conveyor-coordinate.md": {
+			"Delegated scope never covers the decision, in any decision mode",
+			"Never approve or dismiss an environment proposal, and never change the automatic fix policy.",
+			"Never ask for a key value", "Start no fix task to get around the pause.",
+		},
+		"conveyor-coordinate/SKILL.md": {"It never decides an environment proposal and never changes an automatic fix policy"},
 	} {
 		for _, destination := range destinations {
 			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(name)))

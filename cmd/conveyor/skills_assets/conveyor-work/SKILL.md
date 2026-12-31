@@ -44,6 +44,12 @@ effect or the owner, do not act. In Product-only mode, ask in product terms
 alone. In Ask and Auto modes, also name a specific alternative and its
 engineering cost or benefit before the question. Follow
 the playbook section "Stop for a person at a safety stop".
+Propose an environment, a key, a preview link, a deploy pipeline, or a watcher
+only with `propose_environment_change`. Never decide a proposal or change the
+automatic fix policy. A workspace manager does both outside work-order and
+Companion sessions. Consent runs nothing, and no key value enters a prompt or a
+message. Follow the playbook section "Propose an environment, a deploy pipeline,
+or a watcher".
 Give each lasting engineering choice a clean module boundary that scales without
 a rewrite of its callers.
 
