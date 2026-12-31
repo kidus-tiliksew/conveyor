@@ -3,11 +3,15 @@ import { cn } from '../../lib/utils'
 export function Switch({
   checked,
   onChange,
+  disabled,
   'aria-label': ariaLabel,
+  'aria-describedby': ariaDescribedBy,
 }: {
   checked: boolean
   onChange: (value: boolean) => void
+  disabled?: boolean
   'aria-label'?: string
+  'aria-describedby'?: string
 }) {
   return (
     <button
@@ -15,9 +19,11 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      aria-describedby={ariaDescribedBy}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(
-        'relative h-[18px] w-8 shrink-0 rounded-full transition-colors pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1.5 pointer-coarse:after:-inset-y-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary',
+        'relative h-[18px] w-8 shrink-0 rounded-full transition-colors pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1.5 pointer-coarse:after:-inset-y-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50',
         checked ? 'bg-primary-fill' : 'bg-switch-off',
       )}
     >

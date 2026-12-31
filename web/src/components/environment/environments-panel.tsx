@@ -19,13 +19,17 @@ import type {
 import { absoluteTime, actorName, relativeTime } from '../../lib/utils'
 import { workspaceMembersQueryOptions } from '../app-shell'
 import { liveStatusInterval } from '../feedback/live-status'
+import { PreviewLink } from '../feedback/environment-previews'
 import { WatcherState } from '../feedback/watcher-state'
 import { withQuerySignal } from '../task/use-task-detail'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
+import { AutoFixControl } from './auto-fix-control'
 import { EnvironmentFormDialog, type EnvironmentFormSeed } from './environment-form'
 import { IssueKeyDialog, RevokeKeyDialog } from './environment-key-dialog'
+import { EnvironmentProposals } from './environment-proposals'
+import { refreshEnvironmentReads } from './refresh'
 
 // The most keys an environment holds that are not revoked
 // (component-environments invariant 12).
@@ -99,7 +103,7 @@ export function EnvironmentsPanel({
   // unchanged. A failed refresh keeps the last served rows on screen with the
   // failure above them.
   void active.dataUpdatedAt
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ['environments', workspace] })
+  const refresh = () => refreshEnvironmentReads(queryClient, workspace)
   const setArchived = useMutation({
     mutationFn: ({ environment, archived }: { environment: EnvironmentRecord; archived: boolean }) =>
       updateEnvironment(workspace, environment.id, { archived }),
@@ -143,6 +147,12 @@ export function EnvironmentsPanel({
         )}
       </div>
 
+      <EnvironmentProposals
+        workspace={workspace}
+        canManage={canManage}
+        environments={[...(active.data ?? []), ...(archived.data ?? [])]}
+      />
+
       {active.isPending && <p className="text-sm text-muted">Loading environments…</p>}
       {active.isError && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-md bg-failure-soft px-3 py-2 text-sm">
@@ -167,6 +177,7 @@ export function EnvironmentsPanel({
       {active.data?.map((environment) => (
         <EnvironmentCard
           key={environment.id}
+          workspace={workspace}
           environment={environment}
           canManage={canManage}
           members={members.data}
@@ -218,6 +229,7 @@ export function EnvironmentsPanel({
           {archived.data?.map((environment) => (
             <EnvironmentCard
               key={environment.id}
+              workspace={workspace}
               environment={environment}
               canManage={canManage}
               members={members.data}
@@ -271,6 +283,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function EnvironmentCard({
+  workspace,
   environment,
   canManage,
   members,
@@ -282,6 +295,7 @@ function EnvironmentCard({
   pending,
   error,
 }: {
+  workspace: string
   environment: EnvironmentRow
   canManage: boolean
   members: WorkspaceMembership[] | undefined
@@ -373,6 +387,16 @@ function EnvironmentCard({
           </Fact>
           <Fact label="Timing window">
             {environment.timing_window_minutes} {environment.timing_window_minutes === 1 ? 'minute' : 'minutes'}
+          </Fact>
+          <Fact label="Preview link">
+            {environment.preview_url ? (
+              <PreviewLink name={environment.name} url={environment.preview_url} />
+            ) : (
+              <span className="text-muted">None</span>
+            )}
+          </Fact>
+          <Fact label="Automatic fixes">
+            <AutoFixControl workspace={workspace} environment={environment} canManage={canManage} />
           </Fact>
           {!environment.archived && (
             <>

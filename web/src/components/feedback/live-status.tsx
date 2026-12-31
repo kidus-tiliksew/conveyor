@@ -9,6 +9,7 @@ import { useWorkspaceSelection } from '../app-shell'
 import { withQuerySignal } from '../task/use-task-detail'
 import { AnchoredPopover } from '../ui/anchored-popover'
 import { Badge } from '../ui/badge'
+import { EnvironmentPreviews } from './environment-previews'
 import { LIVE_STATUS_REFRESH_MS, useLiveStatusRefresh } from './use-live-status-refresh'
 import { WatcherState } from './watcher-state'
 
@@ -54,10 +55,13 @@ function ServedTime({ value }: { value: string }) {
  * renders nothing, so a workspace with no environment shows the page as before.
  * The lines are records to read: no delivery or gate control reads them
  * (req-production-feedback AC-11.1).
+ *
+ * The same read serves the preview links of a task in any state, so a task that
+ * is not merged shows its links and no status line. Links alone start no timer.
  */
-export function TaskLiveStatus({ taskId }: { taskId: string }) {
+export function TaskLiveStatus({ taskId, merged }: { taskId: string; merged: boolean }) {
   const { workspace } = useWorkspaceSelection()
-  const queryKey = taskLiveStatusQueryKey(workspace, taskId)
+  const queryKey = taskLiveStatusQueryKey(workspace, taskId, merged)
   const statuses = useQuery({
     queryKey,
     queryFn: (context) => withQuerySignal(context, (signal) => fetchTaskLiveStatus(workspace, taskId, signal)),
@@ -70,14 +74,14 @@ export function TaskLiveStatus({ taskId }: { taskId: string }) {
   // read, so their relative times stay current even when the answer is
   // unchanged. A failed read keeps the last served lines.
   void statuses.dataUpdatedAt
-  const lines = statuses.data?.environments ?? []
+  const lines = merged ? (statuses.data?.environments ?? []) : []
   // While the answer is pending, the read runs again after 10 seconds, at
   // most six times in a row, and otherwise every 60 seconds while a line
   // shows (component-production-feedback invariant 23).
   useLiveStatusRefresh({
     queryKey,
     shown: lines.length,
-    pending: statuses.data?.environments_pending === true,
+    pending: merged && statuses.data?.environments_pending === true,
     hasAnswer: statuses.data !== undefined,
     dataUpdatedAt: statuses.dataUpdatedAt,
     errorUpdatedAt: statuses.errorUpdatedAt,
@@ -93,17 +97,21 @@ export function TaskLiveStatus({ taskId }: { taskId: string }) {
     refetchOnWindowFocus: false,
     refetchInterval: lines.length > 0 ? LIVE_STATUS_REFRESH_MS : false,
   })
-  if (lines.length === 0) return null
   const rows = new Map((environments.data ?? []).map((row) => [row.id, row]))
   return (
-    <section aria-label="Live status" data-task-live-status className="mt-4">
-      <h3 className="text-[11px] font-medium uppercase tracking-wide text-faint">Live status</h3>
-      <ul className="mt-1.5 divide-y divide-border rounded-md border border-border">
-        {lines.map((line) => (
-          <TaskLiveLine key={line.environment.id} line={line} row={rows.get(line.environment.id)} />
-        ))}
-      </ul>
-    </section>
+    <>
+      {lines.length > 0 && (
+        <section aria-label="Live status" data-task-live-status className="mt-4">
+          <h3 className="text-[11px] font-medium uppercase tracking-wide text-faint">Live status</h3>
+          <ul className="mt-1.5 divide-y divide-border rounded-md border border-border">
+            {lines.map((line) => (
+              <TaskLiveLine key={line.environment.id} line={line} row={rows.get(line.environment.id)} />
+            ))}
+          </ul>
+        </section>
+      )}
+      <EnvironmentPreviews previews={statuses.data?.environment_previews} className="mt-4" />
+    </>
   )
 }
 

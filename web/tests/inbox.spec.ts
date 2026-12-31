@@ -7,6 +7,7 @@ import { parkedRecoverEffect, startOverEffect } from './helpers/next-action-stub
 import { noInsightDocuments } from './helpers/requirement-impact'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
 import { fixStatus, fixTask, report as reportFixture } from './reports-fixtures'
+import { captureWidths } from './helpers/visual-check'
 
 // The operator inbox (feature-operator-next-action NA-6; REQ-2) over stubbed
 // GET /v1/next-actions, GET /v1/tasks/{id}/next-action and the retired
@@ -2593,6 +2594,24 @@ test.describe('reports from production in the Inbox', () => {
       await expect(detail.locator(`[data-report-card="${REPORT_B}"] [data-report-fix-status]`)).toContainText(
         'Fix status: The latest entry is from a build without the fix. The fix went live',
       )
+    })
+    await test.step('a pause of the automatic fixes shows beside any reason', async () => {
+      const paused = 'Automatic fixes stopped. A person must review this report.'
+      const pause = { auto_fix_paused: true, auto_fix_failure_count: 2, in_inbox_since: '2026-11-27T11:00:00Z' }
+      replaceReport(fixture, servedReport(REPORT_A, { ...pause, in_inbox_reason: 'auto_fix_paused' }))
+      replaceReport(fixture, servedReport(REPORT_B, { ...pause, in_inbox_reason: 'reopened' }))
+      await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
+      await expect(reportRow(page, REPORT_A)).toHaveCount(1)
+      await expect(reportRow(page, REPORT_A).locator('[data-row-reason]')).toHaveText(paused)
+      await expect(reportRow(page, REPORT_B).locator('[data-row-reason]')).toHaveText(
+        `A new entry reopened this report. ${paused}`,
+      )
+      await expect(detail.locator('[data-report-inbox-reason]')).toHaveText(paused)
+      await expect(detail.locator('[data-report-auto-fix-paused]')).toContainText('after 2 automatic fixes')
+      await expect(card.locator('[data-report-start-fix-task]')).toBeVisible()
+      await captureWidths(page, 'report-pause-inbox', detail.locator('[data-report-auto-fix-paused]'))
+      await page.goto('/w/demo/inbox')
+      await captureWidths(page, 'report-pause-inbox-list', reportRow(page, REPORT_B))
     })
     await test.step('a reason the page does not know, or none, keeps the text', async () => {
       replaceReport(

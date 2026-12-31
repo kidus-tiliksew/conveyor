@@ -140,6 +140,7 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
     [`/v1/workspaces/${workspace}/members`]: members,
     [`/v1/workspaces/${workspace}/invitations`]: [],
     '/v1/environments': [],
+    '/v1/environment-proposals': { items: [], total: 0, limit: 25, offset: 0 },
   }
   await page.route('**/v1/**', async (route: Route) => {
     const request = route.request()

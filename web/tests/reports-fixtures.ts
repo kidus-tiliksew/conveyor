@@ -96,6 +96,8 @@ export function report(id: string, overrides: Partial<FeedbackReport> = {}): Fee
     notes: [],
     fix_task: null,
     came_back_at: null,
+    auto_fix_paused: false,
+    auto_fix_failure_count: 0,
     created_at: '2026-11-27T11:58:05Z',
     ...overrides,
   }
@@ -165,6 +167,8 @@ export function environmentRow(id: string, name: string): EnvironmentRow {
     version_rule: null,
     timing_window_minutes: 60,
     archived: false,
+    preview_url: '',
+    auto_fix_enabled: false,
     created_by: 'usr_operator',
     created_at: createdAt,
     keys: [],

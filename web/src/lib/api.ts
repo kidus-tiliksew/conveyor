@@ -3356,10 +3356,52 @@ export async function ignoreEnvironmentSuggestion(workspace: string, githubEnvir
   })
 }
 
-// A merged task's live status from `GET /v1/tasks/{id}`, the only task read
-// that carries `environments` and `environments_pending`
-// (component-production-feedback, Public surfaces; invariant 19). Only those
-// fields are kept. An absent flag is false.
+// Turns the automatic fixes of one environment on or off. This route takes the
+// one field, and no other environment write carries it.
+export async function setEnvironmentAutoFix(workspace: string, environmentId: string, enabled: boolean) {
+  await environmentRequest(workspace, `/v1/environments/${encodeURIComponent(environmentId)}/auto-fix`, 'PATCH', {
+    auto_fix_enabled: enabled,
+  })
+}
+
+export const environmentProposalPageSize = 25
+
+export function fetchEnvironmentProposals(workspace: string, offset: number, signal?: AbortSignal) {
+  return getJSON<import('./types').EnvironmentProposalPage>(
+    workspaceURL(
+      `/v1/environment-proposals?state=pending&limit=${environmentProposalPageSize}&offset=${offset}`,
+      workspace,
+    ),
+    signal,
+  )
+}
+
+export function fetchEnvironmentProposal(workspace: string, proposalId: string) {
+  return getJSON<import('./types').EnvironmentProposal>(
+    workspaceURL(`/v1/environment-proposals/${encodeURIComponent(proposalId)}`, workspace),
+  )
+}
+
+// Decides one proposal under the digest that the person read. The answer can
+// hold a key value once, so the caller never puts it in a cache.
+export async function decideEnvironmentProposal(
+  workspace: string,
+  proposal: Pick<import('./types').EnvironmentProposal, 'id' | 'digest'>,
+  decision: 'approve' | 'reject',
+  reason: string,
+) {
+  const response = await environmentRequest(
+    workspace,
+    `/v1/environment-proposals/${encodeURIComponent(proposal.id)}/decision`,
+    'POST',
+    { decision, digest: proposal.digest, ...(reason ? { reason } : {}) },
+  )
+  return response.json() as Promise<import('./types').EnvironmentProposalOutcome>
+}
+
+// The preview links of a task and, once it is merged, its live status, from
+// `GET /v1/tasks/{id}` (component-production-feedback, Public surfaces;
+// invariant 19). Only those fields are kept. An absent flag is false.
 export async function fetchTaskLiveStatus(
   workspace: string,
   taskId: string,
@@ -3368,8 +3410,13 @@ export async function fetchTaskLiveStatus(
   const task = await getJSON<{
     environments?: import('./types').TaskEnvironmentStatus[] | null
     environments_pending?: boolean
+    environment_previews?: import('./types').EnvironmentPreview[] | null
   }>(workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}`, workspace), signal)
-  return { environments: task.environments ?? [], environments_pending: task.environments_pending === true }
+  return {
+    environments: task.environments ?? [],
+    environments_pending: task.environments_pending === true,
+    environment_previews: task.environment_previews ?? [],
+  }
 }
 
 // Feedback reports (component-feedback-reports v4, Public surfaces). A read

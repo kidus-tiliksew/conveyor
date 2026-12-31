@@ -239,7 +239,7 @@ function describeRow(item: InboxItem, now: number) {
       source: isReplyMessage(report) ? REPLY_SOURCE_TEXT : '',
       // Why a reopened or returned report is back, from the served reason
       // alone (component-feedback-reports invariant 33).
-      reason: reportInboxReasonText(report.in_inbox_reason),
+      reason: reportInboxReasonText(report),
       reasonKey: report.in_inbox_reason,
       plain: true,
       version: '',
