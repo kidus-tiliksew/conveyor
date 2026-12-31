@@ -261,11 +261,28 @@ func NewAutoFixTask(cfg *config.Config, workspace string, candidate AutoFixCandi
 	}, nil
 }
 
+// checkAutoFixPolicy holds the checks that no later policy change can take from an
+// automatic fix, nor from the task that carries it on after a start-over.
+func checkAutoFixPolicy(policy config.PolicyContract) error {
+	if !policy.VerifyStage || policy.AdvisoryPolishSkipReview || policy.RefreshReview == config.RefreshReviewNone || !policy.Risk.Enforcing() || len(policy.Review.Seats) == 0 {
+		return ErrAutoFixPolicy
+	}
+	return nil
+}
+
+// checkAutoFixPolicyChange refuses a policy change that would let an automatic fix
+// skip a check. Every other task takes any valid change.
+func checkAutoFixPolicyChange(task core.Task, next config.PolicyContract) error {
+	if task.Source != core.TaskSourceAutoFix || checkAutoFixPolicy(next) == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: Conveyor filed this fix by itself, so it always keeps its verify stage and its reviews. The policy did not change. Send the change again with verify_stage on and advisory_polish_skip_review off", ErrSetupChangeConflict)
+}
+
 // checkAutoFixTask is the last guard before the insert, so no caller can file a
 // task that skips a check.
 func checkAutoFixTask(task core.Task, repository string) error {
-	policy := task.SetupContract
-	if !task.MergeApproval || !policy.VerifyStage || !policy.Risk.Enforcing() || len(policy.Review.Seats) == 0 {
+	if !task.MergeApproval || checkAutoFixPolicy(task.SetupContract) != nil {
 		return ErrAutoFixPolicy
 	}
 	if task.Repo != repository || task.Source != core.TaskSourceAutoFix || task.State != core.TaskQueued || task.NextStage != core.StageTriage {
@@ -438,32 +455,37 @@ func settleAutoFixes(rows AutoFixRows, report *FeedbackReport, now time.Time) (b
 	return true, rows.AppendAutoFixEvent(autoFixEvent(FeedbackReportAutoFixPausedEvent, *report, at, map[string]any{"failure_count": report.AutoFix.Failures, "reason": report.AutoFix.PauseReason}))
 }
 
+// ActiveAutoFixTask returns the open task that Conveyor filed for the report, or an
+// empty ID. A person's fix task waits for it, because replacing it would leave two
+// open fixes and take the report from the work orders of the first.
+func ActiveAutoFixTask(rows AutoFixRows) (string, error) {
+	attempts, err := rows.Attempts()
+	if err != nil {
+		return "", err
+	}
+	for _, attempt := range attempts {
+		id, task, err := autoFixCurrentTask(rows, attempt.TaskID)
+		if err != nil {
+			return "", err
+		}
+		if task.Exists && !core.TaskTerminal(task.State) {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
 // autoFixActive reports whether a fix of the report is still under way, whoever
 // started it. A parked task and one that waits for a person are under way.
 func autoFixActive(rows AutoFixRows, report FeedbackReport) (bool, error) {
-	attempts, err := rows.Attempts()
-	if err != nil {
-		return false, err
-	}
-	ids := []string{}
 	if report.FixTaskID != "" {
-		ids = append(ids, report.FixTaskID)
-	}
-	for _, attempt := range attempts {
-		if !slices.Contains(ids, attempt.TaskID) {
-			ids = append(ids, attempt.TaskID)
+		_, task, err := autoFixCurrentTask(rows, report.FixTaskID)
+		if err != nil || (task.Exists && !core.TaskTerminal(task.State)) {
+			return err == nil, err
 		}
 	}
-	for _, id := range ids {
-		_, task, err := autoFixCurrentTask(rows, id)
-		if err != nil {
-			return false, err
-		}
-		if task.Exists && !core.TaskTerminal(task.State) {
-			return true, nil
-		}
-	}
-	return false, nil
+	automatic, err := ActiveAutoFixTask(rows)
+	return automatic != "", err
 }
 
 // autoFixAwaitsEvidence reports whether the answer that decides about the last

@@ -457,6 +457,15 @@ func (m *volatileMemory) RecordFeedbackReportAct(ctx context.Context, act Feedba
 	if act.CrateID != "" {
 		_, targets.Crates[act.CrateID] = m.crates[memoryScopedKey{workspace: workspace, id: act.CrateID}]
 	}
+	if act.Kind == FeedbackReportActFixTask {
+		rows, err := m.autoFixRowsLocked(ctx, report.ID)
+		if err != nil {
+			return FeedbackReportActResult{}, err
+		}
+		if targets.AutoFixTaskID, err = ActiveAutoFixTask(rows); err != nil {
+			return FeedbackReportActResult{}, err
+		}
+	}
 	write, err := PlanFeedbackReportAct(cloneFeedbackReport(report), stored, act, targets, actor)
 	if err != nil {
 		return FeedbackReportActResult{}, err

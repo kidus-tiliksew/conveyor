@@ -28,6 +28,7 @@ func runAutoFix(t *testing.T, factory Factory) {
 		{"ConcurrentFilings", runAutoFixConcurrentFilings},
 		{"ManualFixAgainstFiling", runAutoFixAgainstManualFix},
 		{"Discards", runAutoFixDiscards},
+		{"PolicyChange", runAutoFixPolicyChange},
 		{"RefusedFilingWritesNothing", runAutoFixRefusedFiling},
 		{"TwoClosuresPause", runAutoFixTwoClosures},
 		{"ClosedReportStaysClosed", runAutoFixClosedReport},
@@ -93,6 +94,8 @@ func (f *autoFixFixture) filing(key string, at time.Duration) store.AutoFixFilin
 	candidate := store.AutoFixCandidate{ReportID: report.ID, Occurrence: report.AutoFix.Occurrence, Repository: report.AutoFix.Repository}
 	task, err := store.NewAutoFixTask(f.x.Config, f.x.Workspace, candidate, feedbackTime(at))
 	requireOK(f.t, err)
+	// The submitted commit that a later verification names.
+	task.ReviewedHeadSHA = strings.Repeat("a", 40)
 	return store.AutoFixFiling{ReportID: report.ID, Occurrence: candidate.Occurrence, ConfigVersion: document.Version, Task: task, Now: feedbackTime(at)}
 }
 
@@ -158,20 +161,21 @@ func (f *autoFixFixture) cancel(task core.Task) {
 	crateInsightPerform(f.t, f.x, task, core.TaskCancel)
 }
 
+// merge takes an automatic fix through its verification to its merge. Without the
+// verification nothing merges it.
 func (f *autoFixFixture) merge(task core.Task, commit string) {
 	f.t.Helper()
-	// A merge needs the verification that the frozen policy asks for, and only a
-	// person can turn that off. The outcome after the merge is what counts here.
-	if _, err := taskops.New(f.x.Backend).Perform(f.x.Context, task.ID, taskops.Command{Kind: core.TaskMergeRecover}); err == nil {
+	perform := func(command taskops.Command) error {
+		_, err := taskops.New(f.x.Backend).Perform(f.x.Context, task.ID, command)
+		return err
+	}
+	if perform(taskops.Command{Kind: core.TaskMergeRecover}) == nil {
 		f.t.Fatal("an automatic fix merged without its verification")
 	}
-	disabled := false
-	person := actContext(f.x)
-	_, err := taskops.ExecuteSetupChange(person, f.x.Backend, task.ID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
-		return f.x.Backend.ChangeTaskPolicyCommand(person, lease, store.SetupChangeRequest{TaskID: task.ID, RequestID: core.NewTaskID(), Reason: "fixture", Policy: &store.TaskPolicyChange{VerifyStage: &disabled}})
-	})
-	requireOK(f.t, err)
-	crateInsightPerform(f.t, f.x, task, core.TaskMergeRecover)
+	requireOK(f.t, perform(taskops.Command{Kind: core.TaskDispatchStart}))
+	requireOK(f.t, perform(taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageVerify, ProjectStages: true}))
+	sealedVerifyFixtureIn(f.t, f.x, task.Repo, func(verified *core.Task) { verified.ID, verified.ReviewedHeadSHA = task.ID, task.ReviewedHeadSHA })
+	requireOK(f.t, perform(taskops.Command{Kind: core.TaskMergeRecover}))
 	event := feedbackMergeEventAt("merge.confirmed", commit, feedbackTime(-time.Hour))
 	event.TaskID = task.ID
 	requireOK(f.t, f.x.Backend.AppendEvent(f.x.Context, event))
@@ -356,36 +360,149 @@ func retryAutoFix(act func() error) error {
 	return err
 }
 
-// runAutoFixAgainstManualFix races a person's fix task against the filing. One
-// order files first and the person replaces it, the other order files nothing.
-// Neither loses the person's task.
+// runAutoFixAgainstManualFix records a person's fix task before, after, and at the
+// same time as the filing. One of the two wins and the other changes nothing, so
+// the report has one open fix and that task's work orders carry the report.
 func runAutoFixAgainstManualFix(t *testing.T, x Fixture) {
 	f := newAutoFixFixture(t, x)
-	for i := range 4 {
+	const file, assign = "file", "assign"
+	orders := [][]string{{file, assign}, {assign, file}, nil, nil, nil, nil}
+	for i, order := range orders {
 		key := fmt.Sprintf("race-%d", i)
 		f.env.sendReports(t, 0, appEntry(key, ""))
 		manual, filing, result := openActTask(t, x), f.filing(key, time.Second), ""
-		for _, err := range runConcurrently(
-			func() error {
+		var refused error
+		acts := map[string]func() error{
+			file: func() error {
 				return retryAutoFix(func() (err error) { result, err = x.Backend.FileAutoFix(x.Context, filing); return err })
 			},
-			func() error {
-				return retryAutoFix(func() error {
+			assign: func() error {
+				refused = retryAutoFix(func() error {
 					_, err := x.Backend.RecordFeedbackReportAct(actContext(x), store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: filing.ReportID, TaskID: manual.ID, At: feedbackTime(2 * time.Second)})
 					return err
 				})
+				if actTargetError(store.FeedbackActFixTaskOpen)(refused) {
+					return nil
+				}
+				return refused
 			},
-		) {
-			requireOK(t, err)
+		}
+		if order == nil {
+			for _, err := range runConcurrently(acts[file], acts[assign]) {
+				requireOK(t, err)
+			}
+		}
+		for _, name := range order {
+			requireOK(t, acts[name]())
+		}
+		if order != nil && (result == store.AutoFixResultFiled) != (order[0] == file) {
+			t.Fatalf("%s: filing=%s after the order %v", key, result, order)
+		}
+		filed := result == store.AutoFixResultFiled
+		if filed != (refused != nil) {
+			t.Fatalf("%s: filing=%s refusal=%v, want exactly one to win", key, result, refused)
+		}
+		winner, loser := manual.ID, filing.Task.ID
+		if filed {
+			winner, loser = filing.Task.ID, manual.ID
 		}
 		report, attempts := f.report(key), f.attempts(key)
-		if report.FixTaskID != manual.ID || report.InInbox || report.AutoFix.Failures != 0 {
-			t.Fatalf("%s: report=%+v, want the person's task", key, report)
+		if report.FixTaskID != winner || report.InInbox || (len(attempts) == 1) != filed || (filed && attempts[0].Outcome != "") {
+			t.Fatalf("%s: report=%+v attempts=%+v, want the task %s", key, report, attempts, winner)
 		}
-		if (result == store.AutoFixResultFiled) != (len(attempts) == 1) || (len(attempts) == 1 && attempts[0].Outcome != store.AutoFixAttemptSuperseded) {
-			t.Fatalf("%s: result=%s attempts=%+v", key, result, attempts)
+		task, err := x.Backend.GetTask(x.Context, winner)
+		requireOK(t, err)
+		if core.TaskTerminal(task.State) {
+			t.Fatalf("%s: the fix task is %s", key, task.State)
+		}
+		if _, err := x.Backend.GetTask(x.Context, filing.Task.ID); filed != (err == nil) {
+			t.Fatalf("%s: the automatic task exists=%t, want %t", key, err == nil, filed)
+		}
+		for id, want := range map[string]int{winner: 1, loser: 0} {
+			carried, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, id)
+			requireOK(t, err)
+			if len(carried.Reports) != want {
+				t.Fatalf("%s: task %s carries %d reports, want %d", key, id, len(carried.Reports), want)
+			}
+		}
+		if !filed {
+			continue
+		}
+		// Once the person closes the automatic task, theirs takes over.
+		f.cancel(task)
+		f.act(key, store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, TaskID: manual.ID, At: feedbackTime(3 * time.Second)})
+		if got := f.report(key); got.FixTaskID != manual.ID || got.AutoFix.Failures != 0 {
+			t.Fatalf("%s: after the person closed the automatic task: %+v", key, got)
 		}
 	}
+}
+
+// runAutoFixPolicyChange holds an automatic fix, and the task that carries it on,
+// to its checks through every policy change.
+func runAutoFixPolicyChange(t *testing.T, x Fixture) {
+	f := newAutoFixFixture(t, x)
+	f.env.sendReports(t, 0, appEntry("crash", ""))
+	first := f.mustFile("crash", time.Second)
+	on, off := true, false
+	change := func(id string, policy store.TaskPolicyChange) error {
+		person := actContext(x)
+		_, err := taskops.ExecuteSetupChange(person, x.Backend, id, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+			return x.Backend.ChangeTaskPolicyCommand(person, lease, store.SetupChangeRequest{TaskID: id, RequestID: core.NewTaskID(), Reason: "storetest", Policy: &policy})
+		})
+		return err
+	}
+	held := func(id string) {
+		t.Helper()
+		before, err := x.Backend.GetTask(x.Context, id)
+		requireOK(t, err)
+		for name, policy := range map[string]store.TaskPolicyChange{
+			"verification off":      {VerifyStage: &off},
+			"verification and time": {VerifyStage: &off, StageTimeouts: map[string]string{"verify": "2h"}},
+			"skipped review":        {AdvisoryPolishSkipReview: &on},
+			"both":                  {VerifyStage: &off, AdvisoryPolishSkipReview: &on},
+		} {
+			if err := change(id, policy); !errors.Is(err, store.ErrSetupChangeConflict) {
+				t.Errorf("%s: err=%v, want a refusal", name, err)
+			}
+		}
+		after, err := x.Backend.GetTask(x.Context, id)
+		requireOK(t, err)
+		if after.State != before.State || after.NextStage != before.NextStage || !after.SetupContract.VerifyStage || after.SetupContract.AdvisoryPolishSkipReview {
+			t.Fatalf("a refused change left %+v", after)
+		}
+	}
+	held(first.ID)
+	seats := 3
+	requireOK(t, change(first.ID, store.TaskPolicyChange{VerifyStage: &on, StageTimeouts: map[string]string{"verify": "2h"}}))
+	requireOK(t, change(first.ID, store.TaskPolicyChange{ReviewMinSeats: &seats}))
+	// The same hold at a verification that waits in the queue.
+	queued := f.verifying(first)
+	held(first.ID)
+	if order, err := x.Backend.GetWorkOrder(x.Context, queued); err != nil || order.State != core.WorkOrderQueued {
+		t.Fatalf("the queued verification is %+v err=%v", order, err)
+	}
+	result, err := taskops.New(x.Backend).StartOver(x.Context, core.TaskStartOverRequest{TaskID: first.ID, RequestID: "over", Reason: "Try again"})
+	requireOK(t, err)
+	held(result.Successor.ID)
+	// Any other task still takes these changes.
+	ordinary := openActTask(t, x)
+	requireOK(t, change(ordinary.ID, store.TaskPolicyChange{VerifyStage: &on}))
+	requireOK(t, change(ordinary.ID, store.TaskPolicyChange{VerifyStage: &off}))
+	requireOK(t, change(ordinary.ID, store.TaskPolicyChange{AdvisoryPolishSkipReview: &on}))
+}
+
+// verifying moves a task to the verify stage with one queued order.
+func (f *autoFixFixture) verifying(task core.Task) string {
+	f.t.Helper()
+	for _, command := range []taskops.Command{{Kind: core.TaskDispatchStart}, {Kind: core.TaskStageAdvance, NextStage: core.StageVerify, ProjectStages: true}} {
+		_, err := taskops.New(f.x.Backend).Perform(f.x.Context, task.ID, command)
+		requireOK(f.t, err)
+	}
+	now := time.Now().UTC()
+	job := core.Job{ID: task.ID + "-verify-1", TaskID: task.ID, Stage: core.StageVerify, State: core.JobPending}
+	_, err := CreateStageWorkOrder(f.x.Context, f.x.Backend, job, core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now})
+	requireOK(f.t, err)
+	return job.ID
 }
 
 func runAutoFixDiscards(t *testing.T, x Fixture) {
@@ -658,16 +775,18 @@ func runAutoFixReset(t *testing.T, x Fixture) {
 	if !audited {
 		t.Fatal("the reset has no record of the person")
 	}
-	// The next occurrence starts a new budget, and an automatic fix that a person
-	// replaced cannot count against it later.
+	// The next occurrence starts a new budget. A person who closes the automatic fix
+	// and records their own before it was counted leaves nothing to count later.
 	f.cancel(manual)
 	f.close("crash", 9*time.Second)
 	f.env.sendReports(t, 10*time.Second, appEntry("crash", ""))
-	replaced := f.mustFile("crash", 11*time.Second)
+	f.cancel(f.mustFile("crash", 11*time.Second))
 	f.act("crash", store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, TaskID: openActTask(t, x).ID, At: feedbackTime(12 * time.Second)})
-	f.cancel(replaced)
 	if f.settle("crash", 13*time.Second) || f.report("crash").AutoFix.Failures != 0 || len(f.ended()) != 0 {
 		t.Fatalf("a replaced fix was counted: %+v", f.report("crash").AutoFix)
+	}
+	if got := f.attempts("crash"); got[len(got)-1].Outcome != store.AutoFixAttemptSuperseded {
+		t.Fatalf("attempts=%+v, want the replaced one superseded", got)
 	}
 }
 

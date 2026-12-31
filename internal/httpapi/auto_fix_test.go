@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
 type autoFixHarness struct {
@@ -197,6 +199,55 @@ func TestTaskIntakeRefusesAutomaticFixSource(t *testing.T) {
 	h := newAutoFixHarness(t)
 	for _, source := range []string{"auto_fix", " Auto_Fix ", "auto_fix:rpt-261231-000000"} {
 		requireJSONError(t, h.do(h.manager(), http.MethodPost, "/v1/tasks", `{"repo":"app","title":"Fix","body":"Fix it.","source":"`+source+`"}`), http.StatusBadRequest, "invalid_source")
+	}
+}
+
+// TestAutomaticFixKeepsItsChecks sends the policy changes that would skip a check
+// through the operator route.
+func TestAutomaticFixKeepsItsChecks(t *testing.T) {
+	h := newAutoFixHarness(t)
+	h.server.WorkOrders = &workorder.Service{Store: h.st, ConfigProvider: h.server.ConfigProvider}
+	h.acceptReport(reportBody(reportEntryJSON("crash")))
+	h.run()
+	change := func(id, policy string) *httptest.ResponseRecorder {
+		t.Helper()
+		return h.do(h.manager(), http.MethodPost, "/v1/tasks/"+id+"/policy", `{"request_id":"`+core.NewTaskID()+`","reason":"Go faster",`+policy+`}`)
+	}
+	for _, policy := range []string{`"verify_stage":false`, `"advisory_polish_skip_review":true`, `"verify_stage":false,"stage_timeouts":{"verify":"2h"}`} {
+		response := change(h.created[0], policy)
+		if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "The policy did not change") {
+			t.Errorf("%s: status=%d body=%s, want 409", policy, response.Code, response.Body)
+		}
+	}
+	task, err := h.st.GetTask(h.ctx, h.created[0])
+	if err != nil || !task.SetupContract.VerifyStage || task.SetupContract.AdvisoryPolishSkipReview {
+		t.Fatalf("policy=%+v err=%v", task.SetupContract, err)
+	}
+	if response := change(h.created[0], `"max_bounces":5`); response.Code != http.StatusOK {
+		t.Errorf("a change that skips no check: status=%d body=%s", response.Code, response.Body)
+	}
+}
+
+// TestManualFixWaitsForAutomaticFix refuses a second fix through the route, names
+// the open one, and takes the person's task once that one is closed.
+func TestManualFixWaitsForAutomaticFix(t *testing.T) {
+	h := newAutoFixHarness(t)
+	h.acceptReport(reportBody(reportEntryJSON("crash")))
+	h.run()
+	manual := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "app", Title: "Manual", Body: "Fix it.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), Branch: "manual"}
+	if err := h.st.CreateTask(h.ctx, manual); err != nil {
+		t.Fatal(err)
+	}
+	path, body := "/v1/feedback-reports/"+h.reportByKey("crash").ID+"/fix-task", `{"task_id":"`+manual.ID+`"}`
+	refused := h.do(h.manager(), http.MethodPut, path, body)
+	requireJSONError(t, refused, http.StatusConflict, "automatic_fix_open")
+	if !strings.Contains(refused.Body.String(), h.created[0]) || h.reportByKey("crash").FixTaskID != h.created[0] {
+		t.Fatalf("body=%s fix=%s, want the open automatic task", refused.Body, h.reportByKey("crash").FixTaskID)
+	}
+	cancelAutoFixTask(t, h, h.created[0])
+	h.want(http.StatusOK, http.MethodPut, path, body)
+	if got := h.reportByKey("crash").FixTaskID; got != manual.ID {
+		t.Fatalf("fix=%s, want the person's task", got)
 	}
 }
 

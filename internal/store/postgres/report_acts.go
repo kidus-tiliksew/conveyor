@@ -515,6 +515,12 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 			}
 			targets.Crates[act.CrateID] = held
 		}
+		if act.Kind == store.FeedbackReportActFixTask && report.AutoFix.Occurrence > 0 {
+			rows := &autoFixRows{s: s, ctx: ctx, tx: tx, q: q, workspace: workspaceID, report: report}
+			if targets.AutoFixTaskID, err = store.ActiveAutoFixTask(rows); err != nil {
+				return err
+			}
+		}
 		write, err := store.PlanFeedbackReportAct(report, stored, act, targets, actor)
 		if err != nil {
 			return err

@@ -26,7 +26,7 @@ import (
 //  3. In one store transaction under the report lock: 404 report_not_found,
 //     409 report_closed for every act but reopening on a closed report, then
 //     the targets: 404 task_not_found, crate_not_found, or link_not_found, and
-//     409 task_not_merged.
+//     409 task_not_merged or automatic_fix_open.
 //  4. A store failure: a generic 500.
 //
 // A success answers 200 with the served report as it stands after the act.
@@ -57,7 +57,7 @@ func writeFeedbackReportActError(w http.ResponseWriter, r *http.Request, err err
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "report_closed", "message": "The report is closed. Reopen it first."})
 	case errors.As(err, &target):
 		status := http.StatusNotFound
-		if target.Code == store.FeedbackActTaskNotMerged {
+		if target.Code == store.FeedbackActTaskNotMerged || target.Code == store.FeedbackActFixTaskOpen {
 			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]string{"error": target.Code, "field": target.Field, "message": target.Message})

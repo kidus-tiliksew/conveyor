@@ -80,7 +80,11 @@ func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.Verif
 	if setup != nil {
 		setup(&task)
 	}
-	requireOK(t, x.Backend.CreateTask(x.Context, task))
+	// A setup that names a stored task verifies that one.
+	if task.ID == id {
+		requireOK(t, x.Backend.CreateTask(x.Context, task))
+	}
+	id = task.ID
 	job := core.Job{ID: id + "-verify-1", TaskID: id, Stage: core.StageVerify, State: core.JobPending}
 	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: id, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA, ReviewScope: reviewScope, BaselineSHA: baseline, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
 	_, err := CreateStageWorkOrder(x.Context, x.Backend, job, o)

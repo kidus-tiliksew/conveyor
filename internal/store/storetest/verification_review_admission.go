@@ -226,9 +226,16 @@ func sealedVerifyFixture(t *testing.T, x Fixture) verificationFixture {
 // task before it is created.
 func sealedVerifyFixtureTask(t *testing.T, x Fixture, setup func(*core.Task)) verificationFixture {
 	t.Helper()
-	v := newVerificationFixtureTask(t, x, []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: strings.Repeat("a", 40)}}, setup, true)
+	return sealedVerifyFixtureIn(t, x, "conveyor", setup)
+}
+
+// sealedVerifyFixtureIn is sealedVerifyFixtureTask for a task of the named
+// repository.
+func sealedVerifyFixtureIn(t *testing.T, x Fixture, repository string, setup func(*core.Task)) verificationFixture {
+	t.Helper()
+	v := newVerificationFixtureTask(t, x, []core.VerificationRevision{{Repository: repository, RemoteIdentity: "https://example.test/" + repository, SHA: strings.Repeat("a", 40)}}, setup, true)
 	v.contextID, v.runID = "", ""
-	r := v.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "review-admission", Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": "conveyor", "revision": v.revisions[0].SHA, "state": "no_manifest"})}}})
+	r := v.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "review-admission", Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": repository, "revision": v.revisions[0].SHA, "state": "no_manifest"})}}})
 	v.contextID = r.ID
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}, Kits: []verification.KitReceipt{}}, Subjects: []store.VerificationSubjectContract{}}})
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "succeeded", Coverage: verificationFixtureCoverage(v.snapshot(t))}})

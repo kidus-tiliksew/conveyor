@@ -434,6 +434,7 @@ A closed report refuses every act but reopening with 409 `report_closed`.
 | 404 `link_not_found` | The report holds no such link |
 | 404 `task_not_found`, `crate_not_found` | The workspace holds no such task or crate |
 | 409 `task_not_merged` | A link or a cause names a task that is not merged |
+| 409 `automatic_fix_open` | A task that Conveyor filed for the report is still open. The message names it. Close that task first, then record yours |
 | 409 `report_closed` | The report is closed. Reopen it first |
 | 413 | The body is over 16 KiB |
 | 500 | The store failed before the act was recorded, the answer of the commit itself was lost, or the read of the fix task's merge facts and live status for the answer failed after the act was recorded. The answer holds no detail and does not ask you to send the request again. Read the report to learn whether the act is there |
@@ -558,6 +559,17 @@ returns an open report to the Inbox. A closed report stays closed and shows the
 pause when an error reopens it. The pause stays through a restart and through a
 change of the policy. It ends when a person records a fix task, which also sets
 the count to zero.
+
+### While an automatic fix is open
+
+A report has at most one open fix. While the task that Conveyor filed is open,
+the report refuses another fix task with 409 `automatic_fix_open`. Close that
+task first, or work on it.
+
+An automatic fix also keeps its checks for its whole life. A policy change that
+turns off its verify stage, or lets a small follow-up change skip its review, is
+refused with 409. The same holds for the task that carries it on after a
+start-over.
 
 ## The fix task's work order
 
