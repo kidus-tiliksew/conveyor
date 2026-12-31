@@ -152,7 +152,7 @@ type orderClockWorker struct {
 }
 
 // Work is the order clock handler the deadline alarm runs at each fire. It
-// runs nine passes for the workspace and logs each error and each non-zero
+// runs eight passes for the workspace and logs each error and each non-zero
 // count without skipping the later passes; every pass keeps its per-task lock
 // and its idempotent request IDs (component-durable-queue, The deadline
 // alarm; req-quiet-idle-runtime AC-2.4).
@@ -194,16 +194,6 @@ func (w *orderClockWorker) pass(ctx context.Context, job queue.Job) error {
 			errs = append(errs, fmt.Errorf("automatic review recovery: %w", reviewErr))
 		} else if reviewActs != 0 {
 			log.Printf("automatically recovered %d review round(s) in workspace %s", reviewActs, job.WorkspaceID)
-		}
-	}
-	// The system intake of automatic fixes counts failed fixes and files due ones.
-	// This handler gives it the clock and reads nothing of a report.
-	if run := w.dispatcher.AutomaticFixes; run != nil {
-		if changed, fixErr := run(ctx, now); fixErr != nil {
-			log.Printf("automatic fixes in workspace %s: %v", job.WorkspaceID, fixErr)
-			errs = append(errs, fmt.Errorf("automatic fixes: %w", fixErr))
-		} else if changed != 0 {
-			log.Printf("handled the automatic fixes of %d report(s) in workspace %s", changed, job.WorkspaceID)
 		}
 	}
 	// A due check-status deadline reads that head once

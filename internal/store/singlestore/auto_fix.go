@@ -123,10 +123,8 @@ func (r *autoFixRows) Settings() (int64, map[string]bool, error) {
 }
 
 func (r *autoFixRows) CreateTask(ctx context.Context, task core.Task) error {
-	// No other act can know the new ID, so this lock never waits.
-	if err := r.s.lockTaskOperation(ctx, r.tx, r.workspace, task.ID); err != nil {
-		return err
-	}
+	// A report writer takes no task operation lock. None is needed here, because
+	// no other act can know the new ID before the commit.
 	return r.s.createTaskTx(ctx, r.tx, task, nil, store.TaskContextInput{}, nil)
 }
 
@@ -275,4 +273,16 @@ func (s *Store) ListAutoFixAttempts(ctx context.Context, reportID string) ([]sto
 		return nil, err
 	}
 	return collectAutoFixAttempts(rows, reportID)
+}
+
+// NextAutoFix implements store.AutoFixStore.
+func (s *Store) NextAutoFix(ctx context.Context) (time.Time, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NextAutoFix")
+	ws, err := workspace(ctx)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var next sql.NullTime
+	err = documentRow(ctx, s.db, `SELECT MIN(auto_fix_next_at) FROM feedback_reports WHERE workspace_id=? AND auto_fix_status='pending'`, ws).Scan(&next)
+	return next.Time.UTC(), next.Valid, err
 }

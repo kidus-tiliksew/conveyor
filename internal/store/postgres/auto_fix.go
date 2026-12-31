@@ -244,3 +244,11 @@ func (s *Store) ListAutoFixAttempts(ctx context.Context, reportID string) ([]sto
 	ctx = dbmetrics.WithReadLabel(ctx, "ListAutoFixAttempts")
 	return queryAutoFixAttempts(ctx, s.boundary, workspace(ctx), reportID)
 }
+
+// NextAutoFix implements store.AutoFixStore.
+func (s *Store) NextAutoFix(ctx context.Context) (time.Time, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NextAutoFix")
+	var next pgtype.Timestamptz
+	err := s.boundary.QueryRow(ctx, `SELECT min(auto_fix_next_at) FROM feedback_reports WHERE workspace_id=$1 AND auto_fix_status='pending'`, workspace(ctx)).Scan(&next)
+	return next.Time.UTC(), next.Valid, err
+}

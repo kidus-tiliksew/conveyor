@@ -36,7 +36,7 @@ func runAutoFix(t *testing.T, factory Factory) {
 		{"EvidenceBeforeReplacement", runAutoFixEvidence},
 		{"PersonResets", runAutoFixReset},
 		{"StartedOver", runAutoFixStartedOver},
-		{"Clock", runAutoFixClock},
+		{"Wake", runAutoFixWake},
 		{"WorkspaceIsolation", runAutoFixIsolation},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, factory.fresh(t, nil)) })
@@ -696,36 +696,35 @@ func runAutoFixStartedOver(t *testing.T, x Fixture) {
 	}
 }
 
-// runAutoFixClock proves that the order clock learns of the work from what is
-// stored, without the request that caused it.
-func runAutoFixClock(t *testing.T, x Fixture) {
+// runAutoFixWake proves that the background intake learns of the work from what
+// is stored and from the notices of committed changes.
+func runAutoFixWake(t *testing.T, x Fixture) {
 	f := newAutoFixFixture(t, x)
-	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Deadline)
+	next := func(want time.Time, pending bool) {
+		t.Helper()
+		if at, ok, err := x.Backend.NextAutoFix(x.Context); err != nil || ok != pending || (ok && !at.Equal(want)) {
+			t.Fatalf("next=%s ok=%t err=%v, want %s %t", at, ok, err, want, pending)
+		}
+	}
+	next(time.Time{}, false)
+	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
 	defer notices.Close()
 	f.env.sendReports(t, 0, appEntry("crash", ""))
-	awaitNotice(t, notices, "deadline notice of a queued fix")
-	next, ok, err := x.Backend.NextDeadline(x.Context, feedbackTime(-time.Second))
-	requireOK(t, err)
-	if !ok || !next.Equal(feedbackTime(0)) {
-		t.Fatalf("deadline=%s ok=%t, want the arrival", next, ok)
-	}
+	awaitNotice(t, notices, "workspace notice of a queued fix")
+	next(feedbackTime(0), true)
 	report := f.report("crash")
 	requireOK(t, x.Backend.DeferAutoFix(x.Context, report.ID, report.AutoFix.Occurrence, feedbackTime(time.Minute)))
 	requireOK(t, x.Backend.DeferAutoFix(x.Context, report.ID, report.AutoFix.Occurrence+1, feedbackTime(time.Hour)))
 	if due, err := x.Backend.ListDueAutoFixes(x.Context, feedbackTime(time.Second), 1); err != nil || len(due) != 0 {
 		t.Fatalf("due=%+v err=%v, want none before the deferred time", due, err)
 	}
-	if next, ok, err = x.Backend.NextDeadline(x.Context, feedbackTime(time.Second)); err != nil || !ok || !next.Equal(feedbackTime(time.Minute)) {
-		t.Fatalf("deadline=%s ok=%t err=%v, want the deferred time", next, ok, err)
-	}
+	next(feedbackTime(time.Minute), true)
 	task := f.mustFile("crash", time.Minute)
-	if _, ok, err = x.Backend.NextDeadline(x.Context, feedbackTime(-time.Second)); err != nil || ok {
-		t.Fatalf("a filed fix keeps a deadline: ok=%t err=%v", ok, err)
-	}
-	closed := x.Backend.Changes().Subscribe(x.Workspace, changes.Deadline)
+	next(time.Time{}, false)
+	closed := x.Backend.Changes().Subscribe(x.Workspace, changes.Task)
 	defer closed.Close()
 	f.cancel(task)
-	awaitNotice(t, closed, "deadline notice of a closed fix")
+	awaitNotice(t, closed, "task notice of a closed fix")
 }
 
 func runAutoFixIsolation(t *testing.T, x Fixture) {

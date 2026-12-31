@@ -222,23 +222,19 @@ func (m *volatileMemory) ListAutoFixAttempts(ctx context.Context, reportID strin
 	return append([]AutoFixAttempt{}, m.feedbackReportState.autoFixAttempts[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: reportID}]...), nil
 }
 
-// NextDeadline adds the queued automatic fixes to the deadlines of the task
-// store.
-func (m *volatileMemory) NextDeadline(ctx context.Context, after time.Time) (time.Time, bool, error) {
-	earliest, _, err := m.memory.NextDeadline(ctx, after)
-	if err != nil {
-		return time.Time{}, false, err
-	}
+// NextAutoFix implements AutoFixStore.
+func (m *volatileMemory) NextAutoFix(ctx context.Context) (time.Time, bool, error) {
 	workspace := workspaceOrDefault(ctx, "")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var earliest time.Time
 	for scope, reports := range m.feedbackReportState.reports {
-		if workspace != "" && scope.workspace != workspace {
+		if scope.workspace != workspace {
 			continue
 		}
 		for _, report := range reports {
 			next := report.AutoFix.NextAt
-			if report.AutoFix.pending() && next != nil && next.After(after) && (earliest.IsZero() || next.Before(earliest)) {
+			if report.AutoFix.pending() && next != nil && (earliest.IsZero() || next.Before(earliest)) {
 				earliest = *next
 			}
 		}

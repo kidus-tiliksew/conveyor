@@ -41,14 +41,14 @@ func (h *autoFixHarness) enable(enabled bool) {
 	h.want(http.StatusOK, http.MethodPatch, "/v1/environments/"+h.environment.ID+"/auto-fix", body)
 }
 
-func (h *autoFixHarness) run() int {
+func (h *autoFixHarness) run() time.Time {
 	h.t.Helper()
 	h.advance(time.Second)
-	changed, err := h.server.RunAutomaticFixes(h.ctx, h.clock())
+	next, err := h.server.RunAutomaticFixes(h.ctx, h.clock())
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return changed
+	return next
 }
 
 // TestAutomaticFixFromWatcherReport follows one report from the public route to
@@ -61,11 +61,11 @@ func TestAutomaticFixFromWatcherReport(t *testing.T) {
 	if len(h.created) != 0 || !h.reportByKey("crash").InInbox {
 		t.Fatalf("the request filed %v", h.created)
 	}
-	if changed := h.run(); changed != 1 || len(h.created) != 1 {
-		t.Fatalf("changed=%d created=%v, want one task", changed, h.created)
+	if next := h.run(); !next.IsZero() || len(h.created) != 1 {
+		t.Fatalf("next=%s created=%v, want one task and nothing that waits", next, h.created)
 	}
-	if changed := h.run(); changed != 0 || len(h.created) != 1 {
-		t.Fatalf("a second pass changed %d and created %v", changed, h.created)
+	if h.run(); len(h.created) != 1 {
+		t.Fatalf("a second pass created %v", h.created)
 	}
 	task, err := h.st.GetTask(h.ctx, h.created[0])
 	if err != nil {
@@ -122,9 +122,9 @@ func TestAutomaticFixKeepsReportWhenSettingsFail(t *testing.T) {
 	h.acceptReport(reportBody(reportEntryJSON("crash")))
 	provider := h.server.ConfigProvider
 	h.server.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, errors.New("settings are not readable") }
-	h.run()
+	next := h.run()
 	report := h.reportByKey("crash")
-	if len(h.created) != 0 || !report.InInbox || report.AutoFix.Status != store.AutoFixPending || !report.AutoFix.NextAt.After(h.clock()) {
+	if len(h.created) != 0 || !report.InInbox || report.AutoFix.Status != store.AutoFixPending || !report.AutoFix.NextAt.After(h.clock()) || !next.Equal(*report.AutoFix.NextAt) {
 		t.Fatalf("created=%v report=%+v", h.created, report.AutoFix)
 	}
 	h.server.ConfigProvider = provider

@@ -64,7 +64,7 @@ $body$$fn$,
 END
 $generate$;
 
--- The order clock reads the requests that are due.
+-- The background intake reads the requests that are due.
 CREATE INDEX IF NOT EXISTS feedback_reports_auto_fix_idx ON feedback_reports (workspace_id, auto_fix_next_at) WHERE auto_fix_status = 'pending';
 
 -- One automatic fix task for each occurrence of a report. The primary key and the

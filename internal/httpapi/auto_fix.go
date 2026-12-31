@@ -7,51 +7,44 @@ import (
 	"log"
 	"time"
 
-	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 // RunAutomaticFixes is the system intake of automatic fixes for the context's
-// workspace. The order clock calls it, so a queued fix survives a restart and
-// needs no request. It counts the fixes that failed, and then files the fix tasks
-// that are due. It returns how many reports it changed.
+// workspace. The daemon calls it when it starts and after a change commits, so a
+// queued fix survives a restart and needs no request. It counts the fixes that
+// failed, and then files the fix tasks that are due. It returns when it has to run
+// again, or the zero time when nothing waits.
 //
 // It is the only code that turns a report into a task. The report routes store
 // what a watcher sent, and dispatch and the gates read the task's frozen policy
 // and never the report.
-func (s *Server) RunAutomaticFixes(ctx context.Context, now time.Time) (int, error) {
+func (s *Server) RunAutomaticFixes(ctx context.Context, now time.Time) (time.Time, error) {
 	backend, ok := s.Store.(store.AutoFixStore)
 	workspace, bound := store.WorkspaceFromContext(ctx)
 	if !ok || !bound || s.ConfigStore == nil || s.ConfigProvider == nil {
-		return 0, nil
+		return time.Time{}, nil
 	}
-	changed := 0
 	var errs []error
 	ended, err := backend.ListEndedAutoFixReports(ctx, store.AutoFixPageLimit)
 	if err != nil {
-		return 0, fmt.Errorf("list ended automatic fixes: %w", err)
+		return time.Time{}, fmt.Errorf("list ended automatic fixes: %w", err)
 	}
 	for _, reportID := range ended {
-		settled, err := backend.SettleAutoFixes(ctx, reportID, now)
-		if err != nil {
+		if _, err := backend.SettleAutoFixes(ctx, reportID, now); err != nil {
 			errs = append(errs, fmt.Errorf("settle the automatic fixes of report %s: %w", reportID, err))
-		} else if settled {
-			changed++
 		}
 	}
 	due, err := backend.ListDueAutoFixes(ctx, now, store.AutoFixPageLimit)
 	if err != nil {
-		return changed, errors.Join(append(errs, fmt.Errorf("list due automatic fixes: %w", err))...)
+		return time.Time{}, errors.Join(append(errs, fmt.Errorf("list due automatic fixes: %w", err))...)
 	}
 	for _, candidate := range due {
 		// A workspace that is archived during the pass files nothing more.
 		if refused := store.CheckWorkspaceRun(ctx); refused != nil {
-			return changed, refused
+			return time.Time{}, refused
 		}
-		filed, err := s.fileAutomaticFix(ctx, backend, workspace, candidate, now)
-		if filed {
-			changed++
-		}
+		err := s.fileAutomaticFix(ctx, backend, workspace, candidate, now)
 		if err == nil {
 			continue
 		}
@@ -62,34 +55,36 @@ func (s *Server) RunAutomaticFixes(ctx context.Context, now time.Time) (int, err
 			errs = append(errs, fmt.Errorf("defer the automatic fix of report %s: %w", candidate.ReportID, err))
 		}
 	}
-	if len(errs) == 0 && (len(ended) >= store.AutoFixPageLimit || len(due) >= store.AutoFixPageLimit) {
-		if notifier, ok := s.Store.(interface{ Changes() *changes.Hub }); ok {
-			notifier.Changes().Publish(changes.Notice{Workspace: workspace, Kind: changes.Deadline, At: time.Now().UTC()})
-		}
+	if len(errs) > 0 {
+		return time.Time{}, errors.Join(errs...)
 	}
-	return changed, errors.Join(errs...)
+	if len(ended) >= store.AutoFixPageLimit {
+		return now, nil
+	}
+	next, _, err := backend.NextAutoFix(ctx)
+	return next, err
 }
 
 // fileAutomaticFix files one due request. A settings change between the read of
 // the settings and the filing is read again once.
-func (s *Server) fileAutomaticFix(ctx context.Context, backend store.AutoFixStore, workspace string, candidate store.AutoFixCandidate, now time.Time) (bool, error) {
+func (s *Server) fileAutomaticFix(ctx context.Context, backend store.AutoFixStore, workspace string, candidate store.AutoFixCandidate, now time.Time) error {
 	for attempt := 0; ; attempt++ {
 		// The version is read first. When the filing then finds the same version,
 		// these settings are the stored ones.
 		authority, err := s.interviewBuildAuthority(ctx)
 		if err != nil {
-			return false, err
+			return err
 		}
 		task, err := store.NewAutoFixTask(authority.Settings, workspace, candidate, now)
 		if err != nil {
-			return false, err
+			return err
 		}
 		result, err := backend.FileAutoFix(ctx, store.AutoFixFiling{ReportID: candidate.ReportID, Occurrence: candidate.Occurrence, ConfigVersion: authority.ConfigVersion, Task: task, Now: now})
 		if errors.Is(err, store.ErrAutoFixSettingsChanged) && attempt == 0 {
 			continue
 		}
 		if err != nil {
-			return false, err
+			return err
 		}
 		switch result {
 		case store.AutoFixResultFiled:
@@ -103,8 +98,7 @@ func (s *Server) fileAutomaticFix(ctx context.Context, backend store.AutoFixStor
 			if env, live := s.acceptFeedbackJobs(workspace); live {
 				env.checkDueFixes(workspace, candidate.EnvironmentID, []string{candidate.Key})
 			}
-			return false, nil
 		}
-		return result == store.AutoFixResultFiled || result == store.AutoFixResultDiscarded, nil
+		return nil
 	}
 }

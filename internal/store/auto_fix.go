@@ -19,7 +19,7 @@ const (
 	// allow one retry, so a fix that cannot work costs a bounded amount.
 	AutoFixFailureLimit = 2
 	// AutoFixPageLimit bounds one background pass of a workspace. A full page asks
-	// for another pass.
+	// for another pass at once.
 	AutoFixPageLimit = 50
 	// AutoFixRetry is the wait before a queued fix is looked at again.
 	AutoFixRetry = time.Minute
@@ -173,6 +173,9 @@ type AutoFixStore interface {
 	// DeferAutoFix moves a pending request that could not be filed to a later
 	// time, so it does not hold up the others.
 	DeferAutoFix(ctx context.Context, reportID string, occurrence int64, next time.Time) error
+	// NextAutoFix returns when the earliest pending request of the workspace is
+	// due, and false when none is pending.
+	NextAutoFix(ctx context.Context) (time.Time, bool, error)
 	// ListAutoFixAttempts returns the attempts of a report by occurrence.
 	ListAutoFixAttempts(ctx context.Context, reportID string) ([]AutoFixAttempt, error)
 }

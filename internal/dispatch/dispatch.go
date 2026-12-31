@@ -39,21 +39,18 @@ type Dispatcher struct {
 	// recovery pass, installed by the daemon before the queue starts
 	// (component-durable-queue, The deadline alarm).
 	AutomaticReviewRecovery func(context.Context, time.Time) (int, error)
-	// AutomaticFixes is the order clock handler's pass of the automatic fix
-	// intake, installed by the daemon before the queue starts.
-	AutomaticFixes       func(context.Context, time.Time) (int, error)
-	ReadVerificationPR   func(context.Context, string, int) (github.VerificationPullRequest, error)
-	WriteVerificationPR  func(context.Context, string, int, string) error
-	Store                store.Store
-	Cfg                  *config.Config
-	Pack                 *pack.Bundle
-	Agent                inprocess.Agent
-	ConfigProvider       func(context.Context) (*config.Config, error)
-	PullRequestForClose  func(context.Context, string, string) (github.PullRequest, error)
-	PullRequestForNumber func(context.Context, string, int) (github.PullRequest, error)
-	ClosePullRequest     func(context.Context, string, int, string, string) error
-	PublishIssue         func(context.Context, github.IssuePublication) (github.IssuePublicationResult, error)
-	PublishReview        func(context.Context, github.ReviewPublication) (github.ReviewPublicationResult, error)
+	ReadVerificationPR      func(context.Context, string, int) (github.VerificationPullRequest, error)
+	WriteVerificationPR     func(context.Context, string, int, string) error
+	Store                   store.Store
+	Cfg                     *config.Config
+	Pack                    *pack.Bundle
+	Agent                   inprocess.Agent
+	ConfigProvider          func(context.Context) (*config.Config, error)
+	PullRequestForClose     func(context.Context, string, string) (github.PullRequest, error)
+	PullRequestForNumber    func(context.Context, string, int) (github.PullRequest, error)
+	ClosePullRequest        func(context.Context, string, int, string, string) error
+	PublishIssue            func(context.Context, github.IssuePublication) (github.IssuePublicationResult, error)
+	PublishReview           func(context.Context, github.ReviewPublication) (github.ReviewPublicationResult, error)
 	// PublishPolicyStatus upserts conveyor/review-policy on one head through
 	// the workspace App (component-git-delivery invariant 37).
 	PublishPolicyStatus func(context.Context, github.PolicyStatusPublication) (github.PolicyStatusResult, error)

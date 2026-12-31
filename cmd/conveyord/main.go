@@ -255,8 +255,10 @@ func main() {
 	// The subscription precedes the first read of the workspaces, so a change
 	// in between raises a notice that the watcher reads later.
 	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
+	// Automatic fixes start with each workspace and after each committed change of
+	// a report or a task.
+	fixes := newAutoFixRunner(st.Changes(), log.Printf)
 	var reviewRecovery atomic.Pointer[workorder.Service]
-	var automaticFixes atomic.Pointer[httpapi.Server]
 	if st.IsDurable() {
 		d.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
 			return st.RuntimeConfig(ctx, deployment)
@@ -291,15 +293,6 @@ func main() {
 				return 0, nil
 			}
 			return service.SweepAutomaticReviewRecovery(ctx, now)
-		}
-		// The order clock files automatic fixes once the server that owns their
-		// intake is configured.
-		d.AutomaticFixes = func(ctx context.Context, now time.Time) (int, error) {
-			server := automaticFixes.Load()
-			if server == nil {
-				return 0, nil
-			}
-			return server.RunAutomaticFixes(ctx, now)
 		}
 		runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
 			Workspaces: workspaceIDs, RescueStuckAfter: rescueAfter, WorkerID: hostname, Logf: log.Printf,
@@ -426,7 +419,10 @@ func main() {
 		}
 	}
 	workOrders.RetryDelay, workOrders.RetryMaximum = *workerRetryDelay, *workerRetryMaximum
+	// Every workspace's deadline alarm fires once with the review-round
+	// recovery sweep in place (component-runtime, Daemon startup order).
 	reviewRecovery.Store(workOrders)
+	st.Changes().Publish(changes.Notice{Kind: changes.Deadline, At: time.Now().UTC()})
 	if st.IsDurable() {
 		srv.Workspaces = st
 		srv.EnsureWorkspaceQueues, srv.CheckWorkspaceRestore = validateWorkspaceQueue, checkWorkspaceRestore
@@ -435,11 +431,6 @@ func main() {
 			return st.RuntimeConfig(ctx, deployment)
 		}
 	}
-	automaticFixes.Store(srv)
-	// Every workspace's deadline alarm fires once with the review-round
-	// recovery sweep and the automatic fixes in place, so what ended while no
-	// server ran is handled now (component-runtime, Daemon startup order).
-	st.Changes().Publish(changes.Notice{Kind: changes.Deadline, At: time.Now().UTC()})
 
 	// GitHub observation while running: webhook deliveries for every
 	// workspace, the timed fallback for a workspace without webhook
@@ -463,6 +454,14 @@ func main() {
 	if st.IsDurable() {
 		gitHubFallback.Manage(ctx)
 		workspaces.fallback = gitHubFallback
+		workspaces.started = fixes.wake
+		go fixes.run(ctx, func(ctx context.Context, workspace string) (next time.Time, err error) {
+			err = workspaces.background(workspace, func(ctx context.Context) error {
+				next, err = srv.RunAutomaticFixes(ctx, time.Now().UTC())
+				return err
+			})
+			return next, err
+		})
 		// The workspaces converge at start and on each workspace notice, which
 		// a creation, an archive, and a restore raise, including a peer's. The
 		// start-up GitHub reads run once. No repair pass runs on a timer
@@ -474,6 +473,7 @@ func main() {
 		workspaces.startupReads()
 		startIssueIntakePoll(ctx, *pollGitHub, workspaces.polled, workspaces.pollIssues(d.PollOnce), nil, log.Printf)
 	} else {
+		fixes.close()
 		workspaceNotices.Close()
 		fallbackWorkspaces, _ := listWorkspaceIDs(ctx)
 		gitHubFallback.Start(ctx, fallbackWorkspaces)

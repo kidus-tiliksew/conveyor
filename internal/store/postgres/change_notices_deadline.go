@@ -17,8 +17,8 @@ import (
 var _ store.DeadlineReader = (*Store)(nil)
 
 // nextDeadlineSQL reads, in one statement, the earliest work-order,
-// check-status, verification-delivery, staging upload chunk expiry,
-// implementer upload expiry, and queued automatic fix deadline
+// check-status, verification-delivery, staging upload chunk expiry, and
+// implementer upload expiry deadline
 // after $2 (the chunk branch uses verification_upload_chunks_expiry), every failed publication's last
 // automatic re-enqueue, and the workspace document that names the recovery
 // window those re-enqueues wait for. Each branch mirrors
@@ -39,8 +39,6 @@ SELECT 'deadline', min(d), NULL::text FROM (
 		WHERE workspace_id=$1 AND state='staging' AND expires_at > $2
 	UNION ALL SELECT min(expires_at) FROM implementer_uploads
 		WHERE workspace_id=$1 AND chunk_index=-1 AND expires_at > $2
-	UNION ALL SELECT min(auto_fix_next_at) FROM feedback_reports
-		WHERE workspace_id=$1 AND auto_fix_status='pending' AND auto_fix_next_at > $2
 ) deadlines
 UNION ALL SELECT 'reenqueue', automatic_reenqueue_at, NULL::text FROM github_lifecycles
 	WHERE workspace_id=$1 AND state='failed' AND automatic_reenqueue_at IS NOT NULL

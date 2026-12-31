@@ -103,10 +103,7 @@ type deadlineFields struct {
 //   - a merge.check_pending event raises the deadline its payload records
 //     (req-quiet-idle-runtime AC-2.4), a failed read's included;
 //   - a verification summary's failed round raises the time of its automatic
-//     round. A stopped one raises none;
-//   - a queued automatic fix, a report that came back after its fix, and a task
-//     that closed raise the event time, so the clock files or counts the
-//     automatic fix at once.
+//     round. A stopped one raises none.
 //
 // The time is in-process only; a peer receives the notice without it.
 func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at time.Time) (changes.Notice, bool) {
@@ -120,19 +117,6 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 	case "review.publication_failed", "github_issue.publication_failed",
 		"config.updated", "requirement.version_confirmed", "system_design.version_confirmed",
 		"decision.confirmed", "decision.dismissed", DecisionActivatedEvent, DecisionLapsedEvent:
-		return notice(at)
-	case FeedbackReportAutoFixQueuedEvent, FeedbackReportCameBackEvent:
-		// The next order clock run files the queued fix, or counts the fix that
-		// did not stop the error.
-		return notice(at)
-	case "task.state_changed":
-		// A task that closed can be an automatic fix that failed.
-		var moved struct {
-			To core.TaskState `json:"to"`
-		}
-		if json.Unmarshal(payload, &moved) != nil || moved.To != core.TaskClosed {
-			return changes.Notice{}, false
-		}
 		return notice(at)
 	case "verification." + VerificationStageChunk:
 		// A staged chunk's upload expires VerificationUploadLifetime after its
