@@ -43,6 +43,9 @@ const (
 	// none because the two conflict.
 	kitMergePending  = "merge_result_pending"
 	kitMergeConflict = "conflicting"
+	// kitBaseChanged is the reason of a hold on a pull request that goes to
+	// another branch than its task.
+	kitBaseChanged = "base_changed"
 	// kitMergeResultReads bounds the reads of a test merge that GitHub still
 	// makes. The waits between them grow by kitMergeResultWait.
 	kitMergeResultReads = 3
@@ -195,15 +198,24 @@ type kitMergeResult struct{ base, result string }
 // both sides. The test merge counts only when it combines this head with the
 // base branch as it is now. GitHub makes it again after either one moves, and
 // a new read of the pull request asks for that.
+//
+// The caller merges pr by its number, so every read here keeps to that number,
+// head and base branch. Another pull request of the same head can go to a
+// branch without the kit and says nothing about this one. For the same reason a
+// pull request to another branch than the task's gives no evidence.
 func (d *Dispatcher) readKitMergeResult(ctx context.Context, githubRepo string, task core.Task, pr github.PullRequest) (kitMergeResult, error) {
 	none := kitMergeResult{}
 	if pr.HeadSHA == "" {
 		return none, &kitReadError{reason: "head_unknown"}
 	}
-	if d.CommitParents == nil || d.KitBaseHead == nil || d.MergeBase == nil {
+	if d.KitPullRequest == nil || d.CommitParents == nil || d.KitBaseHead == nil || d.MergeBase == nil {
 		return none, &kitReadError{reason: "no_app"}
 	}
-	head := pr.HeadSHA
+	branch := cmp.Or(pr.BaseRef, task.BaseBranch)
+	if !pr.Merged && task.BaseBranch != "" && branch != task.BaseBranch {
+		return none, &kitReadError{reason: kitBaseChanged}
+	}
+	number, head := pr.Number, pr.HeadSHA
 	for attempt := 0; ; attempt++ {
 		if pr.Mergeable == "CONFLICTING" && !pr.Merged {
 			return none, &kitReadError{reason: kitMergeConflict}
@@ -216,7 +228,7 @@ func (d *Dispatcher) readKitMergeResult(ctx context.Context, githubRepo string, 
 			if pr.Merged && len(parents) > 0 {
 				return kitMergeResult{parents[0], pr.MergeCommitSHA}, nil
 			}
-			tip, state := d.KitBaseHead(ctx, githubRepo, cmp.Or(pr.BaseRef, task.BaseBranch))
+			tip, state := d.KitBaseHead(ctx, githubRepo, branch)
 			if state != "present" {
 				return none, &kitReadError{reason: cmp.Or(state, "unavailable")}
 			}
@@ -232,12 +244,16 @@ func (d *Dispatcher) readKitMergeResult(ctx context.Context, githubRepo string, 
 			return none, &kitReadError{reason: "transport", err: ctx.Err()}
 		case <-time.After(time.Duration(attempt+1) * kitMergeResultWait):
 		}
-		again, err := d.ViewPullRequest(ctx, githubRepo, task.Branch)
-		if err != nil {
+		again, err := d.KitPullRequest(ctx, githubRepo, number)
+		switch {
+		case err != nil:
 			return none, &kitReadError{reason: "pull_request_unread", err: err}
-		}
-		if again.HeadSHA != head {
+		case again.Number != number:
+			return none, &kitReadError{reason: "pull_request_changed"}
+		case again.HeadSHA != head:
 			return none, &kitReadError{reason: "head_moved"}
+		case cmp.Or(again.BaseRef, branch) != branch:
+			return none, &kitReadError{reason: kitBaseChanged}
 		}
 		pr = again
 	}
@@ -443,6 +459,11 @@ func (c VerificationKitChanges) unavailable(reason string) VerificationKitChange
 	case kitMergeConflict:
 		c.Message = "The pull request has a merge conflict with its base branch, so Conveyor cannot compare the approved verification checks."
 		c.NextStep = mergeBase
+		return c
+	}
+	if reason == kitBaseChanged {
+		c.Message = "The pull request goes to another branch than its task, so Conveyor cannot compare the approved verification checks."
+		c.NextStep = core.OperatorStep("Set the base branch of the pull request on GitHub back to the base branch of the task.", "conveyor task status "+c.TaskID)
 		return c
 	}
 	if reason == "no_pull_request" {

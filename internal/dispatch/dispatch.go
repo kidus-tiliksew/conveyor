@@ -137,9 +137,12 @@ type Dispatcher struct {
 	// CommitParents reads the parents of a commit. The merge guard uses it to
 	// tell which two commits GitHub's test merge combines.
 	CommitParents func(ctx context.Context, repo, sha string) ([]string, error)
-	kitSnapshots  kitSnapshotCache
-	memoryQueue   chan queuedTask
-	durableQueue  bool
+	// KitPullRequest reads one pull request by its number. A branch can have
+	// several, and the merge guard must keep to the one that would merge.
+	KitPullRequest func(ctx context.Context, repo string, number int) (github.PullRequest, error)
+	kitSnapshots   kitSnapshotCache
+	memoryQueue    chan queuedTask
+	durableQueue   bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -165,6 +168,13 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 			return "", err
 		}
 		return github.MergeBase(forgeCtx, repo, base, head)
+	}
+	d.KitPullRequest = func(ctx context.Context, repo string, number int) (github.PullRequest, error) {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return github.PullRequest{}, err
+		}
+		return github.PullRequestForNumber(forgeCtx, repo, number)
 	}
 	d.CommitParents = func(ctx context.Context, repo, sha string) ([]string, error) {
 		forgeCtx, err := d.workspaceForgeContext(ctx, repo)

@@ -889,7 +889,8 @@ request, so it covers a rename and edits on both sides.
 `unavailable` means that Conveyor could not read the evidence. It holds the
 merge, and the next read compares again. The reason `merge_result_pending` means
 that GitHub has no test merge of the current base branch yet, and `conflicting`
-that it cannot make one. A new commit, a new approval of the kit
+that it cannot make one. The reason `base_changed` means that the pull request
+goes to another branch than its task. A new commit, a new approval of the kit
 or another difference has another `change_digest`, so an earlier approval does
 not cover it. This approval is not a merge approval, and it does not approve the
 scenario of a new check. While the hold stands, `merge_readiness.state` is

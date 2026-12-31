@@ -185,6 +185,12 @@ func newKitMergeFixture(t *testing.T, atGate bool) *kitMergeFixture {
 		}
 		return pr, nil
 	}
+	f.d.KitPullRequest = func(ctx context.Context, repo string, number int) (githubtrigger.PullRequest, error) {
+		if number != f.pr.Number {
+			t.Errorf("reads pull request %d, not %d", number, f.pr.Number)
+		}
+		return f.d.ViewPullRequest(ctx, repo, "")
+	}
 	f.d.RequestMerge = func(context.Context, string, int) error {
 		f.merges++
 		f.pr.Merged, f.pr.State, f.pr.MergeCommitSHA, f.pr.MergedBy = true, "closed", "landed", "conveyor-app"
@@ -813,6 +819,97 @@ func TestKitChangeWaitsForTheCurrentTestMerge(t *testing.T) {
 	f.pr.Mergeable = "CONFLICTING"
 	if changes := f.read(t); changes.State != KitChangesUnavailable || changes.Reason != kitMergeConflict {
 		t.Fatalf("a conflict: %+v", changes)
+	}
+}
+
+// A branch can have several pull requests, and the merge asks GitHub for one
+// number. The guard judges that one on both merge paths, also when the lookup by
+// branch starts to answer with another one of the same head.
+//
+// case: req-verification-kits AC-12.1
+func TestKitChangeKeepsToThePullRequestThatMerges(t *testing.T) {
+	const otherTip, otherMerge = "other-tip", "other-merge"
+	for name, c := range map[string]struct {
+		// again answers the second read of pull request 7.
+		again  func(githubtrigger.PullRequest) githubtrigger.PullRequest
+		state  string
+		reason string
+	}{
+		"the original stays stale": {func(pr githubtrigger.PullRequest) githubtrigger.PullRequest { return pr }, KitChangesUnavailable, kitMergePending},
+		"the original gets a current test merge": {func(pr githubtrigger.PullRequest) githubtrigger.PullRequest {
+			pr.MergeCommitSHA = kitTestMerge + kitHead
+			return pr
+		}, KitChangesApprovalRequired, ""},
+		"the original goes to the other branch": {func(pr githubtrigger.PullRequest) githubtrigger.PullRequest {
+			pr.BaseRef, pr.MergeCommitSHA = "release", otherMerge
+			return pr
+		}, KitChangesUnavailable, kitBaseChanged},
+		"another number answers": {func(pr githubtrigger.PullRequest) githubtrigger.PullRequest {
+			pr.Number, pr.MergeCommitSHA = 8, otherMerge
+			return pr
+		}, KitChangesUnavailable, "pull_request_changed"},
+	} {
+		for _, atGate := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/gate %t", name, atGate), func(t *testing.T) {
+				t.Parallel()
+				f := newKitMergeFixture(t, atGate)
+				original := f.pr
+				original.BaseRef, original.MergeCommitSHA = "main", "stale-merge"
+				other := original
+				other.Number, other.BaseRef, other.MergeCommitSHA = 8, "release", otherMerge
+				f.kits.revisions[otherTip] = githubtrigger.VerificationDiscovery{State: "no_manifest"}
+				f.kits.revisions[otherMerge] = githubtrigger.VerificationDiscovery{State: "no_manifest"}
+				f.kits.bases[otherTip] = otherTip
+				lookups := 0
+				f.d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+					// The other pull request opens right after the first read.
+					if lookups++; lookups%2 == 1 {
+						return original, nil
+					}
+					return other, nil
+				}
+				f.d.KitPullRequest = func(_ context.Context, _ string, number int) (githubtrigger.PullRequest, error) {
+					if number != original.Number {
+						t.Errorf("reads pull request %d", number)
+					}
+					return c.again(original), nil
+				}
+				f.d.KitBaseHead = func(_ context.Context, _, branch string) (string, string) {
+					return map[string]string{"main": kitBase, "release": otherTip}[branch], "present"
+				}
+				f.d.CommitParents = func(_ context.Context, _, sha string) ([]string, error) {
+					return map[string][]string{"stale-merge": {kitSHA("0"), kitHead}, otherMerge: {otherTip, kitHead}, kitTestMerge + kitHead: {kitBase, kitHead}}[sha], nil
+				}
+				if err := f.merge(); err == nil {
+					t.Fatal("the change merged")
+				}
+				f.untouched(t, name)
+				if !atGate {
+					lookups = 0
+					if err := f.d.MergeApprovedTask(f.person, f.task, gateOperator); err == nil {
+						t.Fatal("the operator merged the change")
+					}
+					f.untouched(t, name+", operator")
+				}
+				lookups = 0
+				changes := f.read(t)
+				if changes.State != c.state || changes.Reason != c.reason || changes.PullRequest != original.Number {
+					t.Fatalf("%+v", changes)
+				}
+			})
+		}
+	}
+	// The first read can already name another branch.
+	for _, atGate := range []bool{true, false} {
+		f := newKitMergeFixture(t, atGate)
+		f.pr.BaseRef = "release"
+		if err := f.merge(); err == nil {
+			t.Fatal("a pull request to another branch merged")
+		}
+		f.untouched(t, "another branch")
+		if changes := f.read(t); changes.Reason != kitBaseChanged || changes.NextStep == nil {
+			t.Fatalf("%+v", changes)
+		}
 	}
 }
 
