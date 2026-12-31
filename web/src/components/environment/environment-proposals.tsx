@@ -6,10 +6,11 @@ import {
   environmentProposalPageSize,
   fetchEnvironmentProposal,
   fetchEnvironmentProposals,
+  fetchEnvironments,
 } from '../../lib/api'
 import { errorMessage, errorSentence } from '../../lib/errors'
 import { safePreviewURL } from '../../lib/preview-url'
-import { environmentProposalsQueryKey } from '../../lib/query-keys'
+import { environmentProposalsQueryKey, environmentsQueryKey } from '../../lib/query-keys'
 import type { EnvironmentProposal, EnvironmentRow, WorkspaceMembership } from '../../lib/types'
 import { absoluteTime, actorName, relativeTime } from '../../lib/utils'
 import { workspaceMembersQueryOptions } from '../app-shell'
@@ -53,6 +54,21 @@ type Field = { name: string; label: string; value: ReactNode }
 
 const muted = (text: string) => <span className="text-muted">{text}</span>
 
+// A pattern in which each character counts. Quotes show where it starts and ends,
+// repeated spaces keep their width, and a character that looks like a space, or
+// like nothing, shows as its code point.
+function ExactText({ children }: { children: string }) {
+  const visible = children
+    .replace(/["\\]/g, '\\$&')
+    .replace(/[^\S ]|[\p{Cc}\p{Cf}]/gu, (character) => `\\u{${character.codePointAt(0)?.toString(16)}}`)
+  return (
+    <bdi
+      data-exact-text
+      className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]"
+    >{`"${visible}"`}</bdi>
+  )
+}
+
 // The proposed fields in words. `complete` is false when the proposal holds a
 // value that the page cannot show, and nobody can approve what they cannot read.
 function proposalFields(proposal: EnvironmentProposal, target: EnvironmentRow | undefined) {
@@ -61,7 +77,7 @@ function proposalFields(proposal: EnvironmentProposal, target: EnvironmentRow | 
   const editing = proposal.kind === 'update_environment'
   const empty = (clears: string) => muted(editing ? clears : 'None')
   const text = (value: unknown) => {
-    if (typeof value === 'string' && value !== '') return <Untrusted>{value}</Untrusted>
+    if (typeof value === 'string' && value !== '') return <Untrusted className="whitespace-pre-wrap">{value}</Untrusted>
     complete = false
     return muted('This page cannot show this value.')
   }
@@ -108,7 +124,8 @@ function proposalFields(proposal: EnvironmentProposal, target: EnvironmentRow | 
               empty('Clear the version rule')
             ) : rule.kind === 'tag_template' || rule.kind === 'commit_pattern' ? (
               <>
-                {rule.kind === 'tag_template' ? 'Tag template' : 'Commit pattern'}: {text(rule.text)}
+                {rule.kind === 'tag_template' ? 'Tag template' : 'Commit pattern'}:{' '}
+                {rule.text ? <ExactText>{rule.text}</ExactText> : text(undefined)}
               </>
             ) : (
               text(undefined)
@@ -199,14 +216,17 @@ function ProposalFacts({
       {proposal.environment_id && (
         <>
           <dt className="text-muted">Environment</dt>
-          <dd className="min-w-0">
-            {target ? (
-              <Untrusted>{target.name}</Untrusted>
-            ) : (
-              <span className="font-mono text-xs">
-                <Untrusted>{proposal.environment_id}</Untrusted>
-              </span>
+          {/* The ID is what an approval acts on, so it always shows. A name can
+              change. */}
+          <dd data-proposal-target className="min-w-0">
+            {target && (
+              <>
+                <Untrusted className="whitespace-pre-wrap">{target.name}</Untrusted>{' '}
+              </>
             )}
+            <span className="font-mono text-xs">
+              <Untrusted>{proposal.environment_id}</Untrusted>
+            </span>
           </dd>
         </>
       )}
@@ -242,6 +262,7 @@ export function EnvironmentProposals({
   canManage: boolean
   environments: EnvironmentRow[]
 }) {
+  const queryClient = useQueryClient()
   const [offset, setOffset] = useState(0)
   // The proposal as the person opened it. A refresh of the list never changes
   // the content or the digest that the open window sends.
@@ -266,6 +287,17 @@ export function EnvironmentProposals({
     if (settled && offset > 0 && offset >= total)
       setOffset(Math.max(0, Math.ceil(total / environmentProposalPageSize) - 1) * environmentProposalPageSize)
   }, [settled, offset, total])
+  // A new proposal can name an environment that changed after the rows below were
+  // read, so the rows are read again beside it.
+  const shownIds = page.data && items.map((proposal) => proposal.id).join(' ')
+  const readIds = useRef(shownIds)
+  useEffect(() => {
+    const before = readIds.current
+    readIds.current = shownIds
+    if (before === undefined || before === shownIds) return
+    void queryClient.invalidateQueries({ queryKey: environmentsQueryKey(workspace, false) })
+    void queryClient.invalidateQueries({ queryKey: environmentsQueryKey(workspace, true) })
+  }, [queryClient, shownIds, workspace])
   const targetOf = (proposal: EnvironmentProposal) =>
     environments.find((environment) => environment.id === proposal.environment_id)
 
@@ -368,7 +400,6 @@ export function EnvironmentProposals({
           key={reviewed.id}
           workspace={workspace}
           proposal={reviewed}
-          target={targetOf(reviewed)}
           members={members.data}
           onClose={() => setReviewed(null)}
         />
@@ -407,10 +438,25 @@ function refusalNotice(error: EnvironmentRequestError): Notice {
   return { text: `${errorSentence(error)} Nothing changed.`, offer: 'both' }
 }
 
+// The target of a proposal as the server holds it now. An archived environment
+// can be a target too.
+async function readTarget(workspace: string, environmentId: string, signal: AbortSignal) {
+  for (const archived of [false, true]) {
+    const rows = await fetchEnvironments(workspace, archived, signal)
+    const found = rows.find((environment) => environment.id === environmentId)
+    if (found) return found
+  }
+  return null
+}
+
 /**
  * Shows one proposal in full and records one decision on it. The request names
  * the digest that this window shows. A refused or lost answer is never sent
  * again by the page: it reads the proposal again and says what it found.
+ *
+ * The window reads the target environment again when it opens. Until that read
+ * answers it shows only the ID and holds the approval back, because a name from
+ * an older read can belong to another environment now.
  *
  * The value of an approved key lives only in this window's state. The mutation
  * resolves with no value, so no cache holds it, and it is gone when the window
@@ -419,13 +465,11 @@ function refusalNotice(error: EnvironmentRequestError): Notice {
 function ProposalDialog({
   workspace,
   proposal,
-  target,
   members,
   onClose,
 }: {
   workspace: string
   proposal: EnvironmentProposal
-  target: EnvironmentRow | undefined
   members: WorkspaceMembership[] | undefined
   onClose: () => void
 }) {
@@ -442,6 +486,19 @@ function ProposalDialog({
     }
   }, [])
   const kind = kindOf(proposal.kind)
+  const targetId = proposal.environment_id
+  const targetRead = useQuery({
+    queryKey: ['environments', workspace, 'proposal-target', proposal.id],
+    queryFn: (context) => withQuerySignal(context, (signal) => readTarget(workspace, targetId as string, signal)),
+    enabled: Boolean(targetId),
+    retry: false,
+    // Each window starts with its own read and never with a kept answer.
+    staleTime: 0,
+    gcTime: 0,
+  })
+  const currentRead = targetRead.isSuccess && !targetRead.isFetching
+  const target = currentRead ? (targetRead.data ?? undefined) : undefined
+  const targetKnown = !targetId || target !== undefined
   const { fields, complete } = proposalFields(proposal, target)
   const show = (next: Notice) => {
     if (mounted.current) setNotice(next)
@@ -506,6 +563,23 @@ function ProposalDialog({
         ) : (
           <>
             <ProposalFacts proposal={proposal} fields={fields} target={target} members={members} />
+            {targetId && targetRead.isFetching && (
+              <p role="status" className="text-sm text-muted">
+                Conveyor reads the environment as it is now…
+              </p>
+            )}
+            {targetId && !targetRead.isFetching && !targetKnown && (
+              <div role="alert" data-proposal-target-unknown className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="text-failure">
+                  {targetRead.isError
+                    ? 'Conveyor could not read this environment, so you cannot approve the change now.'
+                    : 'This environment is not in the workspace, so you cannot approve the change.'}
+                </span>
+                <Button type="button" size="sm" variant="outline" onClick={() => void targetRead.refetch()}>
+                  Try again
+                </Button>
+              </div>
+            )}
             <p className="rounded-md bg-raised px-3 py-2 text-sm">{kind?.effect}</p>
             {!complete && (
               <p role="status" className="text-sm text-attention">
@@ -550,7 +624,7 @@ function ProposalDialog({
                 </Button>
               )}
               {offer === 'both' && complete && (
-                <Button type="button" disabled={pending} onClick={() => decide.mutate('approve')}>
+                <Button type="button" disabled={pending || !targetKnown} onClick={() => decide.mutate('approve')}>
                   {pending && decide.variables === 'approve' ? 'Approving…' : 'Approve'}
                 </Button>
               )}

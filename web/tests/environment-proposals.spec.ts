@@ -10,6 +10,7 @@ import type { EnvironmentProposal, EnvironmentRow } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 import { captureWidths } from './helpers/visual-check'
+import { controlWorkspaceChanges } from './helpers/workspace-changes'
 
 const issuedValue = 'cv_env_synthetic-one-time-value-0123456789'
 const at = '2026-12-30T09:00:00Z'
@@ -108,6 +109,8 @@ async function mockServer(page: Page, options: Options = {}) {
     // Answers the next writes in place of the default.
     reply: undefined as (() => Promise<Reply> | Reply) | undefined,
     failList: false,
+    // Answers the environment lists in place of the default.
+    environments: undefined as (() => Promise<Reply> | Reply) | undefined,
   }
   await page.addInitScript(() => {
     localStorage.setItem('conveyor-workspace', 'demo')
@@ -182,8 +185,11 @@ async function mockServer(page: Page, options: Options = {}) {
     }
     if (path.startsWith('/v1/environment-proposals/'))
       return route.fulfill({ json: state.proposals.find((item) => path.endsWith(item.id)) })
-    if (path === '/v1/environments')
+    if (path === '/v1/environments') {
+      const reply = await state.environments?.()
+      if (reply && reply !== 'abort') return route.fulfill(reply)
       return route.fulfill({ json: url.searchParams.get('archived') === 'true' ? state.archived : state.active })
+    }
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
     return route.fulfill({ json: [] })
@@ -218,7 +224,7 @@ test('each kind of proposal shows its exact fields, and an unknown kind or field
 
   await expect(field(create, 'name')).toContainText('preview')
   await expect(field(create, 'tracked_branches')).toContainText('conveyor: develop')
-  await expect(field(create, 'version_rule')).toContainText('Tag template: v{version}')
+  await expect(field(create, 'version_rule')).toContainText('Tag template: "v{version}"')
   await expect(field(create, 'timing_window_minutes')).toContainText('30 minutes')
   await expect(field(create, 'preview_url')).toContainText('https://preview.example.test/app')
   await expect(create.getByRole('link')).toHaveCount(0)
@@ -289,6 +295,105 @@ test('a decision sends the digest that the person read, and an emptied last page
     ],
     [`/v1/environment-proposals/${proposals[0].id}/decision`, { decision: 'approve', digest: proposals[0].digest }],
   ])
+})
+
+test('the window names the target from a fresh read, always with its ID, before it offers approval', async ({
+  page,
+}) => {
+  const stream = await controlWorkspaceChanges(page)
+  const state = await mockServer(page)
+  await openTab(page)
+  await stream.ready()
+  const target = review(page).locator('[data-proposal-target]')
+  const approve = review(page).getByRole('button', { name: 'Approve' })
+
+  // Another manager renames staging. The page still holds the old row when an
+  // agent proposes a key for the renamed environment.
+  state.active[0].name = 'live-eu'
+  const item = proposal('issue_key', { label: 'live watcher' })
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  state.environments = async () => {
+    await held
+    return undefined
+  }
+  state.proposals.push(item)
+  await stream.activity()
+  await expect(row(page, item).locator('[data-proposal-target]')).toContainText('env-staging')
+  await row(page, item)
+    .getByRole('button', { name: /^Review/ })
+    .click()
+  // No read answered yet, so the window shows the ID alone.
+  await expect(target).toHaveText('env-staging')
+  await expect(review(page)).toContainText('Conveyor reads the environment as it is now')
+  await expect(approve).toBeDisabled()
+  await expect(review(page).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  release()
+  await expect(target).toHaveText('live-eu env-staging')
+  await expect(approve).toBeEnabled()
+  // The list reads its rows again beside the new proposal.
+  await expect(row(page, item).locator('[data-proposal-target]')).toHaveText('live-eu env-staging')
+  await review(page).getByRole('button', { name: 'Cancel' }).click()
+
+  // A failed read shows no kept name and offers no approval until it answers.
+  state.environments = () => ({ status: 500, json: { error: 'internal' } })
+  await row(page, item)
+    .getByRole('button', { name: /^Review/ })
+    .click()
+  await expect(review(page).locator('[data-proposal-target-unknown]')).toContainText('could not read this environment')
+  await expect(target).toHaveText('env-staging')
+  await expect(approve).toBeDisabled()
+  await captureWidths(page, 'environment-proposal-target-unknown', review(page))
+  state.environments = undefined
+  await review(page).getByRole('button', { name: 'Try again' }).click()
+  await expect(target).toHaveText('live-eu env-staging')
+  await approve.click()
+  await expect(review(page).locator('[data-environment-key-value]')).toHaveValue(issuedValue)
+  expect(state.writes.at(-1)?.body).toEqual({ decision: 'approve', digest: item.digest })
+
+  // An archived environment is a target too.
+  const restore = proposal('update_environment', { archived: false }, { environment_id: 'env-legacy' })
+  state.proposals.push(restore)
+  await review(page).getByRole('button', { name: 'Done' }).click()
+  await stream.activity()
+  await row(page, restore)
+    .getByRole('button', { name: /^Review/ })
+    .click()
+  await expect(target).toHaveText('legacy env-legacy')
+  await expect(approve).toBeEnabled()
+})
+
+test('a version rule shows each space and each hidden character before approval', async ({ page }) => {
+  const rules = ['build {commit}', 'build  {commit}', ' build {commit} ', 'build\u00a0{commit}', 'build\u200b{commit}']
+  const shown = [
+    '"build {commit}"',
+    '"build  {commit}"',
+    '" build {commit} "',
+    '"build\\u{a0}{commit}"',
+    '"build\\u{200b}{commit}"',
+  ]
+  const proposals = rules.map((text) =>
+    proposal('update_environment', { version_rule: { kind: 'commit_pattern', text } }),
+  )
+  await mockServer(page, { proposals })
+  await openTab(page)
+  const widths: number[] = []
+  for (const [index, item] of proposals.entries()) {
+    await row(page, item)
+      .getByRole('button', { name: /^Review/ })
+      .click()
+    const rule = field(review(page), 'version_rule').locator('[data-exact-text]')
+    await expect(rule).toBeVisible()
+    // The exact text, because toHaveText folds spaces.
+    expect(await rule.evaluate((element) => element.textContent)).toBe(shown[index])
+    widths.push((await rule.boundingBox())?.width ?? 0)
+    if (index === 1) await captureWidths(page, 'environment-proposal-exact-rule', review(page))
+    await review(page).getByRole('button', { name: 'Cancel' }).click()
+  }
+  // The second space takes room on the screen, so the two rules look different.
+  expect(widths[1]).toBeGreaterThan(widths[0] + 3)
 })
 
 test('each refused or lost decision says what happened and is never sent again by the page', async ({ page }) => {
