@@ -3,7 +3,7 @@ import { nextActionsQueryKey } from '../components/inbox/use-next-actions'
 import { feedbackReportsQueryKey } from '../components/reports/query-keys'
 import { workspaceChangeStreamURL } from './api'
 import { forumStreamResources } from './forum'
-import { decisionModesQueryKey, decisionsQueryKey } from './query-keys'
+import { decisionModesQueryKey, decisionsQueryKey, environmentProposalsQueryKey } from './query-keys'
 
 // Waits before reopening the stream, indexed by consecutive connections that
 // ended before `ready`; the last entry caps the delay at 30 seconds.
@@ -114,6 +114,8 @@ export function startWorkspaceChangeRefresh(
     // Every report list and single report (component-feedback-reports
     // invariant 27). Only a read that a page shows sends a request.
     refreshQueries(feedbackReportsQueryKey(workspace))
+    // An agent can propose an environment change while the settings are open.
+    refreshQueries(environmentProposalsQueryKey(workspace))
     // Off the Blueprints routes a task sheet keeps the five-minute slow read.
     if (options.blueprintsActive()) refreshQueries(['blueprints', workspace])
     // A member task's change moves the crate's counts, rows, and activity.

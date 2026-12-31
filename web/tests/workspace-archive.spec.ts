@@ -1095,6 +1095,8 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
       version_rule: null,
       timing_window_minutes: 60,
       archived: false,
+      preview_url: '',
+      auto_fix_enabled: false,
       created_by: 'usr_ada',
       created_at: '2026-12-01T09:00:00Z',
       keys: [],

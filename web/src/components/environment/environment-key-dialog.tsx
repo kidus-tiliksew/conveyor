@@ -15,6 +15,36 @@ function keyLimitMessage(error: unknown) {
 }
 
 /**
+ * A new key's value with its copy control. The caller holds the value in the
+ * state of an open dialog and nowhere else.
+ */
+export function IssuedKeyValue({ value, name }: { value: string; name: string }) {
+  const valueId = useId()
+  return (
+    <div className="space-y-2 text-sm">
+      <label htmlFor={valueId} className="font-medium">
+        Key for {name}
+      </label>
+      <div className="flex items-center gap-2">
+        <Input
+          id={valueId}
+          readOnly
+          value={value}
+          autoComplete="off"
+          spellCheck={false}
+          className="font-mono"
+          data-environment-key-value
+        />
+        <CopyButton value={value} label="Copy key" />
+      </div>
+      <p className="leading-6 text-muted">
+        Conveyor will not show this key again. Copy it now and give it to the watcher.
+      </p>
+    </div>
+  )
+}
+
+/**
  * Issues a key and shows its value once (req-environments AC-2.1, AC-2.3;
  * component-environments invariants 11, 12, and 18). The value lives only in
  * this dialog's state: the mutation stores it here and resolves with no value,
@@ -36,7 +66,6 @@ export function IssueKeyDialog({
 }) {
   const queryClient = useQueryClient()
   const labelId = useId()
-  const valueId = useId()
   const [label, setLabel] = useState('')
   const [value, setValue] = useState('')
   const mounted = useRef(true)
@@ -89,28 +118,7 @@ export function IssueKeyDialog({
             </div>
           </>
         )}
-        {value && (
-          <div className="space-y-2 text-sm">
-            <label htmlFor={valueId} className="font-medium">
-              Key for {label.trim() || environment.name}
-            </label>
-            <div className="flex items-center gap-2">
-              <Input
-                id={valueId}
-                readOnly
-                value={value}
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-                data-environment-key-value
-              />
-              <CopyButton value={value} label="Copy key" />
-            </div>
-            <p className="leading-6 text-muted">
-              Conveyor will not show this key again. Copy it now and give it to the watcher.
-            </p>
-          </div>
-        )}
+        {value && <IssuedKeyValue value={value} name={label.trim() || environment.name} />}
         {issue.error && (
           <p className="text-sm text-failure" role="alert">
             {keyLimitMessage(issue.error)}

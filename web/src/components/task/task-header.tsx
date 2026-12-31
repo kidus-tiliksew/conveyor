@@ -402,10 +402,10 @@ export function TaskFacts({
         )}
       </dl>
 
-      {/* A merged task's status in each relevant environment, in the shared
-          facts so the sheet and the full page both show it
-          (req-production-feedback AC-3.2). */}
-      {item.task.state === 'merged' && <TaskLiveStatus taskId={item.task.id} />}
+      {/* A merged task's status in each relevant environment, and a task's
+          preview links in any state, in the shared facts so the sheet and the
+          full page both show them. */}
+      <TaskLiveStatus taskId={item.task.id} merged={item.task.state === 'merged'} />
       {/* A merged task's open reports, after its live status. A task with no
           open report shows no new part (component-feedback-reports
           invariant 26). */}

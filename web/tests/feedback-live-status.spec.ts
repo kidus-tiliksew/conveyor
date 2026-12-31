@@ -16,13 +16,16 @@ import type {
   CrateInsight,
   CrateTask,
   DeploymentReportsState,
+  EnvironmentPreview,
   EnvironmentRow,
   TaskEnvironmentStatus,
 } from '../src/lib/types'
+import { safePreviewURL } from '../src/lib/preview-url'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
+import { captureWidths } from './helpers/visual-check'
 import { mockSettingsPage, openSettingsRow, settingsGitHubApp, settingsRowHeader } from './helpers/settings'
 
 const createdAt = '2026-11-01T09:00:00Z'
@@ -38,6 +41,8 @@ function row(id: string, name: string, listening: boolean | undefined, lastSigna
     version_rule: null,
     timing_window_minutes: 60,
     archived: false,
+    preview_url: '',
+    auto_fix_enabled: false,
     created_by: 'usr_operator',
     created_at: createdAt,
     keys: [],
@@ -284,6 +289,8 @@ interface Options {
   // The served environments_pending of the task read. Undefined leaves the
   // field out.
   taskPending?: boolean
+  // The served environment_previews of the task read, in any task state.
+  previews?: EnvironmentPreview[]
   crate?: CrateDetail
 }
 
@@ -291,6 +298,8 @@ async function mockServer(page: Page, options: Options = {}) {
   const state = {
     statuses: options.statuses ?? taskStatuses,
     taskPending: options.taskPending,
+    previews: options.previews,
+    taskStates: {} as Record<string, string>,
     rows: environmentRows.map((item) => ({ ...item })),
     crate: options.crate ?? crate(crateLines, true),
     failCrate: false,
@@ -318,12 +327,13 @@ async function mockServer(page: Page, options: Options = {}) {
     const taskRead = path.match(/^\/v1\/tasks\/([^/]+)(?:\/(activity|next-action))?$/)
     if (taskRead) {
       const id = decodeURIComponent(taskRead[1])
-      const taskState = id.startsWith('running') || id === '261120-c03' ? 'running' : 'merged'
+      const taskState = state.taskStates[id] ?? (id.startsWith('running') || id === '261120-c03' ? 'running' : 'merged')
       if (taskRead[2] === 'next-action') return route.fulfill({ json: { ...nextAction, choices: [], details: {} } })
       if (taskRead[2] === 'activity') return route.fulfill({ json: activity(id, taskState) })
       // GET /v1/tasks/{id}: a merged task always carries `environments`, []
       // when no environment is relevant; any other task has no field.
-      const item = activity(id, taskState).task
+      const previews = state.previews ? { environment_previews: state.previews } : {}
+      const item = { ...activity(id, taskState).task, ...previews }
       if (taskState !== 'merged') return route.fulfill({ json: item })
       if (state.failTask) return route.fulfill({ status: 500, json: { error: 'internal error' } })
       const pending = state.taskPending === undefined ? {} : { environments_pending: state.taskPending }
@@ -413,13 +423,112 @@ test('a merged task shows one status line per environment in the sheet and on th
   await expectTaskLines(page)
 })
 
-test('a task that is not merged reads no live status and shows none', async ({ page }) => {
-  const state = await mockServer(page)
+const previews: EnvironmentPreview[] = [
+  { id: 'env-staging', name: 'staging', preview_url: 'https://staging.example.test/app' },
+  { id: 'env-unsafe', name: 'unsafe', preview_url: 'https://ada:hunter2@unsafe.example.test' },
+]
+
+// One safe link that opens apart from this page, and no part of the unsafe one.
+async function expectPreviewLinks(page: Page) {
+  const section = page.getByRole('region', { name: 'Preview links' })
+  await expect(section.getByRole('link')).toHaveCount(1)
+  const link = section.getByRole('link', { name: 'Open the preview link of staging in a new tab' })
+  await expect(link).toHaveAttribute('href', 'https://staging.example.test/app')
+  await expect(link).toHaveAttribute('target', '_blank')
+  await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  await expect(link).toHaveAttribute('referrerpolicy', 'no-referrer')
+  await expect(section).toContainText('A preview link does not show that a change is live there.')
+  expect(await page.content()).not.toContain('hunter2')
+}
+
+test('a task shows its preview links before it merges, with no live status and no timer', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
+  const state = await mockServer(page, { previews })
   await page.goto('/w/demo/tasks/running-1/full')
   await expect(page.getByRole('heading', { name: 'Add refunds', level: 1 })).toBeVisible()
+  await expectPreviewLinks(page)
   await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
-  expect(taskReads(state, 'running-1')).toBe(0)
   expect(state.gets.some((path) => path.startsWith('/v1/environments'))).toBe(false)
+  const reads = taskReads(state, 'running-1')
+  await page.clock.runFor(130_000)
+  expect(taskReads(state, 'running-1')).toBe(reads)
+  await captureWidths(page, 'preview-links-task', page.getByRole('region', { name: 'Preview links' }))
+
+  // A merged task shows both parts. A task with no link shows no new part.
+  await page.goto('/w/demo/tasks/261120-a01/full')
+  await expectTaskLines(page)
+  await expectPreviewLinks(page)
+  await captureWidths(page, 'preview-links-merged-task', page.getByRole('region', { name: 'Preview links' }))
+  state.previews = undefined
+  await page.goto('/w/demo/tasks/running-1/full')
+  await expect(page.getByRole('heading', { name: 'Add refunds', level: 1 })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Preview links' })).toHaveCount(0)
+})
+
+test('a crate shows preview links while no member task is merged', async ({ page }) => {
+  const open = crate([], false)
+  await mockServer(page, {
+    crate: {
+      ...open,
+      merged_task_count: 0,
+      total_task_count: 1,
+      tasks: open.tasks.filter((task) => task.state !== 'merged'),
+      environment_previews: previews,
+    },
+  })
+  await page.goto('/w/demo/crates/crate-billing')
+  await expectPreviewLinks(page)
+  await expect(page.locator('[data-crate-live-status]')).toHaveCount(0)
+  await captureWidths(page, 'preview-links-crate', page.getByRole('region', { name: 'Preview links' }))
+})
+
+// The page repeats the server's rules on the raw text of a link.
+test('the preview link check passes plain links and refuses each unsafe form', () => {
+  const token = `aB3${'dE4f'.repeat(6)}`
+  const passes = [
+    'https://staging.example.test',
+    'http://localhost:3000/app',
+    'https://10.0.0.7:8443/',
+    'https://[2001:db8::1]/app',
+    'https://token.example.test/',
+    'https://staging.example.test/password/reset',
+    'https://staging.example.test/caf%C3%A9%20menu',
+  ]
+  const refused = [
+    '',
+    undefined,
+    'javascript:alert(1)',
+    'data:text/html,x',
+    '//staging.example.test',
+    'ftp://staging.example.test',
+    'https:staging.example.test',
+    'https:///staging.example.test',
+    'https://ada:pw@staging.example.test',
+    'https://ada@staging.example.test',
+    'https://staging.example.test/?token=x',
+    'https://staging.example.test/#x',
+    'https://staging.example.test/a;b=c',
+    'https://staging.example.test\\@evil.test',
+    'https://staging.example.test/a b',
+    'https://staging.example.test/\n',
+    'https://stagíng.example.test/',
+    'https://staging.example.test/%2e%2e/x',
+    'https://staging.example.test/%2',
+    'https://staging.example.test/%FF',
+    'https://staging.example.test/../x',
+    'https://0x7f.1/',
+    'https://127.1/',
+    'https://staging.example.test:0/',
+    'https://staging.example.test:/',
+    'https://staging.example.test/token/abc',
+    'https://staging.example.test/password/reset/abc',
+    'https://staging.example.test/secret:abc',
+    `https://staging.example.test/${token}`,
+    'https://staging.example.test/cv_env_synthetic-0123456789abcdef',
+    `https://staging.example.test/${'a'.repeat(2048)}`,
+  ]
+  for (const link of passes) expect(safePreviewURL(link), String(link)).toBe(link)
+  for (const link of refused) expect(safePreviewURL(link), String(link)).toBe('')
 })
 
 test('a merged task with no relevant environment shows the page as before and reads on no timer', async ({ page }) => {

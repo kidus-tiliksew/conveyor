@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Link2, Package, RotateCcw, Unlink, Wrench, X } from 'lucide-react'
+import { Check, CirclePause, Link2, Package, RotateCcw, Unlink, Wrench, X } from 'lucide-react'
 import { createContext, type ReactNode, useContext, useDeferredValue, useId, useState } from 'react'
 import {
   closeFeedbackReport,
@@ -30,6 +30,7 @@ import {
   REPLY_SOURCE_TEXT,
   reportKindLabel,
 } from './report-text'
+import { reportAutoFixPaused } from './report-inbox-reason'
 import { type ReportActState, useReportAct } from './use-report-act'
 
 /**
@@ -287,6 +288,7 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
         </p>
       )}
       <FixStatusLine report={report} />
+      {reportAutoFixPaused(report) && <AutoFixPause count={report.auto_fix_failure_count} />}
       {canAct && <CardActStatus act={act} />}
       {canAct && <ReportActs report={report} act={act} />}
     </article>
@@ -384,6 +386,27 @@ function FixStatusLine({ report }: { report: FeedbackReport }) {
       <span className="text-faint">Fix status: </span>
       {text}
     </p>
+  )
+}
+
+/**
+ * The retry limit of the automatic fixes. It says that Conveyor stopped and who
+ * acts next, and not that a fix worked or failed.
+ */
+function AutoFixPause({ count }: { count: number | undefined }) {
+  const tried = count !== undefined && Number.isInteger(count) && count > 0 ? count : undefined
+  return (
+    <div
+      data-report-auto-fix-paused
+      className="flex min-w-0 items-start gap-2 rounded-md bg-attention-soft px-2.5 py-2 text-xs text-attention"
+    >
+      <CirclePause aria-hidden className="mt-px size-3.5 shrink-0" />
+      <p className="min-w-0">
+        <span className="font-medium">Automatic fixes stopped at the retry limit</span>
+        {tried !== undefined && ` after ${tried} automatic ${tried === 1 ? 'fix' : 'fixes'}`}. Conveyor files no more
+        for this report until a person starts a fix task.
+      </p>
+    </div>
   )
 }
 

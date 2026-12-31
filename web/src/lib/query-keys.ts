@@ -111,13 +111,20 @@ export function environmentSuggestionsQueryKey(workspace: string) {
   return ['environments', workspace, 'suggestions'] as const
 }
 
+/** Every page of the pending environment proposals of a workspace. */
+export function environmentProposalsQueryKey(workspace: string) {
+  return ['environments', workspace, 'proposals'] as const
+}
+
 /**
- * A merged task's live status from the task read. It is apart from the task
- * detail key, so the task stream and its invalidations never read it
- * (component-production-feedback invariant 19).
+ * A task's preview links and live status from the task read. It is apart from
+ * the task detail key, so the task stream and its invalidations never read it
+ * (component-production-feedback invariant 19). The key names whether the task
+ * is merged, so a merge on an open page reads the live status that only a
+ * merged task has.
  */
-export function taskLiveStatusQueryKey(workspace: string, taskId: string) {
-  return ['task-live-status', workspace, taskId] as const
+export function taskLiveStatusQueryKey(workspace: string, taskId: string, merged: boolean) {
+  return ['task-live-status', workspace, taskId, merged ? 'merged' : 'open'] as const
 }
 
 /** Every decision mode read of a workspace, because a parent's change reaches its crates and tasks. */

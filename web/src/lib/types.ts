@@ -42,6 +42,8 @@ export interface VerificationSummary {
   current_context_id: string
   contexts: VerificationPage
   overview: Partial<Record<VerificationCollection, VerificationPage>>
+  // Left out when no relevant environment has a preview link.
+  environment_previews?: EnvironmentPreview[]
 }
 export interface VerificationEvidence {
   Digest: string
@@ -254,6 +256,9 @@ export interface CrateDetail extends Crate {
   // True when a merged member's status is left out because an answer is not
   // stored yet (component-production-feedback invariant 20).
   environments_pending?: boolean
+  // The preview links of the environments that are relevant to a member task,
+  // in any state. Left out when there is none.
+  environment_previews?: EnvironmentPreview[]
   // The crate's unrevoked reply link, or null. The read never holds the
   // link's value (component-reply-links, Public surfaces; invariant 3).
   reply_link: CrateReplyLink | null
@@ -2927,6 +2932,10 @@ export interface EnvironmentRecord {
   version_rule: EnvironmentVersionRule | null
   timing_window_minutes: number
   archived: boolean
+  // A link for people, '' for none.
+  preview_url: string
+  // Whether Conveyor files fix tasks by itself. Only its own route changes it.
+  auto_fix_enabled: boolean
   created_by: string
   created_at: string
   keys: EnvironmentKey[] | null
@@ -2949,6 +2958,59 @@ export interface EnvironmentInput {
   version_rule?: EnvironmentVersionRule | null
   timing_window_minutes?: number
   archived?: boolean
+  // '' clears the link.
+  preview_url?: string
+}
+
+export type EnvironmentProposalKind =
+  | 'create_environment'
+  | 'update_environment'
+  | 'issue_key'
+  | 'revoke_key'
+  | 'deploy_pipeline'
+  | 'watcher_binding'
+
+// The proposed fields. A field that the proposal does not change is left out.
+export interface EnvironmentProposalPayload extends Omit<EnvironmentInput, 'tracked_branches' | 'github_environments'> {
+  tracked_branches?: Record<string, string> | null
+  github_environments?: string[] | null
+  label?: string
+  key_id?: string
+  repository?: string
+  pipeline?: string
+  service?: string
+  config_references?: string[]
+}
+
+// One row of `GET /v1/environment-proposals`. A decision repeats `digest`, so it
+// applies only to the content that the person read.
+export interface EnvironmentProposal {
+  id: string
+  workspace_id: string
+  kind: EnvironmentProposalKind | string
+  environment_id?: string
+  payload: EnvironmentProposalPayload
+  digest: string
+  proposed_by: string
+  created_at: string
+  state: 'pending' | 'approved' | 'rejected' | string
+  decided_by?: string
+  decided_at?: string
+  decision_reason?: string
+  result_environment_id?: string
+  result_key_id?: string
+}
+
+export interface EnvironmentProposalPage {
+  items: EnvironmentProposal[]
+  total: number
+  limit: number
+  offset: number
+}
+
+// The answer to a decision. Only the first approval of a key holds `key`.
+export interface EnvironmentProposalOutcome extends EnvironmentProposal {
+  key?: IssuedEnvironmentKey
 }
 
 export interface EnvironmentSuggestion {
@@ -2963,6 +3025,11 @@ export type LiveStatus = 'live' | 'not_live_yet' | 'no_longer_live' | 'unknown'
 export interface LiveEnvironmentRef {
   id: string
   name: string
+}
+
+// One entry of `environment_previews` on a task, crate, or verification read.
+export interface EnvironmentPreview extends LiveEnvironmentRef {
+  preview_url: string
 }
 
 // One merged task's status in one relevant environment on
@@ -2982,6 +3049,8 @@ export interface TaskEnvironmentStatus {
 export interface TaskLiveStatusAnswer {
   environments: TaskEnvironmentStatus[]
   environments_pending: boolean
+  // Served for a task in any state.
+  environment_previews: EnvironmentPreview[]
 }
 
 export interface CrateEnvironmentLine {
@@ -3140,11 +3209,16 @@ export interface FeedbackReport {
   // The time of the return to the Inbox for the current fix task, or null
   // (invariant 32). Optional, so an older server that leaves it out reads safely.
   came_back_at?: string | null
+  // True while Conveyor files no more automatic fixes for the report. A later
+  // reopening can be the Inbox reason while this stays true. Both are optional,
+  // so an older server that leaves them out reads safely.
+  auto_fix_paused?: boolean
+  auto_fix_failure_count?: number
   created_at: string
 }
 
 // Why an open report is in the Inbox (component-feedback-reports invariant 19).
-export type FeedbackReportInboxReason = 'new' | 'reopened' | 'came_back'
+export type FeedbackReportInboxReason = 'new' | 'reopened' | 'came_back' | 'auto_fix_paused'
 
 export type FeedbackFixState = 'not_live_yet' | 'quiet_since_live' | 'came_back' | 'unknown' | 'no_environment'
 

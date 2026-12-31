@@ -6,16 +6,24 @@ import type { EnvironmentInput, EnvironmentRecord, EnvironmentVersionRuleKind } 
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
 import { Input, Select, Textarea } from '../ui/input'
+import { refreshEnvironmentReads } from './refresh'
 
 // The fields a refusal can name. A refusal that names another field, or none,
 // shows at the top of the form (component-environments invariants 3 to 7).
-type FormField = 'name' | 'tracked_branches' | 'github_environments' | 'version_rule' | 'timing_window_minutes'
+type FormField =
+  | 'name'
+  | 'tracked_branches'
+  | 'github_environments'
+  | 'version_rule'
+  | 'timing_window_minutes'
+  | 'preview_url'
 const formFields: readonly string[] = [
   'name',
   'tracked_branches',
   'github_environments',
   'version_rule',
   'timing_window_minutes',
+  'preview_url',
 ]
 
 /** Values that open the create form, from a suggested GitHub environment name. */
@@ -58,6 +66,8 @@ export function EnvironmentFormDialog({
   const [ruleKind, setRuleKind] = useState<EnvironmentVersionRuleKind | ''>(environment?.version_rule?.kind ?? '')
   const [ruleText, setRuleText] = useState(environment?.version_rule?.text ?? '')
   const [windowText, setWindowText] = useState(environment ? String(environment.timing_window_minutes) : '')
+  const servedPreview = environment?.preview_url ?? ''
+  const [previewURL, setPreviewURL] = useState(servedPreview)
   const repositoryNames = [...new Set([...repositories, ...Object.keys(environment?.tracked_branches ?? {})])]
 
   const body = (): EnvironmentInput => {
@@ -79,6 +89,9 @@ export function EnvironmentFormDialog({
     // edit keeps the current window (req-environments AC-1.3). The server
     // judges every other value.
     if (windowText.trim() !== '') input.timing_window_minutes = Number(windowText.trim())
+    // Only a change is sent, so an edit of another field never clears the link.
+    // An emptied field clears it.
+    if (previewURL.trim() !== servedPreview) input.preview_url = previewURL.trim()
     return input
   }
 
@@ -89,7 +102,7 @@ export function EnvironmentFormDialog({
     // workspace's environment reads, which can span many suggestion pages,
     // refresh behind it.
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['environments', workspace] })
+      refreshEnvironmentReads(queryClient, workspace)
       onClose()
     },
   })
@@ -236,6 +249,28 @@ export function EnvironmentFormDialog({
             aria-describedby={describedBy('timing_window_minutes')}
           />
           {fieldError('timing_window_minutes')}
+        </div>
+
+        <div>
+          <label htmlFor={`${baseId}-preview`} className="mb-1 block text-xs font-medium text-muted">
+            Preview link
+          </label>
+          <p id={`${baseId}-preview-help`} className="mb-2 text-xs text-faint">
+            People open this link from tasks and crates. Use a plain http or https address with no password or token.
+            Leave it empty for no link.
+          </p>
+          <Input
+            id={`${baseId}-preview`}
+            value={previewURL}
+            onChange={(event) => setPreviewURL(event.target.value)}
+            inputMode="url"
+            placeholder="https://staging.example.com"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={refusedField === 'preview_url' || undefined}
+            aria-describedby={describedBy('preview_url') ?? `${baseId}-preview-help`}
+          />
+          {fieldError('preview_url')}
         </div>
 
         <div className="flex justify-end gap-2 pt-1">

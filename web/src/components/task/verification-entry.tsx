@@ -11,6 +11,7 @@ import type {
 } from '../../lib/types'
 import { absoluteTime, cn, duration } from '../../lib/utils'
 import { pinDriftWarnings } from '../../lib/verification-drift'
+import { EnvironmentPreviews } from '../feedback/environment-previews'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { useTaskVerification, useVerificationPages } from './use-task-detail'
@@ -180,6 +181,14 @@ export function VerificationEntry({
           </p>
         )}
         {context && <ContextBody taskId={item.task.id} context={context} outcome={outcome} order={order} />}
+        {/* The links are current and no part of the sealed record, so an entry
+            that a later one replaced shows none. */}
+        {context && !superseded && (
+          <EnvironmentPreviews
+            previews={first?.environment_previews}
+            className="border-t border-border/60 px-4 py-2.5"
+          />
+        )}
         {progress && (
           <div className="pt-3">
             <JobProgress orderId={order?.id} progress={progress} />

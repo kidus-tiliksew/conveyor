@@ -6,6 +6,7 @@ import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { serveNextActionsFromActivity } from './helpers/next-action-stub'
+import { captureWidths } from './helpers/visual-check'
 
 // Task detail opens on its Timeline tab; pin it so a persisted Flow choice
 // can never hide the activity these cases check (component-web-task-surfaces,
@@ -313,6 +314,10 @@ async function fixture(
           current_context_id: 'current',
           contexts: { items: [context, historical], next_cursor: 'earlier' },
           overview: {},
+          environment_previews: [
+            { id: 'env-staging', name: 'staging', preview_url: 'https://staging.example.test/app' },
+            { id: 'env-unsafe', name: 'unsafe', preview_url: 'https://ada:hunter2@unsafe.example.test' },
+          ],
         },
       })
     }
@@ -568,6 +573,14 @@ async function expectVerificationEntry(page: Page, width: number) {
   // sits on the second summary page and is paged in for its entry.
   const superseded = entries(page).filter({ hasText: 'superseded by a later revision' })
   await expect(superseded).toHaveCount(2)
+  // The preview links of the task stand beside the current run alone, and an
+  // unsafe one shows no part of its text.
+  const previews = entry.getByRole('region', { name: 'Preview links' })
+  await expect(previews.getByRole('link')).toHaveCount(1)
+  await expect(previews.getByRole('link')).toHaveAttribute('href', 'https://staging.example.test/app')
+  await expect(superseded.getByRole('region', { name: 'Preview links' })).toHaveCount(0)
+  await expect(entry).not.toContainText('hunter2')
+  if (width > 1000) await captureWidths(page, 'preview-links-verification', previews)
   await expect(superseded.filter({ hasText: `at ${'b'.repeat(7)}` })).toBeVisible()
   await expect(superseded.filter({ hasText: `at ${'c'.repeat(7)}` })).toBeVisible()
   // Retained screenshots are the first thing shown; the strip reads the

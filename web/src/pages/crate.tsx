@@ -28,6 +28,7 @@ import { CrateFormDialog } from '../components/crate/crate-parts'
 import { CrateStage } from '../components/crate/crate-stage'
 import { DeliveryStatsSheet } from '../components/crate/delivery-stats'
 import { DependencyDetails } from '../components/crate/dependency-details'
+import { EnvironmentPreviews } from '../components/feedback/environment-previews'
 import { CrateLiveEntries, LiveIn } from '../components/feedback/live-status'
 import { pendingReadOptions, useLiveStatusRefresh } from '../components/feedback/use-live-status-refresh'
 import { TaskRow } from '../components/insights/shared'
@@ -266,6 +267,9 @@ function CrateView({ crate }: { crate: CrateDetail }) {
               {setState.error instanceof Error ? setState.error.message : String(setState.error)}
             </p>
           )}
+          {/* The preview links show before any member task merges, so they
+              stand apart from the live status in the header. */}
+          <EnvironmentPreviews previews={crate.environment_previews} />
           {/* The crate's open reports, each with its member task
               (component-feedback-reports invariant 26). */}
           <CrateReports crateId={crate.id} />

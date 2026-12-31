@@ -143,7 +143,7 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
   })
 
   const title = reportRowTitle(shown.summary)
-  const inboxReason = reportInboxReasonText(shown.in_inbox_reason)
+  const inboxReason = reportInboxReasonText(shown)
   return (
     <article
       data-inbox-item="feedback_report"
