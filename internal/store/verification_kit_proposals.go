@@ -150,6 +150,14 @@ type VerificationKitProposalStore interface {
 	// for each named kit, the latest approval of exactly that digest. A kit
 	// without one is absent. The approvals leave Kit out.
 	ApprovedVerificationKits(ctx context.Context, repository string, kits []VerificationKitRef) (map[VerificationKitRef]VerificationKitProposal, error)
+	// ApprovedVerificationKitBaseline returns every approval of a repository,
+	// oldest decision first and without Kit. It has no page limit, because a
+	// caller that protects approved kits must not miss one.
+	ApprovedVerificationKitBaseline(ctx context.Context, repository string) ([]VerificationKitProposal, error)
+	// MergedVerificationKitChanges returns the kit changes of a repository that
+	// a person approved and that a merged task landed at the approved head,
+	// oldest first.
+	MergedVerificationKitChanges(ctx context.Context, repository string) ([]VerificationKitChangeApproval, error)
 }
 
 func verificationKitInvalid(format string, args ...any) error {
@@ -290,6 +298,14 @@ func LatestVerificationKitApprovals(kits []VerificationKitRef, approved []Verifi
 		}
 	}
 	return out
+}
+
+// SortVerificationKitBaseline orders approvals the same way on every backend.
+func SortVerificationKitBaseline(approved []VerificationKitProposal) []VerificationKitProposal {
+	slices.SortFunc(approved, func(a, b VerificationKitProposal) int {
+		return cmp.Or(a.DecidedAt.Compare(*b.DecidedAt), strings.Compare(a.ID, b.ID))
+	})
+	return approved
 }
 
 // VerificationKitDigests lists each named digest once.

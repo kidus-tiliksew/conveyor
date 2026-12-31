@@ -364,6 +364,8 @@ func main() {
 	srv.OnRiskTierRaised = d.SyncReviewPolicyStatusAfterAct
 	srv.OnWaiveAuthorApproval = d.WaiveAuthorApproval
 	srv.OnMergeReadiness = d.ReadMergeReadiness
+	srv.OnReadKitChanges = d.ReadVerificationKitChanges
+	srv.OnApproveKitChanges = d.ApproveVerificationKitChanges
 	srv.OnConflictFix = d.DispatchConflictFix
 	workOrders := &workorder.Service{Store: st, Dispatcher: d, Pack: packBundle, ConfigProvider: func(ctx context.Context) (*config.Config, error) {
 		if st.IsDurable() {

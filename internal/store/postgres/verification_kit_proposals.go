@@ -27,6 +27,8 @@ const (
 	kitProposalCount    = `SELECT COUNT(*)` + kitProposalMatch
 	kitProposalPage     = `SELECT ` + kitProposalColumns + kitProposalMatch + ` ORDER BY created_at DESC, id LIMIT $4 OFFSET $5`
 	kitProposalApproved = `SELECT ` + kitProposalColumns + ` FROM verification_kit_proposals WHERE workspace_id=$1 AND repository=$2 AND state='approved' AND kit_digest=ANY($3::text[])`
+	kitProposalBaseline = `SELECT ` + kitProposalColumns + ` FROM verification_kit_proposals WHERE workspace_id=$1 AND repository=$2 AND state='approved'`
+	kitChangesMerged    = `SELECT e.id, e.task_id, e.kind, e.actor_id, e.actor_role, e.payload_json, e.at, t.approved_head_sha, t.reviewed_head_sha FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.workspace_id=$1 AND t.state='merged' AND e.kind='verification_kit.change_approved' ORDER BY e.at, e.id`
 	kitProposalDecide   = `UPDATE verification_kit_proposals SET state=$3, decided_by=$4, decided_at=$5, decision_reason=$6 WHERE workspace_id=$1 AND id=$2 AND state='pending'`
 )
 
@@ -273,4 +275,48 @@ func (s *Store) ApprovedVerificationKits(ctx context.Context, repository string,
 		return nil, err
 	}
 	return store.LatestVerificationKitApprovals(kits, approved), nil
+}
+
+// ApprovedVerificationKitBaseline implements store.VerificationKitProposalStore.
+func (s *Store) ApprovedVerificationKitBaseline(ctx context.Context, repository string) ([]store.VerificationKitProposal, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ApprovedVerificationKitBaseline")
+	workspaceID := workspace(ctx)
+	if workspaceID == "" {
+		return nil, store.ErrWorkspaceRequired
+	}
+	rows, err := s.boundary.Query(ctx, kitProposalBaseline, workspaceID, repository)
+	if err != nil {
+		return nil, err
+	}
+	approved, err := scanKitProposals(rows, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return store.SortVerificationKitBaseline(approved), nil
+}
+
+// MergedVerificationKitChanges implements store.VerificationKitProposalStore.
+func (s *Store) MergedVerificationKitChanges(ctx context.Context, repository string) ([]store.VerificationKitChangeApproval, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MergedVerificationKitChanges")
+	workspaceID := workspace(ctx)
+	if workspaceID == "" {
+		return nil, store.ErrWorkspaceRequired
+	}
+	rows, err := s.boundary.Query(ctx, kitChangesMerged, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	merged := []store.MergedKitChange{}
+	for rows.Next() {
+		var row store.MergedKitChange
+		if err := rows.Scan(&row.Event.ID, &row.Event.TaskID, &row.Event.Kind, &row.Event.ActorID, &row.Event.ActorRole, &row.Event.Payload, &row.Event.At, &row.ApprovedHead, &row.ReviewedHead); err != nil {
+			return nil, err
+		}
+		merged = append(merged, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return store.MergedKitChangeApprovals(repository, merged), nil
 }

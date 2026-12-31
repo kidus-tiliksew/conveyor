@@ -34,6 +34,8 @@ type ErrGateMergeNotReady struct {
 	State   string
 	Refresh GateRefreshOutcome
 	Cause   GateUnknownCause
+	// Kits is the comparison behind a KIT_CHANGE_HELD state.
+	Kits *VerificationKitChanges
 	// causeErr is the failed read that left Cause empty. It never reaches the
 	// caller's answer; it only keeps the act from queueing a policy status.
 	causeErr error
@@ -128,27 +130,53 @@ func (d *Dispatcher) gateReviewedHead(ctx context.Context, task core.Task) (stri
 // and begins no refresh (DEC-64(2,3); DEC-61). An active conflict-fix order
 // or an unreadable head is UNKNOWN; a head other than the reviewed head is
 // STALE.
-func (d *Dispatcher) peekGateMergeReadinessLocked(ctx context.Context, task core.Task, pr github.PullRequest) (string, error) {
+//
+// A pull request that can merge on GitHub and changes an approved verification
+// kit without a person's approval is KIT_CHANGE_HELD, with the comparison.
+func (d *Dispatcher) peekGateMergeReadinessLocked(ctx context.Context, task core.Task, pr github.PullRequest) (string, *VerificationKitChanges, error) {
 	if _, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict"); err != nil {
-		return "", err
+		return "", nil, err
 	} else if active {
-		return "UNKNOWN", nil
+		return "UNKNOWN", nil, nil
 	}
 	reviewed, err := d.gateReviewedHead(ctx, task)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if reviewed == "" || pr.HeadSHA == "" {
-		return "UNKNOWN", nil
+		return "UNKNOWN", nil, nil
 	}
 	if pr.HeadSHA != reviewed {
-		return "STALE", nil
+		return "STALE", nil, nil
 	}
 	switch pr.Mergeable {
-	case "MERGEABLE", "CONFLICTING":
-		return pr.Mergeable, nil
+	case "MERGEABLE":
+		kits, err := d.gateKitChanges(ctx, task, pr)
+		if err != nil {
+			return "", nil, err
+		}
+		if kits != nil {
+			return MergeReadinessKitChanges, kits, nil
+		}
+		return pr.Mergeable, nil, nil
+	case "CONFLICTING":
+		return pr.Mergeable, nil, nil
 	}
-	return "UNKNOWN", nil
+	return "UNKNOWN", nil, nil
+}
+
+// gateKitChanges returns the comparison that holds the gate's merge, or nil.
+func (d *Dispatcher) gateKitChanges(ctx context.Context, task core.Task, pr github.PullRequest) (*VerificationKitChanges, error) {
+	cfg, err := d.currentConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	repo, _ := cfg.Repo(task.Repo)
+	changes, err := d.kitChanges(ctx, task, repo.GitHub, pr)
+	if err != nil || !changes.Held() {
+		return nil, err
+	}
+	return &changes, nil
 }
 
 // MergeAtGate is the one-act operator merge at the merge_approval gate
@@ -241,13 +269,13 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 	if err = d.refuseMovedGateHeadLocked(ctx, current, pr); err != nil {
 		return core.Task{}, err
 	}
-	state, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
+	state, kits, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
 	if err != nil {
 		return core.Task{}, err
 	}
 	if state != "MERGEABLE" {
 		cause, causeErr := d.gateUnknownCause(ctx, current, pr, state)
-		return core.Task{}, &ErrGateMergeNotReady{State: state, Cause: cause, causeErr: causeErr}
+		return core.Task{}, &ErrGateMergeNotReady{State: state, Cause: cause, Kits: kits, causeErr: causeErr}
 	}
 	// An enforcing task counts approvals after the readiness peek: a merge
 	// short of the required number records the person's approval and lands
@@ -665,6 +693,13 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	}
 	if reviewed != head {
 		return &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownFixPending}
+	}
+	kits, err := d.gateKitChanges(ctx, task, pr)
+	if err != nil {
+		return err
+	}
+	if kits != nil {
+		return &ErrGateMergeNotReady{State: MergeReadinessKitChanges, Kits: kits}
 	}
 	return nil
 }

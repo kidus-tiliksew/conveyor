@@ -43,6 +43,9 @@ type MergeReadiness struct {
 	HeadSHA string `json:"head_sha,omitempty"`
 	URL     string `json:"url,omitempty"`
 	Number  int    `json:"number,omitempty"`
+	// KitChanges states why an approved verification kit holds the merge. It
+	// comes with the KIT_CHANGE_HELD state.
+	KitChanges KitChangeHold `json:"kit_changes,omitzero"`
 }
 
 // reviewedHeadReadError reports that the event log could not say which commit
@@ -870,8 +873,12 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	// A merge_approval gate answers the side-effect-free peek, which offers
 	// the one-act merge only at MERGEABLE (DEC-64(2,3)).
 	if !background && current.State == core.TaskAwaiting && current.GateKind == core.GateKindMergeApproval {
-		if result.State, err = d.peekGateMergeReadinessLocked(ctx, current, pr); err != nil {
+		state, kits, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
+		if err != nil {
 			return MergeReadiness{}, err
+		}
+		if result.State = state; kits != nil {
+			result.KitChanges = kits.hold()
 		}
 		return result, nil
 	}
@@ -932,6 +939,16 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		}
 		if !rebound {
 			result.State = "STALE"
+			return result, nil
+		}
+	}
+	if result.State == "MERGEABLE" {
+		changes, err := d.kitChanges(ctx, current, repo.GitHub, pr)
+		if err != nil {
+			return MergeReadiness{}, err
+		}
+		if changes.Held() {
+			result.State, result.KitChanges = MergeReadinessKitChanges, changes.hold()
 		}
 	}
 	return result, nil
@@ -1654,6 +1671,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	if err := d.refuseUnsettledDecisions(ctx, current); err != nil {
 		return err
 	}
+	if err := d.refuseKitChangesLocked(ctx, current, act, repo.GitHub, pr); err != nil {
+		return err
+	}
 	prospective := ""
 	if act.operator != nil {
 		prospective = actorUserID(ctx, *act.operator)
@@ -2246,7 +2266,7 @@ func (d *Dispatcher) gateOffMergeReadinessFor(ctx context.Context, task core.Tas
 	}
 	before := task.State
 	if mergeErr := d.mergeAutomatically(ctx, task, mergeAct{}, reader); mergeErr != nil {
-		if errors.Is(mergeErr, ErrConflictFixPending) || errors.Is(mergeErr, ErrCheckStatusHeld) || errors.Is(mergeErr, ErrCheckStatusPending) || errors.Is(mergeErr, store.ErrRiskApprovalsRequired) {
+		if errors.Is(mergeErr, ErrConflictFixPending) || errors.Is(mergeErr, ErrCheckStatusHeld) || errors.Is(mergeErr, ErrCheckStatusPending) || errors.Is(mergeErr, store.ErrRiskApprovalsRequired) || errors.Is(mergeErr, ErrKitChangeHeld) {
 			return false, nil
 		}
 		// A stale approval or a queued task is no work of a read that met

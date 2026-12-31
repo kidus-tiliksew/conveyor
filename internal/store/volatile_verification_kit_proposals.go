@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -157,4 +158,40 @@ func (m *volatileMemory) ApprovedVerificationKits(ctx context.Context, repositor
 	return LatestVerificationKitApprovals(kits, m.kitProposalRows(workspace, func(p VerificationKitProposal) bool {
 		return p.State == VerificationKitApproved && p.Repository == repository
 	})), nil
+}
+
+// ApprovedVerificationKitBaseline implements VerificationKitProposalStore.
+func (m *volatileMemory) ApprovedVerificationKitBaseline(ctx context.Context, repository string) ([]VerificationKitProposal, error) {
+	workspace := workspaceOrDefault(ctx, "")
+	if workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	return SortVerificationKitBaseline(m.kitProposalRows(workspace, func(p VerificationKitProposal) bool {
+		return p.State == VerificationKitApproved && p.Repository == repository
+	})), nil
+}
+
+// MergedVerificationKitChanges implements VerificationKitProposalStore.
+func (m *volatileMemory) MergedVerificationKitChanges(ctx context.Context, repository string) ([]VerificationKitChangeApproval, error) {
+	workspace := workspaceOrDefault(ctx, "")
+	if workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rows := []MergedKitChange{}
+	for id, task := range m.tasks {
+		if task.Workspace != workspace || task.State != core.TaskMerged {
+			continue
+		}
+		for _, event := range m.events[id] {
+			if event.Kind == VerificationKitChangeApprovedEvent {
+				rows = append(rows, MergedKitChange{event, task.ApprovedHeadSHA, task.ReviewedHeadSHA})
+			}
+		}
+	}
+	slices.SortFunc(rows, func(a, b MergedKitChange) int {
+		return cmp.Or(a.Event.At.Compare(b.Event.At), cmp.Compare(a.Event.ID, b.Event.ID))
+	})
+	return MergedKitChangeApprovals(repository, rows), nil
 }

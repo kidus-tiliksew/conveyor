@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -33,6 +35,8 @@ func runVerificationKitProposals(t *testing.T, factory Factory) {
 		{"Refusals", runKitProposalRefusals},
 		{"WorkspaceIsolation", runKitProposalWorkspaceIsolation},
 		{"Races", runKitProposalRaces},
+		{"WholeBaseline", runKitProposalWholeBaseline},
+		{"MergedChanges", runKitProposalMergedChanges},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			x := factory.fresh(t, nil)
@@ -501,5 +505,78 @@ func runKitProposalRaces(t *testing.T, w kitProposalCase) {
 	}
 	if events := w.audits(t); len(events) != 2 {
 		t.Fatalf("%d audit events, want 2", len(events))
+	}
+}
+
+// The whole baseline has no page limit, and it leaves out every proposal that
+// no person approved.
+func runKitProposalWholeBaseline(t *testing.T, w kitProposalCase) {
+	want := []store.VerificationKitProposal{}
+	for i := range store.VerificationKitProposalMaxLimit + 1 {
+		p := w.decide(t, w.propose(t, func(in *store.VerificationKitProposalInput) { in.KitDigest = fmt.Sprintf("%064x", i) }), store.VerificationKitApproved, "")
+		p.Kit = nil
+		want = append(want, p)
+	}
+	w.propose(t, nil)
+	w.decide(t, w.propose(t, func(in *store.VerificationKitProposalInput) { in.KitID = "rejected" }), store.VerificationKitRejected, "")
+	w.decide(t, w.propose(t, func(in *store.VerificationKitProposalInput) { in.Repository = "elsewhere" }), store.VerificationKitApproved, "")
+	got, err := w.Backend.ApprovedVerificationKitBaseline(w.Context, "app")
+	requireOK(t, err)
+	if want = store.SortVerificationKitBaseline(want); !reflect.DeepEqual(got, want) {
+		t.Fatalf("baseline holds %d approvals, want %d", len(got), len(want))
+	}
+	if other, err := w.Backend.ApprovedVerificationKitBaseline(store.WithWorkspace(w.Context, w.Workspace+"-other"), "app"); err != nil || len(other) != 0 {
+		t.Fatalf("another workspace reads %+v, %v", other, err)
+	}
+}
+
+// Only a change that a person approved and that merged at the approved head
+// carries its protection on.
+func runKitProposalMergedChanges(t *testing.T, w kitProposalCase) {
+	const head = "kit-change-head"
+	run := func(ctx context.Context, repository, approvedHead string, merge bool) string {
+		t.Helper()
+		x := w.Fixture
+		x.Context = w.approver
+		task := lifecycleRulesTask(t, x, func(task *core.Task) {
+			task.ReviewedHeadSHA, task.MergeApproval, task.PolicyVersion = head, true, 1
+		})
+		lifecycleRulesPerform(t, x, task.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+		change := store.VerificationKitChange{WorkspaceID: w.Workspace, Repository: repository, TaskID: task.ID, PullRequest: 7, BaseSHA: "base", MergeBaseSHA: "branch-point", HeadSHA: approvedHead, ApprovalIDs: []string{"vkp_one"},
+			Changes: []verification.KitChange{{KitID: "checkout", Kind: verification.KitItemFile, Name: "pay.sh", Change: verification.KitChangeEdited, Before: "100755 one", After: "100755 two"}}}
+		event, err := store.VerificationKitChangeApprovalEvent(w.approver, change, "It is <stricter>.")
+		requireOK(t, err)
+		requireOK(t, w.Backend.AppendEvent(ctx, event))
+		events, err := w.Backend.ListEvents(w.Context, task.ID)
+		requireOK(t, err)
+		if _, ok := store.VerificationKitChangeApprovalFor(events, change); ok != (ctx == w.approver) {
+			t.Fatalf("decision by %s found: %t", store.ActorFromContext(ctx).ID, ok)
+		}
+		if merge {
+			_, err = taskops.New(w.Backend).MergeAtGateWithApproval(w.approver, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "merge-at-gate"}, head,
+				core.Event{TaskID: task.ID, Kind: "merge.confirmed", Payload: core.JSONPayload(map[string]any{"head_sha": head})}, nil)
+			requireOK(t, err)
+		}
+		return task.ID
+	}
+	run(w.approver, "app", head, false)
+	run(w.approver, "app", "another-head", true)
+	run(w.approver, "elsewhere", head, true)
+	run(store.WithActor(w.Context, store.SystemActor()), "app", head, true)
+	want := []string{run(w.approver, "app", head, true), run(w.approver, "app", head, true)}
+	got, err := w.Backend.MergedVerificationKitChanges(w.Context, "app")
+	requireOK(t, err)
+	ids := []string{}
+	for _, approval := range got {
+		ids = append(ids, approval.TaskID)
+		if approval.ApprovedBy != "user:usr-approver" || approval.ApprovedAt.IsZero() || approval.Reason != "It is <stricter>." || approval.ChangeDigest != approval.Digest() || approval.Changes[0].After != "100755 two" {
+			t.Fatalf("approval %+v", approval)
+		}
+	}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("merged changes of %v, want %v", ids, want)
+	}
+	if other, err := w.Backend.MergedVerificationKitChanges(store.WithWorkspace(w.Context, w.Workspace+"-other"), "app"); err != nil || len(other) != 0 {
+		t.Fatalf("another workspace reads %+v, %v", other, err)
 	}
 }

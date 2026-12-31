@@ -874,6 +874,30 @@ exact text. A changed kit needs a new proposal. Approval changes no kit selectio
 and accepts no criterion or task. The kit inventory shows each kit's `approval`
 as `approved` or `not_approved`.
 
+### Changes to an approved kit
+
+A pull request that changes or removes approved kit content does not merge until
+a person approves that exact change. No workspace setting turns this off. New
+kits, new exercises and new files need no approval. The comparison is between
+the base branch as it is now and the test merge that GitHub makes of the pull
+request, so it covers a rename and edits on both sides.
+
+| Route under `/v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes` | What it does |
+|---|---|
+| `GET` | Compares the task's pull request with the approved kits now. `state` is `unchanged`, `approval_required`, `approved`, or `unavailable`. |
+| `POST /approval` | Takes `decision` (`approve`), `base_sha`, `head_sha`, `change_digest`, and an optional `reason`. It needs the `operate_gates` capability and refuses a request that names a work order or a session. |
+
+`unavailable` means that Conveyor could not read the evidence. It holds the
+merge, and the next read compares again. The reason `merge_result_pending` means
+that GitHub has no test merge of the current base branch yet, and `conflicting`
+that it cannot make one. The reason `base_changed` means that the pull request
+goes to another branch than its task. A new commit, a new approval of the kit
+or another difference has another `change_digest`, so an earlier approval does
+not cover it. This approval is not a merge approval, and it does not approve the
+scenario of a new check. While the hold stands, `merge_readiness.state` is
+`KIT_CHANGE_HELD` with the reason in `merge_readiness.kit_changes`, and a
+submission's result holds `verification_kit_changes`.
+
 ## Environment proposals
 
 `propose_environment_change` asks a workspace manager to approve one change to an

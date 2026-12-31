@@ -166,7 +166,11 @@ type Server struct {
 	// AC-8.5; component-risk-review invariants 22 and 23).
 	OnRecordApproval      func(ctx context.Context, task core.Task, actor core.Actor, head string) (store.ApprovalEvaluation, error)
 	OnWaiveAuthorApproval func(ctx context.Context, task core.Task, actor core.Actor, head, reason string) (store.ApprovalEvaluation, bool, error)
-	OnMergeReadiness      func(context.Context, core.Task) (dispatch.MergeReadiness, error)
+	// OnReadKitChanges compares a task's pull request with the approved kits,
+	// and OnApproveKitChanges records the person's approval of that change.
+	OnReadKitChanges    func(context.Context, core.Task) (dispatch.VerificationKitChanges, error)
+	OnApproveKitChanges func(context.Context, core.Task, dispatch.VerificationKitChangeDecision) (dispatch.VerificationKitChanges, error)
+	OnMergeReadiness    func(context.Context, core.Task) (dispatch.MergeReadiness, error)
 	// OnRiskTierRaised evaluates an enforcing task's policy status again
 	// after a person raised its tier (req-risk-based-review AC-10.1).
 	OnRiskTierRaised func(ctx context.Context, taskID string)
@@ -520,6 +524,9 @@ func (s *Server) Handler() http.Handler {
 		// Verification kit proposals: a person reads and proposes, and only a
 		// person who can decide gates approves or rejects.
 		s.mountVerificationKitProposalRoutes(r)
+		// What a task's pull request does to approved kits: a member reads it,
+		// and only a person who can decide gates approves it.
+		s.mountVerificationKitChangeRoutes(r)
 		// A person's own subscription on a Forum thread: both acts admit a
 		// person's credential only, with view_workspace, and the PUT
 		// carries the session's mutation proof

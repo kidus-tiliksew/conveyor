@@ -218,3 +218,15 @@ func DecideSubmissionReviewScope(in SubmissionReviewScopeInput) (scope, baseline
 	}
 	return ReviewScopeDelta, judged
 }
+
+// RecordedHeadBase returns the pull request base commit that the newest
+// submission of head recorded, or empty when no submission names head. It is
+// the base of the whole change, never the baseline of a delta review.
+func RecordedHeadBase(events []core.Event, head string) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if comparison, ok := decodeSubmissionComparison(events[i]); ok && comparison.HeadSHA == head {
+			return comparison.BaseSHA
+		}
+	}
+	return ""
+}

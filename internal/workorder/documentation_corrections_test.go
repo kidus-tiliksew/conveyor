@@ -456,6 +456,9 @@ func TestDocumentationCorrectionRegressions(t *testing.T) {
 							t.Fatal(err)
 						}
 						d := f.service.Dispatcher
+						// The wrapper around the durable store hides its kit approvals, and
+						// without a reader for them nothing merges.
+						d.KitApprovals, _ = st.(store.VerificationKitProposalStore)
 						d.DiscoverDocumentationPolicy = f.service.DiscoverDocumentationPolicy
 						if failure == "known-policy-unavailable" {
 							d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
