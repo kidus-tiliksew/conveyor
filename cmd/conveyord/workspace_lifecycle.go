@@ -55,6 +55,8 @@ type workspaceLifecycle struct {
 	logf     func(string, ...any)
 	// recheck asks the watcher for a convergence after its retry delay.
 	recheck chan struct{}
+	// started hears of each workspace that began to run here. It must not wait.
+	started func(id string)
 
 	mu        sync.Mutex
 	registrar *dispatch.WorkspaceQueueRegistrar
@@ -477,6 +479,9 @@ func (l *workspaceLifecycle) watchGitHubLocked(run *workspaceRun) {
 	}
 	l.fallback.Add(run.id)
 	run.polls = true
+	if l.started != nil {
+		l.started(run.id)
+	}
 }
 
 // polled lists the workspaces that timed issue intake reads. It answers from
@@ -500,18 +505,30 @@ func (l *workspaceLifecycle) polled(context.Context) ([]string, error) {
 func (l *workspaceLifecycle) pollIssues(poll func(context.Context)) func(context.Context) {
 	return func(ctx context.Context) {
 		id, _ := store.WorkspaceFromContext(ctx)
-		run := l.use(id)
-		if run == nil {
-			return
-		}
-		defer run.work.Done()
-		if ctx, open, err := l.accept(run.ctx, id); err == nil && open {
-			_ = store.RunWorkspaceWork(store.WithWorkspace(ctx, id), func(ctx context.Context) error {
-				poll(ctx)
-				return nil
-			})
-		}
+		_ = l.background(ctx, id, func(ctx context.Context) error {
+			poll(ctx)
+			return nil
+		})
 	}
+}
+
+// background runs one piece of work in the workspace's current run. It does
+// nothing for a workspace that does not run here or that is archived now. The work
+// ends with the run and also with ctx, which holds the caller's own time limit.
+func (l *workspaceLifecycle) background(ctx context.Context, id string, work func(context.Context) error) error {
+	run := l.use(id)
+	if run == nil {
+		return nil
+	}
+	defer run.work.Done()
+	bounded, cancel := context.WithCancel(run.ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	accepted, open, err := l.accept(bounded, id)
+	if err != nil || !open {
+		return err
+	}
+	return store.RunWorkspaceWork(store.WithWorkspace(accepted, id), work)
 }
 
 // defaultWorkspaceStore is what a server start reads of its default workspace.

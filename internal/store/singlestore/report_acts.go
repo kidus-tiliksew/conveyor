@@ -663,6 +663,12 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 				targets.Crates[act.CrateID] = true
 			}
 		}
+		if act.Kind == store.FeedbackReportActFixTask && report.AutoFix.Occurrence > 0 {
+			rows := &autoFixRows{s: s, ctx: ctx, tx: tx, workspace: ws, claim: claim, report: report}
+			if targets.AutoFixTaskID, err = store.ActiveAutoFixTask(rows); err != nil {
+				return err
+			}
+		}
 		write, err := store.PlanFeedbackReportAct(report, stored, act, targets, actor)
 		if err != nil {
 			return err
@@ -710,6 +716,16 @@ reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_i
 			// return (component-feedback-reports invariants 31 and 32).
 			if write.ResetFixCheck {
 				if _, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET fix_check_answers=NULL,came_back_at=NULL WHERE workspace_id=? AND id=?`, ws, r.ID); err != nil {
+					return err
+				}
+			}
+			if r.AutoFix.Occurrence > 0 {
+				if err := writeFeedbackAutoFix(ctx, tx, ws, r); err != nil {
+					return err
+				}
+			}
+			if write.ResetAutoFix {
+				if _, err := tx.ExecContext(ctx, `UPDATE feedback_report_auto_fix_attempts SET outcome=?,settled_at=? WHERE workspace_id=? AND report_id=? AND outcome=''`, store.AutoFixAttemptSuperseded, r.FixTaskSetAt, ws, r.ID); err != nil {
 					return err
 				}
 			}

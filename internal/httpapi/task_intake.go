@@ -98,6 +98,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if core.TaskSourceNamesIssue(req.Source) {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Code: "invalid_source", Message: "Only GitHub issue intake can set source to a GitHub issue."}
 	}
+	if core.TaskSourceNamesAutoFix(req.Source) {
+		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Code: "invalid_source", Message: "Only Conveyor can set source to an automatic fix."}
+	}
 	req.CrateID = strings.TrimSpace(req.CrateID)
 	for index := range req.DependsOn {
 		req.DependsOn[index] = strings.TrimSpace(req.DependsOn[index])

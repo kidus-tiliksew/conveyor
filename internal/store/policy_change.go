@@ -149,6 +149,9 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 		if r.Policy.AdvisoryPolishMaxLines != nil {
 			r.Setup.AdvisoryPolishMaxLines = *r.Policy.AdvisoryPolishMaxLines
 		}
+		if err := checkAutoFixPolicyChange(task, r.Setup); err != nil {
+			return r, err
+		}
 		r.ReviewTransition = "policy_only"
 		r.NextStage = task.NextStage
 		r.WorkOrderUpdates, r.NewJobs, r.NewWorkOrders, r.SupersedeWorkOrderIDs = nil, nil, nil, nil
@@ -186,6 +189,9 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 	}
 	if r.Policy.AdvisoryPolishMaxLines != nil {
 		r.Setup.AdvisoryPolishMaxLines = *r.Policy.AdvisoryPolishMaxLines
+	}
+	if err := checkAutoFixPolicyChange(task, r.Setup); err != nil {
+		return r, err
 	}
 	onlyDistinctModels := r.Policy.OnlyDistinctModels()
 	if r.Setup.StageTimeouts.Verify == "" && !onlyDistinctModels {

@@ -6,8 +6,9 @@ or a message. Conveyor keeps one record for each problem of the environment,
 and later reports of the same problem update that record.
 
 People read these records. No queue, claim, gate, review, merge, or work order
-reads them. A report creates no task and changes no task
-(`component-feedback-reports` invariant 1; DEC-149).
+reads them. The request that sends a report creates no task and changes no task
+(`component-feedback-reports` rule 1). A separate background step files a fix
+task for an error when its environment allows [automatic fixes](#automatic-fixes).
 
 A person outside the workspace can also send a message through a crate's
 [reply link](reply-links.md). Conveyor stores that message as a report with no
@@ -261,12 +262,14 @@ Every route and the MCP read serve the same report:
 | `count`, `first_seen`, `last_seen` | The occurrences and the times |
 | `first`, `latest` | The `repository`, `commit`, and `version` of the first and the latest entry |
 | `state`, `closed`, `reopened_at` | `open` or `closed`. `closed` holds `at`, `by`, and `reason` while the report is closed |
-| `in_inbox` | True while the report waits for a person's act: from its creation, from a reopening by a report, and from a [return to the Inbox](#the-return-to-the-inbox), until a person records an act |
-| `in_inbox_since`, `in_inbox_reason` | Served only while `in_inbox` is true, and left out otherwise. `in_inbox_since` is the latest of the creation, the reopening by a report, and the return. `in_inbox_reason` names it: `new`, `reopened`, or `came_back`. At equal times a return comes before a reopening, and a reopening before the creation. A reopening by a person is not one of the three |
+| `in_inbox` | True while the report waits for a person's act: from its creation, from a reopening by a report, from a [return to the Inbox](#the-return-to-the-inbox), and from a [pause of its automatic fixes](#automatic-fixes). A person's act ends it, and so does an automatic fix task |
+| `in_inbox_since`, `in_inbox_reason` | Served only while `in_inbox` is true, and left out otherwise. `in_inbox_since` is the latest of the creation, the reopening by a report, the return, and the pause. `in_inbox_reason` names it: `new`, `reopened`, `came_back`, or `auto_fix_paused`. At equal times a pause comes before a return, a return before a reopening, and a reopening before the creation. A reopening by a person is not one of the four |
 | `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served. `links_pending` is true while links are still being looked for, and always false for a reply message |
 | `fix_task` | `id` and `title` of the fix task, or `null` |
 | `fix_status` | The fix status, a record for people that is not a verdict on the fix, as [Fix status](#fix-status) states. A report with no fix task has no `fix_status` member |
 | `came_back_at` | The time of the return to the Inbox for the current fix task, also after a person's act took the report out again, or `null` |
+| `auto_fix_paused` | True when Conveyor files no more [automatic fixes](#automatic-fixes) for the report until a person records a fix task |
+| `auto_fix_failure_count` | The number of automatic fixes that failed since a person last recorded a fix task. A report with none has `0` |
 | `created_at` | The time Conveyor stored the report |
 
 A link holds `id`, `state`, `task` (`id`, `title`, and its `crate`) or `crate`
@@ -431,6 +434,7 @@ A closed report refuses every act but reopening with 409 `report_closed`.
 | 404 `link_not_found` | The report holds no such link |
 | 404 `task_not_found`, `crate_not_found` | The workspace holds no such task or crate |
 | 409 `task_not_merged` | A link or a cause names a task that is not merged |
+| 409 `automatic_fix_open` | A task that Conveyor filed for the report is still open. The message names it. Close that task first, then record yours |
 | 409 `report_closed` | The report is closed. Reopen it first |
 | 413 | The body is over 16 KiB |
 | 500 | The store failed before the act was recorded, the answer of the commit itself was lost, or the read of the fix task's merge facts and live status for the answer failed after the act was recorded. The answer holds no detail and does not ask you to send the request again. Read the report to learn whether the act is there |
@@ -507,6 +511,66 @@ standard MCP bounds and paging. `no_environment` `true` together with
 `environment_id` is refused with the tool's ordinary argument error. Each item with a fix task carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
 task. See [MCP](mcp.md).
 
+## Automatic fixes
+
+An environment can allow automatic fixes. The policy is off in a new
+environment, and only a workspace operator changes it
+([Environments](environments.md)). While it is on, Conveyor files a fix task by
+itself for a report of the kind `error` that a watcher opens or reopens.
+
+Conveyor decides about the sighting that opened or reopened the report. A
+sighting that only updates an open report asks for nothing. An alert, a message,
+a reply message, and a reopening by a person ask for nothing either. Reports
+that arrived while the policy was off are not looked at again.
+
+The task goes to one repository: the one that the entry states, or the only one
+that the workspace has. With several repositories and none stated, Conveyor
+files no task and the report stays in the Inbox.
+
+Conveyor stores the request with the report and files the task in the
+background, so a restart loses nothing. It files no task in these cases, and the
+report stays where it is:
+
+- The policy is off now, or the environment is archived.
+- The report is closed, or a person recorded an act on it in the meantime.
+- A fix of the report is still open, whoever started it. A parked task and a task
+  that waits for a person count as open.
+
+The task has a fixed title and description that name the report and hold none
+of its text. The system is its creator, and its `source` is `auto_fix`, which
+no other intake accepts. Its policy starts from the settings of the workspace
+and always has the verify stage, at least one reviewer, a risk policy that is
+enforced, and your approval of the merge. A setting that asks for more stays.
+
+### When automatic fixes pause
+
+An automatic fix fails in two cases, and each task counts once:
+
+- Its task closes without a merge. A task that a person starts over continues in
+  the new task.
+- Its task merged, and the report [returned to the Inbox](#the-return-to-the-inbox).
+
+When an error reopens a report after its automatic fix merged, Conveyor first
+waits for the answer whether the failing build holds that fix. It waits at most
+one hour. Without a proven answer the fix counts as no failure.
+
+After two failures Conveyor files no more automatic fixes for the report and
+returns an open report to the Inbox. A closed report stays closed and shows the
+pause when an error reopens it. The pause stays through a restart and through a
+change of the policy. It ends when a person records a fix task, which also sets
+the count to zero.
+
+### While an automatic fix is open
+
+A report has at most one open fix. While the task that Conveyor filed is open,
+the report refuses another fix task with 409 `automatic_fix_open`. Close that
+task first, or work on it.
+
+An automatic fix also keeps its checks for its whole life. A policy change that
+turns off its verify stage, or lets a small follow-up change skip its review, is
+refused with 409. The same holds for the task that carries it on after a
+start-over.
+
 ## The fix task's work order
 
 Each work order of a report's fix task carries `fix_reports` and
@@ -538,7 +602,12 @@ reopening by a report appends one `feedback_report.reopened` event. The end of
 the search for links appends one `feedback_report.linked` event. A person's
 acts append `feedback_report.link_confirmed`, `feedback_report.link_removed`,
 `feedback_report.closed`, `feedback_report.reopened`, and
-`feedback_report.fix_task_set`, with that person as the actor. A return to the
+`feedback_report.fix_task_set`, with that person as the actor. A queued automatic fix appends
+`feedback_report.auto_fix_queued`, a failed one
+`feedback_report.auto_fix_failed`, and a pause
+`feedback_report.auto_fix_paused`, each with the system as its actor. The task
+of an automatic fix appends `feedback_report.fix_task_set` with the system as its
+actor and `automatic` true. A return to the
 Inbox appends one `feedback_report.came_back` event with the system as its
 actor and the fix task's ID as `task_id`. A reply message appends one
 `feedback_report.opened` event with the system as its actor, the report's ID,

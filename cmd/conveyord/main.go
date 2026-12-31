@@ -255,6 +255,9 @@ func main() {
 	// The subscription precedes the first read of the workspaces, so a change
 	// in between raises a notice that the watcher reads later.
 	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
+	// Automatic fixes start with each workspace and after each committed change of
+	// a report or a task.
+	fixes := newAutoFixRunner(st.Changes(), log.Printf)
 	var reviewRecovery atomic.Pointer[workorder.Service]
 	if st.IsDurable() {
 		d.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
@@ -453,6 +456,14 @@ func main() {
 	if st.IsDurable() {
 		gitHubFallback.Manage(ctx)
 		workspaces.fallback = gitHubFallback
+		workspaces.started = fixes.wake
+		go fixes.run(ctx, func(ctx context.Context, workspace string) (next time.Time, err error) {
+			err = workspaces.background(ctx, workspace, func(ctx context.Context) error {
+				next, err = srv.RunAutomaticFixes(ctx, time.Now().UTC())
+				return err
+			})
+			return next, err
+		})
 		// The workspaces converge at start and on each workspace notice, which
 		// a creation, an archive, and a restore raise, including a peer's. The
 		// start-up GitHub reads run once. No repair pass runs on a timer
@@ -464,6 +475,7 @@ func main() {
 		workspaces.startupReads()
 		startIssueIntakePoll(ctx, *pollGitHub, workspaces.polled, workspaces.pollIssues(d.PollOnce), nil, log.Printf)
 	} else {
+		fixes.close()
 		workspaceNotices.Close()
 		fallbackWorkspaces, _ := listWorkspaceIDs(ctx)
 		gitHubFallback.Start(ctx, fallbackWorkspaces)

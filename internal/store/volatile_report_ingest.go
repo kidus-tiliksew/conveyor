@@ -40,6 +40,9 @@ type feedbackReportState struct {
 	// copy out, so a test can prove that a read's work follows its page and
 	// not the workspace's history. It is shared by every copy of the state.
 	readCopies *atomic.Int64
+	// autoFixAttempts holds the automatic fix attempts of each report by
+	// occurrence, keyed by workspace and report ID.
+	autoFixAttempts map[memoryScopedKey][]AutoFixAttempt
 }
 
 // feedbackReportLocation is where a report is kept: its environment's map
@@ -100,6 +103,8 @@ func newFeedbackReportState() feedbackReportState {
 		linksByReport: map[memoryScopedKey]map[string]bool{},
 		notesByReport: map[memoryScopedKey]map[string]bool{},
 		readCopies:    new(atomic.Int64),
+
+		autoFixAttempts: map[memoryScopedKey][]AutoFixAttempt{},
 	}
 }
 
@@ -206,6 +211,7 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 		}
 	}
 	plan.ApplyReturns(merges)
+	plan.QueueAutoFixes(environment.AutoFixEnabled, prepared.Entries, repositories)
 	if stored == nil {
 		stored = map[string]FeedbackReport{}
 		m.feedbackReportState.reports[scope] = stored
@@ -273,6 +279,7 @@ func cloneFeedbackReport(report FeedbackReport) FeedbackReport {
 	// durable backends check their column, so every backend decodes the same
 	// value the same way.
 	report.FixCheck = cloneFeedbackFixCheck(report.FixCheck)
+	report.AutoFix = cloneFeedbackAutoFix(report.AutoFix)
 	if report.LineProgress != nil {
 		progress := CheckStoredFeedbackLineProgress(cloneFeedbackLineProgress(*report.LineProgress))
 		report.LineProgress = &progress

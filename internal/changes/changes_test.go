@@ -214,3 +214,17 @@ func TestSubscribeAllReceivesEveryWorkspace(t *testing.T) {
 		t.Fatalf("workspace subscription received another workspace: %+v", n)
 	}
 }
+
+// TestCoalescedWorkspacesReachAnEveryWorkspaceSubscriber: two workspaces that
+// change before the subscriber reads become one notice of every workspace, so
+// neither is lost.
+func TestCoalescedWorkspacesReachAnEveryWorkspaceSubscriber(t *testing.T) {
+	hub := NewHub()
+	all := hub.SubscribeAll(Task)
+	defer all.Close()
+	hub.Publish(Notice{Workspace: "alpha", Kind: Task, TaskID: "t1"})
+	hub.Publish(Notice{Workspace: "beta", Kind: Task, TaskID: "t1"})
+	if n, ok := received(t, all); !ok || n.Workspace != "" || n.TaskID != "" {
+		t.Fatalf("notice = %+v %t, want one for every workspace", n, ok)
+	}
+}

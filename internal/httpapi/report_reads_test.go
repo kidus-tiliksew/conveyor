@@ -138,7 +138,7 @@ func requireJSONError(t *testing.T, response *httptest.ResponseRecorder, status 
 // served report (component-feedback-reports, Public surfaces). Every served
 // field name is read against this list.
 var servedFieldNames = map[string][]string{
-	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "in_inbox_since", "in_inbox_reason", "links", "links_pending", "notes", "fix_task", "fix_status", "came_back_at", "created_at"},
+	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "in_inbox_since", "in_inbox_reason", "links", "links_pending", "notes", "fix_task", "fix_status", "came_back_at", "auto_fix_paused", "auto_fix_failure_count", "created_at"},
 	"environment": {"id", "name", "listening", "last_signal_at"},
 	"version":     {"repository", "commit", "version"},
 	"closed":      {"at", "by", "reason"},
@@ -748,6 +748,10 @@ func TestFeedbackReportInboxFields(t *testing.T) {
 		{"a return at the creation", func(r *store.FeedbackReport) { r.CameBackAt = at(0) }, &created, "came_back", at(0)},
 		{"a person's later reopening is not one", func(r *store.FeedbackReport) { r.CameBackAt, r.ReopenedAt, r.ReopenOrigin = at(1), at(2), byPerson }, at(1), "came_back", at(1)},
 		{"a person's reopening alone is not one", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin = at(2), byPerson }, &created, "new", nil},
+		{"a pause at the time of a return", func(r *store.FeedbackReport) { r.CameBackAt, r.AutoFix.PausedAt = at(1), at(1) }, at(1), "auto_fix_paused", at(1)},
+		{"a reopening after a pause", func(r *store.FeedbackReport) {
+			r.AutoFix.PausedAt, r.ReopenedAt, r.ReopenOrigin = at(1), at(2), byReport
+		}, at(2), "reopened", nil},
 		{"out of the Inbox", func(r *store.FeedbackReport) { r.InInbox, r.CameBackAt = false, at(1) }, nil, "", at(1)},
 		{"closed", func(r *store.FeedbackReport) {
 			r.State, r.ClosedAt, r.ClosedBy, r.CloseReason, r.CameBackAt = store.FeedbackReportClosed, at(3), "user:usr-operator", "done", at(1)

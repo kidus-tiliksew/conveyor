@@ -472,6 +472,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("FeedbackReportLinking", func(t *testing.T) { runFeedbackReportLinking(t, factory) })
 	run("FeedbackReportActs", func(t *testing.T) { runFeedbackReportActs(t, factory) })
 	run("FeedbackReportFixCheck", func(t *testing.T) { runFeedbackReportFixCheck(t, factory) })
+	run("AutoFix", func(t *testing.T) { runAutoFix(t, factory) })
 	run("FeedbackReportReplyMessages", func(t *testing.T) { runFeedbackReportReplyMessages(t, factory) })
 	run("OAuth", func(t *testing.T) { runOAuth(t, factory) })
 	run("AccountDeactivation", func(t *testing.T) { runAccountDeactivation(t, factory) })

@@ -41,7 +41,10 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	record()
+	if _, err := st.pool.Exec(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at)
+VALUES ('replies','rpt-stored',$1,$2,'crash','error','Crash','{}'::jsonb,'',1,$3,$3,$3,'','','','','','','','open',true,'report','watcher','conveyor',$3)`, environment.ID, store.FeedbackReportKeyDigest("crash"), arrived); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := Migrate(ctx, st.pool); err != nil {
 			t.Fatal(err)

@@ -86,7 +86,7 @@ answers 409.
 | `timing_window_minutes` | A whole number from 1 to 1,440. The default is 60 |
 | `archived` | `true` or `false` |
 | `preview_url` | A link that people open, or `""` for none. An empty text clears it. See [Preview links](#preview-links) |
-| `auto_fix_enabled` | `true` or `false`. A new environment has `false`. Only `PATCH /v1/environments/{id}/auto-fix` changes it. An archived environment refuses the change, and an archive or a restore keeps the value |
+| `auto_fix_enabled` | `true` or `false`. A new environment has `false`. Only `PATCH /v1/environments/{id}/auto-fix` changes it. An archived environment refuses the change, and an archive or a restore keeps the value. While it is `true`, Conveyor files [automatic fixes](feedback-reports.md#automatic-fixes) |
 | `created_by`, `created_at` | Set by the server |
 | `keys` | The keys that are not revoked, oldest first |
 

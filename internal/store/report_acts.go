@@ -49,6 +49,7 @@ const (
 	FeedbackActTaskNotMerged = "task_not_merged"
 	FeedbackActCrateNotFound = "crate_not_found"
 	FeedbackActLinkNotFound  = "link_not_found"
+	FeedbackActFixTaskOpen   = "automatic_fix_open"
 )
 
 // FeedbackReportActError refuses an act whose target the workspace does not
@@ -385,6 +386,9 @@ type FeedbackReportActTask struct {
 type FeedbackReportActTargets struct {
 	Tasks  map[string]FeedbackReportActTask
 	Crates map[string]bool
+	// AutoFixTaskID is the open task that Conveyor filed for the report
+	// (ActiveAutoFixTask), read for a fix-task act.
+	AutoFixTaskID string
 }
 
 // TaskIDs are the tasks an act names: a link's task, or the fix task and the
@@ -523,6 +527,10 @@ type FeedbackReportActWrite struct {
 	// backend then clears the stored answers and reasons of the fix check
 	// and came_back_at with the act.
 	ResetFixCheck bool
+	// ResetAutoFix is true when a person takes over the fix of a report that
+	// automatic fixes worked on. The backend then ends every unsettled attempt,
+	// so a late outcome of one cannot count against the new budget.
+	ResetAutoFix bool
 }
 
 func feedbackActTaskError(field, id string, task FeedbackReportActTask, needMerged bool) error {
@@ -554,7 +562,8 @@ func feedbackActTaskError(field, id string, task FeedbackReportActTask, needMerg
 //   - Reopening a closed report restores the open state and records the
 //     reopening with the user as its actor. An open report is left as it is.
 //   - The fix task replaces an earlier one with the actor and time, and each
-//     cause gets a confirmed link as a link act gives it.
+//     cause gets a confirmed link as a link act gives it. While a task that
+//     Conveyor filed for the report is open, another task is refused.
 //
 // An act that changes something clears the Inbox flag and appends one
 // workspace event with IDs only. An act that changes nothing writes nothing
@@ -662,6 +671,10 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 				return FeedbackReportActWrite{}, err
 			}
 		}
+		if targets.AutoFixTaskID != "" && targets.AutoFixTaskID != act.TaskID && report.FixTaskID != act.TaskID {
+			return FeedbackReportActWrite{}, &FeedbackReportActError{Code: FeedbackActFixTaskOpen, Field: "task_id",
+				Message: "Task " + targets.AutoFixTaskID + ", which Conveyor filed for this report, is still open. The report did not change. Close that task first, then record this one."}
+		}
 		if report.FixTaskID != act.TaskID {
 			write.Report.FixTaskID, write.Report.FixTaskSetBy, write.Report.FixTaskSetAt = act.TaskID, actor.ID, &at
 			// Answers and reasons belong to the fix task they were worked
@@ -672,6 +685,11 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 			write.Report.FixCheck, write.Report.CameBackAt = nil, nil
 			write.ResetFixCheck = true
 			write.Changed = true
+			if report.AutoFix.Occurrence > 0 {
+				write.ResetAutoFix = true
+				write.Report.AutoFix.Failures, write.Report.AutoFix.PausedAt, write.Report.AutoFix.PauseReason = 0, nil, ""
+				payload["auto_fix_reset"] = true
+			}
 		}
 		confirmed := []string{}
 		for _, id := range act.CauseTaskIDs {
@@ -692,6 +710,11 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 	// Any act of a person takes the report out of the Inbox
 	// (component-feedback-reports invariant 19).
 	write.Report.InInbox = false
+	// The report is in a person's hands now, so a fix that waits to be filed is
+	// not filed.
+	if write.Report.AutoFix.pending() {
+		write.Report.AutoFix.end(AutoFixDiscarded)
+	}
 	write.Event = core.Event{Kind: kind, ActorID: actor.ID, ActorRole: actor.Role, At: at, Payload: core.JSONPayload(payload)}
 	return write, nil
 }
