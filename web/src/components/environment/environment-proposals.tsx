@@ -7,7 +7,7 @@ import {
   fetchEnvironmentProposal,
   fetchEnvironmentProposals,
 } from '../../lib/api'
-import { errorMessage } from '../../lib/errors'
+import { errorMessage, errorSentence } from '../../lib/errors'
 import { safePreviewURL } from '../../lib/preview-url'
 import { environmentProposalsQueryKey } from '../../lib/query-keys'
 import type { EnvironmentProposal, EnvironmentRow, WorkspaceMembership } from '../../lib/types'
@@ -402,9 +402,9 @@ function refusalNotice(error: EnvironmentRequestError): Notice {
     case 'environment_proposal_not_found':
       return { text: 'This proposal is not in the workspace. Nothing changed.', offer: 'none' }
     case 'person_required':
-      return { text: `${errorMessage(error)} Nothing changed.`, offer: 'none' }
+      return { text: `${errorSentence(error)} Nothing changed.`, offer: 'none' }
   }
-  return { text: `${errorMessage(error)} Nothing changed.`, offer: 'both' }
+  return { text: `${errorSentence(error)} Nothing changed.`, offer: 'both' }
 }
 
 /**

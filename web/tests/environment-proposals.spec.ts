@@ -321,7 +321,7 @@ test('each refused or lost decision says what happened and is never sent again b
     },
     {
       reply: refused(409, 'environment_conflict', 'environment "staging" already has this name'),
-      text: 'environment "staging" already has this name Nothing changed.',
+      text: 'environment "staging" already has this name. Nothing changed.',
       approve: true,
       dismiss: true,
     },

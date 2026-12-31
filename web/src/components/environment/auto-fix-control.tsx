@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useId } from 'react'
 import { EnvironmentRequestError, setEnvironmentAutoFix } from '../../lib/api'
-import { errorMessage } from '../../lib/errors'
+import { errorSentence } from '../../lib/errors'
 import type { EnvironmentRecord } from '../../lib/types'
 import { Switch } from '../ui/switch'
 
@@ -55,7 +55,7 @@ export function AutoFixControl({
       {save.error && (
         <p role="alert" className="text-xs text-failure">
           {refused
-            ? `${errorMessage(save.error)} Nothing changed.`
+            ? `${errorSentence(save.error)} Nothing changed.`
             : 'No answer arrived. The page read the setting again and shows what Conveyor has now.'}
         </p>
       )}
