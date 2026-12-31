@@ -20,8 +20,8 @@ var _ store.DeadlineReader = (*Store)(nil)
 var deadlineFloor = time.Unix(0, 0).UTC()
 
 // nextDeadlineSQL reads, in one statement, the earliest work-order,
-// check-status, verification-delivery, staging upload chunk expiry, and
-// implementer upload expiry deadline
+// check-status, verification-delivery, staging upload chunk expiry,
+// implementer upload expiry, and queued automatic fix deadline
 // after the bound time, every failed
 // publication's last automatic re-enqueue, and the workspace document that
 // names the recovery window. Each branch mirrors store.WorkOrderDeadline.
@@ -41,6 +41,8 @@ SELECT 'deadline' AS kind, MIN(d) AS at, CAST(NULL AS CHAR) AS config_yaml FROM 
 		WHERE workspace_id=? AND state='staging' AND expires_at > ?
 	UNION ALL SELECT MIN(expires_at) AS d FROM implementer_uploads
 		WHERE workspace_id=? AND chunk_index=-1 AND expires_at > ?
+	UNION ALL SELECT MIN(auto_fix_next_at) AS d FROM feedback_reports
+		WHERE workspace_id=? AND auto_fix_status='pending' AND auto_fix_next_at > ?
 ) deadlines
 UNION ALL SELECT 'reenqueue' AS kind, automatic_reenqueue_at AS at, CAST(NULL AS CHAR) AS config_yaml FROM github_lifecycles
 	WHERE workspace_id=? AND state='failed' AND automatic_reenqueue_at IS NOT NULL
@@ -60,7 +62,7 @@ func (s *Store) NextDeadline(ctx context.Context, after time.Time) (time.Time, b
 	if bound.Before(deadlineFloor) {
 		bound = deadlineFloor
 	}
-	rows, err := documentRows(ctx, s.db, nextDeadlineSQL, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, ws, ws)
+	rows, err := documentRows(ctx, s.db, nextDeadlineSQL, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, bound, ws, ws, ws)
 	if err != nil {
 		return time.Time{}, false, err
 	}

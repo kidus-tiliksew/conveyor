@@ -573,6 +573,16 @@ WHERE workspace_id=$1 AND id=$2`,
 					return err
 				}
 			}
+			if r.AutoFix.Occurrence > 0 {
+				if err := writeFeedbackAutoFix(ctx, tx, workspaceID, r); err != nil {
+					return err
+				}
+			}
+			if write.ResetAutoFix {
+				if _, err := tx.Exec(ctx, `UPDATE feedback_report_auto_fix_attempts SET outcome=$3, settled_at=$4 WHERE workspace_id=$1 AND report_id=$2 AND outcome=''`, workspaceID, r.ID, store.AutoFixAttemptSuperseded, r.FixTaskSetAt); err != nil {
+					return err
+				}
+			}
 			if err := insertWorkspaceEvent(ctx, q, write.Event); err != nil {
 				return err
 			}

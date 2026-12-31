@@ -713,6 +713,16 @@ reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_i
 					return err
 				}
 			}
+			if r.AutoFix.Occurrence > 0 {
+				if err := writeFeedbackAutoFix(ctx, tx, ws, r); err != nil {
+					return err
+				}
+			}
+			if write.ResetAutoFix {
+				if _, err := tx.ExecContext(ctx, `UPDATE feedback_report_auto_fix_attempts SET outcome=?,settled_at=? WHERE workspace_id=? AND report_id=? AND outcome=''`, store.AutoFixAttemptSuperseded, r.FixTaskSetAt, ws, r.ID); err != nil {
+					return err
+				}
+			}
 			if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {
 				return err
 			}

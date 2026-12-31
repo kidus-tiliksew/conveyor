@@ -523,6 +523,10 @@ type FeedbackReportActWrite struct {
 	// backend then clears the stored answers and reasons of the fix check
 	// and came_back_at with the act.
 	ResetFixCheck bool
+	// ResetAutoFix is true when a person takes over the fix of a report that
+	// automatic fixes worked on. The backend then ends every unsettled attempt,
+	// so a late outcome of one cannot count against the new budget.
+	ResetAutoFix bool
 }
 
 func feedbackActTaskError(field, id string, task FeedbackReportActTask, needMerged bool) error {
@@ -672,6 +676,11 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 			write.Report.FixCheck, write.Report.CameBackAt = nil, nil
 			write.ResetFixCheck = true
 			write.Changed = true
+			if report.AutoFix.Occurrence > 0 {
+				write.ResetAutoFix = true
+				write.Report.AutoFix.Failures, write.Report.AutoFix.PausedAt, write.Report.AutoFix.PauseReason = 0, nil, ""
+				payload["auto_fix_reset"] = true
+			}
 		}
 		confirmed := []string{}
 		for _, id := range act.CauseTaskIDs {
@@ -692,6 +701,11 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 	// Any act of a person takes the report out of the Inbox
 	// (component-feedback-reports invariant 19).
 	write.Report.InInbox = false
+	// The report is in a person's hands now, so a fix that waits to be filed is
+	// not filed.
+	if write.Report.AutoFix.pending() {
+		write.Report.AutoFix.end(AutoFixDiscarded)
+	}
 	write.Event = core.Event{Kind: kind, ActorID: actor.ID, ActorRole: actor.Role, At: at, Payload: core.JSONPayload(payload)}
 	return write, nil
 }

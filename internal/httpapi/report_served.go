@@ -59,15 +59,21 @@ type servedFeedbackReport struct {
 	// task (invariant 32), served whether or not the report is in the Inbox
 	// now, and null, as reopened_at is, when the report holds none.
 	CameBackAt *time.Time `json:"came_back_at"`
-	CreatedAt  time.Time  `json:"created_at"`
+	// AutoFixPaused is true when Conveyor files no more automatic fixes for the
+	// report until a person records a fix task, and AutoFixFailureCount is the
+	// number of automatic fixes that failed since the last such act.
+	AutoFixPaused       bool      `json:"auto_fix_paused"`
+	AutoFixFailureCount int       `json:"auto_fix_failure_count"`
+	CreatedAt           time.Time `json:"created_at"`
 }
 
-// The reasons a report is in the Inbox (component-feedback-reports invariant
-// 19): its creation, its reopening by a report, or its return.
+// The reasons a report is in the Inbox: its creation, its reopening by a report,
+// its return, or the pause of its automatic fixes.
 const (
 	feedbackInboxReasonNew      = "new"
 	feedbackInboxReasonReopened = "reopened"
 	feedbackInboxReasonCameBack = "came_back"
+	feedbackInboxReasonPaused   = "auto_fix_paused"
 )
 
 // feedbackReportInboxSince is the time a report entered the Inbox and why,
@@ -85,6 +91,11 @@ func feedbackReportInboxSince(report store.FeedbackReport) (time.Time, string) {
 	}
 	if report.CameBackAt != nil && !report.CameBackAt.Before(since) {
 		since, reason = report.CameBackAt.UTC(), feedbackInboxReasonCameBack
+	}
+	// A pause comes first at equal times, because it is what needs a person. A
+	// later reopening still names itself, and the report keeps the pause beside it.
+	if paused := report.AutoFix.PausedAt; paused != nil && !paused.Before(since) {
+		since, reason = paused.UTC(), feedbackInboxReasonPaused
 	}
 	return since, reason
 }
@@ -314,6 +325,7 @@ func buildServedFeedbackReport(report store.FeedbackReport, details store.Feedba
 		File: optionalServedText(report.File), First: servedVersion(report.First), Latest: servedVersion(report.Latest),
 		State: report.State, InInbox: report.InInbox && report.State == store.FeedbackReportOpen,
 		Links: []servedFeedbackLink{}, LinksPending: report.LinkingEndedAt == nil, Notes: []servedFeedbackNote{},
+		AutoFixPaused: report.AutoFix.Paused(), AutoFixFailureCount: report.AutoFix.Failures,
 		CreatedAt: report.CreatedAt.UTC(),
 	}
 	// A report with no fix task carries no fix status (invariant 30).

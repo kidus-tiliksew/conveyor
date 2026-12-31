@@ -193,6 +193,8 @@ type FeedbackReport struct {
 	// CameBackAt is the time of a return to the Inbox for the current fix
 	// task (invariant 32). Recording another fix task clears it.
 	CameBackAt *time.Time `json:"-"`
+	// AutoFix is the state of the automatic fixes of the report.
+	AutoFix FeedbackAutoFix `json:"-"`
 }
 
 // ReportStore keeps feedback reports (component-feedback-reports;
@@ -229,6 +231,8 @@ type ReportStore interface {
 	// ReportFixCheckStore keeps the fix check of reports
 	// (feature-production-feedback-fixes FX-1).
 	ReportFixCheckStore
+	// AutoFixStore keeps the automatic fixes of reports.
+	AutoFixStore
 	// ReplyMessageStore stores reply messages (component-feedback-reports
 	// invariant 35; feature-production-feedback-people PE-3).
 	ReplyMessageStore
@@ -587,6 +591,9 @@ type FeedbackReportChange struct {
 	Reopened bool
 	Updated  bool
 	Returned bool
+	// AutoFixQueued is set beside New or Reopened when the entry asked for an
+	// automatic fix.
+	AutoFixQueued bool
 }
 
 // FeedbackReportPlan is what one request changes, in entry order.
@@ -622,6 +629,9 @@ func (p FeedbackReportPlan) Events(at time.Time) []core.Event {
 		}
 		if change.Returned && change.Report.CameBackAt != nil {
 			events = append(events, FeedbackReportCameBackEventFor(change.Report))
+		}
+		if change.AutoFixQueued {
+			events = append(events, autoFixEvent(FeedbackReportAutoFixQueuedEvent, change.Report, at, nil))
 		}
 	}
 	return events

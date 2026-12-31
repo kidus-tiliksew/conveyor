@@ -60,6 +60,10 @@ var workspaceNoticeEventKinds = map[string]bool{
 	// A return to the Inbox raises its own notice
 	// (component-feedback-reports invariants 20 and 32).
 	FeedbackReportCameBackEvent: true,
+	// A failed automatic fix changes the served count, and a pause returns the
+	// report to the Inbox. A queued fix changes nothing that a page shows.
+	FeedbackReportAutoFixFailedEvent: true,
+	FeedbackReportAutoFixPausedEvent: true,
 	// A reply link created or revoked, also by the close of its crate,
 	// reaches the crate read (component-reply-links invariant 16).
 	CrateReplyLinkCreatedEvent: true,

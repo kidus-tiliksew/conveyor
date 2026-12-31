@@ -483,6 +483,15 @@ func (m *volatileMemory) RecordFeedbackReportAct(ctx context.Context, act Feedba
 			m.putFeedbackReportLinkLocked(workspace, feedbackReportLinkRowOf(link))
 		}
 		m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(write.Report)
+		if write.ResetAutoFix {
+			attempts := m.feedbackReportState.autoFixAttempts[memoryScopedKey{workspace: workspace, id: report.ID}]
+			for i := range attempts {
+				if attempts[i].Outcome == "" {
+					at := EnvironmentTime(act.At)
+					attempts[i].Outcome, attempts[i].SettledAt = AutoFixAttemptSuperseded, &at
+				}
+			}
+		}
 		m.appendEventLocked(ctx, write.Event)
 	}
 	// The answer is read under the same write lock, before it is released.

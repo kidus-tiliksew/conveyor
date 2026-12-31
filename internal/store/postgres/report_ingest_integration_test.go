@@ -100,3 +100,56 @@ ORDER BY 1`)
 		}
 	}
 }
+
+// TestFeedbackAutoFixMigrationIntegration upgrades a stored report, which then
+// asks for no automatic fix, repeats the start, and proves that the schema keeps
+// one attempt for each occurrence and task and settles each attempt whole.
+func TestFeedbackAutoFixMigrationIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 223)
+	ctx := store.WithActor(store.WithWorkspace(t.Context(), "autofix"), store.SystemActor())
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "autofix"}); err != nil {
+		t.Fatal(err)
+	}
+	environment, err := st.CreateEnvironment(ctx, store.EnvironmentInput{Name: "Production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at)
+VALUES ('autofix','rpt-stored',$1,$2,'crash','error','Crash','{}'::jsonb,'',1,now(),now(),now(),'','','','','','','','open',true,'report','watcher','conveyor',now())`, environment.ID, store.FeedbackReportKeyDigest("crash")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := Migrate(ctx, st.pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reports, err := st.ListEnvironmentFeedbackReports(ctx, environment.ID)
+	if err != nil || len(reports) != 1 || reports[0].AutoFix != (store.FeedbackAutoFix{}) {
+		t.Fatalf("upgraded reports=%+v err=%v, want no automatic fix state", reports, err)
+	}
+	if due, err := st.ListDueAutoFixes(ctx, time.Now().Add(time.Hour), 10); err != nil || len(due) != 0 {
+		t.Fatalf("due=%+v err=%v, want nothing for an old report", due, err)
+	}
+	insert := func(occurrence int, task, outcome string, settled any) error {
+		_, err := st.pool.Exec(ctx, `INSERT INTO feedback_report_auto_fix_attempts (workspace_id,report_id,occurrence,task_id,outcome,created_at,settled_at) VALUES ('autofix','rpt-stored',$1,$2,$3,now(),$4)`, occurrence, task, outcome, settled)
+		return err
+	}
+	if err := insert(1, "task-1", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"second task of an occurrence": insert(1, "task-2", "", nil),
+		"second occurrence of a task":  insert(2, "task-1", "", nil),
+		"unknown outcome":              insert(3, "task-3", "failed", time.Now()),
+		"outcome without its time":     insert(4, "task-4", "closed", nil),
+	} {
+		if err == nil {
+			t.Errorf("%s: the table took the row", name)
+		}
+	}
+	for _, kind := range store.FeedbackAutoFixEventKinds {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO events(workspace_id,kind,actor_id,actor_role,payload_json) VALUES('autofix',$1,'system','system','{}')`, kind); err != nil {
+			t.Errorf("kind %s refused: %v", kind, err)
+		}
+	}
+}

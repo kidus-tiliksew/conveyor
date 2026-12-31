@@ -256,6 +256,7 @@ func main() {
 	// in between raises a notice that the watcher reads later.
 	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
 	var reviewRecovery atomic.Pointer[workorder.Service]
+	var automaticFixes atomic.Pointer[httpapi.Server]
 	if st.IsDurable() {
 		d.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
 			return st.RuntimeConfig(ctx, deployment)
@@ -290,6 +291,15 @@ func main() {
 				return 0, nil
 			}
 			return service.SweepAutomaticReviewRecovery(ctx, now)
+		}
+		// The order clock files automatic fixes once the server that owns their
+		// intake is configured.
+		d.AutomaticFixes = func(ctx context.Context, now time.Time) (int, error) {
+			server := automaticFixes.Load()
+			if server == nil {
+				return 0, nil
+			}
+			return server.RunAutomaticFixes(ctx, now)
 		}
 		runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
 			Workspaces: workspaceIDs, RescueStuckAfter: rescueAfter, WorkerID: hostname, Logf: log.Printf,
@@ -416,10 +426,7 @@ func main() {
 		}
 	}
 	workOrders.RetryDelay, workOrders.RetryMaximum = *workerRetryDelay, *workerRetryMaximum
-	// Every workspace's deadline alarm fires once with the review-round
-	// recovery sweep in place (component-runtime, Daemon startup order).
 	reviewRecovery.Store(workOrders)
-	st.Changes().Publish(changes.Notice{Kind: changes.Deadline, At: time.Now().UTC()})
 	if st.IsDurable() {
 		srv.Workspaces = st
 		srv.EnsureWorkspaceQueues, srv.CheckWorkspaceRestore = validateWorkspaceQueue, checkWorkspaceRestore
@@ -428,6 +435,11 @@ func main() {
 			return st.RuntimeConfig(ctx, deployment)
 		}
 	}
+	automaticFixes.Store(srv)
+	// Every workspace's deadline alarm fires once with the review-round
+	// recovery sweep and the automatic fixes in place, so what ended while no
+	// server ran is handled now (component-runtime, Daemon startup order).
+	st.Changes().Publish(changes.Notice{Kind: changes.Deadline, At: time.Now().UTC()})
 
 	// GitHub observation while running: webhook deliveries for every
 	// workspace, the timed fallback for a workspace without webhook

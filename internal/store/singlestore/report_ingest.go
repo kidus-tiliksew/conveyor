@@ -16,13 +16,12 @@ var _ store.ReportStore = (*Store)(nil)
 // feedbackWatcherReportColumns are the columns a watcher's report write
 // reads: every column of a report but message_type, which only a reply
 // message holds. A watcher's write reads the reports of one environment, and
-// a reply message has none, so the write never needs the type and keeps
-// working before the step-4 Go step adds the column
-// (feature-production-feedback-people PE-2 and PE-3).
+// a reply message has none, so the write never needs the type.
 const feedbackWatcherReportColumns = `id,environment_id,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,line,
 first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at,
 closed_at,closed_by,close_reason,reopened_at,reopen_source,reopen_source_label,reopen_actor_id,linking_ended_at,fix_task_id,linking_last_attempt_at,line_progress,timing_result,fix_task_set_by,fix_task_set_at,
-latest_arrived_at,fix_check_answers,fix_check_next_attempt_at,came_back_at`
+latest_arrived_at,fix_check_answers,fix_check_next_attempt_at,came_back_at,
+auto_fix_occurrence,auto_fix_status,auto_fix_repository,auto_fix_queued_at,auto_fix_next_at,auto_fix_failures,auto_fix_paused_at,auto_fix_pause_reason`
 
 // feedbackReportColumns are every column a read of a report decodes.
 const feedbackReportColumns = feedbackWatcherReportColumns + `,message_type`
@@ -65,7 +64,7 @@ func decodeFeedbackReport(rows environmentRows, withType bool, extra ...any) (st
 	{
 		var redactions string
 		var line sql.NullInt64
-		var closedAt, reopenedAt, linkingEndedAt, linkingAttemptAt, fixTaskSetAt, latestArrivedAt, fixCheckNextAt, cameBackAt sql.NullTime
+		var closedAt, reopenedAt, linkingEndedAt, linkingAttemptAt, fixTaskSetAt, latestArrivedAt, fixCheckNextAt, cameBackAt, autoFixQueuedAt, autoFixNextAt, autoFixPausedAt sql.NullTime
 		var closedBy, closeReason, reopenSource, reopenLabel, reopenActor, fixTask, lineProgress, timingResult, fixTaskSetBy, fixCheck sql.NullString
 		// A reply message holds the empty string as its environment, which
 		// decodes as no environment, and a type (component-feedback-reports
@@ -76,7 +75,8 @@ func decodeFeedbackReport(rows environmentRows, withType bool, extra ...any) (st
 			&report.First.Repository, &report.First.Commit, &report.First.Version, &report.Latest.Repository, &report.Latest.Commit, &report.Latest.Version,
 			&report.State, &report.InInbox, &report.Origin.Source, &report.Origin.Label, &report.Origin.Actor, &report.CreatedAt,
 			&closedAt, &closedBy, &closeReason, &reopenedAt, &reopenSource, &reopenLabel, &reopenActor, &linkingEndedAt, &fixTask, &linkingAttemptAt, &lineProgress, &timingResult, &fixTaskSetBy, &fixTaskSetAt,
-			&latestArrivedAt, &fixCheck, &fixCheckNextAt, &cameBackAt}
+			&latestArrivedAt, &fixCheck, &fixCheckNextAt, &cameBackAt,
+			&report.AutoFix.Occurrence, &report.AutoFix.Status, &report.AutoFix.Repository, &autoFixQueuedAt, &autoFixNextAt, &report.AutoFix.Failures, &autoFixPausedAt, &report.AutoFix.PauseReason}
 		if withType {
 			destinations = append(destinations, &messageType)
 		}
@@ -118,6 +118,8 @@ func decodeFeedbackReport(rows environmentRows, withType bool, extra ...any) (st
 		report.LatestArrivedAt = optionalFeedbackReportTime(latestArrivedAt)
 		report.FixCheckNextAttemptAt = optionalFeedbackReportTime(fixCheckNextAt)
 		report.CameBackAt = optionalFeedbackReportTime(cameBackAt)
+		report.AutoFix.QueuedAt, report.AutoFix.NextAt = optionalFeedbackReportTime(autoFixQueuedAt), optionalFeedbackReportTime(autoFixNextAt)
+		report.AutoFix.PausedAt = optionalFeedbackReportTime(autoFixPausedAt)
 		// The fix check is decoded once here and checked by the shared
 		// rule, so a malformed entry proves nothing on every backend.
 		if fixCheck.Valid {
@@ -265,6 +267,11 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 			}
 		}
 		plan.ApplyReturns(merges)
+		var autoFix bool
+		if err := tx.QueryRowContext(ctx, `SELECT auto_fix_enabled FROM environments WHERE workspace_id=? AND id=?`, ws, prepared.EnvironmentID).Scan(&autoFix); err != nil {
+			return err
+		}
+		plan.QueueAutoFixes(autoFix, prepared.Entries, repositories)
 		created = nil
 		for _, change := range plan.Changes {
 			if err := writeFeedbackReport(ctx, tx, ws, change); err != nil {
@@ -298,6 +305,11 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 func writeFeedbackReport(ctx context.Context, tx *sql.Tx, ws string, change store.FeedbackReportChange) error {
 	if err := writeFeedbackReportEntry(ctx, tx, ws, change); err != nil {
 		return err
+	}
+	if (change.New || change.Reopened) && change.Report.AutoFix.Occurrence > 0 {
+		if err := writeFeedbackAutoFix(ctx, tx, ws, change.Report); err != nil {
+			return err
+		}
 	}
 	if !change.Returned {
 		return nil
