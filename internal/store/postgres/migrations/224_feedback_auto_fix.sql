@@ -12,6 +12,58 @@ ALTER TABLE feedback_reports ADD COLUMN IF NOT EXISTS auto_fix_failures integer 
 ALTER TABLE feedback_reports ADD COLUMN IF NOT EXISTS auto_fix_paused_at timestamptz NULL;
 ALTER TABLE feedback_reports ADD COLUMN IF NOT EXISTS auto_fix_pause_reason text NOT NULL DEFAULT '';
 
+-- Migration 190 generated the activity capture function of this table from the
+-- columns that existed then. This regenerates it the same way, so a write that
+-- changes only these columns advances the workspace's activity revision and an open
+-- page shows the pause.
+DO $generate$
+DECLARE
+    spec record;
+    projection text;
+    changed text;
+    capture text;
+BEGIN
+    FOR spec IN
+        SELECT * FROM (VALUES
+            ('feedback_reports', ARRAY['linking_last_attempt_at', 'line_progress', 'timing_result', 'fix_check_answers', 'fix_check_next_attempt_at', 'revision']::text[])
+        ) AS declared(table_name, excluded)
+    LOOP
+        SELECT string_agg('"' || replace(a.attname, '"', '""') || '"', ', ' ORDER BY a.attnum)
+        INTO projection
+        FROM pg_attribute a
+        WHERE a.attrelid = to_regclass(spec.table_name)
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attname <> ALL (spec.excluded);
+        IF projection IS NULL THEN
+            RAISE EXCEPTION 'activity revisions: covered table % has no covered column', spec.table_name;
+        END IF;
+        changed := format('((SELECT %1$s FROM o EXCEPT ALL SELECT %1$s FROM n) UNION ALL (SELECT %1$s FROM n EXCEPT ALL SELECT %1$s FROM o))', projection);
+        capture := 'INSERT INTO workspace_activity_revision_pending AS p (txid, counter_key, revision, event_count, event_max_id) '
+            || 'SELECT pg_current_xact_id(), k.counter_key, 1, 0, 0 FROM (SELECT DISTINCT r.workspace_id FROM %s r) AS k(counter_key) '
+            || 'ON CONFLICT (txid, counter_key) DO UPDATE SET revision = 1';
+        EXECUTE format($fn$
+CREATE OR REPLACE FUNCTION %1$I() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $body$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        %2$s;
+    ELSIF TG_OP = 'DELETE' THEN
+        %3$s;
+    ELSE
+        %4$s;
+    END IF;
+    RETURN NULL;
+END
+$body$$fn$,
+            'conveyor_activity_capture_' || spec.table_name,
+            format(capture, 'n'),
+            format(capture, 'o'),
+            format(capture, changed));
+    END LOOP;
+END
+$generate$;
+
 -- The order clock reads the requests that are due.
 CREATE INDEX IF NOT EXISTS feedback_reports_auto_fix_idx ON feedback_reports (workspace_id, auto_fix_next_at) WHERE auto_fix_status = 'pending';
 

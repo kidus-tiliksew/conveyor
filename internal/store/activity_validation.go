@@ -269,13 +269,14 @@ func (m *volatileMemory) ReadActivityValidation(ctx context.Context, now time.Ti
 	defer m.mu.RUnlock()
 	return m.memory.readActivityValidationLocked(ctx, now, func(inWorkspace func(string) bool, section func(string, any)) {
 		// The section holds what the durable backends hash: every column but
-		// the excluded ones. The time the latest entry arrived and
-		// came_back_at have no JSON member of the record, so the section
-		// names them itself.
+		// the excluded ones. The time the latest entry arrived,
+		// came_back_at, and the automatic fix state have no JSON member of
+		// the record, so the section names them itself.
 		type activityFeedbackReport struct {
 			FeedbackReport
 			LatestArrivedAt *time.Time `json:"latest_arrived_at"`
 			CameBackAt      *time.Time `json:"came_back_at"`
+			AutoFix         FeedbackAutoFix
 		}
 		reports := make([]activityFeedbackReport, 0)
 		for key, stored := range m.feedbackReportState.reports {
@@ -286,7 +287,7 @@ func (m *volatileMemory) ReadActivityValidation(ctx context.Context, now time.Ti
 				report = cloneFeedbackReport(report)
 				report.LinkingLastAttemptAt, report.LineProgress, report.TimingResult = nil, nil, nil
 				report.FixCheck, report.FixCheckNextAttemptAt = nil, nil
-				reports = append(reports, activityFeedbackReport{FeedbackReport: report, LatestArrivedAt: report.LatestArrivedAt, CameBackAt: report.CameBackAt})
+				reports = append(reports, activityFeedbackReport{FeedbackReport: report, LatestArrivedAt: report.LatestArrivedAt, CameBackAt: report.CameBackAt, AutoFix: report.AutoFix})
 			}
 		}
 		sort.Slice(reports, func(i, j int) bool { return reports[i].ID < reports[j].ID })

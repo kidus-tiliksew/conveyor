@@ -15,35 +15,6 @@ import (
 
 var _ store.AutoFixStore = (*Store)(nil)
 
-// feedbackAutoFixMigrationVersion adds the columns that the comment of migration
-// 0088_feedback_auto_fix.sql names.
-const feedbackAutoFixMigrationVersion = 88
-
-var feedbackAutoFixColumns = []nullableColumn{
-	{"feedback_reports", "auto_fix_occurrence", "BIGINT NOT NULL DEFAULT 0"},
-	{"feedback_reports", "auto_fix_status", "VARCHAR(16) NOT NULL DEFAULT ''"},
-	{"feedback_reports", "auto_fix_repository", "VARCHAR(255) NOT NULL DEFAULT ''"},
-	{"feedback_reports", "auto_fix_queued_at", "DATETIME(6) NULL"},
-	{"feedback_reports", "auto_fix_next_at", "DATETIME(6) NULL"},
-	{"feedback_reports", "auto_fix_failures", "INT NOT NULL DEFAULT 0"},
-	{"feedback_reports", "auto_fix_paused_at", "DATETIME(6) NULL"},
-	{"feedback_reports", "auto_fix_pause_reason", "VARCHAR(64) NOT NULL DEFAULT ''"},
-}
-
-// migrateFeedbackAutoFix adds what is missing of the columns and their index, so
-// an interrupted start can run it again.
-func (s *Store) migrateFeedbackAutoFix(ctx context.Context) error {
-	if err := s.addNullableColumns(ctx, feedbackAutoFixColumns...); err != nil {
-		return err
-	}
-	var indexed int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND index_name='feedback_reports_auto_fix_idx'`).Scan(&indexed); err != nil || indexed != 0 {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `ALTER TABLE feedback_reports ADD KEY feedback_reports_auto_fix_idx (workspace_id, auto_fix_status, auto_fix_next_at)`)
-	return err
-}
-
 // writeFeedbackAutoFix stores the automatic fix state of a report. The caller
 // holds the workspace environment claim.
 func writeFeedbackAutoFix(ctx context.Context, tx *sql.Tx, ws string, r store.FeedbackReport) error {

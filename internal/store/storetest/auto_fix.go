@@ -481,8 +481,18 @@ func runAutoFixTwoClosures(t *testing.T, x Fixture) {
 		t.Fatalf("ended=%v, want the report", got)
 	}
 	before := f.tasks()
+	validation := func() store.ActivityValidation {
+		t.Helper()
+		value, err := x.Backend.ReadActivityValidation(x.Context, time.Now())
+		requireOK(t, err)
+		return value
+	}
+	seen := validation()
 	if !f.settle("crash", 3*time.Second) || f.settle("crash", 4*time.Second) || len(f.ended()) != 0 {
 		t.Fatal("a closed fix must count once")
+	}
+	if validation() == seen {
+		t.Fatal("an open page does not learn of the failure")
 	}
 	// A closure alone starts nothing, and one failure pauses nothing.
 	if report := f.report("crash"); report.AutoFix.Failures != 1 || report.AutoFix.Paused() || report.AutoFix.Status != store.AutoFixFiled || f.tasks() != before {
