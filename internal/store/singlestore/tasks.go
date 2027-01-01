@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -2377,16 +2376,16 @@ func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLea
 			Count: count + 1, Window: window + 1, MaxBounces: request.MaxBounces, ReviewPolicy: store.FrozenReviewPolicySummaryFor(before.SetupContract),
 			Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
 		})
-		result, err = s.applyChangesRequestedTx(ctx, tx, before, actor, plan, nil)
+		result, err = s.applyChangesRequestedTx(ctx, tx, before, actor, plan)
 		return err
 	})
 	return result, err
 }
 
 // applyChangesRequestedTx writes a person's request for changes: the
-// intervention, its events, the transition that the plan chose with the
-// caller's further columns, and the queue job, all in one transaction.
-func (s *Store) applyChangesRequestedTx(ctx context.Context, tx *sql.Tx, before core.Task, actor core.Actor, plan store.ChangesRequestedPlan, columns map[string]any) (core.Task, error) {
+// intervention, its events, the transition that the plan chose, and the queue
+// job, all in the caller's transaction.
+func (s *Store) applyChangesRequestedTx(ctx context.Context, tx *sql.Tx, before core.Task, actor core.Actor, plan store.ChangesRequestedPlan) (core.Task, error) {
 	state, err := core.TransitionTask(before.State, plan.Command)
 	if err != nil {
 		return core.Task{}, err
@@ -2399,9 +2398,7 @@ func (s *Store) applyChangesRequestedTx(ctx context.Context, tx *sql.Tx, before 
 			return core.Task{}, err
 		}
 	}
-	values := map[string]any{"state": state, "gate_kind": string(core.GateKindFor(state, plan.Command)), "next_stage": plan.NextStage, "recovery_stage": plan.Recovery}
-	maps.Copy(values, columns)
-	if err = taskWrite(ctx, tx, before.ID, values); err != nil {
+	if err = taskWrite(ctx, tx, before.ID, map[string]any{"state": state, "gate_kind": string(core.GateKindFor(state, plan.Command)), "next_stage": plan.NextStage, "recovery_stage": plan.Recovery}); err != nil {
 		return core.Task{}, err
 	}
 	result := before

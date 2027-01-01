@@ -229,8 +229,8 @@ func runVerificationKitChanges(t *testing.T, x Fixture) {
 		task := newTask(t)
 		change := heldKitChange(t, x, task)
 		written := kinds(t, task.ID)
-		// The actor passes every check, and the audit insert refuses it after
-		// the transaction has changed the task row.
+		// The actor passes every check. Each durable store refuses it at the
+		// audit, after the transaction has cleared the approved head.
 		bad := store.WithActor(ctx, store.Actor{ID: "user:bad\x00actor", Role: core.ActorHuman})
 		if _, err := taskops.New(st).RejectKitChange(bad, kitRejection(change, 3)); err == nil {
 			t.Fatal("a rejection without an audit succeeded")

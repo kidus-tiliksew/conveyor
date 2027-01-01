@@ -228,6 +228,17 @@ func TestKitChangeAsksAgainAfterANewSubmission(t *testing.T) {
 	if _, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A page that loaded the approved task just before the rejection reads a
+	// moved head. It must not start a review beside the agent's correction.
+	f.pr.HeadSHA = kitSHA("d")
+	before := eventKinds(t, f.st, f.ctx, f.task.ID)
+	if _, err := f.d.ReadMergeReadiness(f.person, f.task); err != nil {
+		t.Fatal(err)
+	}
+	if after := eventKinds(t, f.st, f.ctx, f.task.ID); !slices.Equal(before, after) {
+		t.Fatalf("the late read wrote %v", after[len(before):])
+	}
+	f.pr.HeadSHA = kitHead
 	if now, err := f.st.GetTask(f.ctx, f.task.ID); err != nil || now.State != core.TaskQueued || f.merges != 0 {
 		t.Fatalf("the sweep: %s, %d merges, %v", now.State, f.merges, err)
 	}

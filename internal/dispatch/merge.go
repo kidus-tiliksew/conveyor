@@ -899,6 +899,15 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	if background && (current.State != core.TaskApproved || !current.MergeApproval || current.ApprovedHeadSHA == "") {
 		return result, nil
 	}
+	// The caller can hold a task that a person's rejection of its kit change
+	// has sent back since. Its old review approves nothing, so this read
+	// starts no refresh and no conflict fix beside the agent's correction.
+	if current.State != core.TaskApproved {
+		rejected, err := d.kitRejectionStands(ctx, current.ID)
+		if err != nil || rejected {
+			return result, err
+		}
+	}
 	// A queued or claimed conflict-fix order owns the conflict episode and its
 	// refresh: readiness stays pending and mutates nothing until the order's
 	// own submission (component-work-orders).
@@ -2075,6 +2084,24 @@ func (d *Dispatcher) observeConfirmedMerge(ctx context.Context, task core.Task, 
 			})
 		}
 	}
+}
+
+// kitRejectionStands reports whether a person rejected the task's kit change
+// and no review round has completed since.
+func (d *Dispatcher) kitRejectionStands(ctx context.Context, taskID string) (bool, error) {
+	events, err := d.Store.ListCompactEvents(ctx, taskID)
+	if err != nil {
+		return false, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		switch events[i].Kind {
+		case store.VerificationKitChangeRejectedEvent:
+			return true, nil
+		case "review.round_completed":
+			return false, nil
+		}
+	}
+	return false, nil
 }
 
 func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core.Task) (bool, error) {

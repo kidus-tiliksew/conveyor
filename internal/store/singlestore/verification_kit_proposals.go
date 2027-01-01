@@ -408,8 +408,11 @@ func (s *Store) RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLe
 		}
 		// The approval belongs to content that a person refused, so nothing can
 		// merge on it later.
-		result, err = s.applyChangesRequestedTx(ctx, tx, before, actor, plan, map[string]any{"approved_head_sha": "", "approval_stale": false, "check_status_deadline": nil})
-		result.ApprovedHeadSHA, result.ApprovalStale, result.CheckStatusDeadline = "", false, nil
+		if err = taskWrite(ctx, tx, request.TaskID, map[string]any{"approved_head_sha": "", "approval_stale": false, "check_status_deadline": nil}); err != nil {
+			return err
+		}
+		before.ApprovedHeadSHA, before.ApprovalStale, before.CheckStatusDeadline = "", false, nil
+		result, err = s.applyChangesRequestedTx(ctx, tx, before, actor, plan)
 		return err
 	})
 	return result, err
