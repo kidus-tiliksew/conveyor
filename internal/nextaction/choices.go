@@ -83,6 +83,16 @@ func checkHoldChoices() []ChoiceSpec {
 	return choices
 }
 
+// kitChangeChoices are the two decisions on a change to approved verification
+// kits. Neither one merges past the hold or closes the task.
+func kitChangeChoices() []ChoiceSpec {
+	const route = "/v1/workspaces/{workspace_id}/tasks/{id}/verification-kit-changes"
+	return []ChoiceSpec{
+		{ID: "approve_kit_change", Label: "Approve check change", Effect: "Accepts exactly this change and clears only this hold. Every other merge check and approval still applies.", Method: "POST", Path: route + "/approval", Capability: core.CapabilityOperateGates},
+		{ID: "reject_kit_change", Label: "Reject check change…", Effect: "Sends the task back to the agent with your reason, which you must give. At the limit of repeat corrections, the task waits for you instead.", Method: "POST", Path: route + "/rejection", Capability: core.CapabilityOperateGates},
+	}
+}
+
 func conflictChoices() []ChoiceSpec {
 	return []ChoiceSpec{
 		{ID: "fix_merge_conflict", Label: "Fix merge conflict", Effect: "Dispatches a conflict-fix order.", Method: "POST", Path: "/v1/tasks/{id}/merge-conflict-fix", Capability: core.CapabilityRecoverWork},
@@ -611,6 +621,9 @@ func selectChoices(in Input, specs []ChoiceSpec, order *core.WorkOrder) ([]Choic
 		if order != nil {
 			path = replaceOrder(path, order.ID)
 		}
+		// A workspace ID is free text, so it is escaped. That also keeps a
+		// placeholder inside it from expanding.
+		path = replace(path, "{workspace_id}", url.PathEscape(in.Task.Workspace))
 		path = replaceTask(path, in.Task.ID)
 		refusal, code := refuseChoice(in, spec, order)
 		if refusal != "" {

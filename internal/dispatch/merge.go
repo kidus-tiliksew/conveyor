@@ -947,6 +947,11 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		if err != nil {
 			return MergeReadiness{}, err
 		}
+		// The task's next action reads this record, so it agrees with the
+		// readiness that the same page shows.
+		if err := d.recordKitChanges(ctx, changes); err != nil {
+			return MergeReadiness{}, err
+		}
 		if changes.Held() {
 			result.State, result.KitChanges = MergeReadinessKitChanges, changes.hold()
 		}
@@ -1657,6 +1662,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	case !current.MergeApproval:
 		status, checkErr := d.applyCheckStatusLocked(ctx, current, repo.GitHub, approvedHead)
 		if checkErr != nil {
+			if errors.Is(checkErr, ErrCheckStatusHeld) {
+				d.observeKitChanges(ctx, current, repo.GitHub, pr)
+			}
 			return checkErr
 		}
 		requestPayload["check_status"] = status

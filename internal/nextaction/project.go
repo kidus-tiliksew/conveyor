@@ -86,6 +86,9 @@ func rules() []rule {
 		{match: conflictRetrying, build: func(in Input) built {
 			return built{actor: ActorFactory, kind: KindRetrying, reason: "merge_conflict_retrying", deadline: timePtr(in.MergeConflict.NextRetryAt)}
 		}},
+		{match: kitChangeHeld, build: func(in Input) built {
+			return built{actor: ActorOperator, kind: KindKitChange, judgment: true, reason: KindKitChange, order: currentOrder(in)}
+		}},
 		{match: gateOnApproved, build: func(in Input) built {
 			return built{actor: ActorOperator, kind: KindMergeExecution, judgment: true, order: currentOrder(in)}
 		}},
@@ -169,6 +172,12 @@ func conflictRetrying(in Input) bool {
 		return false
 	}
 	return !liveConflictFix(in.Orders)
+}
+
+// kitChangeHeld does not read the merge gate: the gate setting never lets a
+// change to approved checks merge without a person.
+func kitChangeHeld(in Input) bool {
+	return in.Task.State == core.TaskApproved && in.KitChange != nil
 }
 
 func gateOnApproved(in Input) bool {
@@ -425,6 +434,10 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 		hold := in.CheckStatus.Hold
 		na.Details.Checks = hold.Checks
 		na.Details.CheckHoldReason, na.Details.CheckReadFailure, na.Details.CheckRemedy = hold.Reason, hold.ReadFailure, hold.Remedy
+	case KindKitChange:
+		change := *in.KitChange
+		change.Kits = append([]string{}, change.Kits...)
+		na.Details.KitChange = &change
 	case KindForgeFailure:
 		if stopped := in.Markers.StoppedVerificationDelivery; stopped != nil {
 			delivery := *stopped
@@ -492,6 +505,8 @@ func varsFor(in Input, row built) Vars {
 	switch row.kind {
 	case KindCheckHold:
 		vars.Checks, vars.ReadFailure = checkList(in.CheckStatus.Hold.Checks), in.CheckStatus.Hold.ReadFailure
+	case KindKitChange:
+		vars.Kits = strings.Join(in.KitChange.Kits, ", ")
 	case KindForgeFailure:
 		if stopped := in.Markers.StoppedVerificationDelivery; stopped != nil {
 			vars.DeliveryError, vars.DeliveryRounds = stopped.ErrorMessage, stopped.AutomaticRounds

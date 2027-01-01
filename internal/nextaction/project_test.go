@@ -224,7 +224,7 @@ func TestDecisionWording(t *testing.T) {
 	for _, kind := range Kinds() {
 		entry, _ := Lookup(kind, "", "", "")
 		for _, choice := range entry.Choices {
-			typed := choice.ID == "redirect" || choice.ID == "decline" || choice.ID == "request_changes" || choice.ID == "answer" || choice.ID == "record_dispositions" || choice.ID == "adjudicate_findings" || ((kind == KindMergeExecution || kind == KindCheckHold) && choice.ID == "close")
+			typed := choice.ID == "redirect" || choice.ID == "decline" || choice.ID == "request_changes" || choice.ID == "answer" || choice.ID == "record_dispositions" || choice.ID == "adjudicate_findings" || choice.ID == "reject_kit_change" || ((kind == KindMergeExecution || kind == KindCheckHold) && choice.ID == "close")
 			if typed != strings.HasSuffix(choice.Label, "…") {
 				t.Fatalf("%s choice %s label %q: ellipsis must mark typed input", kind, choice.ID, choice.Label)
 			}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	github "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
@@ -35,7 +36,11 @@ const (
 	KitChangeStaleCode         = "kit_change_stale"
 	KitChangeNotRequiredCode   = "kit_change_not_required"
 	KitChangeTaskClosedCode    = "kit_change_task_closed"
+	KitChangeNotApprovedCode   = "kit_change_task_not_approved"
+	KitChangeRejectedCode      = "kit_change_rejected"
+	KitChangeDecidedCode       = "kit_change_already_approved"
 	kitChangeUnchangedApproval = "Conveyor recorded no approval of the kit change."
+	kitChangeUnchangedTask     = "Conveyor rejected nothing, and the task stays as it was."
 	kitChangeApprovedKits      = "The pull request changes or removes approved verification checks: "
 
 	// kitMergePending is the reason of a hold while GitHub has no test merge of
@@ -511,10 +516,10 @@ func (c VerificationKitChanges) refusal(unchanged string) *core.Refusal {
 // request, so the task has a retry and a deadline and does not wait unseen.
 func (d *Dispatcher) refuseKitChangesLocked(ctx context.Context, task core.Task, act mergeAct, githubRepo string, pr github.PullRequest) error {
 	changes, err := d.kitChanges(ctx, task, githubRepo, pr)
-	if err != nil || !changes.Held() {
+	if err != nil {
 		return err
 	}
-	if err := d.recordKitChangeHold(ctx, changes); err != nil {
+	if err := d.recordKitChanges(ctx, changes); err != nil || !changes.Held() {
 		return err
 	}
 	refusal := changes.refusal(mergeUnchangedMerge)
@@ -528,23 +533,49 @@ func (d *Dispatcher) refuseKitChangesLocked(ctx context.Context, task core.Task,
 	return refusal
 }
 
-// recordKitChangeHold puts one entry per change on the task's timeline, so a
-// person can see why the task does not merge.
-func (d *Dispatcher) recordKitChangeHold(ctx context.Context, changes VerificationKitChanges) error {
-	if changes.State != KitChangesApprovalRequired {
+// recordKitChanges keeps the task's record equal to the latest comparison, so
+// every reader can tell whether a change waits for a person without asking
+// GitHub. It writes only when the result differs from the last one. A
+// comparison without evidence says nothing about the change and writes nothing.
+func (d *Dispatcher) recordKitChanges(ctx context.Context, changes VerificationKitChanges) error {
+	if changes.State == KitChangesUnavailable {
 		return nil
 	}
-	events, err := d.Store.ListEvents(ctx, changes.TaskID)
-	if err != nil || store.VerificationKitChangeRecorded(events, changes.ChangeDigest) {
+	events, err := d.Store.ListVerificationKitChangeEvents(ctx, []string{changes.TaskID})
+	if err != nil {
 		return err
 	}
-	kits := []string{}
-	for _, kit := range changes.Kits {
-		kits = append(kits, kit.KitID)
+	standing := store.StandingVerificationKitChange(events[changes.TaskID])
+	same := standing != nil && standing.ChangeDigest == changes.ChangeDigest
+	if changes.State == KitChangesApprovalRequired {
+		if same {
+			return nil
+		}
+		found := store.VerificationKitChangeObservation{Repository: changes.Repository, PullRequest: changes.PullRequest, BaseSHA: changes.BaseSHA, HeadSHA: changes.HeadSHA, ChangeDigest: changes.ChangeDigest, Message: changes.Message}
+		for _, kit := range changes.Kits {
+			found.Kits = append(found.Kits, kit.KitID)
+		}
+		return d.Store.AppendEvent(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(found)})
 	}
-	return d.Store.AppendEvent(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(map[string]any{
-		"repository": changes.Repository, "pull_request": changes.PullRequest, "base_sha": changes.BaseSHA, "head_sha": changes.HeadSHA, "change_digest": changes.ChangeDigest, "kits": kits, "message": changes.Message,
+	if standing == nil || same {
+		return nil
+	}
+	return d.Store.AppendEvent(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeClearedEvent, Payload: core.JSONPayload(map[string]any{
+		"repository": changes.Repository, "pull_request": changes.PullRequest, "head_sha": changes.HeadSHA, "change_digest": standing.ChangeDigest, "state": changes.State,
 	})})
+}
+
+// observeKitChanges compares and records for an automatic merge that another
+// hold already stops, so the person sees the kit change before that hold. A
+// failure is only logged, because the merge stays stopped either way.
+func (d *Dispatcher) observeKitChanges(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest) {
+	changes, err := d.kitChanges(ctx, task, githubRepo, pr)
+	if err == nil {
+		err = d.recordKitChanges(ctx, changes)
+	}
+	if err != nil {
+		log.Printf("[task %s] record approved verification kit changes: %s", task.ID, store.DriverLogMessage(err.Error()))
+	}
 }
 
 // SubmittedKitChanges tells a submission about a hold on the head it just
@@ -558,7 +589,7 @@ func (d *Dispatcher) SubmittedKitChanges(ctx context.Context, taskID string) *Ve
 		changes, err = d.ReadVerificationKitChanges(ctx, task)
 	}
 	if err == nil {
-		err = d.recordKitChangeHold(ctx, changes)
+		err = d.recordKitChanges(ctx, changes)
 	}
 	if err != nil {
 		log.Printf("[task %s] compare approved verification kits at submission: %s", taskID, store.DriverLogMessage(err.Error()))
@@ -644,6 +675,13 @@ func (d *Dispatcher) ApproveVerificationKitChanges(ctx context.Context, task cor
 		case !named:
 			return core.NewRefusal(store.Refusef("the kit change differs from the one in the request"), KitChangeStaleCode, "The kit change is not the one that you read.", kitChangeUnchangedApproval, reread)
 		}
+		history, err := d.Store.ListEvents(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if store.VerificationKitChangeRejected(history, out.ChangeDigest) {
+			return core.NewRefusal(store.Refusef("the kit change was rejected"), KitChangeRejectedCode, "A person rejected this kit change, and the agent has not submitted the task again.", kitChangeUnchangedApproval, core.OperatorStep("Wait until the agent submits the task again. Then read its kit changes.", "conveyor task status "+task.ID))
+		}
 		event, err := store.VerificationKitChangeApprovalEvent(ctx, out.change, decision.Reason)
 		if err != nil {
 			return err
@@ -670,4 +708,76 @@ func (d *Dispatcher) ApproveVerificationKitChanges(ctx context.Context, task cor
 	// repeated approval resumes a merge that an earlier one could not finish.
 	d.MergeVerifiedRefresh(ctx, task.ID)
 	return out, nil
+}
+
+// RejectVerificationKitChanges sends the task back to the agent with the
+// person's reason. It compares again under the task lock that an approval and
+// a merge also take, so only one of them acts on the change. Every refusal
+// comes before the first write.
+func (d *Dispatcher) RejectVerificationKitChanges(ctx context.Context, task core.Task, decision VerificationKitChangeDecision) (core.Task, error) {
+	request := taskops.KitChangeRejection{TaskID: task.ID, BaseSHA: decision.BaseSHA, HeadSHA: decision.HeadSHA, ChangeDigest: decision.ChangeDigest, Reason: decision.Reason}
+	if _, err := store.PrepareVerificationKitRejection(ctx, request); err != nil {
+		return core.Task{}, err
+	}
+	var out core.Task
+	err := d.withTaskSideEffectLock(ctx, task.ID, func(ctx context.Context) error {
+		current, err := d.Store.GetTask(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		reread := core.OperatorStep("Read the kit changes of the task again.", "conveyor task status "+task.ID)
+		refuse := func(code, message string) error {
+			return core.NewRefusal(store.Refusef("the kit change was not rejected: %s", code), code, message, kitChangeUnchangedTask, reread)
+		}
+		switch current.State {
+		case core.TaskApproved:
+		case core.TaskMerged, core.TaskClosed:
+			return refuse(KitChangeTaskClosedCode, "The task is finished, so its kit change takes no rejection.")
+		default:
+			return refuse(KitChangeNotApprovedCode, "The review of the task has not approved this pull request, so its kit change takes no rejection now.")
+		}
+		changes, err := d.ReadVerificationKitChanges(ctx, current)
+		if err != nil {
+			return err
+		}
+		named := decision.ChangeDigest == changes.ChangeDigest && decision.BaseSHA == changes.BaseSHA && decision.HeadSHA == changes.HeadSHA
+		switch {
+		case changes.State == KitChangesUnavailable:
+			return changes.refusal(kitChangeUnchangedTask)
+		case changes.State == KitChangesUnchanged:
+			return refuse(KitChangeNotRequiredCode, "The pull request changes no approved verification check now.")
+		case !named || changes.HeadSHA != store.CheckStatusHead(current):
+			return refuse(KitChangeStaleCode, "The kit change is not the one that you read.")
+		case changes.State == KitChangesApproved:
+			return refuse(KitChangeDecidedCode, "A person already approved this kit change.")
+		}
+		if request.MaxBounces = current.SetupContract.MaxBounces; request.MaxBounces <= 0 {
+			cfg, err := d.currentConfig(ctx)
+			if err != nil {
+				return err
+			}
+			request.MaxBounces = cfg.MaxBounces
+		}
+		jobs, err := d.Store.ListJobs(ctx, current.ID)
+		if err != nil {
+			return err
+		}
+		for _, job := range jobs {
+			if job.Stage == core.StageReview {
+				request.JobID = job.ID
+			}
+		}
+		request.PullRequest = changes.PullRequest
+		// The person can read the change before a merge or a submission recorded
+		// it, and the command decides only a recorded change.
+		if err := d.recordKitChanges(ctx, changes); err != nil {
+			return err
+		}
+		out, err = taskops.New(d.Store).RejectKitChange(ctx, request)
+		if errors.Is(err, store.ErrVerificationKitChangeNotPending) {
+			return refuse(KitChangeStaleCode, "The kit change is not the one that you read.")
+		}
+		return err
+	})
+	return out, err
 }

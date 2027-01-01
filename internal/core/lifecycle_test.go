@@ -39,6 +39,8 @@ func TestTaskLifecycleT1ThroughT22(t *testing.T) {
 		{"T19", TaskApproved, TaskRefreshReview, TaskQueued},
 		{"T19 gate refresh (AC-4.7)", TaskAwaiting, TaskRefreshReview, TaskQueued},
 		{"T20", TaskApproved, TaskConflictDispatch, TaskQueued},
+		{"kit change rejection", TaskApproved, TaskInterventionRejectKitChange, TaskQueued},
+		{"kit change rejection at the limit", TaskApproved, TaskStageBounceLimit, TaskAwaiting},
 		{"T21", TaskParked, TaskRecover, TaskQueued},
 		{"T23 plan.reroute queued", TaskQueued, TaskPlanReroute, TaskQueued},
 		{"T23 plan.reroute running", TaskRunning, TaskPlanReroute, TaskQueued},
@@ -81,6 +83,14 @@ func TestTaskLifecycleT1ThroughT22(t *testing.T) {
 		if _, err := TransitionTask(from, TaskInterventionMerge); err == nil {
 			t.Fatalf("intervention.merge accepted from %q", from)
 		}
+	}
+	for _, from := range []TaskState{TaskClaiming, TaskQueued, TaskRunning, TaskAwaiting, TaskParked, TaskMerged, TaskClosed} {
+		if _, err := TransitionTask(from, TaskInterventionRejectKitChange); err == nil {
+			t.Fatalf("intervention.reject_kit_change accepted from %q", from)
+		}
+	}
+	if _, err := TransitionTask(TaskApproved, TaskInterventionRedirect); err == nil {
+		t.Fatal("an approved task accepted the ordinary redirect")
 	}
 	if got := GateKindFor(TaskMerged, TaskInterventionMerge); got != "" {
 		t.Fatalf("merged intervention.merge gate_kind=%q", got)

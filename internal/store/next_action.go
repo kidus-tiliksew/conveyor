@@ -137,6 +137,10 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 	if err != nil {
 		return nil, err
 	}
+	kitChanges, err := ReadPendingVerificationKitChanges(ctx, st, tasks, histories)
+	if err != nil {
+		return nil, err
+	}
 	riskApprovals, err := readAssemblerRiskApprovals(ctx, st, tasks, orders, opts)
 	if err != nil {
 		return nil, err
@@ -174,6 +178,7 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 		input.Blocks = dependencies.blocks[task.ID]
 
 		input.CheckStatus = checkStatuses[task.ID]
+		input.KitChange = kitChanges[task.ID]
 		input.AgentReviews = agentReviews[task.ID]
 		if approvals, ok := riskApprovals[task.ID]; ok {
 			input.RiskHumanApprovals = approvals.Required

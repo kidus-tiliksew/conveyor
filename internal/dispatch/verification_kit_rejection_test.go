@@ -1,0 +1,226 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
+)
+
+func (f *kitMergeFixture) action(t *testing.T) nextaction.NextAction {
+	t.Helper()
+	action, err := store.ReadNextAction(f.ctx, f.st, f.task.ID, store.NextActionOptions{CompactOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return action
+}
+
+func (f *kitMergeFixture) weaken(blob string) {
+	f.kits.declare(kitHead, kitFixtureManifest, map[string]string{"pay.sh": kitSHA(blob)})
+	f.d.kitSnapshots = kitSnapshotCache{}
+}
+
+func (f *kitMergeFixture) observations(t *testing.T) []string {
+	t.Helper()
+	events, err := f.st.ListVerificationKitChangeEvents(f.ctx, []string{f.task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for _, event := range events[f.task.ID] {
+		out = append(out, strings.TrimPrefix(event.Kind, "verification_kit.change_"))
+	}
+	return out
+}
+
+// The record follows the latest comparison at one head. Missing evidence says
+// nothing, and a change that returns after another one asks again.
+func TestKitChangeRecordFollowsTheLatestComparison(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	step := func(name, kind string, want ...string) {
+		t.Helper()
+		f.d.SubmittedKitChanges(f.ctx, f.task.ID)
+		if got := f.observations(t); !slices.Equal(got, want) {
+			t.Fatalf("%s: records %v, want %v", name, got, want)
+		}
+		if got := f.action(t); got.Kind != kind {
+			t.Fatalf("%s: next action %s, want %s", name, got.Kind, kind)
+		}
+	}
+	step("first change", nextaction.KindKitChange, "held")
+	first := f.action(t).Details.KitChange.ChangeDigest
+	step("same change", nextaction.KindKitChange, "held")
+	f.weaken("3")
+	step("another change", nextaction.KindKitChange, "held", "held")
+	if f.action(t).Details.KitChange.ChangeDigest == first {
+		t.Fatal("the older change still waits")
+	}
+	f.weaken("2")
+	step("the first change again", nextaction.KindKitChange, "held", "held", "held")
+	if f.action(t).Details.KitChange.ChangeDigest != first {
+		t.Fatal("the returned change does not wait")
+	}
+	pr := f.pr
+	f.pr.Mergeable = "CONFLICTING"
+	step("no evidence", nextaction.KindKitChange, "held", "held", "held")
+	f.pr = pr
+	f.weaken("1")
+	step("restored", nextaction.KindMerging, "held", "held", "held", "cleared")
+	step("still restored", nextaction.KindMerging, "held", "held", "held", "cleared")
+}
+
+// A submission that could not compare leaves no record. A failed check must
+// not hide the change from the person then, and the check hold itself stays.
+func TestKitChangeIsSeenBehindAFailedCheck(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	f.d.ReadCommitChecks = func(context.Context, string, string) (githubtrigger.CheckStatus, error) {
+		return githubtrigger.CheckStatus{Checks: []githubtrigger.Check{{Name: "e2e", State: githubtrigger.CheckFailed}}}, nil
+	}
+	if err := f.merge(); !errors.Is(err, ErrCheckStatusHeld) {
+		t.Fatal(err)
+	}
+	f.untouched(t, "failed check")
+	if got := f.action(t); got.Kind != nextaction.KindKitChange || len(got.Details.Secondary) == 0 || got.Details.Secondary[0].Kind != nextaction.KindCheckHold {
+		t.Fatalf("next action %+v", got)
+	}
+}
+
+// case: req-verification-kits AC-12.1
+func TestKitChangeRejectionRefusals(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	good := f.decision(f.read(t))
+	refused := func(name string, ctx context.Context, decision VerificationKitChangeDecision, code string) {
+		t.Helper()
+		before := eventKinds(t, f.st, f.ctx, f.task.ID)
+		if _, err := f.d.RejectVerificationKitChanges(ctx, f.task, decision); err == nil || refusalCode(err) != code {
+			t.Errorf("%s: %v, want %q", name, err, code)
+		}
+		if after := eventKinds(t, f.st, f.ctx, f.task.ID); !slices.Equal(before, after) {
+			t.Errorf("%s wrote %v", name, after[len(before):])
+		}
+		if f.merges != 0 {
+			t.Fatalf("%s merged", name)
+		}
+	}
+	for name, edit := range map[string]func(*VerificationKitChangeDecision){
+		"other digest": func(d *VerificationKitChangeDecision) { d.ChangeDigest = strings.Repeat("0", 64) },
+		"other head":   func(d *VerificationKitChangeDecision) { d.HeadSHA = kitSHA("0") },
+		"other base":   func(d *VerificationKitChangeDecision) { d.BaseSHA = kitSHA("0") },
+	} {
+		stale := good
+		edit(&stale)
+		refused(name, f.person, stale, KitChangeStaleCode)
+	}
+	blank := good
+	blank.Reason = " "
+	refused("no reason", f.person, blank, "")
+	refused("system actor", f.ctx, good, "")
+	refused("agent actor", store.WithActor(f.ctx, core.Actor{ID: "run:agent", Role: core.ActorAgent}), good, "")
+
+	// The pull request moved after the approval of its review.
+	moved := kitSHA("d")
+	f.kits.declare(moved, kitFixtureManifest, map[string]string{"pay.sh": kitSHA("4")})
+	f.pr.HeadSHA = moved
+	refused("moved head", f.person, f.decision(f.read(t)), KitChangeStaleCode)
+	f.pr.HeadSHA = kitHead
+	f.pr.Mergeable = "CONFLICTING"
+	refused("no evidence", f.person, good, MergeKitChangesUnreadCode)
+	f.pr.Mergeable = "MERGEABLE"
+	f.weaken("1")
+	refused("restored kit", f.person, good, KitChangeNotRequiredCode)
+	f.weaken("2")
+
+	gated := newKitMergeFixture(t, true)
+	if _, err := gated.d.RejectVerificationKitChanges(gated.person, gated.task, gated.decision(gated.read(t))); refusalCode(err) != KitChangeNotApprovedCode {
+		t.Fatalf("before the merge approval: %v", err)
+	}
+	gated.untouched(t, "before the merge approval")
+
+	// An approval that could not merge yet still decides the change.
+	f.pr.MergeableState = ""
+	f.d.RequestMerge = func(context.Context, string, int) error { return errors.New("GitHub is down") }
+	if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.RejectVerificationKitChanges(f.person, f.task, good); refusalCode(err) != KitChangeDecidedCode {
+		t.Fatalf("after an approval: %v", err)
+	}
+}
+
+// A rejection is the last word until the agent submits again. The same content
+// then waits for a person as a new question, and that person can accept it.
+func TestKitChangeAsksAgainAfterANewSubmission(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	f.d.Cfg.MaxBounces = 3
+	decision := f.decision(f.read(t))
+	rejected, err := f.d.RejectVerificationKitChanges(f.person, f.task, decision)
+	if err != nil || rejected.State != core.TaskQueued {
+		t.Fatalf("%s, %v", rejected.State, err)
+	}
+	if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, decision); refusalCode(err) != KitChangeRejectedCode {
+		t.Fatalf("an approval after the rejection: %v", err)
+	}
+	if got, want := f.observations(t), []string{"held", "rejected"}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
+	}
+	f.submitted(t, f.task.ID, map[string]any{"number": 7, "base_sha": kitBase, "head_sha": kitHead})
+	if held := f.d.SubmittedKitChanges(f.ctx, f.task.ID); held == nil || held.State != KitChangesApprovalRequired {
+		t.Fatalf("held %+v", held)
+	}
+	if got, want := f.observations(t), []string{"held", "rejected", "held"}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
+	}
+	if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, decision); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 0 {
+		t.Fatal("an unreviewed resubmission merged")
+	}
+}
+
+// Two people decide at the same time. One decision stands, the task leaves at
+// most once, and a rejected change never merges.
+func TestKitChangeCompetingDecisions(t *testing.T) {
+	for range 10 {
+		f := newKitMergeFixture(t, false)
+		f.d.Cfg.MaxBounces = 3
+		decision := f.decision(f.read(t))
+		var approve, reject error
+		var wait sync.WaitGroup
+		wait.Add(2)
+		go func() {
+			defer wait.Done()
+			_, approve = f.d.ApproveVerificationKitChanges(f.person, f.task, decision)
+		}()
+		go func() {
+			defer wait.Done()
+			_, reject = f.d.RejectVerificationKitChanges(f.person, f.task, decision)
+		}()
+		wait.Wait()
+		task, err := f.st.GetTask(f.ctx, f.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bounces := countKind(eventKinds(t, f.st, f.ctx, f.task.ID), "pipeline.bounced")
+		switch {
+		case reject == nil:
+			if refusalCode(approve) != KitChangeRejectedCode || task.State != core.TaskQueued || task.NextStage != core.StageImplement || f.merges != 0 || bounces != 1 {
+				t.Fatalf("rejected: %s, %d merges, %d bounces, approval %v", task.State, f.merges, bounces, approve)
+			}
+		case approve == nil:
+			if task.State == core.TaskQueued || bounces != 0 {
+				t.Fatalf("approved: %s, %d bounces, rejection %v", task.State, bounces, reject)
+			}
+		default:
+			t.Fatalf("nobody decided: %v, %v", approve, reject)
+		}
+	}
+}

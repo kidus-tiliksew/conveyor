@@ -28,6 +28,7 @@ const (
 	KindJobFailure        = "job_failure"
 	KindMergeConflict     = "merge_conflict"
 	KindMergeExecution    = "merge_execution"
+	KindKitChange         = "kit_change"
 	KindCheckHold         = "check_hold"
 	KindMerging           = "merging"
 
@@ -113,6 +114,10 @@ type Input struct {
 	// approved task with the merge gate off, read only for such a task
 	// (component-submission-merge, Check status).
 	CheckStatus CheckStatus
+	// KitChange is the recorded change to approved verification kits that waits
+	// for a person, and nil when none waits. It names the approved head of an
+	// approved task, under either merge gate setting.
+	KitChange *KitChange
 	// RiskHumanApprovals is the number of human approvals an enforcing task
 	// requires, read from its recorded ratings for an approved task or a task
 	// at the merge gate, and 0 for every other task. A count of one or more
@@ -274,6 +279,16 @@ type CheckStatus struct {
 // keeps or restores the stuck hold (component-submission-merge invariants 61, 62).
 func (s CheckStatus) StuckStands() bool {
 	return s.Hold != nil && (s.Hold.Reason == CheckHoldStuck || s.Hold.AfterStuck)
+}
+
+// KitChange is a change to approved verification kits that a person must
+// decide. The commits and the digest are what the decision routes take, so a
+// person decides exactly the change that the statement names.
+type KitChange struct {
+	Kits         []string `json:"kits"`
+	BaseSHA      string   `json:"base_sha"`
+	HeadSHA      string   `json:"head_sha"`
+	ChangeDigest string   `json:"change_digest"`
 }
 
 // MergeConflict is the open conflict episode, already folded from events.
@@ -520,6 +535,8 @@ type Details struct {
 	CheckHoldReason  string     `json:"check_hold_reason,omitempty"`
 	CheckReadFailure string     `json:"check_read_failure,omitempty"`
 	CheckRemedy      string     `json:"check_remedy,omitempty"`
+	// KitChange is present only on a kit_change.
+	KitChange *KitChange `json:"kit_change,omitempty"`
 	// VerificationDelivery is present only on a forge failure that is a stopped
 	// verification summary.
 	VerificationDelivery *StoppedVerificationDelivery `json:"verification_delivery,omitempty"`

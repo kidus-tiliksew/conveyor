@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 // Tests for conveyor task wait (req-agent-skills REQ-4, AC-4.1 through AC-4.3;
@@ -1160,6 +1161,20 @@ func TestTaskWaitReportsPlanRevisionGateAndNextOrderPrecedence(t *testing.T) {
 	}
 	if result.PendingGate == nil || *result.PendingGate != (taskWaitGate{Kind: "plan_revision", PlanVersion: 4}) {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+// A change to approved checks also stops the wait under either merge gate
+// setting, and it is never reported as a pending merge.
+func TestTaskWaitStopsAtKitChange(t *testing.T) {
+	for _, mergeApproval := range []bool{true, false} {
+		gate, err := (&client{}).taskWaitGate(t.Context(), core.Task{ID: "t", State: core.TaskApproved, MergeApproval: mergeApproval}, nextaction.KindKitChange)
+		if err != nil || gate == nil || *gate != (taskWaitGate{Kind: taskWaitGateKitChange}) {
+			t.Fatalf("merge approval %t: %+v, %v", mergeApproval, gate, err)
+		}
+		if !taskWaitHeld(taskWaitObservation{State: core.TaskApproved, PendingGate: gate}) {
+			t.Fatal("the wait goes on")
+		}
 	}
 }
 

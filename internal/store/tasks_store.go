@@ -1864,19 +1864,28 @@ func (m *memory) RequestChangesCommand(ctx context.Context, lease taskops.TaskLe
 	if actor.Role != core.ActorUser && actor.Role != core.ActorHuman {
 		return core.Task{}, fmt.Errorf("request changes requires a user actor")
 	}
-	count := 1
-	for _, event := range m.events[task.ID] {
+	count, window := m.bounceCountsLocked(task.ID)
+	plan := PlanChangesRequested(ChangesRequestedInput{
+		TaskID: task.ID, JobID: request.JobID, ActorID: actor.ID, ActorRole: actor.Role,
+		ReasonCode: UserRequestChangesReason, Feedback: request.Feedback, Source: UserRequestChangesSource,
+		Count: count + 1, Window: window + 1, MaxBounces: request.MaxBounces, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
+		Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
+	})
+	return m.applyChangesRequestedLocked(ctx, task, actor, plan)
+}
+
+func (m *memory) bounceCountsLocked(taskID string) (count, window int) {
+	for _, event := range m.events[taskID] {
 		if event.Kind == "pipeline.bounced" {
 			count++
 		}
 	}
-	window := m.countEventsSinceHumanInterventionLocked(task.ID, "pipeline.bounced") + 1
-	plan := PlanChangesRequested(ChangesRequestedInput{
-		TaskID: task.ID, JobID: request.JobID, ActorID: actor.ID, ActorRole: actor.Role,
-		ReasonCode: UserRequestChangesReason, Feedback: request.Feedback, Source: UserRequestChangesSource,
-		Count: count, Window: window, MaxBounces: request.MaxBounces, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
-		Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
-	})
+	return count, m.countEventsSinceHumanInterventionLocked(taskID, "pipeline.bounced")
+}
+
+// applyChangesRequestedLocked writes a person's request for changes: the
+// intervention, its events, and the transition that the plan chose.
+func (m *memory) applyChangesRequestedLocked(ctx context.Context, task core.Task, actor core.Actor, plan ChangesRequestedPlan) (core.Task, error) {
 	state, err := core.TransitionTask(task.State, plan.Command)
 	if err != nil {
 		return core.Task{}, err
@@ -1894,6 +1903,37 @@ func (m *memory) RequestChangesCommand(ctx context.Context, lease taskops.TaskLe
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, Kind: "task.state_changed", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": plan.Command})})
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, Kind: "pipeline.transition_decided", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": plan.NextStage, "recovery_stage": plan.Recovery, "state": state})})
 	return task, nil
+}
+
+func (m *memory) RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error) {
+	actor, err := PrepareVerificationKitRejection(ctx, request)
+	if err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidForCommand(request.TaskID, taskops.RejectKitChangeCommand) {
+		return core.Task{}, fmt.Errorf("kit change rejection requires a valid taskops lease")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[request.TaskID]
+	if workspace, scoped := WorkspaceFromContext(ctx); !ok || scoped && workspace != "" && task.Workspace != workspace {
+		return core.Task{}, fmt.Errorf("task %s: %w", request.TaskID, ErrNotFound)
+	}
+	if request.JobID != "" {
+		job, _, found := m.findJobLocked(request.JobID)
+		if !found || job.TaskID != task.ID || job.Stage != core.StageReview {
+			return core.Task{}, fmt.Errorf("review job %s does not belong to task %s", request.JobID, task.ID)
+		}
+	}
+	count, window := m.bounceCountsLocked(task.ID)
+	plan, err := PlanVerificationKitRejection(task, m.kitChangeEventsLocked(task.ID), actor, request, count, window)
+	if err != nil {
+		return core.Task{}, err
+	}
+	// The approval belongs to content that a person refused, so nothing can
+	// merge on it later.
+	task.ApprovedHeadSHA, task.ApprovalStale, task.CheckStatusDeadline = "", false, nil
+	return m.applyChangesRequestedLocked(ctx, task, actor, plan)
 }
 
 func (m *memory) CancelTaskCommand(ctx context.Context, lease taskops.TaskLease, intervention core.Intervention) (core.Task, error) {

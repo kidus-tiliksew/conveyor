@@ -41,6 +41,10 @@
       {"id": "request_changes", "method": "POST", "route": "/v1/tasks/{id}/request-changes", "path": "/v1/tasks/261011-aaaaaa/request-changes", "command": "conveyor task request-changes 261011-aaaaaa -f <feedback>"},
       {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
     ]},
+    {"name": "kit change", "kind": "kit_change", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "approve_kit_change", "method": "POST", "route": "/v1/workspaces/{workspace_id}/tasks/{id}/verification-kit-changes/approval", "path": "/v1/workspaces/{workspace_id}/tasks/261011-aaaaaa/verification-kit-changes/approval", "command": ""},
+      {"id": "reject_kit_change", "method": "POST", "route": "/v1/workspaces/{workspace_id}/tasks/{id}/verification-kit-changes/rejection", "path": "/v1/workspaces/{workspace_id}/tasks/261011-aaaaaa/verification-kit-changes/rejection", "command": ""}
+    ]},
     {"name": "merge conflict", "kind": "merge_conflict", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
       {"id": "fix_merge_conflict", "method": "POST", "route": "/v1/tasks/{id}/merge-conflict-fix", "path": "/v1/tasks/261011-aaaaaa/merge-conflict-fix", "command": ""}
     ]},

@@ -76,13 +76,17 @@ const (
 	// TaskInterventionMerge is the one-act operator merge at the merge_approval
 	// gate (DEC-64(1); component-task-lifecycle): awaiting_human -> merged.
 	TaskInterventionMerge TaskCommand = "intervention.merge"
-	TaskRecoverRefresh    TaskCommand = "refresh.recover"
-	TaskRefreshReview     TaskCommand = "refresh.review"
-	TaskConflictDispatch  TaskCommand = "conflict.dispatch"
-	TaskRecover           TaskCommand = "task.recover"
-	TaskCancel            TaskCommand = "task.cancel"
-	TaskStartOver         TaskCommand = "task.start_over"
-	TaskBlueprintClose    TaskCommand = "blueprint.close"
+	// TaskInterventionRejectKitChange sends an approved task back to
+	// implement because a person rejected its change to approved checks. It is
+	// its own command, so the ordinary request for changes stays at its gate.
+	TaskInterventionRejectKitChange TaskCommand = "intervention.reject_kit_change"
+	TaskRecoverRefresh              TaskCommand = "refresh.recover"
+	TaskRefreshReview               TaskCommand = "refresh.review"
+	TaskConflictDispatch            TaskCommand = "conflict.dispatch"
+	TaskRecover                     TaskCommand = "task.recover"
+	TaskCancel                      TaskCommand = "task.cancel"
+	TaskStartOver                   TaskCommand = "task.start_over"
+	TaskBlueprintClose              TaskCommand = "blueprint.close"
 	// TaskPlanReroute moves a task between the plan and implement stages when
 	// an operator act changes its plan state (component-plan-state invariants
 	// 4 and 5; component-task-lifecycle invariants 1 and 2). It leaves
@@ -163,7 +167,7 @@ var taskLifecycleTable = lifecycleTable{
 	string(TaskQueued):   {string(TaskDispatchStart): string(TaskRunning), string(TaskOrderClaim): string(TaskRunning), string(TaskDispatchFailRetry): string(TaskQueued), string(TaskDispatchFailFinal): string(TaskParked), string(TaskRecoverRefresh): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskGateSpec): string(TaskAwaiting), string(TaskMergeRecover): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed), string(TaskBlueprintClose): string(TaskClosed)},
 	string(TaskRunning):  {string(TaskStageAdvance): string(TaskQueued), string(TaskStageBounce): string(TaskQueued), string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskJobFail): string(TaskAwaiting), string(TaskTriagePark): string(TaskParked), string(TaskDispatchFailFinal): string(TaskParked), string(TaskGateSpec): string(TaskAwaiting), string(TaskGatePlanRevision): string(TaskAwaiting), string(TaskGateMerge): string(TaskAwaiting), string(TaskGateFindingDispute): string(TaskAwaiting), string(TaskReviewAccept): string(TaskApproved), string(TaskRecoverRefresh): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskMergeRecover): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 	string(TaskAwaiting): {string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskInterventionReject): string(TaskClosed), string(TaskInterventionApproveSpec): string(TaskQueued), string(TaskInterventionApproveReview): string(TaskApproved), string(TaskInterventionRedirect): string(TaskQueued), string(TaskInterventionAdjudicateFindings): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskRefreshReview): string(TaskQueued), string(TaskMergeRecover): string(TaskMerged), string(TaskInterventionMerge): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
-	string(TaskApproved): {string(TaskMergeConfirm): string(TaskMerged), string(TaskRefreshReview): string(TaskQueued), string(TaskConflictDispatch): string(TaskQueued), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
+	string(TaskApproved): {string(TaskMergeConfirm): string(TaskMerged), string(TaskRefreshReview): string(TaskQueued), string(TaskConflictDispatch): string(TaskQueued), string(TaskInterventionRejectKitChange): string(TaskQueued), string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 	string(TaskParked):   {string(TaskRecover): string(TaskQueued), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 }
 

@@ -253,7 +253,7 @@ const (
 // whichever of the two its next action reads.
 func TaskReasonCategory(kind string) (reason, category string, ok bool) {
 	switch kind {
-	case "plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition", "finding_dispute":
+	case "plan_approval", "plan_revision", "merge_approval", "merge_execution", "kit_change", "agent_question", "verification_disposition", "finding_dispute":
 		return kind, CategoryApprovals, true
 	case "job_failure", "review_bounce_limit", "check_hold", "merge_conflict", "forge_failure", "stalled", "dependency_unsatisfiable":
 		return kind, CategoryFailures, true
@@ -274,6 +274,8 @@ func reasonSummary(reason string) string {
 		return "A reviewed change waits for your merge approval."
 	case "merge_execution":
 		return "An approved change waits for you to merge it."
+	case "kit_change":
+		return "A pull request changes approved verification checks and waits for your decision."
 	case "agent_question":
 		return "An agent stopped and asks a question."
 	case "verification_disposition":
@@ -536,6 +538,7 @@ var occurrenceRules = map[string]occurrenceRule{
 		return orderEvent(e, orderID, "work_order.released")
 	}},
 	"check_hold":               {live: checkHoldOccurrence},
+	"kit_change":               {live: kitChangeOccurrence},
 	"merge_conflict":           {live: mergeConflictOccurrence},
 	"forge_failure":            {live: forgeFailureOccurrence},
 	"dependency_unsatisfiable": {live: dependencyOccurrence},
@@ -600,6 +603,34 @@ func checkHoldOccurrence(events []core.Event, scope OccurrenceScope) string {
 		if event.Kind == store.EventCheckHoldCleared {
 			live = ""
 		} else if live == "" {
+			live = eventOccurrence(event.ID)
+		}
+	}
+	return live
+}
+
+// kitChangeOccurrence names the event that made a change to approved checks
+// wait for a person. A change recorded before the approval starts to wait with
+// the approval, and a change found afterwards starts with its own record.
+func kitChangeOccurrence(events []core.Event, scope OccurrenceScope) string {
+	live, approved := "", false
+	var changes []core.Event
+	var standing *store.VerificationKitChangeObservation
+	for _, event := range events {
+		change, moved := readStateChange(event)
+		switch {
+		case moved:
+			approved, live = change.To == string(core.TaskApproved), ""
+		case slices.Contains(store.VerificationKitChangeEventKinds, event.Kind):
+			changes = append(changes, event)
+			standing = store.StandingVerificationKitChange(changes)
+		default:
+			continue
+		}
+		switch {
+		case !approved || standing == nil || standing.HeadSHA != scope.CheckHead:
+			live = ""
+		case live == "" || event.Kind == store.VerificationKitChangeHeldEvent:
 			live = eventOccurrence(event.ID)
 		}
 	}

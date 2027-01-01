@@ -480,6 +480,7 @@ func (p *taskWaitPoller) observe(changed bool) {
 const (
 	taskWaitGateMergeExecution = "merge_execution"
 	taskWaitGateCheckHold      = "check_hold"
+	taskWaitGateKitChange      = "kit_change"
 )
 
 // taskWaitAwaitingGate maps the next action of an awaiting_human task to the
@@ -611,6 +612,10 @@ func (r *taskWaitReader) observe(ctx context.Context, taskID string, now func() 
 // shows.
 func (c *client) taskWaitGate(ctx context.Context, task core.Task, actionKind string) (*taskWaitGate, error) {
 	switch {
+	case task.State == core.TaskApproved && actionKind == nextaction.KindKitChange:
+		// The merge act cannot clear this hold, so the gate is not reported as
+		// a pending merge under either merge gate setting.
+		return &taskWaitGate{Kind: taskWaitGateKitChange}, nil
 	case task.State == core.TaskApproved && (task.MergeApproval || actionKind == nextaction.KindMergeExecution):
 		readiness, err := c.taskWaitMergeReadiness(ctx, task.ID)
 		if err != nil {
@@ -685,11 +690,11 @@ func (o taskWaitObservation) sameAs(other taskWaitObservation) bool {
 	return true
 }
 
-// taskWaitHeld reports a task a check-status hold keeps at the operator. The
-// wait stops at it, as it stops at a parked task (req-review-gates-evidence
-// AC-1.6).
+// taskWaitHeld reports a task that a check-status hold or a change to approved
+// verification kits keeps at the operator. The wait stops at it, as it stops
+// at a parked task, because only a person ends it.
 func taskWaitHeld(o taskWaitObservation) bool {
-	return o.PendingGate != nil && o.PendingGate.Kind == taskWaitGateCheckHold
+	return o.PendingGate != nil && (o.PendingGate.Kind == taskWaitGateCheckHold || o.PendingGate.Kind == taskWaitGateKitChange)
 }
 
 func taskWaitTerminal(state core.TaskState) bool {

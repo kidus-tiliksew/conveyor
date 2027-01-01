@@ -39,7 +39,7 @@ func BoardColumnFor(state core.TaskState, nextStage core.Stage, kind string, lat
 		return ColumnCompleted, nil
 	}
 	switch kind {
-	case "merge_approval", "merge_execution", "check_hold", "merge_conflict", "merging":
+	case "merge_approval", "merge_execution", "check_hold", "kit_change", "merge_conflict", "merging":
 		return ColumnMerge, nil
 	case "parked", "dispatch_exhausted":
 		return ColumnTriage, nil

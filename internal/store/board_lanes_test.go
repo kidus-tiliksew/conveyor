@@ -26,7 +26,7 @@ func TestBoardColumnFor(t *testing.T) {
 			}
 		}
 	}
-	mergeKinds := []string{"merge_approval", "merge_execution", "check_hold", "merge_conflict", "merging"}
+	mergeKinds := []string{"merge_approval", "merge_execution", "check_hold", "kit_change", "merge_conflict", "merging"}
 	triageKinds := []string{"parked", "dispatch_exhausted"}
 	unfinished := []core.TaskState{core.TaskClaiming, core.TaskQueued, core.TaskRunning, core.TaskAwaiting, core.TaskApproved, core.TaskParked}
 	if len(unfinished)+2 != len(core.TaskStates()) {

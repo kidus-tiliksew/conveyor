@@ -886,6 +886,15 @@ request, so it covers a rename and edits on both sides.
 |---|---|
 | `GET` | Compares the task's pull request with the approved kits now. `state` is `unchanged`, `approval_required`, `approved`, or `unavailable`. |
 | `POST /approval` | Takes `decision` (`approve`), `base_sha`, `head_sha`, `change_digest`, and an optional `reason`. It needs the `operate_gates` capability and refuses a request that names a work order or a session. |
+| `POST /rejection` | Takes `decision` (`reject`), `base_sha`, `head_sha`, `change_digest`, and a `reason`, which it requires. It sends the approved task back to the agent with the reason. It has the same access rules as `POST /approval`. |
+
+An approved task with such a change waits for a person under either merge gate
+setting. Its next action has the kind `kit_change`. It names each affected kit
+and offers both decisions. `details.kit_change` holds `kits`, `base_sha`,
+`head_sha`, and `change_digest`, which the two `POST` routes take. A rejection
+counts toward the limit of repeat corrections. At that limit the task waits for
+a person. A rejection of a change that moved, that a person already approved, or
+that Conveyor cannot compare answers 409 and changes nothing.
 
 `unavailable` means that Conveyor could not read the evidence. It holds the
 merge, and the next read compares again. The reason `merge_result_pending` means

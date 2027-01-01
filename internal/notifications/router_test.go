@@ -182,6 +182,9 @@ func TestLiveOccurrenceTable(t *testing.T) {
 	heads := func(id int64, kind, approved, base string) core.Event {
 		return event(id, kind, "", map[string]any{"approved_head": approved, "new_head": base})
 	}
+	kit := func(id int64, kind, head string) core.Event {
+		return event(id, kind, "", store.VerificationKitChangeObservation{PullRequest: 7, BaseSHA: "b", HeadSHA: head, ChangeDigest: "d", Kits: []string{"checkout"}})
+	}
 	cases := []struct {
 		label  string
 		reason string
@@ -196,6 +199,10 @@ func TestLiveOccurrenceTable(t *testing.T) {
 		{"a hold after a clear is a new hold", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{hold(1, "merge.check_hold", "h1"), hold(2, "merge.check_hold_cleared", "h1"), hold(3, "merge.check_hold", "h1")}, "event-3"},
 		{"a hold of another head is not the folded head's", "check_hold", OccurrenceScope{CheckHead: "h2"}, []core.Event{hold(1, "merge.check_hold", "h1"), hold(2, "merge.check_hold", "h2"), hold(3, "merge.check_hold_cleared", "h1")}, "event-2"},
 		{"a state change leaves the folded hold open", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{hold(1, "merge.check_hold", "h1"), transition(2, core.TaskApproved, core.TaskInterventionApproveReview), hold(3, "merge.check_hold", "h1")}, "event-1"},
+		{"a kit change found before the approval waits from the approval", "kit_change", OccurrenceScope{CheckHead: "h1"}, []core.Event{kit(1, store.VerificationKitChangeHeldEvent, "h1"), transition(2, core.TaskApproved, core.TaskReviewAccept), hold(3, "merge.check_hold", "h1")}, "event-2"},
+		{"a kit change found after the approval waits from its record", "kit_change", OccurrenceScope{CheckHead: "h1"}, []core.Event{transition(1, core.TaskApproved, core.TaskReviewAccept), kit(2, store.VerificationKitChangeHeldEvent, "h1")}, "event-2"},
+		{"a cleared kit change waits for nobody", "kit_change", OccurrenceScope{CheckHead: "h1"}, []core.Event{transition(1, core.TaskApproved, core.TaskReviewAccept), kit(2, store.VerificationKitChangeHeldEvent, "h1"), kit(3, store.VerificationKitChangeClearedEvent, "h1")}, ""},
+		{"a kit change of another head waits for nobody", "kit_change", OccurrenceScope{CheckHead: "h2"}, []core.Event{kit(1, store.VerificationKitChangeHeldEvent, "h1"), transition(2, core.TaskApproved, core.TaskReviewAccept)}, ""},
 		{"no folded head holds nothing", "check_hold", OccurrenceScope{}, []core.Event{hold(1, "merge.check_hold", "")}, ""},
 		{"a second dependency marker keeps the first", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(9, "task.dependency_unsatisfiable", "b2")}, "event-4"},
 		{"removing one of two unsatisfiable dependencies leaves the run open", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(9, "task.dependency_unsatisfiable", "b2"), dep(10, "task.dependency_removed", "b1")}, "event-4"},

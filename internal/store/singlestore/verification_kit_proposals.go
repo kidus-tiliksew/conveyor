@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -330,4 +333,84 @@ func (s *Store) MergedVerificationKitChanges(ctx context.Context, repository str
 		return nil, err
 	}
 	return store.MergedKitChangeApprovals(repository, merged), nil
+}
+
+// ListVerificationKitChangeEvents implements store.NextActionInputStore.
+func (s *Store) ListVerificationKitChangeEvents(ctx context.Context, taskIDs []string) (map[string][]core.Event, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListVerificationKitChangeEvents")
+	return kitChangeEvents(ctx, s.db, taskIDs)
+}
+
+// kitChangeEvents serves the next action and the rejection, so both judge the
+// same records.
+func kitChangeEvents(ctx context.Context, from s2log.Executor, taskIDs []string) (map[string][]core.Event, error) {
+	out := map[string][]core.Event{}
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	ws, err := workspace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]any{ws}, taskMapArgs(taskIDs)...)
+	args = append(args, taskMapArgs(store.VerificationKitChangeEventKinds)...)
+	rows, err := documentRows(ctx, from, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore
+WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.VerificationKitChangeEventKinds))+`)
+ORDER BY task_id,at,id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	events, err := scanDocumentEvents(rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, event := range events {
+		out[event.TaskID] = append(out[event.TaskID], event)
+	}
+	return out, nil
+}
+
+// RejectKitChangeCommand sends an approved task back with a person's reason.
+// It decides from the locked task row, so one of two competing decisions wins
+// and the other changes nothing.
+func (s *Store) RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "RejectKitChangeCommand")
+	actor, err := store.PrepareVerificationKitRejection(ctx, request)
+	if err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidForCommand(request.TaskID, taskops.RejectKitChangeCommand) {
+		return core.Task{}, errors.New("kit change rejection requires a valid taskops lease")
+	}
+	var result core.Task
+	err = s.taskTx(ctx, request.TaskID, func(tx *sql.Tx) error {
+		before, err := lockedTaskRow(ctx, tx, request.TaskID)
+		if err != nil {
+			return err
+		}
+		if request.JobID != "" {
+			job, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), request.JobID))
+			if err != nil || job.TaskID != request.TaskID || job.Stage != core.StageReview {
+				return fmt.Errorf("review job %s does not belong to task %s", request.JobID, request.TaskID)
+			}
+		}
+		events, err := kitChangeEvents(ctx, tx, []string{request.TaskID})
+		if err != nil {
+			return err
+		}
+		count, window, err := bounceCountsTx(ctx, tx, request.TaskID)
+		if err != nil {
+			return err
+		}
+		plan, err := store.PlanVerificationKitRejection(before, events[request.TaskID], actor, request, count, window)
+		if err != nil {
+			return err
+		}
+		// The approval belongs to content that a person refused, so nothing can
+		// merge on it later.
+		result, err = s.applyChangesRequestedTx(ctx, tx, before, actor, plan, map[string]any{"approved_head_sha": "", "approval_stale": false, "check_status_deadline": nil})
+		result.ApprovedHeadSHA, result.ApprovalStale, result.CheckStatusDeadline = "", false, nil
+		return err
+	})
+	return result, err
 }
