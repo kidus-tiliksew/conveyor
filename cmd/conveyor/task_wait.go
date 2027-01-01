@@ -480,7 +480,6 @@ func (p *taskWaitPoller) observe(changed bool) {
 const (
 	taskWaitGateMergeExecution = "merge_execution"
 	taskWaitGateCheckHold      = "check_hold"
-	taskWaitGateKitChange      = "kit_change"
 )
 
 // taskWaitAwaitingGate maps the next action of an awaiting_human task to the
@@ -588,10 +587,7 @@ func (r *taskWaitReader) observe(ctx context.Context, taskID string, now func() 
 	// A pending plan revision is read even beside a claimable order, so a new
 	// plan version ends the wait wherever the order stands (AC-4.1).
 	planRevision := task.State == core.TaskAwaiting && actionKind == nextaction.KindPlanRevision
-	// A risk order can stay claimable on an approved task, and it must not hide
-	// that the kit change waits for a person.
-	kitChange := task.State == core.TaskApproved && actionKind == nextaction.KindKitChange
-	if observation.NextOrder == nil || planRevision || kitChange {
+	if observation.NextOrder == nil || planRevision {
 		gate, err := r.client.taskWaitGate(ctx, task, actionKind)
 		if err != nil {
 			return taskWaitObservation{}, err
@@ -615,10 +611,6 @@ func (r *taskWaitReader) observe(ctx context.Context, taskID string, now func() 
 // shows.
 func (c *client) taskWaitGate(ctx context.Context, task core.Task, actionKind string) (*taskWaitGate, error) {
 	switch {
-	case task.State == core.TaskApproved && actionKind == nextaction.KindKitChange:
-		// The merge act cannot clear this hold, so the gate is not reported as
-		// a pending merge under either merge gate setting.
-		return &taskWaitGate{Kind: taskWaitGateKitChange}, nil
 	case task.State == core.TaskApproved && (task.MergeApproval || actionKind == nextaction.KindMergeExecution):
 		readiness, err := c.taskWaitMergeReadiness(ctx, task.ID)
 		if err != nil {
@@ -693,11 +685,11 @@ func (o taskWaitObservation) sameAs(other taskWaitObservation) bool {
 	return true
 }
 
-// taskWaitHeld reports a task that a check-status hold or a change to approved
-// verification kits keeps at the operator. The wait stops at it, as it stops
-// at a parked task, because only a person ends it.
+// taskWaitHeld reports a task a check-status hold keeps at the operator. The
+// wait stops at it, as it stops at a parked task (req-review-gates-evidence
+// AC-1.6).
 func taskWaitHeld(o taskWaitObservation) bool {
-	return o.PendingGate != nil && (o.PendingGate.Kind == taskWaitGateCheckHold || o.PendingGate.Kind == taskWaitGateKitChange)
+	return o.PendingGate != nil && o.PendingGate.Kind == taskWaitGateCheckHold
 }
 
 func taskWaitTerminal(state core.TaskState) bool {

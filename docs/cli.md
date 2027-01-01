@@ -304,7 +304,7 @@ fields:
 |---|---|
 | `task_id` | The task ID. |
 | `state` | The task state. |
-| `pending_gate` | The pending human gate, or `null`. `kind` is `plan`, `merge`, `merge_execution`, `check_hold`, `kit_change`, `plan_revision`, or `human`; `plan_version` appears for plan and plan revision gates. `merge_execution` is an approved task behind the merge gate waiting for `conveyor task merge`; its `merge_readiness` is the pull request's readiness state (`MERGEABLE`, `STALE`, `CONFLICTING`, or `UNKNOWN`), absent when the server could not read it. `check_hold` is an approved task with the merge gate off whose merge a failed or stuck check, or a refused check-status read, holds; the next action names each check and offers `conveyor task merge`, request changes, and close. `kit_change` is an approved task whose pull request changes or removes approved verification checks, under either merge gate setting. The next action names each affected kit and offers to approve or reject the change. |
+| `pending_gate` | The pending human gate, or `null`. `kind` is `plan`, `merge`, `merge_execution`, `check_hold`, `plan_revision`, or `human`; `plan_version` appears for plan and plan revision gates. `merge_execution` is an approved task behind the merge gate waiting for `conveyor task merge`; its `merge_readiness` is the pull request's readiness state (`MERGEABLE`, `STALE`, `CONFLICTING`, or `UNKNOWN`), absent when the server could not read it. `check_hold` is an approved task with the merge gate off whose merge a failed or stuck check, or a refused check-status read, holds; the next action names each check and offers `conveyor task merge`, request changes, and close. |
 | `next_order` | The next claimable work order `id` and `stage`, or `null`. Stages rank `spec`, `implement`, `verify`, `review`, then `risk`, then queue entry and ID, so ordinary work beside a risk order is reported first, and a lone claimable risk order is reported. It is the first entry of `claimable_orders`. |
 | `claimable_orders` | Every claimable work order of the task, each with `id` and `stage`, in the same rank as `next_order`. It is an empty list, never `null`, when no order is claimable. A risk order that is claimable beside a verification order is listed with it. The list is reported and is not compared, so a change in the list alone does not end the wait. |
 | `observed_at` | The time of the observation. It is not compared. |
@@ -316,7 +316,7 @@ field differs from the baseline. A readiness change
 on a `merge_execution` gate counts. Titles, labels, summaries, capability
 flags, and progress text are not compared. A merged, closed, or
 parked task returns at once, whether it is terminal at start or becomes
-terminal during the wait. A task at a `check_hold` or `kit_change` gate also returns at once,
+terminal during the wait. A task at a `check_hold` gate also returns at once,
 with `reason` `held`, because it needs an operator and no wait resolves it.
 
 Transport errors and server 5xx responses after the baseline are retried
@@ -348,7 +348,7 @@ first read. Without `--until`, output is unchanged.
 
 | Exit status | Meaning |
 |---|---|
-| `0` | The observation changed, the `--until` target was reached, or the task is merged, closed, parked, or held at a `check_hold` or `kit_change` gate. |
+| `0` | The observation changed, the `--until` target was reached, or the task is merged, closed, parked, or held at a `check_hold` gate. |
 | `2` | The timeout elapsed. The result is printed and nothing is written to stderr. |
 | `1` | Failure: invalid arguments or timeout, configuration, authentication, authorization, not found, malformed response, or a failed first observation. |
 
