@@ -15,9 +15,11 @@ type Vars struct {
 	// ReadFailure is the recorded read_failure sentence of an unanswered read,
 	// which says whether the check status or the pull request went unread.
 	ReadFailure string
-	Title       string
-	PR          int
-	Stage       string
+	// Kits names each verification kit that a held change affects.
+	Kits  string
+	Title string
+	PR    int
+	Stage string
 	// AgentStage is the stage of the order an agent holds or waits for. It
 	// is set only when an agent is the actor and the statement names an
 	// order, so factory work and an absent order keep the generic sentence.
@@ -209,6 +211,7 @@ func init() {
 		{KindJobFailure, "Job failure", "A job failed and needs a person.", "", "The failure stays at the human gate.", reviewChoices("Approve"), &RunGate{Kind: "human", Label: "human recovery gate"}},
 		{KindMergeConflict, "Merge conflict", "Automatic conflict fixes are exhausted.", "", "The conflict stays until someone fixes it.", conflictChoices(), &RunGate{Kind: "merge_execution", Label: "merge execution pending"}},
 		{KindMergeExecution, "Merge branch", "The merge gate is on and the branch is ready to merge.", "", "Conveyor does not merge it.", mergeExecutionChoices(), &RunGate{Kind: "merge_execution", Label: "merge execution pending"}},
+		{KindKitChange, "Decide on changed checks", "The pull request changes or removes approved verification checks.", "Approve this change to the approved checks, or reject it with a reason?", "The task stays approved and unmerged until you decide.", kitChangeChoices(), &RunGate{Kind: "merge_execution", Label: "merge execution pending"}},
 		{KindCheckHold, "Checks hold the merge", "A failed check holds the merge of the approved head.", "Rerun the failed check on GitHub, merge the approved head anyway, request changes, or close?", "The task stays approved and unmerged. A later read that finds nothing failed lets the merge continue.", checkHoldChoices(), &RunGate{Kind: "merge_execution", Label: "merge execution pending"}},
 		{KindMerging, "Merging", "Conveyor is merging this branch.", "", "The merge continues.", nil, nil},
 
@@ -300,6 +303,15 @@ func init() {
 		return "Rerun " + v.Checks + " on GitHub, merge the approved head anyway, request changes, or close?"
 	}
 	catalogueTable[catalogueKey{KindCheckHold, "", "", "", ""}] = failedHold
+	// Every list shows the summary, so it names each affected kit.
+	kitChange := catalogueTable[catalogueKey{KindKitChange, "", "", "", ""}]
+	kitChange.Summary = func(v Vars) string {
+		return "The pull request changes or removes approved verification checks in these kits: " + v.Kits + "."
+	}
+	kitChange.Question = func(v Vars) string {
+		return "Approve the change to the approved checks in " + v.Kits + ", or reject it with a reason?"
+	}
+	catalogueTable[catalogueKey{KindKitChange, "", "", "", ""}] = kitChange
 	noRound := catalogueTable[catalogueKey{KindForgeFailure, "", "", "", ""}]
 	noRound.Summary = text("A forge write failed. " + noReviewRoundText)
 	catalogueTable[catalogueKey{KindForgeFailure, "", "", "", forgeFailureNoRound}] = noRound

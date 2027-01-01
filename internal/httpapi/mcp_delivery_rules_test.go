@@ -296,6 +296,7 @@ var fa2ddeReached = []struct {
 		POST /v1/crates/{id}/approve-plans
 		POST /v1/workspaces/{workspace_id}/verification-kits/proposals/{proposal_id}/decision
 		POST /v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes/approval
+		POST /v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes/rejection
 		POST /v1/artifacts`},
 }
 

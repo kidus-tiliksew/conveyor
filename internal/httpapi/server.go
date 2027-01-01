@@ -167,9 +167,11 @@ type Server struct {
 	OnRecordApproval      func(ctx context.Context, task core.Task, actor core.Actor, head string) (store.ApprovalEvaluation, error)
 	OnWaiveAuthorApproval func(ctx context.Context, task core.Task, actor core.Actor, head, reason string) (store.ApprovalEvaluation, bool, error)
 	// OnReadKitChanges compares a task's pull request with the approved kits,
-	// and OnApproveKitChanges records the person's approval of that change.
+	// OnApproveKitChanges records the person's approval of that change, and
+	// OnRejectKitChanges sends the task back with the person's reason.
 	OnReadKitChanges    func(context.Context, core.Task) (dispatch.VerificationKitChanges, error)
 	OnApproveKitChanges func(context.Context, core.Task, dispatch.VerificationKitChangeDecision) (dispatch.VerificationKitChanges, error)
+	OnRejectKitChanges  func(context.Context, core.Task, dispatch.VerificationKitChangeDecision) (core.Task, error)
 	OnMergeReadiness    func(context.Context, core.Task) (dispatch.MergeReadiness, error)
 	// OnRiskTierRaised evaluates an enforcing task's policy status again
 	// after a person raised its tier (req-risk-based-review AC-10.1).

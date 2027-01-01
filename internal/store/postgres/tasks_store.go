@@ -956,33 +956,42 @@ func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLea
 			Count: int(count) + 1, Window: int(window) + 1, MaxBounces: request.MaxBounces, ReviewPolicy: store.FrozenReviewPolicySummaryFor(before.SetupContract),
 			Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
 		})
-		state, err := core.TransitionTask(before.State, plan.Command)
-		if err != nil {
-			return err
-		}
-		if _, err = q.InsertIntervention(ctx, interventionInsertParams(plan.Intervention)); err != nil {
-			return err
-		}
-		for _, event := range plan.Events {
-			if err = insertEvent(ctx, q, event); err != nil {
-				return err
-			}
-		}
-		updated, err := q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{ID: request.TaskID, WorkspaceID: workspace(ctx), ExpectedState: string(before.State), State: string(state), NextStage: string(plan.NextStage), RecoveryStage: string(plan.Recovery), GateKind: string(core.GateKindFor(state, plan.Command))})
-		if err != nil {
-			return taskStateGuardError(ctx, q, request.TaskID, string(plan.Command), err)
-		}
-		result = taskFromDB(updated)
-		if err = insertEvent(ctx, q, core.Event{TaskID: request.TaskID, Kind: "task.state_changed", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from": before.State, "to": state, "command": plan.Command})}); err != nil {
-			return err
-		}
-		if err = insertEvent(ctx, q, core.Event{TaskID: request.TaskID, Kind: "pipeline.transition_decided", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from_stage": before.NextStage, "next_stage": plan.NextStage, "recovery_stage": plan.Recovery, "state": state})}); err != nil {
-			return err
-		}
-		_, err = s.enqueueTaskTx(ctx, tx, request.TaskID, row.WorkspaceID)
+		result, err = s.applyChangesRequestedTx(ctx, tx, q, before, actor, plan)
 		return err
 	})
 	return result, err
+}
+
+// applyChangesRequestedTx writes a person's request for changes: the
+// intervention, its events, the transition that the plan chose, and the queue
+// job, all in the caller's transaction.
+func (s *Store) applyChangesRequestedTx(ctx context.Context, tx pgx.Tx, q *db.Queries, before core.Task, actor core.Actor, plan store.ChangesRequestedPlan) (core.Task, error) {
+	state, err := core.TransitionTask(before.State, plan.Command)
+	if err != nil {
+		return core.Task{}, err
+	}
+	if _, err = q.InsertIntervention(ctx, interventionInsertParams(plan.Intervention)); err != nil {
+		return core.Task{}, err
+	}
+	for _, event := range plan.Events {
+		if err = insertEvent(ctx, q, event); err != nil {
+			return core.Task{}, err
+		}
+	}
+	updated, err := q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{ID: before.ID, WorkspaceID: workspace(ctx), ExpectedState: string(before.State), State: string(state), NextStage: string(plan.NextStage), RecoveryStage: string(plan.Recovery), GateKind: string(core.GateKindFor(state, plan.Command))})
+	if err != nil {
+		return core.Task{}, taskStateGuardError(ctx, q, before.ID, string(plan.Command), err)
+	}
+	if err = insertEvent(ctx, q, core.Event{TaskID: before.ID, Kind: "task.state_changed", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from": before.State, "to": state, "command": plan.Command})}); err != nil {
+		return core.Task{}, err
+	}
+	if err = insertEvent(ctx, q, core.Event{TaskID: before.ID, Kind: "pipeline.transition_decided", ActorID: actor.ID, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"from_stage": before.NextStage, "next_stage": plan.NextStage, "recovery_stage": plan.Recovery, "state": state})}); err != nil {
+		return core.Task{}, err
+	}
+	if _, err = s.enqueueTaskTx(ctx, tx, before.ID, updated.WorkspaceID); err != nil {
+		return core.Task{}, err
+	}
+	return taskFromDB(updated), nil
 }
 
 func (s *Store) UpdateTaskClassification(ctx context.Context, id, class string) error {

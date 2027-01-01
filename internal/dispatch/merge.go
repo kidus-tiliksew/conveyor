@@ -899,6 +899,15 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	if background && (current.State != core.TaskApproved || !current.MergeApproval || current.ApprovedHeadSHA == "") {
 		return result, nil
 	}
+	// The caller can hold a task that a person's rejection of its kit change
+	// has sent back since. Its old review approves nothing, so this read
+	// starts no refresh and no conflict fix beside the agent's correction.
+	if current.State != core.TaskApproved {
+		rejected, err := d.kitRejectionStands(ctx, current.ID)
+		if err != nil || rejected {
+			return result, err
+		}
+	}
 	// A queued or claimed conflict-fix order owns the conflict episode and its
 	// refresh: readiness stays pending and mutates nothing until the order's
 	// own submission (component-work-orders).
@@ -944,6 +953,15 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	}
 	if result.State == "MERGEABLE" {
 		changes, err := d.kitChanges(ctx, current, repo.GitHub, pr)
+		if err != nil {
+			return MergeReadiness{}, err
+		}
+		// The task's next action reads this record, so it agrees with the
+		// readiness that the same page shows.
+		unread, err := d.recordKitChanges(ctx, changes)
+		if err == nil && unread {
+			err = d.retryHiddenKitChange(ctx, current, changes)
+		}
 		if err != nil {
 			return MergeReadiness{}, err
 		}
@@ -1657,6 +1675,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	case !current.MergeApproval:
 		status, checkErr := d.applyCheckStatusLocked(ctx, current, repo.GitHub, approvedHead)
 		if checkErr != nil {
+			if errors.Is(checkErr, ErrCheckStatusHeld) {
+				d.observeKitChanges(ctx, current, repo.GitHub, pr)
+			}
 			return checkErr
 		}
 		requestPayload["check_status"] = status
@@ -2069,6 +2090,24 @@ func (d *Dispatcher) observeConfirmedMerge(ctx context.Context, task core.Task, 
 	}
 }
 
+// kitRejectionStands reports whether a person rejected the task's kit change
+// and no review round has completed since.
+func (d *Dispatcher) kitRejectionStands(ctx context.Context, taskID string) (bool, error) {
+	events, err := d.Store.ListCompactEvents(ctx, taskID)
+	if err != nil {
+		return false, err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		switch events[i].Kind {
+		case store.VerificationKitChangeRejectedEvent:
+			return true, nil
+		case "review.round_completed":
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
 func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core.Task) (bool, error) {
 	if task.PolishFastCloseActive || task.PolishFallbackDelta {
 		// The latest completed round approved the commit before the polish
@@ -2085,6 +2124,11 @@ func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core
 		return false, err
 	}
 	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == store.VerificationKitChangeRejectedEvent {
+			// A person sent the reviewed content back, so the review that came
+			// before approves nothing that may merge.
+			return false, nil
+		}
 		if events[i].Kind != "review.round_completed" {
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -401,6 +402,18 @@ func SeedTaskFlowScenarios(t *testing.T, st store.Backend, ctx context.Context, 
 	// (req-operator-next-action AC-1.5, AC-7.5, AC-7.7; component-next-action
 	// invariants 27, 28, 30). DEC-38: these extend the flow suite and replace
 	// none.
+	kitID := flowApprovedGateOff(t, st, ctx, workspace)
+	kitTask, err := st.GetTask(ctx, kitID)
+	requireOK(t, err)
+	requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: kitID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(store.VerificationKitChangeObservation{
+		Repository: kitTask.Repo, PullRequest: 7, BaseSHA: "flow-base", HeadSHA: store.CheckStatusHead(kitTask), ChangeDigest: "flow-digest", Kits: []string{"checkout"},
+	})}))
+	add("kit change", kitID, func(t *testing.T, flow store.TaskFlow) {
+		merge := taskFlowStage(t, flow, core.StageMerge)
+		if flow.NextAction.Kind != nextaction.KindKitChange || merge.Status != store.FlowNeedsOperator || !strings.Contains(merge.StatusText, "approved verification checks") || flow.CurrentStage == nil || *flow.CurrentStage != core.StageMerge {
+			t.Fatalf("next action = %s, merge = %+v, current = %v", flow.NextAction.Kind, merge, flow.CurrentStage)
+		}
+	})
 	heldID := flowApprovedGateOff(t, st, ctx, workspace)
 	heldTask, err := st.GetTask(ctx, heldID)
 	requireOK(t, err)

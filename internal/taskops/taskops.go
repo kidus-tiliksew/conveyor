@@ -233,6 +233,46 @@ func (p *Plane) RequestChanges(ctx context.Context, request RequestChanges) (cor
 	return task, err
 }
 
+// RejectKitChangeCommand is the serialized rejection of a change to approved
+// verification kits. It has its own command because the ordinary request for
+// changes stays at the merge gate, and this one leaves the approved state.
+const RejectKitChangeCommand = "task.reject_kit_change"
+
+// KitChangeRejection names exactly the change that the person read.
+type KitChangeRejection struct {
+	TaskID       string
+	JobID        string
+	PullRequest  int
+	BaseSHA      string
+	HeadSHA      string
+	ChangeDigest string
+	Reason       string
+	MaxBounces   int
+}
+
+// RejectKitChange sends the task back with the person's reason, or to the
+// limit gate when its repeat corrections are used up.
+func (p *Plane) RejectKitChange(ctx context.Context, request KitChangeRejection) (core.Task, error) {
+	if p == nil || p.backend == nil {
+		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
+	}
+	if request.TaskID == "" {
+		return core.Task{}, fmt.Errorf("taskops task id is required")
+	}
+	backend, ok := p.backend.(interface {
+		RejectKitChangeCommand(context.Context, TaskLease, KitChangeRejection) (core.Task, error)
+	})
+	if !ok {
+		return core.Task{}, fmt.Errorf("taskops backend does not support kit change rejection")
+	}
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, request.TaskID)
+	ctx, done := watch(ctx, request.TaskID)
+	task, err := backend.RejectKitChangeCommand(ctx, TaskLease{taskID: request.TaskID, command: RejectKitChangeCommand, seal: &leaseSeal{}}, request)
+	done(err)
+	companionDone(err)
+	return task, err
+}
+
 // SetAssignee sets, changes, or clears the task's one assignee: a member
 // in assigneeUserID, or a Companion connection in the optional trailing
 // assigneeCompanionID (component-task-lifecycle invariant 26). Both empty
@@ -757,6 +797,9 @@ func (p *Plane) Perform(ctx context.Context, taskID string, cmd Command) (Outcom
 	}
 	if cmd.Kind == core.TaskStartOver {
 		return Outcome{}, fmt.Errorf("task start over requires Plane.StartOver and its operator input")
+	}
+	if cmd.Kind == core.TaskInterventionRejectKitChange {
+		return Outcome{}, fmt.Errorf("kit change rejection requires Plane.RejectKitChange and the person's decision")
 	}
 
 	noOpNote := &noOpCommandNote{}

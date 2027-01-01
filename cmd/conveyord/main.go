@@ -369,6 +369,7 @@ func main() {
 	srv.OnMergeReadiness = d.ReadMergeReadiness
 	srv.OnReadKitChanges = d.ReadVerificationKitChanges
 	srv.OnApproveKitChanges = d.ApproveVerificationKitChanges
+	srv.OnRejectKitChanges = d.RejectVerificationKitChanges
 	srv.OnConflictFix = d.DispatchConflictFix
 	workOrders := &workorder.Service{Store: st, Dispatcher: d, Pack: packBundle, ConfigProvider: func(ctx context.Context) (*config.Config, error) {
 		if st.IsDurable() {

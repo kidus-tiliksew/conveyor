@@ -659,7 +659,8 @@ func FoldTaskFlow(events []core.Event, action nextaction.NextAction, recovery co
 	// row needs the operator and current_stage names merge when no order is
 	// current (req-operator-next-action AC-1.5, AC-7.7; component-next-action
 	// invariants 27, 30). The merge gate keeps its own mark (invariant 28).
-	if action.Kind == nextaction.KindCheckHold {
+	// A change to approved checks waits at the same place for the same reason.
+	if action.Kind == nextaction.KindCheckHold || action.Kind == nextaction.KindKitChange {
 		current = core.StageMerge
 	}
 
@@ -732,6 +733,9 @@ func FoldTaskFlow(events []core.Event, action nextaction.NextAction, recovery co
 		}
 		if stage == core.StageMerge && row.Status == FlowNeedsOperator && action.Kind == nextaction.KindCheckHold {
 			row.StatusText = flowCheckHoldText(action.Details)
+		}
+		if stage == core.StageMerge && row.Status == FlowNeedsOperator && action.Kind == nextaction.KindKitChange {
+			row.StatusText = "Merge is held because the pull request changes approved verification checks; the next action says what to decide."
 		}
 		if attempt := row.CurrentAttempt; attempt != nil && attempt.LeaseExpiresAt != nil && now.After(*attempt.LeaseExpiresAt) {
 			row.MissedCheckIn = "Missed check-in: the lease expired at " + attempt.LeaseExpiresAt.UTC().Format(flowMissedCheckInLayout) + " and the agent has not renewed it."

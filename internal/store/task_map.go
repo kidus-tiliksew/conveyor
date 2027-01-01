@@ -449,6 +449,10 @@ type NextActionInputStore interface {
 	// ListCheckStatusEvents returns each requested task's events of
 	// CheckStatusEventKinds in (at, id) order. Tasks without one are absent.
 	ListCheckStatusEvents(ctx context.Context, taskIDs []string) (map[string][]core.Event, error)
+	// ListVerificationKitChangeEvents returns each requested task's events of
+	// VerificationKitChangeEventKinds in (at, id) order. Tasks without one are
+	// absent.
+	ListVerificationKitChangeEvents(ctx context.Context, taskIDs []string) (map[string][]core.Event, error)
 	// ListLatestSpecVersionNumbers returns each requested task's latest plan
 	// version number. Tasks without a plan are absent.
 	ListLatestSpecVersionNumbers(ctx context.Context, taskIDs []string) (map[string]int, error)

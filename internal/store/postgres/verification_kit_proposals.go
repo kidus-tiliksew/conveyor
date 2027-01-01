@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -29,7 +31,11 @@ const (
 	kitProposalApproved = `SELECT ` + kitProposalColumns + ` FROM verification_kit_proposals WHERE workspace_id=$1 AND repository=$2 AND state='approved' AND kit_digest=ANY($3::text[])`
 	kitProposalBaseline = `SELECT ` + kitProposalColumns + ` FROM verification_kit_proposals WHERE workspace_id=$1 AND repository=$2 AND state='approved'`
 	kitChangesMerged    = `SELECT e.id, e.task_id, e.kind, e.actor_id, e.actor_role, e.payload_json, e.at, t.approved_head_sha, t.reviewed_head_sha FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.workspace_id=$1 AND t.state='merged' AND e.kind='verification_kit.change_approved' ORDER BY e.at, e.id`
-	kitProposalDecide   = `UPDATE verification_kit_proposals SET state=$3, decided_by=$4, decided_at=$5, decision_reason=$6 WHERE workspace_id=$1 AND id=$2 AND state='pending'`
+	// Both readers of the waiting change use this one query, so the next action
+	// and the rejection judge the same records.
+	kitChangeEvents    = `SELECT e.id, e.task_id, e.job_id, e.kind, e.actor_id, e.actor_role, e.payload_json, e.at, e.workspace_id FROM events e JOIN tasks t ON t.id=e.task_id WHERE t.workspace_id=$1 AND e.task_id=ANY($2::text[]) AND e.kind=ANY($3::text[]) ORDER BY e.task_id, e.at, e.id`
+	kitChangeUnapprove = `UPDATE tasks SET approved_head_sha='', approval_stale=false, check_status_deadline=NULL WHERE workspace_id=$1 AND id=$2`
+	kitProposalDecide  = `UPDATE verification_kit_proposals SET state=$3, decided_by=$4, decided_at=$5, decision_reason=$6 WHERE workspace_id=$1 AND id=$2 AND state='pending'`
 )
 
 // scanKitProposal reads the shared columns. kit is nil for a read that leaves
@@ -319,4 +325,84 @@ func (s *Store) MergedVerificationKitChanges(ctx context.Context, repository str
 		return nil, err
 	}
 	return store.MergedKitChangeApprovals(repository, merged), nil
+}
+
+// ListVerificationKitChangeEvents implements store.NextActionInputStore.
+func (s *Store) ListVerificationKitChangeEvents(ctx context.Context, taskIDs []string) (map[string][]core.Event, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListVerificationKitChangeEvents")
+	if len(taskIDs) == 0 {
+		return map[string][]core.Event{}, nil
+	}
+	return collectKitChangeEvents(s.boundary.Query(ctx, kitChangeEvents, workspace(ctx), taskIDs, store.VerificationKitChangeEventKinds))
+}
+
+func collectKitChangeEvents(rows pgx.Rows, err error) (map[string][]core.Event, error) {
+	if err != nil {
+		return nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByName[db.Event])
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]core.Event{}
+	for _, row := range events {
+		event := eventFromDB(row)
+		out[event.TaskID] = append(out[event.TaskID], event)
+	}
+	return out, nil
+}
+
+// RejectKitChangeCommand sends an approved task back with a person's reason.
+// The task's advisory lock covers the read of the decision and every write, so
+// one of two competing decisions wins and the other changes nothing.
+func (s *Store) RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "RejectKitChangeCommand")
+	actor, err := store.PrepareVerificationKitRejection(ctx, request)
+	if err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidForCommand(request.TaskID, taskops.RejectKitChangeCommand) {
+		return core.Task{}, errors.New("kit change rejection requires a valid taskops lease")
+	}
+	var result core.Task
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), request.TaskID); err != nil {
+			return err
+		}
+		row, err := q.GetTask(ctx, db.GetTaskParams{ID: request.TaskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", request.TaskID)
+		}
+		before := taskFromDB(row)
+		if request.JobID != "" {
+			job, err := q.GetJob(ctx, db.GetJobParams{ID: request.JobID, WorkspaceID: workspace(ctx)})
+			if err != nil || job.TaskID != request.TaskID || core.Stage(job.Stage) != core.StageReview {
+				return fmt.Errorf("review job %s does not belong to task %s", request.JobID, request.TaskID)
+			}
+		}
+		events, err := collectKitChangeEvents(tx.Query(ctx, kitChangeEvents, workspace(ctx), []string{request.TaskID}, store.VerificationKitChangeEventKinds))
+		if err != nil {
+			return err
+		}
+		count, err := q.CountEvents(ctx, db.CountEventsParams{TaskID: nullableText(request.TaskID), Kind: "pipeline.bounced", WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		window, err := q.CountEventsSinceHumanIntervention(ctx, db.CountEventsSinceHumanInterventionParams{TaskID: nullableText(request.TaskID), Kind: "pipeline.bounced", WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		plan, err := store.PlanVerificationKitRejection(before, events[request.TaskID], actor, request, int(count), int(window))
+		if err != nil {
+			return err
+		}
+		// The approval belongs to content that a person refused, so nothing can
+		// merge on it later.
+		if _, err = tx.Exec(ctx, kitChangeUnapprove, workspace(ctx), request.TaskID); err != nil {
+			return err
+		}
+		result, err = s.applyChangesRequestedTx(ctx, tx, q, before, actor, plan)
+		return err
+	})
+	return result, err
 }

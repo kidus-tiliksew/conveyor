@@ -251,6 +251,7 @@ type TaskStore interface {
 	AttachTaskBranch(ctx context.Context, taskID, branch string) (core.Task, error)
 	SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error)
 	RequestChangesCommand(ctx context.Context, lease taskops.TaskLease, request taskops.RequestChanges) (core.Task, error)
+	RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error)
 	// ChangeTaskPolicyCommand commits only the operator's frozen-policy
 	// exception (plan_state, verify_stage, stage_timeouts.verify, and
 	// review_distinct_models). The backend derives the new frozen policy and
