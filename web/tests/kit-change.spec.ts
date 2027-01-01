@@ -375,6 +375,23 @@ test('the Inbox shows the change without the task read, so no choice is offered 
   await expect(impact.locator('[data-kit="checkout"]')).toContainText('pay-by-card')
 })
 
+test('an open Inbox decision follows a change that another commit makes', async ({ page }) => {
+  const { posts, state, impact, approve } = await serve(page)
+  const { promise: pushed, resolve: push } = Promise.withResolvers<void>()
+  await page.route(`**/v1/tasks/${taskId}/events/stream**`, async (target) => {
+    await pushed
+    await target.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+  })
+  await page.goto(inbox)
+  await expect(approve).toBeEnabled()
+  state.action = kitAction(newer)
+  state.comparison = () => comparison(newer)
+  push()
+  await expect(impact).toContainText(newer.change_digest)
+  await approve.click()
+  await expect.poll(() => posts.map((post) => post.body)).toEqual([{ decision: 'approve', ...newer }])
+})
+
 test('a lost rejection stays readable when the agent then asks to change the plan', async ({ page }) => {
   const { state, reject, reason, confirm } = await serve(page)
   await page.goto(full)

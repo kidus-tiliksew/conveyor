@@ -63,6 +63,9 @@ function CheckHoldContext({ item }: { item: ActivityItem }) {
 // not wait for the task read, because its choices do not either, and a person
 // must see the change whenever they can decide on it.
 function KitChangeContext({ taskId }: { taskId: string }) {
+  // The task read also follows the task's stream, which brings in a change that
+  // another commit makes while this decision stays open.
+  useTaskDetail(taskId)
   const { data: action } = useNextAction(taskId)
   return (
     <section aria-label="Decision context" data-decision-context="kit_change" aria-busy={!action}>
