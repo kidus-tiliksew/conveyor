@@ -194,6 +194,20 @@ func TestVerificationKitChangeRejectionRoute(t *testing.T) {
 	if inbox.Code != http.StatusOK || !strings.Contains(inbox.Body.String(), `"kind":"kit_change"`) || !strings.Contains(inbox.Body.String(), "k-current") {
 		t.Fatalf("inbox: %d %s", inbox.Code, inbox.Body)
 	}
+	// Every other reader states the same kind.
+	bundle, err := pack.Load("../../pack")
+	requireOKHTTP(t, err)
+	orders := &workorder.Service{Store: h.st, Pack: bundle, ConfigProvider: h.server.ConfigProvider}
+	h.server.WorkOrders = orders
+	for name, response := range map[string]*httptest.ResponseRecorder{
+		"task list":  h.do(manager, http.MethodGet, "/v1/tasks", ""),
+		"board":      h.do(manager, http.MethodGet, "/v1/board", ""),
+		"agent tool": h.do(manager, http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_task_status","arguments":{"task_id":"kit-auto","workspace_id":"alpha"}}}`),
+	} {
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "kit_change") || !strings.Contains(response.Body.String(), "k-current") {
+			t.Errorf("%s: %d %s", name, response.Code, response.Body)
+		}
+	}
 	seen := action(viewer)
 	if seen.Kind != nextaction.KindKitChange || seen.Details.KitChange == nil || !slices.Equal(seen.Details.KitChange.Kits, []string{"k-current"}) {
 		t.Fatalf("next action %+v", seen)
@@ -280,9 +294,7 @@ func TestVerificationKitChangeRejectionRoute(t *testing.T) {
 	now := time.Now().UTC()
 	requireOKHTTP(t, h.st.CreateJob(h.ctx, core.Job{ID: "kit-next", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}))
 	requireOKHTTP(t, storetest.For(h.st).CreateWorkOrder(h.ctx, core.WorkOrder{ID: "kit-next", TaskID: task.ID, JobID: "kit-next", Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}))
-	bundle, err := pack.Load("../../pack")
-	requireOKHTTP(t, err)
-	next, err := (&workorder.Service{Store: h.st, Pack: bundle, ConfigProvider: h.server.ConfigProvider}).GetVisible(h.ctx, "kit-next")
+	next, err := orders.GetVisible(h.ctx, "kit-next")
 	if err != nil || !slices.Equal(next.PriorFeedback, []string{result.Feedback}) || len(next.BounceHistory) != 1 {
 		t.Fatalf("the next order carries %q and %d corrections, %v", next.PriorFeedback, len(next.BounceHistory), err)
 	}

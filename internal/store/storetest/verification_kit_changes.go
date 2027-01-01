@@ -222,6 +222,31 @@ func runVerificationKitChanges(t *testing.T, x Fixture) {
 		}
 	})
 
+	t.Run("a failed audit keeps the approval", func(t *testing.T) {
+		if !st.IsDurable() {
+			t.Skip("the volatile store checks everything before its first write")
+		}
+		task := newTask(t)
+		change := heldKitChange(t, x, task)
+		written := kinds(t, task.ID)
+		// The actor passes every check, and the audit insert refuses it after
+		// the transaction has changed the task row.
+		bad := store.WithActor(ctx, store.Actor{ID: "user:bad\x00actor", Role: core.ActorHuman})
+		if _, err := taskops.New(st).RejectKitChange(bad, kitRejection(change, 3)); err == nil {
+			t.Fatal("a rejection without an audit succeeded")
+		}
+		now, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		interventions, err := st.ListInterventions(ctx, task.ID)
+		requireOK(t, err)
+		if now.State != core.TaskApproved || now.ApprovedHeadSHA != task.ApprovedHeadSHA || len(interventions) != 0 || !slices.Equal(kinds(t, task.ID), written) {
+			t.Fatalf("after the failure: %+v, %d interventions", now, len(interventions))
+		}
+		if _, err := taskops.New(st).RejectKitChange(person, kitRejection(change, 3)); err != nil {
+			t.Fatalf("after the repair: %v", err)
+		}
+	})
+
 	t.Run("an approved change takes no rejection", func(t *testing.T) {
 		task := newTask(t)
 		change := heldKitChange(t, x, task)

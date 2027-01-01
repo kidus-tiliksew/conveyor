@@ -12,6 +12,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 func (f *kitMergeFixture) action(t *testing.T) nextaction.NextAction {
@@ -75,6 +76,44 @@ func TestKitChangeRecordFollowsTheLatestComparison(t *testing.T) {
 	f.weaken("1")
 	step("restored", nextaction.KindMerging, "held", "held", "held", "cleared")
 	step("still restored", nextaction.KindMerging, "held", "held", "held", "cleared")
+}
+
+// One pull request can remove a whole kit, change an exercise, and change a
+// file of another kit. The person gets one question that names every kit.
+func TestKitChangeNamesEveryAffectedKit(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	second := kitFixtureManifest[strings.Index(kitFixtureManifest, "  - id: checkout"):]
+	second = strings.ReplaceAll(strings.Replace(second, "id: checkout", "id: refund", 1), "kits/checkout", "kits/refund")
+	refund := func(sha string) {
+		found := f.kits.revisions[sha]
+		found.Trees["refund"] = []verification.TreeEntry{{Mode: "100755", Path: "pay.sh", BlobOID: kitSHA("8")}}
+		f.kits.revisions[sha] = found
+	}
+	f.approvals.approved = nil
+	f.approvals.approve("vkp_checkout", kitBranchPoint, f.kits.declare(kitBranchPoint, kitFixtureManifest+second, map[string]string{"pay.sh": kitSHA("1")}))
+	refund(kitBranchPoint)
+	base := f.kits.revisions[kitBranchPoint]
+	digest, err := verification.ContentDigest(base.Manifest.Kits[1], base.Trees["refund"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.approvals.approve("vkp_refund", kitBranchPoint, digest)
+	f.approvals.approved[1].KitID = "refund"
+	f.kits.declare(kitHead, strings.Replace(kitFixtureManifest, "timeout_seconds: 30", "timeout_seconds: 31", 1), map[string]string{"pay.sh": kitSHA("2")})
+	f.d.kitSnapshots = kitSnapshotCache{}
+
+	f.d.SubmittedKitChanges(f.ctx, f.task.ID)
+	got := f.action(t)
+	if got.Kind != nextaction.KindKitChange || !slices.Equal(got.Details.KitChange.Kits, []string{"checkout", "refund"}) || !strings.Contains(got.Summary, "checkout, refund") || len(got.Choices) != 2 {
+		t.Fatalf("next action %+v", got)
+	}
+	changes := f.read(t)
+	if len(changes.Kits) != 2 || !slices.Equal(changes.Kits[0].Paths, []string{"pay.sh"}) || !slices.Equal(changes.Kits[0].Exercises, []string{"pay"}) {
+		t.Fatalf("comparison %+v", changes.Kits)
+	}
+	if records := f.observations(t); !slices.Equal(records, []string{"held"}) {
+		t.Fatalf("records %v", records)
+	}
 }
 
 // A submission that could not compare leaves no record. A failed check must
