@@ -94,11 +94,19 @@ type Action = ReturnType<typeof kitAction> | ReturnType<typeof plainAction>
 
 async function serve(
   page: Page,
-  options: { mergeApproval?: boolean; role?: string; action?: Action; comparison?: () => object } = {},
+  options: {
+    mergeApproval?: boolean
+    role?: string
+    action?: Action
+    comparison?: () => object
+    taskReadFails?: boolean
+  } = {},
 ) {
   const state = {
     action: (options.action ?? kitAction(binding)) as Action,
     comparison: options.comparison ?? (() => comparison()),
+    // What the task read adds, such as the event of an open request.
+    activity: {} as object,
     // Replaces the answer to the next decision.
     decide: undefined as undefined | (() => { status: number; json: unknown } | 'lost'),
   }
@@ -137,6 +145,8 @@ async function serve(
       return target.fulfill({ headers: { 'X-Conveyor-Total': String(items.length) }, json: { items, acts: [] } })
     }
     if (path === `/v1/tasks/${taskId}/next-action`) return target.fulfill({ json: state.action })
+    if (path === `/v1/tasks/${taskId}/activity` && options.taskReadFails)
+      return target.fulfill({ status: 503, json: { error: 'x', message: 'The task read is away.' } })
     if (path === `/v1/tasks/${taskId}/activity`)
       return target.fulfill({
         json: {
@@ -150,6 +160,7 @@ async function serve(
           at_merge_gate: options.mergeApproval ?? true,
           merge_readiness: { state: 'KIT_CHANGE_HELD', number: 42, head_sha: binding.head_sha },
           next_action: state.action,
+          ...state.activity,
         },
       })
     if (request.method() === 'POST') {
@@ -355,6 +366,33 @@ test('no Inbox key rejects a change to approved checks', async ({ page }) => {
         expect(posts).toEqual([])
       }
     })
+})
+
+test('the Inbox shows the change without the task read, so no choice is offered blind', async ({ page }) => {
+  const { impact, approve } = await serve(page, { taskReadFails: true })
+  await page.goto(inbox)
+  await expect(approve).toBeEnabled()
+  await expect(impact.locator('[data-kit="checkout"]')).toContainText('pay-by-card')
+})
+
+test('a lost rejection stays readable when the agent then asks to change the plan', async ({ page }) => {
+  const { state, reject, reason, confirm } = await serve(page)
+  await page.goto(full)
+  await reject.click()
+  await reason.fill('Keep the card check.')
+  state.decide = () => {
+    state.action = { ...plainAction('merge_execution'), kind: 'plan_revision', label: 'Plan revision', choices: [] }
+    const payload = { rationale: 'The plan names a removed file.', plan_version: 1 }
+    const kind = 'work_order.plan_revision_requested'
+    state.activity = { events: [{ id: '9', task_id: taskId, kind, payload, at: '2027-01-01T10:00:00Z' }] }
+    return 'lost'
+  }
+  await confirm.last().click()
+  await expect(
+    page.getByRole('region', { name: 'Human gate' }).getByText('The plan names a removed file.'),
+  ).toBeVisible()
+  await expect(page.locator('[data-choice-refusal]')).toHaveCount(1)
+  await expect(page.locator('[data-choice-refusal]')).toContainText('Conveyor did not answer')
 })
 
 test('a task without a flagged change gets no such decision and keeps its merge', async ({ page }) => {

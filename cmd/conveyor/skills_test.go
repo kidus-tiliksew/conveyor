@@ -3917,7 +3917,9 @@ func TestKitGuidanceShipsScenarioProposals(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "example"}} {
-		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+		git := exec.Command("git", append([]string{"-C", root}, args...)...)
+		git.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := git.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %s %v", args, out, err)
 		}
 	}

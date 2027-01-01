@@ -137,6 +137,7 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
     '/v1/pending-proposals': { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } },
     [`/v1/workspaces/${workspace}/changes`]: [],
     [`/v1/workspaces/${workspace}/verification-kits`]: { repositories: [] },
+    [`/v1/workspaces/${workspace}/verification-kits/proposals`]: { items: [], total: 0, limit: 25, offset: 0 },
     [`/v1/workspaces/${workspace}/members`]: members,
     [`/v1/workspaces/${workspace}/invitations`]: [],
     '/v1/environments': [],

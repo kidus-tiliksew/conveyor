@@ -181,6 +181,8 @@ async function mockServer(page: Page, options: ServerOptions = {}) {
       })
     if (path === '/v1/workspace/config') return route.fulfill({ json: { document: configDocument, version: 1 } })
     if (path === '/v1/workspaces/demo/verification-kits') return route.fulfill({ json: { repositories: [] } })
+    if (path === '/v1/workspaces/demo/verification-kits/proposals')
+      return route.fulfill({ json: { items: [], total: 0, limit: 25, offset: 0 } })
     if (path === '/v1/workspaces/demo/members' && method === 'GET') {
       const reply = await state.membersReply?.()
       return route.fulfill(reply ?? { json: members })

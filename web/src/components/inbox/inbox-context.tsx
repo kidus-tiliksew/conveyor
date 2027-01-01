@@ -30,6 +30,10 @@ const planKinds = new Set(['plan_approval', 'plan_revision'])
 // its own loading and error-with-retry state, and the detail view is keyed by
 // workspace and item, so a late read never shows under another selection.
 export function DecisionContext({ taskId, kind }: { taskId: string; kind: string }) {
+  return kind === 'kit_change' ? <KitChangeContext taskId={taskId} /> : <TaskContext taskId={taskId} kind={kind} />
+}
+
+function TaskContext({ taskId, kind }: { taskId: string; kind: string }) {
   const { data: item, error, refetch, isFetching } = useTaskDetail(taskId)
   return (
     <section aria-label="Decision context" data-decision-context={kind} aria-busy={!item && error == null}>
@@ -55,10 +59,16 @@ function CheckHoldContext({ item }: { item: ActivityItem }) {
   return <CheckStatusList action={action} />
 }
 
-// The change to approved checks comes from the full statement, as the checks do.
-function KitChangeContext({ item }: { item: ActivityItem }) {
-  const { data: action } = useNextAction(item.task.id)
-  return action ? <KitChangeImpact taskId={item.task.id} action={action} /> : <Skeleton className="h-24" />
+// The change to approved checks comes from the full statement alone. It does
+// not wait for the task read, because its choices do not either, and a person
+// must see the change whenever they can decide on it.
+function KitChangeContext({ taskId }: { taskId: string }) {
+  const { data: action } = useNextAction(taskId)
+  return (
+    <section aria-label="Decision context" data-decision-context="kit_change" aria-busy={!action}>
+      {action ? <KitChangeImpact taskId={taskId} action={action} /> : <Skeleton className="h-24" />}
+    </section>
+  )
 }
 
 function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {
@@ -70,7 +80,6 @@ function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {
     )
   if (kind === 'agent_question') return <CheckpointContext item={item} />
   if (kind === 'check_hold') return <CheckHoldContext item={item} />
-  if (kind === 'kit_change') return <KitChangeContext item={item} />
 
   if (kind === 'parked') return <ParkReason item={item} />
   if (kind === 'dispatch_exhausted') return <DispatchFailure item={item} />
