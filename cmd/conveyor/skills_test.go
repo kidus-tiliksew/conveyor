@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -3826,6 +3827,105 @@ func TestSkillsShipEnvironmentProposalLimits(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Every installed copy drafts checks only after a person confirmed a
+// requirement, keeps drafting apart from editing, sends the exact proposal
+// fields, and leaves the decision to a person. The example kit and its command
+// must pass the shipped validator, so the guide never teaches a refused shape.
+//
+// case: req-verification-kits AC-8.5
+func TestKitGuidanceShipsScenarioProposals(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, true)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	const command = "conveyor kit validate . --stage verify --pin requirement:req-example:3 --pin acceptance_criterion:req-example:3:AC-1.1"
+	playbook := []string{
+		"A draft, a push, or a pending proposal is not a confirmation.",
+		"Leave out each criterion that an existing kit or a pending proposal covers.",
+		"Scenario: Sign in as a reader. Open the proposed check.",
+		"Expected result: You can read both texts. You see no approval buttons.",
+		"A draft gives no permission to change a repository.",
+		"Only a session with an implementation claim whose approved plan covers the kit can edit the manifest and the kit files.",
+		"Never send the hash of a working tree",
+		"Read `created`, `id`, and `state` in the answer.",
+		"No tool decides it, and a work-order session never decides it.",
+		"accept a criterion, a task, or the evidence of a run",
+		"needs its own approval on the task before the merge",
+		"requirements: [{document_id: req-example, version: 3}]",
+		"acceptance_criteria: [{document_id: req-example, version: 3, acceptance_criterion_id: AC-1.1}]",
+		"An `acceptance_criteria` list alone is enough.",
+		"`system_designs` is optional.",
+		"The `supports` list of an exercise selects nothing.",
+		"A kit can be scripts alone, or it can carry its own page (REQ-8).",
+		command,
+	}
+	for _, name := range []string{"workspace_id", "repository", "source_sha", "kit_id", "kit_digest", "scenario", "expected_result"} {
+		playbook = append(playbook, "| `"+name+"` |")
+	}
+	for name, required := range map[string][]string{
+		"conveyor-kit/conveyor-kit.md": playbook,
+		"conveyor-kit/SKILL.md": {
+			"Use after a person confirms a requirement or a revision of one",
+			"That work reads the repository and edits nothing.",
+			"a work-order session never decides one",
+		},
+		"conveyor-plan/conveyor-planning.md": {
+			"### Draft checks for a confirmed requirement",
+			"Continue only when its state is confirmed.",
+			"When the operator asked only for a draft, stop at the draft.",
+			"Then use the `conveyor-kit` skill",
+			"A person approves each scenario on the Workspace page.",
+		},
+	} {
+		for _, destination := range destinations {
+			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			normalized := strings.Join(strings.Fields(string(data)), " ")
+			for _, want := range required {
+				if !strings.Contains(normalized, want) {
+					t.Errorf("%s installed %s lacks %q", destination.tool.name, name, want)
+				}
+			}
+		}
+	}
+
+	data, err := embeddedSkills.ReadFile("skills_assets/conveyor-kit/conveyor-kit.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, example, found := strings.Cut(string(data), "```yaml\nschema_version: 2\n")
+	example, _, closed := strings.Cut(example, "```\n")
+	if !found || !closed {
+		t.Fatal("the playbook holds no complete example kit")
+	}
+	root, manifest := kitCLIRepo(t)
+	kit := filepath.Join(root, ".conveyor/kits/fixture-read")
+	if err := os.MkdirAll(kit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kit, "read.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, []byte("schema_version: 2\n"+example), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "example"}} {
+		git := exec.Command("git", append([]string{"-C", root}, args...)...)
+		git.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := git.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+	}
+	receipt, err := runKitCLI(t, append([]string{root}, strings.Fields(command)[4:]...)...)
+	if err != nil || len(receipt.Kits) != 1 || receipt.Kits[0].Eligibility != "eligible" || len(receipt.Kits[0].Digest) != 64 {
+		t.Fatalf("example kit: %+v %v", receipt, err)
 	}
 }
 

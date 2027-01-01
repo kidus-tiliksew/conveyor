@@ -11,6 +11,11 @@ export function taskDetailQueryKey(workspace: string, taskId: string) {
   return ['task', workspace, taskId] as const
 }
 
+/** Every read of how a task's pull request changes approved checks. */
+export function kitChangesQueryKey(workspace: string, taskId: string) {
+  return ['verification-kit-changes', workspace, taskId] as const
+}
+
 export function taskFindingsQueryKey(workspace: string, taskId: string) {
   return ['task-findings', workspace, taskId] as const
 }

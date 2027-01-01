@@ -194,6 +194,8 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
       })
     if (path === '/v1/workspace/config') return route.fulfill({ json: { document: configDocument, version: 1 } })
     if (path.endsWith('/verification-kits')) return route.fulfill({ json: { repositories: [] } })
+    if (path.endsWith('/verification-kits/proposals'))
+      return route.fulfill({ json: { items: [], total: 0, limit: 25, offset: 0 } })
     if (path.endsWith('/companions')) return route.fulfill({ json: { companions: [] } })
     if (path.endsWith('/companions/agents')) return route.fulfill({ json: { agents: [] } })
     if (path === `/v1/crates/${crateId}`) return route.fulfill({ json: crate })

@@ -1,10 +1,11 @@
 import { ArrowDown } from 'lucide-react'
-import { deriveCurrentExecutionState } from '../../lib/activity'
+import { deriveCurrentExecutionState, latestPlanRevisionRequest } from '../../lib/activity'
 import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { ChoiceRefusalNotice, isRecoveryStop, useChoiceRefusal } from '../inbox/choice-button'
+import { KitChangeImpact } from '../inbox/kit-change'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Card, CardContent } from '../ui/card'
@@ -84,6 +85,7 @@ export function NextActionCard({
     <Badge variant={operator ? 'attention' : action.kind === 'merging' ? 'positive' : 'default'}>{action.label}</Badge>
   )
   if (gateOpen && gateSurface) {
+    const planRevision = item.next_action?.kind === 'plan_revision' && latestPlanRevisionRequest(item.summaries)
     return (
       <section aria-label="Next action" className="min-w-0 space-y-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-attention/40 bg-card px-3 py-2">
@@ -105,7 +107,9 @@ export function NextActionCard({
           </button>
         </div>
         {preemptOrder && <WorkOrderPreemptControl order={preemptOrder} />}
-        {refusalNotice}
+        {/* The gate below prints a refused decision on changed checks beside
+            its choices. The plan revision card prints no refusal. */}
+        {(!refusal?.kitChange || planRevision) && refusalNotice}
       </section>
     )
   }
@@ -177,6 +181,7 @@ export function NextActionCard({
           {action.kind === 'parked' && <NextActionParkReason item={item} />}
           {action.kind === 'verification_disposition' && <DispositionCheckpointRequest action={action} />}
           <CheckStatusList action={action} />
+          <KitChangeImpact taskId={item.task.id} action={action} />
           {execution && <ExecutionFactRows state={execution} routeVariant={routeVariant} />}
           {!gateOpen && (
             <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} refusalShownByParent />

@@ -15,6 +15,7 @@ import { citedDecisionsOf, citedDocumentsOf, documentName } from '../task/work-o
 import { ErrorState } from '../ui/error-state'
 import { MarkdownProse } from '../ui/markdown-prose'
 import { Skeleton } from '../ui/skeleton'
+import { KitChangeImpact } from './kit-change'
 import { planFiles, splitPlanSections } from './plan-sections'
 import { useNextAction } from './use-next-actions'
 
@@ -29,6 +30,10 @@ const planKinds = new Set(['plan_approval', 'plan_revision'])
 // its own loading and error-with-retry state, and the detail view is keyed by
 // workspace and item, so a late read never shows under another selection.
 export function DecisionContext({ taskId, kind }: { taskId: string; kind: string }) {
+  return kind === 'kit_change' ? <KitChangeContext taskId={taskId} /> : <TaskContext taskId={taskId} kind={kind} />
+}
+
+function TaskContext({ taskId, kind }: { taskId: string; kind: string }) {
   const { data: item, error, refetch, isFetching } = useTaskDetail(taskId)
   return (
     <section aria-label="Decision context" data-decision-context={kind} aria-busy={!item && error == null}>
@@ -52,6 +57,21 @@ export function DecisionContext({ taskId, kind }: { taskId: string; kind: string
 function CheckHoldContext({ item }: { item: ActivityItem }) {
   const { data: action } = useNextAction(item.task.id)
   return <CheckStatusList action={action} />
+}
+
+// The change to approved checks comes from the full statement alone. It does
+// not wait for the task read, because its choices do not either, and a person
+// must see the change whenever they can decide on it.
+function KitChangeContext({ taskId }: { taskId: string }) {
+  // The task read also follows the task's stream, which brings in a change that
+  // another commit makes while this decision stays open.
+  useTaskDetail(taskId)
+  const { data: action } = useNextAction(taskId)
+  return (
+    <section aria-label="Decision context" data-decision-context="kit_change" aria-busy={!action}>
+      {action ? <KitChangeImpact taskId={taskId} action={action} /> : <Skeleton className="h-24" />}
+    </section>
+  )
 }
 
 function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {

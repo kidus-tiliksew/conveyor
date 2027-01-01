@@ -57,6 +57,9 @@ import type {
   TaskRestartInput,
   TaskRestartResult,
   TaskState,
+  VerificationKitChanges,
+  VerificationKitProposal,
+  VerificationKitProposalPage,
   VersionedWorkspaceConfig,
   WorkOrder,
   WorkspaceArchivePreview,
@@ -390,6 +393,33 @@ export async function postNextActionChoice(
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) throw await gateMutationError(response)
+}
+
+// How the task's pull request changes the approved kits now. The lists come
+// from a comparison that can be empty, so an absent one reads as empty.
+export async function fetchVerificationKitChanges(
+  workspace: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<VerificationKitChanges> {
+  const body = await getJSON<Partial<VerificationKitChanges>>(
+    `/v1/workspaces/${encodeURIComponent(workspace)}/tasks/${encodeURIComponent(taskId)}/verification-kit-changes`,
+    signal,
+  )
+  return {
+    task_id: body.task_id ?? '',
+    state: body.state ?? 'unavailable',
+    message: body.message ?? '',
+    base_sha: body.base_sha ?? '',
+    head_sha: body.head_sha ?? '',
+    change_digest: body.change_digest ?? '',
+    kits: (body.kits ?? []).map((kit) => ({
+      kit_id: kit.kit_id,
+      exercises: kit.exercises ?? [],
+      paths: kit.paths ?? [],
+      changes: kit.changes ?? [],
+    })),
+  }
 }
 
 // The bounded task-detail view, read in the query's workspace with its abort
@@ -1166,6 +1196,9 @@ export class GateMutationError extends Error {
     // component-web-dashboard invariant 13). It is undefined for every other
     // answer.
     readonly code?: string,
+    // What the refused act left unchanged and the next step, as the server
+    // states them in a structured refusal.
+    readonly remedy?: string,
   ) {
     super(message)
   }
@@ -1175,13 +1208,15 @@ export class GateMutationError extends Error {
 // of lower-case letters, digits, and underscores, a message, and what did not
 // change (DEC-184(2)). It reads no other text and reports undefined for any
 // other body.
-function structuredRefusal(parsed: unknown): { code: string; message: string } | undefined {
+function structuredRefusal(parsed: unknown): { code: string; message: string; remedy: string } | undefined {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-  const envelope = parsed as { error?: unknown; message?: unknown; unchanged?: unknown }
+  const envelope = parsed as { error?: unknown; message?: unknown; unchanged?: unknown; next_step?: unknown }
   if (typeof envelope.error !== 'string' || !/^[a-z][a-z0-9_]*$/.test(envelope.error)) return undefined
   if (typeof envelope.message !== 'string' || !envelope.message.trim()) return undefined
   if (typeof envelope.unchanged !== 'string' || !envelope.unchanged.trim()) return undefined
-  return { code: envelope.error, message: envelope.message.trim() }
+  const step = (envelope.next_step as { text?: unknown } | null | undefined)?.text
+  const remedy = [envelope.unchanged, step].filter((text): text is string => typeof text === 'string')
+  return { code: envelope.error, message: envelope.message.trim(), remedy: remedy.join(' ').trim() }
 }
 
 // The sentence a refused one-act merge shows, keyed by the readiness state the
@@ -1221,7 +1256,7 @@ async function gateMutationError(response: Response) {
       ? parsed.readiness
       : undefined
   const refusal = structuredRefusal(parsed)
-  if (refusal) return new GateMutationError(refusal.message, response.status, readiness, refusal.code)
+  if (refusal) return new GateMutationError(refusal.message, response.status, readiness, refusal.code, refusal.remedy)
   const message = readiness
     ? (mergeReadinessRefusals[readiness] ?? `Not merged: the pull request is ${readiness}.`)
     : apiErrorMessage(body, response.statusText)
@@ -1567,6 +1602,54 @@ export async function fetchWorkspaceVerificationKits(workspace: string, signal?:
   return normalizeVerificationKitRegistry(await response.json())
 }
 
+function verificationKitProposalURL(workspace: string, proposalId?: string) {
+  const base = `/v1/workspaces/${encodeURIComponent(workspace)}/verification-kits/proposals`
+  return proposalId === undefined ? base : `${base}/${encodeURIComponent(proposalId)}`
+}
+
+function normalizeKitProposal(raw: VerificationKitProposal): VerificationKitProposal {
+  return { ...raw, targets: raw.targets ?? [] }
+}
+
+/** One page of the proposed kits that wait for a person's decision, newest first. */
+export async function fetchPendingKitProposals(
+  workspace: string,
+  page: { limit: number; offset: number },
+  signal?: AbortSignal,
+): Promise<VerificationKitProposalPage> {
+  const query = new URLSearchParams({ state: 'pending', limit: String(page.limit), offset: String(page.offset) })
+  const body = await getJSON<Omit<VerificationKitProposalPage, 'items'> & { items: VerificationKitProposal[] | null }>(
+    `${verificationKitProposalURL(workspace)}?${query}`,
+    signal,
+  )
+  return { ...body, items: (body.items ?? []).map(normalizeKitProposal) }
+}
+
+export async function fetchKitProposal(workspace: string, proposalId: string, signal?: AbortSignal) {
+  return normalizeKitProposal(
+    await getJSON<VerificationKitProposal>(verificationKitProposalURL(workspace, proposalId), signal),
+  )
+}
+
+/**
+ * Records a person's one decision on a proposed kit under their own session.
+ * The digest is the one that the person read, so a decision never covers other
+ * content.
+ */
+export async function decideKitProposal(
+  workspace: string,
+  proposalId: string,
+  decision: { decision: 'approve' | 'reject'; kit_digest: string; reason?: string },
+) {
+  return normalizeKitProposal(
+    await getJSON<VerificationKitProposal>(`${verificationKitProposalURL(workspace, proposalId)}/decision`, undefined, {
+      method: 'POST',
+      headers: mutationHeaders(),
+      body: JSON.stringify(decision),
+    }),
+  )
+}
+
 // The registry reflects repository-authored manifests, so the dashboard
 // normalizes its shape once: a missing or null string or list becomes empty
 // instead of crashing the Workspace page.
@@ -1596,15 +1679,23 @@ function normalizeVerificationKitRegistry(raw: unknown): import('./types').Verif
         stages: Array.isArray(kit.stages) ? kit.stages.filter((s): s is string => typeof s === 'string') : [],
         status: (text(kit.status) || 'unresolved') as import('./types').VerificationKitStatus,
         pins: list(kit.pins, (pin) => ({
-          kind: (text(pin.kind) === 'system_design' ? 'system_design' : 'requirement') as
-            | 'requirement'
-            | 'system_design',
+          kind: (['system_design', 'acceptance_criterion'].includes(text(pin.kind))
+            ? text(pin.kind)
+            : 'requirement') as import('./types').VerificationKitPinKind,
           document_id: text(pin.document_id),
           version: number(pin.version),
+          acceptance_criterion_id: text(pin.acceptance_criterion_id) || undefined,
+          reason: text(pin.reason) || undefined,
           status: (text(pin.status) || 'unresolved') as import('./types').VerificationKitPinStatus,
           current_version: typeof pin.current_version === 'number' ? pin.current_version : undefined,
         })),
         diagnostics: diagnostics(kit.diagnostics),
+        approval: text(record(kit.approval).state)
+          ? {
+              state: text(record(kit.approval).state),
+              proposal_id: text(record(kit.approval).proposal_id) || undefined,
+            }
+          : undefined,
         exercises: list(kit.exercises, (exercise) => ({
           id: text(exercise.id),
           description: text(exercise.description),

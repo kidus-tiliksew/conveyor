@@ -2,8 +2,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { fetchTaskFindings, GateMutationError, postNextActionChoice } from '../../lib/api'
-import { errorMessage } from '../../lib/errors'
-import { type MutationWorkspace, taskDetailQueryKey, taskFindingsQueryKey } from '../../lib/query-keys'
+import { errorMessage, errorSentence } from '../../lib/errors'
+import {
+  kitChangesQueryKey,
+  type MutationWorkspace,
+  taskDetailQueryKey,
+  taskFindingsQueryKey,
+} from '../../lib/query-keys'
 import type { TaskRouteVariant } from '../../lib/task-route'
 import type { DispositionAnswer, NextActionChoice, NextActionDetails } from '../../lib/types'
 import { cn } from '../../lib/utils'
@@ -18,8 +23,10 @@ import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
 import { nextActionQueryKey, nextActionQueryOptions, nextActionsQueryKey } from './use-next-actions'
 
-// The choices whose effects a recovery decision prints under its row.
-const effectChoiceIds = new Set(['recover', 'start_over'])
+const kitChangeChoiceIds = new Set(['approve_kit_change', 'reject_kit_change'])
+
+// The choices whose effects print under their row before a click.
+const effectChoiceIds = new Set(['recover', 'start_over', ...kitChangeChoiceIds])
 
 // The two stops whose choices use the short layout: a spent automatic
 // recovery and a repeated failure. The server's stall reason alone selects
@@ -90,7 +97,9 @@ const unknownRefusalShown = `${unknownRefusal} The card now shows that state.`
 // sends another choice for the task or reloads the page, never on a refetch
 // (req-operator-next-action AC-1.4, AC-1.9; component-web-task-surfaces
 // invariant 46).
-export type ChoiceRefusal = { label: string; refused: boolean; text: string }
+// A failed decision on changed checks is held the same way and says so, because
+// a stale one always replaces the change that the card shows.
+export type ChoiceRefusal = { label: string; refused: boolean; text: string; kitChange?: boolean }
 const choiceRefusals = new Map<string, ChoiceRefusal>()
 const choiceRefusalListeners = new Set<() => void>()
 const choiceRefusalKey = (workspace: string, taskId: string) => `${workspace}\u0000${taskId}`
@@ -149,6 +158,20 @@ function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
       text: 'Conveyor did not answer, so the choice may not have been recorded. Look at the task before you try again.',
     }
   return { label, refused: false, text: errorMessage(error, 'Could not record this choice.') }
+}
+
+// A failed decision on changed checks: the server's own words with what stayed
+// as it was and the next step.
+function kitChangeFailure(error: unknown, choiceLabel: string): ChoiceRefusal {
+  const label = choiceLabel.replace(/…$/, '')
+  if (error instanceof GateMutationError)
+    return {
+      label,
+      refused: error.status < 500,
+      text: [errorSentence(error), error.remedy].filter(Boolean).join(' '),
+      kitChange: true,
+    }
+  return { ...recoveryFailure(error, label), kitChange: true }
 }
 
 // A recovery decision's failed choice, under its choice row or, when the row
@@ -213,6 +236,7 @@ export function NextActionChoices({
   onRestarted,
   effects = false,
   refusalShownByParent = false,
+  blocked = '',
 }: {
   taskId: string
   choices: NextActionChoice[]
@@ -232,6 +256,8 @@ export function NextActionChoices({
   // The caller prints the recovery refusal itself (NextActionCard does, so
   // the reason outlives this row).
   refusalShownByParent?: boolean
+  // Why no choice can be sent now, or '' when nothing holds them.
+  blocked?: string
 }) {
   const reasonPrefix = useId()
   const { workspace } = useWorkspaceSelection()
@@ -265,13 +291,20 @@ export function NextActionChoices({
     if (composingId) composerRef.current?.scrollIntoView({ block: 'nearest' })
   }, [composingId])
   // On a recovery stop an open form belongs to one workspace, task, order and
-  // choice. A refresh keeps its drafts while the server still offers that
+  // choice. On changed checks it belongs to one exact change. A refresh keeps its drafts while the server still offers that
   // choice to this person, and drops them otherwise, so a form never sends an
   // act that the card no longer offers.
   const stop = isRecoveryStop(details)
-  const formScope = stop ? [workspace, taskId, details?.stall_reason, details?.order_ids?.join()].join('\u0000') : ''
+  const kitChange = choices.some((choice) => kitChangeChoiceIds.has(choice.id))
+  const bound = stop || kitChange
+  const change = details?.kit_change
+  const formScope = stop
+    ? [workspace, taskId, details?.stall_reason, details?.order_ids?.join()].join('\u0000')
+    : kitChange
+      ? [workspace, taskId, change?.base_sha, change?.head_sha, change?.change_digest].join('\u0000')
+      : ''
   const offered = composing && choices.find((choice) => choice.id === composing.id && choice.path === composing.path)
-  const formHeld = !stop || !composing || offered?.allowed === true
+  const formHeld = !bound || !composing || offered?.allowed === true
   const openedScope = useRef(formScope)
   useLayoutEffect(() => {
     if (openedScope.current === formScope && formHeld) return
@@ -288,13 +321,13 @@ export function NextActionChoices({
     rowRef.current?.querySelector<HTMLElement>(`[data-choice="${returnFocus.current}"]`)?.focus()
     returnFocus.current = null
   }, [composingId])
-  // After an act on a recovery stop, a failed re-read leaves the card behind
+  // After an act on a recovery stop or on changed checks, a failed re-read leaves the card behind
   // the server. It then sends nothing until a later read succeeds.
   const { dataUpdatedAt } = useQuery({ ...nextActionQueryOptions(workspace, taskId), enabled: false })
   const [failedRefresh, setFailedRefresh] = useState<{ scope: string; readAt: number } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const readScope = `${workspace}\u0000${taskId}`
-  const refreshFailed = stop && failedRefresh?.scope === readScope && failedRefresh.readAt === dataUpdatedAt
+  const refreshFailed = bound && failedRefresh?.scope === readScope && failedRefresh.readAt === dataUpdatedAt
   // isPending lands a render after the click, so a double click would send
   // twice; the ref closes that window.
   const inFlight = useRef(false)
@@ -311,6 +344,7 @@ export function NextActionChoices({
       second,
       chosen,
       adjudication,
+      stated,
     }: {
       choice: NextActionChoice
       text: string
@@ -320,7 +354,11 @@ export function NextActionChoices({
       // Whether the choice was sent from a recovery decision, fixed when it
       // was sent so the refreshed card's kind never changes how it reads.
       recovery: boolean
-      stop: boolean
+      kitChange: boolean
+      bound: boolean
+      // The details on the card at the click, so a refresh never changes what
+      // the decision covers.
+      stated?: NextActionDetails
     }) => {
       const contract = choiceBody(choice.id)
       if (!contract) throw new Error('This choice cannot be sent from this page.')
@@ -328,12 +366,14 @@ export function NextActionChoices({
       await postNextActionChoice(
         workspace,
         choice,
-        contract.body(text, requestId, details, chosen, adjudication, second),
+        contract.body(text, requestId, stated, chosen, adjudication, second),
         contract.idempotent ? requestId : undefined,
       )
     },
-    onError: (error, { choice, recovery }, context) => {
-      if (recovery) setChoiceRefusal(context?.workspace ?? workspace, taskId, recoveryFailure(error, choice.label))
+    onError: (error, { choice, recovery, kitChange: decidedChange }, context) => {
+      if (decidedChange)
+        setChoiceRefusal(context?.workspace ?? workspace, taskId, kitChangeFailure(error, choice.label))
+      else if (recovery) setChoiceRefusal(context?.workspace ?? workspace, taskId, recoveryFailure(error, choice.label))
     },
     onSuccess: (_result, { choice }) => {
       setComposing(null)
@@ -351,7 +391,9 @@ export function NextActionChoices({
         // state as it was, so nothing is refetched, except adjudicate_findings
         // whose post-write approval step may fail after persisting adjudications.
         const acted = context?.workspace ?? workspace
-        if (error != null && !(error instanceof GateMutationError && error.status === 409)) {
+        // A decision on changed checks reads again after every failure,
+        // because a lost answer can still have recorded it.
+        if (error != null && !variables.kitChange && !(error instanceof GateMutationError && error.status === 409)) {
           if (variables.choice.id === 'adjudicate_findings') {
             await client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) })
           }
@@ -364,9 +406,10 @@ export function NextActionChoices({
           client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
           client.invalidateQueries({ queryKey: taskDetailQueryKey(acted, taskId) }),
           client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) }),
+          client.invalidateQueries({ queryKey: kitChangesQueryKey(acted, taskId) }),
         ])
         const read = client.getQueryState(nextActionQueryKey(acted, taskId))
-        if (!variables.stop || read?.status !== 'error') return
+        if (!variables.bound || read?.status !== 'error') return
         setFailedRefresh({ scope: `${acted}\u0000${taskId}`, readAt: read.dataUpdatedAt })
         // The card shows no newer state, so the refusal does not say so.
         const prior = choiceRefusals.get(choiceRefusalKey(acted, taskId))
@@ -388,7 +431,8 @@ export function NextActionChoices({
   const retryClearedApproval = disputedFindings.length === 0 && canRetryClearedApproval(findingsQuery.data ?? [])
 
   const send = (choice: NextActionChoice, text: string) => {
-    if (inFlight.current || refreshFailed || (stop && !choices.some((item) => item === choice && item.allowed))) return
+    if (inFlight.current || refreshFailed || blocked !== '') return
+    if (bound && !choices.some((item) => item === choice && item.allowed)) return
     inFlight.current = true
     // A new act on the task replaces the reason of its last refused one.
     setChoiceRefusal(workspace, taskId, undefined)
@@ -401,8 +445,10 @@ export function NextActionChoices({
         choiceBody(choice.id)?.composer === 'adjudications'
           ? { findings: disputedFindings, answers: adjudicationAnswers, approveIfCleared, retryClearedApproval }
           : undefined,
-      recovery: effects || stop,
-      stop,
+      recovery: (effects || stop) && !kitChange,
+      kitChange,
+      bound,
+      stated: details,
     })
   }
 
@@ -430,8 +476,10 @@ export function NextActionChoices({
       ? `Needs the ${choice.capability.replaceAll('_', ' ')} capability.`
       : !body
         ? 'This page cannot send this choice.'
-        : (body.unavailable?.(details) ?? '')
+        : (body.unavailable?.(details) ?? blocked)
   })
+  const inputLimit = contract?.input?.maxLength
+  const inputOver = inputLimit === undefined ? 0 : Math.max(0, [...input.trim()].length - inputLimit)
   const primary = primaryId !== undefined ? primaryId : (choices.find((_, index) => reasons[index] === '')?.id ?? null)
   const grid = layout === 'grid'
   const footer = layout === 'footer'
@@ -604,7 +652,7 @@ export function NextActionChoices({
         <div data-choice-effects className="flex flex-col gap-1.5 text-xs leading-5 sm:flex-row sm:gap-4">
           {effectLines.map(({ id, choice }) => (
             <p key={id} id={id} data-choice-effect={choice.id} className="min-w-0 text-muted sm:flex-1">
-              <span className="font-medium text-foreground">{choice.label}:</span> {choice.effect}
+              <span className="font-medium text-foreground">{choice.label.replace(/…$/, '')}:</span> {choice.effect}
             </p>
           ))}
         </div>
@@ -644,7 +692,7 @@ export function NextActionChoices({
       )}
       {!stop && composing && (contract?.input || contract?.composer) && (
         <div ref={composerRef} className="space-y-2">
-          <p className="text-xs text-muted">{composing.effect}</p>
+          {!printsEffect(composing) && <p className="text-xs text-muted">{composing.effect}</p>}
           {contract.composer === 'dispositions' && (
             <DispositionList
               entries={dispositionEntries}
@@ -680,11 +728,17 @@ export function NextActionChoices({
               onChange={(event) => setInput(event.target.value)}
             />
           )}
+          {inputOver > 0 && (
+            <p role="alert" className="text-xs text-failure">
+              The text is {inputOver} {inputOver === 1 ? 'character' : 'characters'} over the limit of {inputLimit}.
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <Button
               variant="ghost"
               size="sm"
               onClick={() => {
+                if (bound) returnFocus.current = composing.id
                 setComposing(null)
                 setAnswers({})
                 setAdjudicationAnswers({})
@@ -695,9 +749,16 @@ export function NextActionChoices({
             </Button>
             <Button
               size="sm"
-              variant={composing.id === 'reject' || composing.id === 'close' ? 'danger' : 'default'}
-              disabled={mutation.isPending || (Boolean(contract.input?.required) && !input.trim()) || unanswered}
-              onClick={() => send(composing, input)}
+              variant={['reject', 'reject_kit_change', 'close'].includes(composing.id) ? 'danger' : 'default'}
+              disabled={
+                mutation.isPending ||
+                refreshFailed ||
+                blocked !== '' ||
+                inputOver > 0 ||
+                (Boolean(contract.input?.required) && !input.trim()) ||
+                unanswered
+              }
+              onClick={() => send(offered ?? composing, input)}
             >
               {composing.label.replace(/…$/, '')}
             </Button>
@@ -710,7 +771,7 @@ export function NextActionChoices({
           409 and never retries the choice (req-operator-next-action AC-1.4,
           AC-1.9; component-next-action invariant 41; component-web-task-surfaces
           invariant 46). */}
-      {mutation.error != null && !mutation.variables?.recovery && (
+      {mutation.error != null && !mutation.variables?.recovery && !mutation.variables?.kitChange && (
         <p className="text-xs text-failure">{errorMessage(mutation.error, 'Could not record this choice.')}</p>
       )}
       {refusal && !refusalShownByParent && <ChoiceRefusalNotice refusal={refusal} />}

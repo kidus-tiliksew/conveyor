@@ -98,6 +98,7 @@ async function answer(server: Server, call: Call): Promise<Answer> {
   if (path === '/v1/pending-proposals')
     return { json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } }
   if (path.endsWith('/verification-kits')) return { json: { repositories: [] } }
+  if (path.endsWith('/verification-kits/proposals')) return { json: { items: [], total: 0, limit: 25, offset: 0 } }
   if (path.endsWith('/companions')) return { json: { companions: [] } }
   if (path.endsWith('/companions/agents')) return { json: { agents: [] } }
   if (path.startsWith('/v1/tasks/'))
@@ -284,6 +285,7 @@ test('Archive section and confirmation', async ({ browser, baseURL }) => {
           'Workspace',
           'Decision mode',
           'alpha',
+          'Proposed checks',
           'Verification kits',
           'Environments',
           'Members',

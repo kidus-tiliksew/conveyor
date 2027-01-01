@@ -170,6 +170,8 @@ async function mockServer(page: Page, options: Options = {}) {
         ],
       })
     if (path === '/v1/workspaces/demo/verification-kits') return route.fulfill({ json: { repositories: [] } })
+    if (path === '/v1/workspaces/demo/verification-kits/proposals')
+      return route.fulfill({ json: { items: [], total: 0, limit: 25, offset: 0 } })
     if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
     if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     if (path === '/v1/environment-proposals') {

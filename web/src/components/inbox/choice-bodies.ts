@@ -26,7 +26,8 @@ export interface AdjudicationState {
 // is never posted with a guessed body (DEC-61; component-next-action invariant 32).
 export interface ChoiceBody {
   // Typed input the act carries. `required` input blocks sending while empty.
-  input?: { label: string; required: boolean }
+  // Input longer than `maxLength` characters blocks sending too.
+  input?: { label: string; required: boolean; maxLength?: number }
   // A second required line that the act carries before its input. Sending
   // stays blocked while either one is blank.
   secondInput?: { label: string }
@@ -115,6 +116,26 @@ const adjudicateFindings: ChoiceBody = {
   },
 }
 
+// Both decisions on a change to approved checks name the exact change that the
+// server stated, so an answer never covers a change the person did not see.
+function kitChangeBinding(details?: NextActionDetails) {
+  const { base_sha, head_sha, change_digest } = details?.kit_change ?? {}
+  return base_sha && head_sha && change_digest ? { base_sha, head_sha, change_digest } : undefined
+}
+
+function kitChangeDecision(decision: 'approve' | 'reject'): ChoiceBody {
+  return {
+    input: decision === 'reject' ? { label: 'Reason', required: true, maxLength: 1000 } : undefined,
+    unavailable: (details) =>
+      kitChangeBinding(details) ? undefined : 'Conveyor did not say which change this decides. Reload the task.',
+    body: (input, _requestId, details) => {
+      const binding = kitChangeBinding(details)
+      if (!binding) throw new Error('Conveyor did not say which change this decides.')
+      return { decision, ...binding, ...(decision === 'reject' ? { reason: input.trim() } : {}) }
+    },
+  }
+}
+
 const review = (action: string, reasonCode: string) => (input: string) => ({
   action,
   reason_code: reasonCode,
@@ -184,6 +205,8 @@ export const choiceBodies: Record<string, ChoiceBody> = {
   },
   record_dispositions: recordDispositions,
   adjudicate_findings: adjudicateFindings,
+  approve_kit_change: kitChangeDecision('approve'),
+  reject_kit_change: kitChangeDecision('reject'),
 }
 
 // A task-context proposal choice names its target in the id

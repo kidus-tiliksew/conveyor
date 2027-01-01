@@ -7,9 +7,10 @@ import { type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys
 import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, NextAction, NextActionChoice } from '../../lib/types'
 import { cn } from '../../lib/utils'
-import { useWorkspaceSelection } from '../app-shell'
+import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { choiceButtonClass, NextActionChoices } from '../inbox/choice-button'
 import { Kbd, shortcutChoiceId, useShortcutChoice } from '../inbox/inbox-keyboard'
+import { useKitChange } from '../inbox/kit-change'
 import { nextActionQueryKey, nextActionsQueryKey } from '../inbox/use-next-actions'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
@@ -90,6 +91,12 @@ export function GateChoices({
     enabled: Boolean(workspace && (leadsWithMerge || approvalRefusal)),
   })
   const primary = shortcutChoiceId(action)
+  // A decision on changed checks waits until the page shows that exact change,
+  // and until the latest permission read allows it.
+  const kitChange = useKitChange(taskId, action)
+  const canOperate = useWorkspaceCapability('operate_gates')
+  const blocked =
+    action.kind !== 'kit_change' ? '' : canOperate ? kitChange.blocked : 'Needs the operate gates capability.'
   const statusId = `${ids}-merge-status`
   // An enforcing task states its approvals beside the merge control, so the
   // person sees how many approvals remain before acting (req-risk-based-review
@@ -111,6 +118,7 @@ export function GateChoices({
       taskId={taskId}
       choices={otherChoices}
       details={action.details}
+      blocked={blocked}
       onActed={() => onActed?.()}
       primaryId={primary}
       routeVariant={routeVariant}
@@ -176,8 +184,9 @@ export function GateChoices({
 }
 
 // The recovery decisions whose Recover and Start over print their effects
-// under the choice row (req-operator-next-action AC-2.1).
-const effectKinds = new Set<NextAction['kind']>(['stalled', 'dispatch_exhausted', 'parked'])
+// under the choice row (req-operator-next-action AC-2.1), and the decision on
+// changed checks, which prints both of its effects.
+const effectKinds = new Set<NextAction['kind']>(['stalled', 'dispatch_exhausted', 'parked', 'kit_change'])
 
 // The kinds whose merge choice lands a head, so its button opens the confirm
 // rather than posting (component-web-task-surfaces invariant 45).
