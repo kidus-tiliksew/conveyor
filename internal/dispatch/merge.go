@@ -2093,6 +2093,11 @@ func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core
 		return false, err
 	}
 	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == store.VerificationKitChangeRejectedEvent {
+			// A person sent the reviewed content back, so the review that came
+			// before approves nothing that may merge.
+			return false, nil
+		}
 		if events[i].Kind != "review.round_completed" {
 			continue
 		}

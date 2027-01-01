@@ -555,7 +555,7 @@ func (d *Dispatcher) recordKitChanges(ctx context.Context, changes VerificationK
 		for _, kit := range changes.Kits {
 			found.Kits = append(found.Kits, kit.KitID)
 		}
-		return d.Store.AppendEvent(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(found)})
+		return d.appendWatched(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(found)})
 	}
 	if standing == nil || same {
 		return nil

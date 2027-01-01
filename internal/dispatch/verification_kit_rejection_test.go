@@ -160,6 +160,9 @@ func TestKitChangeRejectionRefusals(t *testing.T) {
 func TestKitChangeAsksAgainAfterANewSubmission(t *testing.T) {
 	f := newKitMergeFixture(t, false)
 	f.d.Cfg.MaxBounces = 3
+	if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: f.task.ID, Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{"review_round": 1, "verdict": "approve", "approved_head_sha": kitHead})}); err != nil {
+		t.Fatal(err)
+	}
 	decision := f.decision(f.read(t))
 	rejected, err := f.d.RejectVerificationKitChanges(f.person, f.task, decision)
 	if err != nil || rejected.State != core.TaskQueued {
@@ -171,6 +174,25 @@ func TestKitChangeAsksAgainAfterANewSubmission(t *testing.T) {
 	if got, want := f.observations(t), []string{"held", "rejected"}; !slices.Equal(got, want) {
 		t.Fatalf("records %v, want %v", got, want)
 	}
+	// Conveyor looks at the pull request again before the agent did any work.
+	// The earlier review must not merge it, also when the base branch takes the
+	// same edit and no kit change is left.
+	if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: f.task.ID, Kind: store.VerificationKitChangeHeldEvent, Payload: core.JSONPayload(store.VerificationKitChangeObservation{
+		Repository: "app", PullRequest: 7, BaseSHA: decision.BaseSHA, HeadSHA: decision.HeadSHA, ChangeDigest: decision.ChangeDigest, Kits: []string{"checkout"},
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.ApproveVerificationKitChanges(f.person, f.task, decision); refusalCode(err) != KitChangeRejectedCode {
+		t.Fatalf("an approval after another comparison: %v", err)
+	}
+	f.weaken("1")
+	if _, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := f.st.GetTask(f.ctx, f.task.ID); err != nil || now.State != core.TaskQueued || f.merges != 0 {
+		t.Fatalf("the sweep: %s, %d merges, %v", now.State, f.merges, err)
+	}
+	f.weaken("2")
 	f.submitted(t, f.task.ID, map[string]any{"number": 7, "base_sha": kitBase, "head_sha": kitHead})
 	if held := f.d.SubmittedKitChanges(f.ctx, f.task.ID); held == nil || held.State != KitChangesApprovalRequired {
 		t.Fatalf("held %+v", held)

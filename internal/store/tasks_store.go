@@ -1906,6 +1906,9 @@ func (m *memory) applyChangesRequestedLocked(ctx context.Context, task core.Task
 }
 
 func (m *memory) RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
 	actor, err := PrepareVerificationKitRejection(ctx, request)
 	if err != nil {
 		return core.Task{}, err

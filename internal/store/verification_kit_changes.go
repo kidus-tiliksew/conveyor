@@ -152,18 +152,27 @@ func StandingVerificationKitChange(events []core.Event) *VerificationKitChangeOb
 }
 
 // VerificationKitChangeRejected reports whether a person's rejection of this
-// change is the last word on it. A new submission or a new record of the
-// change asks a person again. events are in (at, id) order.
+// change still stands. It ends with the next submission, or when a person
+// approves the task at the limit gate. A new record of the same change does
+// not end it, because Conveyor can compare again before the agent did any
+// work. events are in (at, id) order.
 func VerificationKitChangeRejected(events []core.Event, digest string) bool {
 	rejected := false
 	for _, event := range events {
 		switch event.Kind {
 		case SubmissionComparisonEventKind:
 			rejected = false
-		case VerificationKitChangeHeldEvent, VerificationKitChangeRejectedEvent:
+		case "task.state_changed":
+			var change struct {
+				To core.TaskState `json:"to"`
+			}
+			if json.Unmarshal(event.Payload, &change) == nil && change.To == core.TaskApproved {
+				rejected = false
+			}
+		case VerificationKitChangeRejectedEvent:
 			var change VerificationKitChangeObservation
 			if json.Unmarshal(event.Payload, &change) == nil && change.ChangeDigest == digest {
-				rejected = event.Kind == VerificationKitChangeRejectedEvent
+				rejected = true
 			}
 		}
 	}

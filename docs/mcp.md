@@ -891,7 +891,8 @@ request, so it covers a rename and edits on both sides.
 An approved task with such a change waits for a person under either merge gate
 setting. Its next action has the kind `kit_change`. It names each affected kit
 and offers both decisions. `details.kit_change` holds `kits`, `base_sha`,
-`head_sha`, and `change_digest`, which the two `POST` routes take. A rejection
+`head_sha`, and `change_digest`. Copy only the two commits and the digest into a
+`POST`, which refuses `kits`. A rejection
 counts toward the limit of repeat corrections. At that limit the task waits for
 a person. A rejection of a change that moved, that a person already approved, or
 that Conveyor cannot compare answers 409 and changes nothing.

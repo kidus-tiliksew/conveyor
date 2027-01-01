@@ -588,7 +588,10 @@ func (r *taskWaitReader) observe(ctx context.Context, taskID string, now func() 
 	// A pending plan revision is read even beside a claimable order, so a new
 	// plan version ends the wait wherever the order stands (AC-4.1).
 	planRevision := task.State == core.TaskAwaiting && actionKind == nextaction.KindPlanRevision
-	if observation.NextOrder == nil || planRevision {
+	// A risk order can stay claimable on an approved task, and it must not hide
+	// that the kit change waits for a person.
+	kitChange := task.State == core.TaskApproved && actionKind == nextaction.KindKitChange
+	if observation.NextOrder == nil || planRevision || kitChange {
 		gate, err := r.client.taskWaitGate(ctx, task, actionKind)
 		if err != nil {
 			return taskWaitObservation{}, err

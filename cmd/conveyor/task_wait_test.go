@@ -1176,6 +1176,13 @@ func TestTaskWaitStopsAtKitChange(t *testing.T) {
 			t.Fatal("the wait goes on")
 		}
 	}
+	// A claimable risk order does not hide the question.
+	f := newTaskWaitFixture(t, taskWaitStep{state: core.TaskApproved, nextAction: untilAction("Decide on changed checks", "operator", nextaction.KindKitChange, ""),
+		order: core.WorkOrder{ID: "risk-1", Stage: core.StageRisk, State: core.WorkOrderQueued, Claimable: true}})
+	result, err := runTaskWaitJSON(t, f, 5*time.Second)
+	if err != nil || result.NextOrder == nil || result.Reason != taskWaitReasonHeld || result.PendingGate == nil || result.PendingGate.Kind != taskWaitGateKitChange {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
 }
 
 // A wait stops at a check hold, whether the hold was there at the start or
