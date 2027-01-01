@@ -216,6 +216,13 @@ func TestKitChangeRetrySurvivesAFailedWrite(t *testing.T) {
 	if again := eventKinds(t, f.st, f.ctx, f.task.ID); !slices.Equal(written, again) {
 		t.Fatalf("a repeated read wrote %v", again[len(written):])
 	}
+	// Retries that ended must not keep the question hidden for good.
+	if err := f.d.recordCheckReadRetriesEnded(f.ctx, f.task.ID, 6); err != nil || due() {
+		t.Fatalf("the retries did not end: %v", err)
+	}
+	if _, err := f.d.ReadMergeReadiness(f.person, f.task); err != nil || !due() {
+		t.Fatalf("a read after the last retry arranged no new one: %v", err)
+	}
 }
 
 // GitHub can finish a pull request before Conveyor hears of it. The task still

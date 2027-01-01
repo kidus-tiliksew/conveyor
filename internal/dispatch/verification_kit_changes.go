@@ -558,8 +558,9 @@ func (c VerificationKitChanges) unreadFailure() string {
 // hid the question of a task that it merges itself. It records the same failed
 // read, deadline and retry as an automatic merge, so the question comes back
 // without a person. A later read completes a retry that an earlier one failed
-// to record, and a failed read on record already has its deadline. A task that
-// a person merges keeps its merge question and compares at that act.
+// to record, and a failed read on record already has its deadline. Retries
+// that ended open again, as after any later failed read. A task that a person
+// merges keeps its merge question and compares at that act.
 func (d *Dispatcher) retryHiddenKitChange(ctx context.Context, task core.Task, changes VerificationKitChanges) error {
 	if !unreadPullRequestApplies(task, mergeAct{}) {
 		return nil
@@ -569,7 +570,7 @@ func (d *Dispatcher) retryHiddenKitChange(ctx context.Context, task core.Task, c
 	if err != nil {
 		return err
 	}
-	if status.ReadFailure != "" && task.CheckStatusDeadline != nil && task.CheckStatusDeadlineHead == head {
+	if status.ReadFailure != "" && !status.RetriesExhausted && task.CheckStatusDeadline != nil && task.CheckStatusDeadlineHead == head {
 		return d.arrangeCheckReadRetry(ctx, task.ID, nil)
 	}
 	err = d.recordUnreadPullRequest(ctx, task, mergeAct{}, changes.unreadFailure(), changes.refusal(mergeUnchangedMerge))

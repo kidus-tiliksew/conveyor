@@ -892,11 +892,21 @@ An approved task with such a change waits for a person under either merge gate
 setting. Its next action has the kind `kit_change`. It names each affected kit
 and offers both decisions. `details.kit_change` holds `kits`, `base_sha`,
 `head_sha`, and `change_digest`. Copy only the two commits and the digest into a
-`POST`, which refuses `kits`. A submission, a merge attempt, and a merge readiness
-read record what they compare. When the latest of them had no evidence, the next
-action does not ask this question, and the merge stays held. The `GET` above
-records nothing, so it can answer `unavailable` while the question stands. A rejection
-counts toward the limit of repeat corrections. At that limit the task waits for
+`POST`, which refuses `kits`.
+
+A submission records what it compares. So do a merge attempt and a merge readiness
+read of an approved task. When the latest record lacks evidence, the next action
+does not ask this question, and the merge stays held. The `GET` above records
+nothing, so it can answer `unavailable` while the question stands.
+
+A task at the merge approval gate keeps the next action `merge_approval`. A merge
+attempt or a readiness read there compares but records nothing. Conveyor refuses
+the merge and its approval while the kit change is open. Read the change with the
+`GET`, then send `POST /approval`, and then decide on the merge. To send the work
+back at that gate, request changes, because `POST /rejection` needs an approved
+task.
+
+A rejection counts toward the limit of repeat corrections. At that limit the task waits for
 a person. A rejection answers 409 and changes nothing when the change moved, when
 a person already approved it, or when Conveyor cannot compare it. It does the
 same when the pull request already merged or closed on GitHub.
