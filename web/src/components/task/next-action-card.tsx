@@ -5,6 +5,7 @@ import type { ActivityItem, NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { ChoiceRefusalNotice, isRecoveryStop, useChoiceRefusal } from '../inbox/choice-button'
+import { KitChangeImpact } from '../inbox/kit-change'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Card, CardContent } from '../ui/card'
@@ -105,7 +106,8 @@ export function NextActionCard({
           </button>
         </div>
         {preemptOrder && <WorkOrderPreemptControl order={preemptOrder} />}
-        {refusalNotice}
+        {/* The gate below prints a refused decision on changed checks beside its choices. */}
+        {!refusal?.kitChange && refusalNotice}
       </section>
     )
   }
@@ -177,6 +179,7 @@ export function NextActionCard({
           {action.kind === 'parked' && <NextActionParkReason item={item} />}
           {action.kind === 'verification_disposition' && <DispositionCheckpointRequest action={action} />}
           <CheckStatusList action={action} />
+          <KitChangeImpact taskId={item.task.id} action={action} />
           {execution && <ExecutionFactRows state={execution} routeVariant={routeVariant} />}
           {!gateOpen && (
             <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} refusalShownByParent />

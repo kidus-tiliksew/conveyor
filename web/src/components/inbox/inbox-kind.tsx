@@ -10,6 +10,7 @@ import {
   PauseCircle,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Siren,
 } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
@@ -29,6 +30,7 @@ const kinds: Record<string, { tone: InboxTone; icon: LucideIcon }> = {
   merge_approval: { tone: 'ship', icon: GitMerge },
   merge_execution: { tone: 'ship', icon: GitMerge },
   check_hold: { tone: 'broken', icon: AlertTriangle },
+  kit_change: { tone: 'gate', icon: ShieldAlert },
   agent_question: { tone: 'question', icon: CircleHelp },
 
   review_bounce_limit: { tone: 'broken', icon: RotateCcw },

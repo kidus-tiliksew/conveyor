@@ -15,6 +15,7 @@ import { citedDecisionsOf, citedDocumentsOf, documentName } from '../task/work-o
 import { ErrorState } from '../ui/error-state'
 import { MarkdownProse } from '../ui/markdown-prose'
 import { Skeleton } from '../ui/skeleton'
+import { KitChangeImpact } from './kit-change'
 import { planFiles, splitPlanSections } from './plan-sections'
 import { useNextAction } from './use-next-actions'
 
@@ -54,6 +55,12 @@ function CheckHoldContext({ item }: { item: ActivityItem }) {
   return <CheckStatusList action={action} />
 }
 
+// The change to approved checks comes from the full statement, as the checks do.
+function KitChangeContext({ item }: { item: ActivityItem }) {
+  const { data: action } = useNextAction(item.task.id)
+  return action ? <KitChangeImpact taskId={item.task.id} action={action} /> : <Skeleton className="h-24" />
+}
+
 function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {
   if (planKinds.has(kind))
     return item.spec ? (
@@ -63,6 +70,7 @@ function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {
     )
   if (kind === 'agent_question') return <CheckpointContext item={item} />
   if (kind === 'check_hold') return <CheckHoldContext item={item} />
+  if (kind === 'kit_change') return <KitChangeContext item={item} />
 
   if (kind === 'parked') return <ParkReason item={item} />
   if (kind === 'dispatch_exhausted') return <DispatchFailure item={item} />

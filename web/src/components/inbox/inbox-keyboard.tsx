@@ -19,9 +19,9 @@ export function useShortcutChoice() {
   return useContext(ShortcutChoice)
 }
 
-// Skip reject, close, close_task, cancel and start_over. Other task choices need
+// Skip reject, reject_kit_change, close, close_task, cancel and start_over. Other task choices need
 // permission and an available request contract (DEC-209).
-const destructiveChoices = new Set(['reject', 'close', 'close_task', 'cancel', 'start_over'])
+const destructiveChoices = new Set(['reject', 'reject_kit_change', 'close', 'close_task', 'cancel', 'start_over'])
 
 export function shortcutChoiceId(action: NextAction) {
   // At a check hold only the Merge button can open merge confirmation (DEC-209).

@@ -12,6 +12,7 @@ import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, Task } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { KitChangeImpact } from '../inbox/kit-change'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Disclosure } from '../ui/disclosure'
 import { AttachmentsCard } from './attachments-card'
@@ -45,6 +46,7 @@ const gateKinds: Record<string, true> = {
   merge_conflict: true,
   merge_execution: true,
   check_hold: true,
+  kit_change: true,
 }
 
 // Whether the task is holding at a human gate — the gate card renders (and
@@ -280,7 +282,9 @@ function GenericReviewPanel({
   const tone = gateTone(action.kind)
   const style = toneStyles[tone]
   const Icon = tone === 'alarm' ? TriangleAlert : tone === 'positive' ? GitMerge : UserRound
-  const mergeGate = item.at_merge_gate
+  // A decision on changed checks approves no merge, so the panel does not show
+  // what a merge would approve.
+  const mergeGate = item.at_merge_gate && action.kind !== 'kit_change'
   return (
     <section className={cn('rounded-lg border bg-background', style.card)} aria-label="Human gate">
       <div className={cn('flex flex-wrap items-center gap-3 rounded-t-lg px-4 py-3', style.header)}>
@@ -300,6 +304,7 @@ function GenericReviewPanel({
         {execution && <ExecutionStatusLine state={execution} />}
         {execution && execution.title !== action.label && <ExecutionTitle state={execution} />}
         <CheckStatusList action={action} />
+        <KitChangeImpact taskId={item.task.id} action={action} />
         {execution && <ExecutionFactRows state={execution} routeVariant={routeVariant} />}
         <GateChoices
           taskId={item.task.id}

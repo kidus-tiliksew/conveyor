@@ -5,8 +5,16 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
-Use this playbook to author a repository kit under an approved implementation
-claim. The `conveyor-kit-verify` skill covers execution under a separate verify
+Use this playbook for two kinds of work:
+
+- After a person confirms a requirement, find the criteria that no kit checks,
+  draft a kit, and propose it, as
+  [Draft a kit for confirmed criteria](#draft-a-kit-for-confirmed-criteria)
+  describes. This work reads the repository and edits nothing.
+- Under an approved implementation claim, write or change the kit files, as the
+  sections from [Manifest and selection](#manifest-and-selection) on describe.
+
+The `conveyor-kit-verify` skill covers execution under a separate verify
 claim. Kit outcomes supply evidence; they never grant acceptance or operator
 approval. A manifest's `supports` references route evidence to criteria without
 marking those criteria satisfied.
@@ -19,6 +27,100 @@ and outcome evaluation) and `component-verification-evidence` (the typed
 evidence envelope); DEC-40 and DEC-43. The shipped parser and
 runner live in `internal/verification`, `internal/core/verification.go`, and
 `cmd/conveyor/kit_*.go`. This playbook describes those interfaces.
+
+## Draft a kit for confirmed criteria
+
+Start this work when you see that a person confirmed a requirement or a revision
+of one (DEC-306(2)). A draft, a push, or a pending proposal is not a
+confirmation. Do not wait for a request to start.
+
+### Find the criteria without a check
+
+1. Read the current confirmed version with `get_document`. Record its document
+   ID, its version, and the ID and text of each acceptance criterion.
+2. Read the kits that the repository declares in `.conveyor/kits/manifest.yaml`
+   at the head of its base branch. Note each criterion that a kit pins.
+3. Read the proposals of the workspace:
+   `GET /v1/workspaces/{workspace_id}/verification-kits/proposals`. Follow
+   `offset` until you have read `total` items. When you cannot read them, say so.
+4. Leave out each criterion that an existing kit or a pending proposal covers.
+   Never propose the same check twice. When a person rejected a proposal, read
+   its reason before you draft another.
+5. Map each remaining criterion to concrete steps and to one result that a
+   person can observe. Say so when a criterion has no observable result.
+
+### Write the scenario and the expected result
+
+A person decides on two separate texts (AC-8.5). Write both in plain English for
+a person who has not read the kit. Each text holds 1 to 4,000 characters.
+
+- The **scenario** states what the kit does, step by step.
+- The **expected result** states what the person sees when the check passes.
+
+Put no code, command, file path, credential, or secret value in either text.
+
+An example for a criterion that lets a reader see a proposed check:
+
+> Scenario: Sign in as a reader. Open the proposed check.
+>
+> Expected result: You can read both texts. You see no approval buttons.
+
+Show both texts to the person with the criterion that they check.
+
+### Hand the draft to a task
+
+A draft gives no permission to change a repository. When no pushed commit holds
+the kit, do these steps:
+
+1. Report each criterion that has no check, with its requirement and version.
+2. Give the drafted scenario and expected result to the ordinary task flow. The
+   `conveyor-file-tasks` skill files the task when the person asks for it.
+3. Stop. Only a session with an implementation claim whose approved plan covers
+   the kit can edit the manifest and the kit files.
+
+A separate session verifies the work under its own verify claim.
+
+### Propose a pushed kit
+
+Call `propose_verification_kit` when a pushed commit holds a valid kit and your
+credential has the `propose_documents` permission. Send exactly these arguments:
+
+| Argument | Value |
+| --- | --- |
+| `workspace_id` | The workspace of the repository. |
+| `repository` | The repository name in the workspace. |
+| `source_sha` | The full ID of the pushed commit: 40 lowercase hexadecimal characters. |
+| `kit_id` | The `id` of the kit in the manifest. |
+| `kit_digest` | The digest that `conveyor kit validate` prints for the kit in a clean checkout of that exact commit: 64 lowercase hexadecimal characters. |
+| `scenario` | The scenario, as a text that is not blank. |
+| `expected_result` | The expected result, as a text that is not blank. |
+
+- Never send the hash of a working tree, which starts with
+  `working-tree:sha256:`, in place of the commit or the digest.
+- Read `created`, `id`, and `state` in the answer. When `created` is false, the
+  same proposal already existed. Report its `state`, and do not send a variant to
+  get another decision.
+- On a refusal, read the commit, the digest, and the confirmed version of each
+  pin again. Correct the cause before you send another call.
+- When the commit is not pushed, or the permission or the tool is missing, report
+  what remains. Never report a proposal that Conveyor did not store.
+
+### Leave the decision to a person
+
+A person who can decide gates approves or rejects the proposal on the Workspace
+page (DEC-306(3)). No tool decides it, and a work-order session never decides it.
+Never confirm your own proposal, and never ask another agent to do it.
+
+An approval covers only that proposal and that exact kit content. It does not:
+
+- select the kit for a task
+- accept a criterion, a task, or the evidence of a run
+- permit a later change that weakens the approved checks
+
+A change to an approved kit, exercise, or backing file, or its removal, needs its
+own approval on the task before the merge (REQ-12/AC-12.1). New kits and new
+exercises need none to merge. They join the approved checks only after a person
+approves their scenario (DEC-306(4)).
 
 ## Manifest and selection
 
@@ -39,14 +141,32 @@ Each kit declares these fields:
 | `id`, `name`, `version` | Nonempty kit identity, display name and readable content version. |
 | `description` | Schema 2 only, required: plain text of 1 to 1000 characters after trimming. |
 | `path` | Repository-relative kit root containing committed files. |
-| `governing_pins` | `requirements` and `system_designs` lists of `{document_id, version}` with positive immutable versions. |
+| `governing_pins` | `requirements` list of `{document_id, version}`, `acceptance_criteria` list of `{document_id, version, acceptance_criterion_id}`, and optional `system_designs` list of `{document_id, version}`. Versions are positive and name confirmed versions. |
 | `exercises` | One or more exercise contracts described below. |
 | `ui` | Optional `{argv, port, assets}`; assets are kit-relative paths. |
 
-Automatic selection requires a nonempty set of pins that exactly matches a
-subset of the work order's authoritative document identities, kinds and
-versions. Additional work-order pins are allowed. An unpinned kit or a
-mismatched pin is ineligible, with reasons in the discovery receipt. Invalid
+Pin confirmed requirements and acceptance criteria:
+
+```yaml
+governing_pins:
+  requirements: [{document_id: req-example, version: 3}]
+  acceptance_criteria: [{document_id: req-example, version: 3, acceptance_criterion_id: AC-1.1}]
+```
+
+- Conveyor selects a kit only when every pin governs the task at the pinned
+  version or a newer one (AC-2.5). The task can have more pins than the kit.
+- An `acceptance_criteria` list alone is enough. Such a kit needs no requirement
+  pin and no System Design pin.
+- A criterion pin never stands in for a pin of its requirement, or the other way
+  round. Pin both only when both must govern the task.
+- `system_designs` is optional. Existing design pins keep working until those
+  designs retire (DEC-306(1)). Give a new kit requirement or criterion pins.
+- Pins select the kit. The `supports` list of an exercise selects nothing. It
+  names the criteria that the evidence of the exercise speaks to.
+
+Replace the example IDs with real confirmed IDs and versions. An unpinned kit or
+a pin that does not govern the task makes the kit ineligible, with reasons in the
+discovery receipt. Invalid
 or unavailable content is unresolved, never passed. A verified absent manifest
 is `no_manifest`; it does not waive ordinary verification obligations
 (`req-verification-kits` AC-1.2). Only tasks whose frozen policy enables `verify_stage` enter this
@@ -133,7 +253,7 @@ Write one JSON object, with no duplicate or extra key, to the result path:
 | `run_isolated` | Optional boolean, default `false`. Set `true` when the exercise must not overlap any other exercise, for example because it binds a fixed port or resets shared state. Under `kit verify --parallel N` the runner starts isolated exercises only after every other subject has reported, one at a time in selection order. Omit it otherwise: `false` is not written, so existing contracts keep their digests. |
 | `operations` | Explicit list of every external mutation, or `[]` for none. |
 | `evidence_outputs` | `{type, schema_version: 1, minimum_items}` entries; manifest minima are nonnegative. |
-| `supports` | `{document_id, version, acceptance_criterion_id}` references to ACs in declared requirement pins. |
+| `supports` | `{document_id, version, acceptance_criterion_id}` references. Each one names a criterion of a declared requirement pin, at the same version, or a criterion that the kit pins itself. |
 
 Example with illustrative document IDs; replace the pins with the approved
 contract and commit the referenced executable before local validation:
@@ -149,8 +269,11 @@ kits:
     governing_pins:
       requirements:
         - document_id: req-example
-          version: 1
-      system_designs: []
+          version: 3
+      acceptance_criteria:
+        - document_id: req-example
+          version: 3
+          acceptance_criterion_id: AC-1.1
     exercises:
       - id: read
         description: Runs read.sh against the committed fixture file.
@@ -172,7 +295,7 @@ kits:
             minimum_items: 1
         supports:
           - document_id: req-example
-            version: 1
+            version: 3
             acceptance_criterion_id: AC-1.1
 ```
 
@@ -476,7 +599,8 @@ justified empty set when appropriate. See the `conveyor-kit-verify` execution
 playbook for the registration and coverage wire fields
 (`component-verification-service`).
 
-Script-only kits need no UI. An optional `ui` declares argv, a loopback port
+A kit can be scripts alone, or it can carry its own page (REQ-8). Script-only kits
+need no UI. An optional `ui` declares argv, a loopback port
 from 1 through 65535 and kit-relative assets. `--ui` launches it alongside the
 exercise with interaction permission; it receives `CONVEYOR_KIT_UI_HOST` and
 `CONVEYOR_KIT_UI_PORT`. The UI must bind to that loopback address. The runner
@@ -494,13 +618,26 @@ neither an authenticated operator observation nor proof of API success
 
 ## Validate and deliver
 
-Run `conveyor kit validate <repository-or-manifest-path> --stage verify` with
-repeatable `--pin requirement:<id>:<version>` and
-`--pin system_design:<id>:<version>`. This offline command checks structure,
+Run `conveyor kit validate <repository-or-manifest-path> --stage verify` with a
+`--pin` for each document that governs the task. The flag repeats and takes
+`requirement:<id>:<version>`,
+`acceptance_criterion:<id>:<version>:<criterion-id>`, and
+`system_design:<id>:<version>`. For the example above:
+
+```sh
+conveyor kit validate . --stage verify --pin requirement:req-example:3 --pin acceptance_criterion:req-example:3:AC-1.1
+```
+
+This offline command checks structure,
 paths, committed kit content and selection against caller-supplied pins. It
 does not verify their authority, execute code or contact the server. Draft
 manifest identity is `working-tree:sha256:<hash>`; source revision is separate.
 Uncommitted or ignored kit files cannot produce a committed content digest.
+
+After you push the commit, propose each new kit, as
+[Propose a pushed kit](#propose-a-pushed-kit) describes. Send the digest that
+this command prints for that commit. Do not wait for the decision: selection and
+verification do not need it.
 
 Complete the repository's required Make gates and submit the implementation.
 The verifier later runs the submitted revision under its own claim. Preserve

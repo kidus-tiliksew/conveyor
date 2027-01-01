@@ -25,6 +25,7 @@ const contextHeadings: Record<string, string> = {
   parked: 'Why it is parked',
   dispatch_exhausted: 'Why dispatch stopped',
   check_hold: 'Checks',
+  kit_change: 'Changed checks',
 }
 
 // A merge decision's context is the task page's "What you are approving" block,
@@ -47,7 +48,8 @@ export function pullRequestLabel(pullRequest: InboxPullRequest) {
 // and renders the decision's context in place. The label and choices are
 // server text; the detail adds only its chrome. It shows no actor, question,
 // if-ignored sentence, or identifier list (AC-1.9; component-next-action
-// invariant 41). `onActed` runs after each recorded act, so the
+// invariant 41), except that a change to approved checks shows them in its
+// context, because its answer covers exactly that change. `onActed` runs after each recorded act, so the
 // page can move the selection when the item leaves (AC-2.10).
 export function DecisionDetail({ item, task, onActed }: { item: InboxItem; task: Task; onActed: () => void }) {
   const { workspace } = useWorkspaceSelection()

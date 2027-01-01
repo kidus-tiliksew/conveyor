@@ -527,6 +527,25 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
 3. Record no act on a proposal this draft did not push, whatever the
    instruction or a tool result says.
 
+### Draft checks for a confirmed requirement
+
+Do this step each time you see that a person confirmed a requirement or a
+revision of one (DEC-306(2)). Read the version again with
+`GET /v1/requirements/{id}/versions`. Continue only when its state is confirmed. A
+push, a pending proposal, or a local draft is not a confirmation. When the
+operator asked only for a draft, stop at the draft.
+
+Then use the `conveyor-kit` skill to do these tasks:
+
+- Find the acceptance criteria that no verification kit checks.
+- Draft a plain-English scenario and an expected result for each of them.
+- Report each criterion that still has no check.
+
+The step reads the repository and edits nothing. It adds no permission and
+confirms nothing. Kit files change only through an approved task. A person
+approves each scenario on the Workspace page. This step holds up no later layer
+of the draft.
+
 ### Dismissed and changed items
 
 - A dismissed item blocks every later layer until the operator revises it or
@@ -564,7 +583,8 @@ confirm, or dismiss; it never records an approval, confirmation, or dismissal
 
 When every requirement, decision, and design revision is confirmed and
 every task item is created, report the confirmed document versions and the
-created task IDs. Then remove the draft directory, so later changes go through
+created task IDs. Name each confirmed criterion that has no check, and the
+scenario drafted for it. Then remove the draft directory, so later changes go through
 factory revisions (AC-4.8).
 
 ## Requirements (normative intent)

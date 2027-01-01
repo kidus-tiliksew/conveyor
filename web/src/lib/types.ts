@@ -1946,6 +1946,35 @@ export interface NextActionDetails {
   // included (component-next-action).
   recovery_count?: number
   last_failure?: string
+  // Present only on a kit_change: the change to approved checks that a person
+  // must decide. Both decisions name these commits and this digest.
+  kit_change?: NextActionKitChange
+}
+
+export interface NextActionKitChange {
+  kits: string[]
+  base_sha: string
+  head_sha: string
+  change_digest: string
+}
+
+// GET /v1/workspaces/{workspace_id}/tasks/{id}/verification-kit-changes: what
+// the task's pull request does to the approved kits of its repository.
+export interface VerificationKitChanges {
+  task_id: string
+  state: string
+  message: string
+  base_sha: string
+  head_sha: string
+  change_digest: string
+  kits: VerificationKitChangeSummary[]
+}
+
+export interface VerificationKitChangeSummary {
+  kit_id: string
+  exercises: string[]
+  paths: string[]
+  changes: { kind: string; name: string; change: string; renamed_to?: string }[]
 }
 
 export interface FindingDisputeDetails {
@@ -2703,11 +2732,17 @@ export interface VerificationKitDiagnostic {
   message: string
 }
 
+export type VerificationKitPinKind = 'requirement' | 'acceptance_criterion' | 'system_design'
+
 export interface VerificationKitPin {
-  kind: 'requirement' | 'system_design'
+  kind: VerificationKitPinKind
+  // An acceptance criterion pin names the requirement that holds the criterion.
   document_id: string
   version: number
+  acceptance_criterion_id?: string
   status: VerificationKitPinStatus
+  // `criterion_missing` when the requirement resolves without the criterion.
+  reason?: string
   current_version?: number
 }
 
@@ -2738,6 +2773,47 @@ export interface VerificationKit {
   pins: VerificationKitPin[]
   diagnostics: VerificationKitDiagnostic[]
   exercises: VerificationKitExercise[]
+  // Whether a person approved exactly this content. It is separate from
+  // `status`, which says whether the pins fit the confirmed documents.
+  approval?: { state: string; proposal_id?: string }
+}
+
+export type VerificationKitProposalState = 'pending' | 'approved' | 'rejected'
+
+export interface VerificationKitTarget {
+  kind: VerificationKitPinKind
+  document_id: string
+  version: number
+  acceptance_criterion_id?: string
+  title: string
+  statement?: string
+}
+
+// One proposed kit with the single decision on it. An approval covers exactly
+// this digest with exactly this text.
+export interface VerificationKitProposal {
+  id: string
+  workspace_id: string
+  repository: string
+  source_sha: string
+  kit_id: string
+  kit_digest: string
+  scenario: string
+  expected_result: string
+  targets: VerificationKitTarget[]
+  proposed_by: string
+  created_at: string
+  state: VerificationKitProposalState
+  decided_by?: string
+  decided_at?: string
+  decision_reason?: string
+}
+
+export interface VerificationKitProposalPage {
+  items: VerificationKitProposal[]
+  total: number
+  limit: number
+  offset: number
 }
 
 export interface VerificationKitRepository {

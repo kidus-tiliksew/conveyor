@@ -11,6 +11,7 @@ import type {
 import { cn } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
 import { Badge } from '../ui/badge'
+import { ApprovedScenario } from './verification-kit-proposals'
 
 // One kit in the workspace verification list (component-web-dashboard). Manifest
 // text renders as plain text nodes, never markup (req-verification-kits AC-10.4).
@@ -92,6 +93,7 @@ export function VerificationDiagnostics({ diagnostics }: { diagnostics: Verifica
 }
 
 function pinSummary(pin: VerificationKitPin) {
+  if (pin.reason === 'criterion_missing') return `v${pin.version} · criterion not found`
   switch (pin.status) {
     case 'current':
       return `v${pin.version} · current`
@@ -107,14 +109,15 @@ function pinSummary(pin: VerificationKitPin) {
 function PinLink({ pin }: { pin: VerificationKitPin }) {
   const { workspace } = useWorkspaceSelection()
   const className = 'font-mono text-xs text-primary hover:underline break-all'
-  return pin.kind === 'requirement' ? (
+  // A criterion lives in its requirement, so its pin opens the requirement.
+  return pin.kind !== 'system_design' ? (
     <Link
       to="/w/$workspaceId/requirements"
       params={{ workspaceId: workspace }}
       search={{ requirement: pin.document_id }}
       className={className}
     >
-      {pin.document_id}
+      {[pin.document_id, pin.acceptance_criterion_id].filter(Boolean).join(' ')}
     </Link>
   ) : (
     <Link
@@ -227,6 +230,11 @@ export function VerificationKitRow({ kit }: { kit: VerificationKit }) {
               v{kit.version}
             </span>
             <VerificationKitStatusChip status={kit.status} />
+            {kit.approval && (
+              <Badge variant={kit.approval.state === 'approved' ? 'positive' : 'outline'}>
+                {kit.approval.state === 'approved' ? 'Scenario approved' : 'Scenario not approved'}
+              </Badge>
+            )}
           </span>
           {!open && firstLine && <span className="mt-0.5 block truncate text-xs text-muted">{firstLine}</span>}
         </span>
@@ -242,7 +250,7 @@ export function VerificationKitRow({ kit }: { kit: VerificationKit }) {
             <ul className="space-y-1">
               {kit.pins.map((pin) => (
                 <li
-                  key={`${pin.kind}-${pin.document_id}-${pin.version}`}
+                  key={`${pin.kind}-${pin.document_id}-${pin.acceptance_criterion_id ?? ''}-${pin.version}`}
                   className="flex min-w-0 flex-wrap items-baseline gap-x-2"
                 >
                   <PinLink pin={pin} />
@@ -254,6 +262,11 @@ export function VerificationKitRow({ kit }: { kit: VerificationKit }) {
             </ul>
           )}
         </div>
+        {kit.approval?.state === 'approved' && kit.approval.proposal_id && (
+          <Expandable header={<span className="text-xs font-medium text-muted">Approved scenario</span>}>
+            <ApprovedScenario proposalId={kit.approval.proposal_id} />
+          </Expandable>
+        )}
         {kit.status === 'invalid' && kit.diagnostics.length > 0 ? (
           <VerificationDiagnostics diagnostics={kit.diagnostics} />
         ) : (

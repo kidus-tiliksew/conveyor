@@ -23,6 +23,7 @@ import { Tabs, tabPanelProps } from '../components/ui/tabs'
 import { ArchiveWorkspace } from '../components/workspace/archive-workspace'
 import { Field } from '../components/workspace/field'
 import { MembersSection } from '../components/workspace/members-section'
+import { VerificationKitProposals } from '../components/workspace/verification-kit-proposals'
 import { VerificationKits } from '../components/workspace/verification-kits'
 import { VerificationSettings } from '../components/workspace/verification-settings'
 import {
@@ -432,6 +433,7 @@ export function WorkspacePage() {
                 {tab === 'verification' && (
                   <div className="space-y-4">
                     <VerificationSettings draft={draft} setDraft={setDraft} />
+                    <VerificationKitProposals key={`proposals:${workspace}`} workspace={workspace} />
                     <VerificationKits key={workspace} workspace={workspace} />
                   </div>
                 )}
@@ -513,7 +515,8 @@ export function WorkspacePage() {
                 onRefresh={() => void query.refetch()}
               />
               {workspace && (
-                <div className="mt-4">
+                <div className="mt-4 space-y-4">
+                  <VerificationKitProposals key={`proposals:${workspace}`} workspace={workspace} />
                   <VerificationKits key={workspace} workspace={workspace} />
                 </div>
               )}
