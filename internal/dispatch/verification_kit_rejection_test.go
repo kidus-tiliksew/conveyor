@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,20 @@ func (f *kitMergeFixture) action(t *testing.T) nextaction.NextAction {
 		t.Fatal(err)
 	}
 	return action
+}
+
+// decides reports whether both forms of the next action ask about the change.
+func (f *kitMergeFixture) decides(t *testing.T) bool {
+	t.Helper()
+	full, err := store.ReadNextAction(f.ctx, f.st, f.task.ID, store.NextActionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := f.action(t)
+	if full.Kind != compact.Kind {
+		t.Fatalf("full read %s, compact read %s", full.Kind, compact.Kind)
+	}
+	return full.Kind == nextaction.KindKitChange
 }
 
 func (f *kitMergeFixture) weaken(blob string) {
@@ -71,11 +86,129 @@ func TestKitChangeRecordFollowsTheLatestComparison(t *testing.T) {
 	}
 	pr := f.pr
 	f.pr.Mergeable = "CONFLICTING"
-	step("no evidence", nextaction.KindKitChange, "held", "held", "held")
+	step("no evidence", nextaction.KindMerging, "held", "held", "held", "unread")
+	step("still no evidence", nextaction.KindMerging, "held", "held", "held", "unread")
+	f.untouched(t, "no evidence")
 	f.pr = pr
+	step("evidence again", nextaction.KindKitChange, "held", "held", "held", "unread", "held")
+	if f.action(t).Details.KitChange.ChangeDigest != first {
+		t.Fatal("the same change came back as another one")
+	}
 	f.weaken("1")
-	step("restored", nextaction.KindMerging, "held", "held", "held", "cleared")
-	step("still restored", nextaction.KindMerging, "held", "held", "held", "cleared")
+	step("restored", nextaction.KindMerging, "held", "held", "held", "unread", "held", "cleared")
+	step("still restored", nextaction.KindMerging, "held", "held", "held", "unread", "held", "cleared")
+}
+
+// A comparison without evidence hides the question, which nobody could answer.
+// The merge stays held, and Conveyor compares again by itself when it is the
+// one that merges.
+func TestKitChangeHidesTheQuestionWithoutEvidence(t *testing.T) {
+	for _, mergeApproval := range []bool{false, true} {
+		for name, compare := range map[string]func(*kitMergeFixture) error{
+			"merge": func(f *kitMergeFixture) error {
+				if f.task.MergeApproval {
+					// The guard of a person's merge, without the approval record
+					// that the whole act needs.
+					pr, _ := f.d.ViewPullRequest(f.ctx, "acme/app", "")
+					return f.d.refuseKitChangesLocked(f.person, f.task, mergeAct{operator: &gateOperator}, "acme/app", pr)
+				}
+				return f.merge()
+			},
+			"page read": func(f *kitMergeFixture) error {
+				_, err := f.d.ReadMergeReadiness(f.person, f.task)
+				return err
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/gate %t", name, mergeApproval), func(t *testing.T) {
+				f := newKitMergeFixture(t, false)
+				if mergeApproval {
+					gated := f.task
+					gated.ID, gated.Branch, gated.MergeApproval = "kit-approved", "conveyor/kit-approved", true
+					if err := f.st.CreateTask(f.ctx, gated); err != nil {
+						t.Fatal(err)
+					}
+					f.task = gated
+					f.submitted(t, gated.ID, map[string]any{"number": 7, "base_sha": kitBase, "head_sha": kitHead})
+				}
+				f.d.SubmittedKitChanges(f.ctx, f.task.ID)
+				if !f.decides(t) {
+					t.Fatal("the change does not wait")
+				}
+				decision := f.decision(f.read(t))
+				parents := f.d.CommitParents
+				f.d.CommitParents = func(context.Context, string, string) ([]string, error) { return []string{kitSHA("0"), kitHead}, nil }
+				if err := compare(f); name == "merge" && refusalCode(err) != MergeKitChangesUnreadCode || name != "merge" && err != nil {
+					t.Fatal(err)
+				}
+				f.untouched(t, "no evidence")
+				if f.decides(t) {
+					t.Fatal("the question stays without evidence")
+				}
+				if _, err := f.d.RejectVerificationKitChanges(f.person, f.task, decision); refusalCode(err) != MergeKitChangesUnreadCode {
+					t.Fatalf("rejection: %v", err)
+				}
+				current, err := f.st.GetTask(f.ctx, f.task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if due, _, err := f.d.checkReadRetryDue(f.ctx, current); err != nil || due == mergeApproval {
+					t.Fatalf("a retry is due: %t, %v", due, err)
+				}
+
+				f.d.CommitParents = parents
+				if mergeApproval {
+					_ = compare(f)
+				} else if err := f.d.readAndMergeIfRetryDue(f.ctx, f.task.ID); !errors.Is(err, ErrKitChangeHeld) {
+					t.Fatalf("the retry: %v", err)
+				}
+				f.untouched(t, "evidence again")
+				if !f.decides(t) || f.action(t).Details.KitChange.ChangeDigest != decision.ChangeDigest {
+					t.Fatal("the question did not come back")
+				}
+			})
+		}
+	}
+}
+
+// GitHub can finish a pull request before Conveyor hears of it. The task still
+// reads as approved then, and a rejection must not start a correction.
+func TestKitChangeRejectionAfterGitHubFinished(t *testing.T) {
+	for name, finish := range map[string]func(*kitMergeFixture){
+		"merged": func(f *kitMergeFixture) {
+			f.pr.Merged, f.pr.State, f.pr.MergeCommitSHA = true, "closed", kitTestMerge
+		},
+		"closed": func(f *kitMergeFixture) { f.pr.State = "closed" },
+		"merged between two reads": func(f *kitMergeFixture) {
+			f.pr.MergeCommitSHA = ""
+			f.d.KitPullRequest = func(ctx context.Context, repo string, _ int) (githubtrigger.PullRequest, error) {
+				f.pr.Merged, f.pr.State, f.pr.MergeCommitSHA = true, "closed", kitTestMerge
+				return f.d.ViewPullRequest(ctx, repo, "")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKitMergeFixture(t, false)
+			f.d.Cfg.MaxBounces = 3
+			f.d.SubmittedKitChanges(f.ctx, f.task.ID)
+			decision := f.decision(f.read(t))
+			finish(f)
+			before := eventKinds(t, f.st, f.ctx, f.task.ID)
+			if _, err := f.d.RejectVerificationKitChanges(f.person, f.task, decision); refusalCode(err) != KitChangePullRequestDoneCode {
+				t.Fatal(err)
+			}
+			if after := eventKinds(t, f.st, f.ctx, f.task.ID); !slices.Equal(before, after) {
+				t.Fatalf("wrote %v", after[len(before):])
+			}
+			current, err := f.st.GetTask(f.ctx, f.task.ID)
+			if err != nil || current.State != core.TaskApproved || current.ApprovedHeadSHA != kitHead {
+				t.Fatalf("task %+v, %v", current, err)
+			}
+			jobs, err := f.st.ListJobs(f.ctx, f.task.ID)
+			if err != nil || len(jobs) != 0 {
+				t.Fatalf("jobs %+v, %v", jobs, err)
+			}
+		})
+	}
 }
 
 // One pull request can remove a whole kit, change an exercise, and change a

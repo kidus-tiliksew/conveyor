@@ -124,6 +124,19 @@ func runVerificationKitChanges(t *testing.T, x Fixture) {
 		if action := project(t, task.ID, false); action.Kind != nextaction.KindKitChange || action.Details.KitChange.ChangeDigest != second.Digest() {
 			t.Fatalf("a later change: %+v", action)
 		}
+		// A comparison without evidence hides the change until the next one.
+		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: store.VerificationKitChangeUnreadEvent, Payload: core.JSONPayload(map[string]any{"change_digest": second.Digest()})}))
+		for _, compact := range []bool{false, true} {
+			if action := project(t, task.ID, compact); action.Kind != nextaction.KindMerging {
+				t.Fatalf("without evidence, compact %t: %s", compact, action.Kind)
+			}
+		}
+		recordKitChange(t, x, second)
+		for _, compact := range []bool{false, true} {
+			if action := project(t, task.ID, compact); action.Kind != nextaction.KindKitChange || action.Details.KitChange.ChangeDigest != second.Digest() {
+				t.Fatalf("with evidence again, compact %t: %+v", compact, action)
+			}
+		}
 		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: store.VerificationKitChangeClearedEvent, Payload: core.JSONPayload(map[string]any{"change_digest": second.Digest()})}))
 		if action := project(t, task.ID, true); action.Kind != nextaction.KindMerging {
 			t.Fatalf("after a clean comparison: %s", action.Kind)

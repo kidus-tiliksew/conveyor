@@ -892,10 +892,12 @@ An approved task with such a change waits for a person under either merge gate
 setting. Its next action has the kind `kit_change`. It names each affected kit
 and offers both decisions. `details.kit_change` holds `kits`, `base_sha`,
 `head_sha`, and `change_digest`. Copy only the two commits and the digest into a
-`POST`, which refuses `kits`. A rejection
+`POST`, which refuses `kits`. While the latest comparison is `unavailable`, the
+merge stays held and the next action does not ask this question. A rejection
 counts toward the limit of repeat corrections. At that limit the task waits for
-a person. A rejection of a change that moved, that a person already approved, or
-that Conveyor cannot compare answers 409 and changes nothing.
+a person. A rejection answers 409 and changes nothing when the change moved, when
+a person already approved it, or when Conveyor cannot compare it. It does the
+same when the pull request already merged or closed on GitHub.
 
 `unavailable` means that Conveyor could not read the evidence. It holds the
 merge, and the next read compares again. The reason `merge_result_pending` means

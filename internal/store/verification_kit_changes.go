@@ -26,6 +26,10 @@ const (
 	// VerificationKitChangeClearedEvent records that a comparison no longer
 	// finds the change that the latest observation named.
 	VerificationKitChangeClearedEvent = "verification_kit.change_cleared"
+	// VerificationKitChangeUnreadEvent records that a later comparison lacked
+	// evidence. It hides the change from the person until a comparison succeeds,
+	// and it never says that the change is gone.
+	VerificationKitChangeUnreadEvent = "verification_kit.change_unread"
 	// VerificationKitChangeRejectedEvent is a person's decision that sent the
 	// change back to the agent. It ends the observation, so the same content
 	// needs a new one before a person is asked again.
@@ -34,7 +38,7 @@ const (
 
 // VerificationKitChangeEventKinds are the kinds that decide whether a change
 // to approved kits waits for a person.
-var VerificationKitChangeEventKinds = []string{VerificationKitChangeHeldEvent, VerificationKitChangeClearedEvent, VerificationKitChangeApprovedEvent, VerificationKitChangeRejectedEvent}
+var VerificationKitChangeEventKinds = []string{VerificationKitChangeHeldEvent, VerificationKitChangeClearedEvent, VerificationKitChangeUnreadEvent, VerificationKitChangeApprovedEvent, VerificationKitChangeRejectedEvent}
 
 // ErrVerificationKitChangeActor refuses an approval by anyone but a person.
 var ErrVerificationKitChangeActor = errors.New("only a person can decide a change to an approved verification kit")
@@ -131,8 +135,8 @@ type VerificationKitChangeObservation struct {
 }
 
 // StandingVerificationKitChange returns the change that the latest comparison
-// found, and nil when that comparison found none or a person rejected the
-// change. events are in (at, id) order. A record that lacks a part of its
+// found, and nil when that comparison found none or lacked evidence, or when a
+// person rejected the change. events are in (at, id) order. A record that lacks a part of its
 // identity counts for nothing, because nobody could decide it.
 func StandingVerificationKitChange(events []core.Event) *VerificationKitChangeObservation {
 	var standing *VerificationKitChangeObservation
@@ -144,7 +148,7 @@ func StandingVerificationKitChange(events []core.Event) *VerificationKitChangeOb
 				continue
 			}
 			standing = &found
-		case VerificationKitChangeClearedEvent, VerificationKitChangeRejectedEvent:
+		case VerificationKitChangeClearedEvent, VerificationKitChangeUnreadEvent, VerificationKitChangeRejectedEvent:
 			standing = nil
 		}
 	}
