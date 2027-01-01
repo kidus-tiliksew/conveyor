@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -167,6 +168,53 @@ func TestKitChangeHidesTheQuestionWithoutEvidence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type failingDeadlineStore struct {
+	store.Store
+	failures int
+}
+
+func (s *failingDeadlineStore) RecordCheckStatusDeadline(ctx context.Context, id, head string, deadline time.Time, event core.Event) (bool, error) {
+	if s.failures > 0 {
+		s.failures--
+		return false, errors.New("the deadline write is down")
+	}
+	return s.Store.RecordCheckStatusDeadline(ctx, id, head, deadline, event)
+}
+
+// A read can hide the question and then fail to record the retry. The next
+// read completes it, and further reads add nothing.
+func TestKitChangeRetrySurvivesAFailedWrite(t *testing.T) {
+	f := newKitMergeFixture(t, false)
+	f.d.SubmittedKitChanges(f.ctx, f.task.ID)
+	f.d.CommitParents = func(context.Context, string, string) ([]string, error) { return []string{kitSHA("0"), kitHead}, nil }
+	f.d.Store = &failingDeadlineStore{Store: f.st, failures: 1}
+	due := func() bool {
+		t.Helper()
+		current, err := f.st.GetTask(f.ctx, f.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, _, err := f.d.checkReadRetryDue(f.ctx, current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if _, err := f.d.ReadMergeReadiness(f.person, f.task); err == nil || due() || f.decides(t) {
+		t.Fatalf("the failed write: %v", err)
+	}
+	if _, err := f.d.ReadMergeReadiness(f.person, f.task); err != nil || !due() {
+		t.Fatalf("the next read arranged no retry: %v", err)
+	}
+	written := eventKinds(t, f.st, f.ctx, f.task.ID)
+	if _, err := f.d.ReadMergeReadiness(f.person, f.task); err != nil || !due() {
+		t.Fatal(err)
+	}
+	if again := eventKinds(t, f.st, f.ctx, f.task.ID); !slices.Equal(written, again) {
+		t.Fatalf("a repeated read wrote %v", again[len(written):])
 	}
 }
 

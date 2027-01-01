@@ -958,8 +958,8 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		}
 		// The task's next action reads this record, so it agrees with the
 		// readiness that the same page shows.
-		hidden, err := d.recordKitChanges(ctx, changes)
-		if err == nil && hidden {
+		unread, err := d.recordKitChanges(ctx, changes)
+		if err == nil && unread {
 			err = d.retryHiddenKitChange(ctx, current, changes)
 		}
 		if err != nil {

@@ -892,8 +892,10 @@ An approved task with such a change waits for a person under either merge gate
 setting. Its next action has the kind `kit_change`. It names each affected kit
 and offers both decisions. `details.kit_change` holds `kits`, `base_sha`,
 `head_sha`, and `change_digest`. Copy only the two commits and the digest into a
-`POST`, which refuses `kits`. While the latest comparison is `unavailable`, the
-merge stays held and the next action does not ask this question. A rejection
+`POST`, which refuses `kits`. A submission, a merge attempt, and a merge readiness
+read record what they compare. When the latest of them had no evidence, the next
+action does not ask this question, and the merge stays held. The `GET` above
+records nothing, so it can answer `unavailable` while the question stands. A rejection
 counts toward the limit of repeat corrections. At that limit the task waits for
 a person. A rejection answers 409 and changes nothing when the change moved, when
 a person already approved it, or when Conveyor cannot compare it. It does the

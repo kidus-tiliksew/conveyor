@@ -557,13 +557,22 @@ func (c VerificationKitChanges) unreadFailure() string {
 // retryHiddenKitChange makes Conveyor compare again after a read, not a merge,
 // hid the question of a task that it merges itself. It records the same failed
 // read, deadline and retry as an automatic merge, so the question comes back
-// without a person. A task that a person merges keeps its merge question and
-// compares at that act.
+// without a person. A later read completes a retry that an earlier one failed
+// to record, and a failed read on record already has its deadline. A task that
+// a person merges keeps its merge question and compares at that act.
 func (d *Dispatcher) retryHiddenKitChange(ctx context.Context, task core.Task, changes VerificationKitChanges) error {
 	if !unreadPullRequestApplies(task, mergeAct{}) {
 		return nil
 	}
-	err := d.recordUnreadPullRequest(ctx, task, mergeAct{}, changes.unreadFailure(), changes.refusal(mergeUnchangedMerge))
+	head := store.CheckStatusHead(task)
+	status, err := d.foldCheckStatus(ctx, task.ID, head)
+	if err != nil {
+		return err
+	}
+	if status.ReadFailure != "" && task.CheckStatusDeadline != nil && task.CheckStatusDeadlineHead == head {
+		return d.arrangeCheckReadRetry(ctx, task.ID, nil)
+	}
+	err = d.recordUnreadPullRequest(ctx, task, mergeAct{}, changes.unreadFailure(), changes.refusal(mergeUnchangedMerge))
 	if !errors.Is(err, ErrCheckStatusUnread) {
 		return err
 	}
@@ -576,8 +585,9 @@ func (d *Dispatcher) retryHiddenKitChange(ctx context.Context, task core.Task, c
 //
 // A comparison without evidence is no clean result, and the merge stays held.
 // It still ends the question, because both decision routes refuse until a
-// comparison succeeds. hidden reports that this call ended one that way.
-func (d *Dispatcher) recordKitChanges(ctx context.Context, changes VerificationKitChanges) (hidden bool, err error) {
+// comparison succeeds. unread reports that the record says so, from this call
+// or an earlier one.
+func (d *Dispatcher) recordKitChanges(ctx context.Context, changes VerificationKitChanges) (unread bool, err error) {
 	events, err := d.Store.ListVerificationKitChangeEvents(ctx, []string{changes.TaskID})
 	if err != nil {
 		return false, err
@@ -585,7 +595,8 @@ func (d *Dispatcher) recordKitChanges(ctx context.Context, changes VerificationK
 	standing := store.StandingVerificationKitChange(events[changes.TaskID])
 	if changes.State == KitChangesUnavailable {
 		if standing == nil {
-			return false, nil
+			recorded := events[changes.TaskID]
+			return len(recorded) > 0 && recorded[len(recorded)-1].Kind == store.VerificationKitChangeUnreadEvent, nil
 		}
 		if err := d.Store.AppendEvent(ctx, core.Event{TaskID: changes.TaskID, Kind: store.VerificationKitChangeUnreadEvent, Payload: core.JSONPayload(map[string]any{
 			"repository": changes.Repository, "pull_request": changes.PullRequest, "head_sha": changes.HeadSHA, "change_digest": standing.ChangeDigest, "reason": changes.Reason,
