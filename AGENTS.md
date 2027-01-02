@@ -27,9 +27,10 @@ status lives in the "Roadmap" reference document.
   Do not reintroduce them without confirmed corpus authority.
 - Code comments give the reason for the code in plain English and hold no
   REQ-n, AC-n.m, or DEC-n ID. `// case: <ID>` test-case links stay allowed.
-  The implementer names the served statements in the pull request
-  description. The former specification-section citation convention is
-  retired.
+  The implementer names the served statements in the submission notes
+  (`conveyor submit --notes` or `--notes-file`, or `submission_notes` on
+  `submit_for_review`), not in the pull request description. The former
+  specification-section citation convention is retired.
 - `TODO(phase1)` was the blocking-gap marker; none may remain on the closed
   Phase 1 baseline. `TODO(phase1-followup)` marks accepted deferred work.
 - Build/test: `make build`, `make vet`, `make fmt-check`, `make test`,
@@ -48,16 +49,18 @@ status lives in the "Roadmap" reference document.
   targeted `go test` on touched packages plus `make fmt-check`, `make vet`, and
   `make build` (and touched Playwright specs plus required visual checks when
   `web/` changes), then open the pull request so CI runs the full matrix.
-  Record the CI run URL, attempt, head SHA, and every job's conclusion,
-  including failed attempts. With the merge gate off, Conveyor reads the
+  Reviewers read each job's conclusion in the GitHub checks of the pull
+  request at the reviewed head, so do not copy a CI job table into the pull
+  request body. Record the CI run URL and any failed or repeated attempts on
+  the head in the submission notes. With the merge gate off, Conveyor reads the
   approved head's check status before an automatic merge and holds it on a
   failed or pending check (DEC-200 rule 3). With the merge gate on, the
   operator decides, and no code path reads check status.
 - Automated review bots (such as CodeRabbit): while CI runs, wait for any
   review-bot findings posted before CI finishes and address or answer them.
   Never sleep waiting out a review-bot rate-limit cooldown; if a review bot
-  reports a rate limit on the head, record the rate limit in the pull request
-  body and proceed to `conveyor submit` once CI is green.
+  reports a rate limit on the head, record the rate limit in the submission
+  notes and proceed to `conveyor submit` once CI is green.
 - Run local validation in this repository only through the Make targets
   above. Never run raw `docker compose down` commands here: validation
   resources are removed by ID after their labels and project are rechecked
