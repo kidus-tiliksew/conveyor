@@ -2390,12 +2390,14 @@ export async function dismissSystemDesignVersion(workspace: string, id: string, 
   }>
 }
 export class SystemDesignConflictError extends Error {}
-export function fetchDecisions(workspace: string, signal?: AbortSignal) {
-  return readCorpusPages<import('./types').Decision>(
-    workspaceURL('/v1/decisions', workspace),
-    (decision) => decision.id,
-    signal,
-  )
+// The workspace's decisions. originTaskId asks the server for only the
+// decisions that one task recorded, so a task page reads a few rows instead of
+// every page of the workspace list.
+export function fetchDecisions(workspace: string, signal?: AbortSignal, options: { originTaskId?: string } = {}) {
+  const path = options.originTaskId
+    ? `/v1/decisions?origin_task_id=${encodeURIComponent(options.originTaskId)}`
+    : '/v1/decisions'
+  return readCorpusPages<import('./types').Decision>(workspaceURL(path, workspace), (decision) => decision.id, signal)
 }
 // One decision with its statement, context and rejected alternatives, for
 // the Inbox's decision-proposal detail (req-operator-next-action AC-2.9).

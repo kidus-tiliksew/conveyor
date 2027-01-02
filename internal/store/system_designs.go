@@ -708,7 +708,7 @@ func (m *memory) ListDecisions(ctx context.Context) ([]core.Decision, error) {
 	return out, nil
 }
 
-func (m *memory) ListDecisionPage(ctx context.Context, page PageQuery) ([]core.Decision, int, error) {
+func (m *memory) ListDecisionPage(ctx context.Context, page PageQuery, filter DecisionPageFilter) ([]core.Decision, int, error) {
 	if err := page.Validate(); err != nil {
 		return nil, 0, err
 	}
@@ -717,7 +717,7 @@ func (m *memory) ListDecisionPage(ctx context.Context, page PageQuery) ([]core.D
 	workspace := workspaceOrDefault(ctx, "")
 	selected := []core.Decision{}
 	for key, item := range m.decisions {
-		if key.workspace == workspace {
+		if key.workspace == workspace && (filter.OriginTaskID == "" || item.OriginTaskID == filter.OriginTaskID) {
 			selected = append(selected, item)
 		}
 	}

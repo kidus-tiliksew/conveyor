@@ -351,7 +351,11 @@ var corpusWindowReads = []struct {
 		return corpusWindowLength(rows), total, err
 	}},
 	{"ListDecisionPage", []string{"decisions", "decision_supersession_sweeps"}, "workspace_id=$1", "substring(id from 5)::integer,id", nil, func(ctx context.Context, s *Store) (int, int, error) {
-		rows, total, err := s.ListDecisionPage(ctx, corpusWindowPage)
+		rows, total, err := s.ListDecisionPage(ctx, corpusWindowPage, store.DecisionPageFilter{})
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListDecisionPage", []string{"decisions", "decision_supersession_sweeps"}, "workspace_id=$1 AND origin_task_id=$2", "substring(id from 5)::integer,id", []any{"task-a"}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListDecisionPage(ctx, corpusWindowPage, store.DecisionPageFilter{OriginTaskID: "task-a"})
 		return corpusWindowLength(rows), total, err
 	}},
 	{"ListRequirementPageDrift", []string{"repository_drift"}, "", "", nil, func(ctx context.Context, s *Store) (int, int, error) {
@@ -595,7 +599,7 @@ func TestPostgresCorpusWindowIntegration(t *testing.T) {
 			return len(rows), total, err
 		}},
 		{"ListDecisionPage", func(ctx context.Context) (int, int, error) {
-			rows, total, err := st.ListDecisionPage(ctx, page)
+			rows, total, err := st.ListDecisionPage(ctx, page, store.DecisionPageFilter{})
 			return len(rows), total, err
 		}},
 	} {
