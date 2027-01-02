@@ -41,6 +41,7 @@ import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Disclosure } from '../ui/disclosure'
 import { MarkdownProse } from '../ui/markdown-prose'
+import { CollapsibleBlock } from './collapsible-block'
 import { ImplementationEntry, JobProgress, ReportBody } from './implementation-entry'
 import { hasInterruptedReviewRecovery, InterruptedReviewRecoveryCard } from './interrupted-review-recovery-card'
 import { logoAssets } from './model-logo-assets'
@@ -73,7 +74,6 @@ import {
   usePersonResolver,
 } from './run-by'
 import { LiveRuntime, RuntimeDisclosure } from './runtime-disclosure'
-import { useCollapsibleContent } from './use-collapsible-content'
 import { useTaskAudit } from './use-task-detail'
 import { isHistoryRestart, useTaskHistory } from './use-task-history'
 import { VerificationEntry } from './verification-entry'
@@ -820,7 +820,27 @@ function TimelineRow({
             )}
             <time className="ml-auto text-[11px] text-faint">{absoluteTime(intervention.at)}</time>
           </div>
-          {intervention.comment && <p className="mt-2 text-sm leading-6 text-foreground/85">{intervention.comment}</p>}
+          {intervention.comment && (
+            <div className="mt-2" data-decision-comment>
+              {/* A person's own words and verification feedback keep their line
+                  breaks and print as plain text, never as Markdown. Long
+                  feedback folds to about five lines so the timeline stays easy
+                  to follow. The card is translucent, so the fold fades the text
+                  itself instead of laying a colour over it. */}
+              <CollapsibleBlock
+                limit={120}
+                fade="mask"
+                moreLabel="Show full feedback"
+                lessLabel="Show less"
+                toggleClassName="mt-1 inline-flex min-h-8 items-center gap-1 rounded text-xs font-medium text-primary hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                iconClassName="size-3.5"
+              >
+                <p className="whitespace-pre-wrap text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]">
+                  {intervention.comment}
+                </p>
+              </CollapsibleBlock>
+            </div>
+          )}
           {returnedForChanges && <p className="mt-1.5 text-xs text-muted">{changesComposerHint}</p>}
         </div>
       </li>
@@ -1300,43 +1320,22 @@ function SeatProgress({ progress }: { progress: string }) {
 // small per-seat toggle shown only when the text actually overflows. State is
 // session-local and independent per seat.
 function SeatNote({ seat, taskId }: { seat: PanelSeat; taskId: string }) {
-  const [expanded, setExpanded] = useState(false)
-  const collapse = useCollapsibleContent(128, expanded)
-  const viewportID = useId()
-
   return (
     <div className="min-w-0">
-      <div className="relative min-w-0">
-        <div id={viewportID} ref={collapse.viewportRef} style={collapse.viewportStyle} className="min-w-0">
-          {/* Long paths and identifiers break anywhere; fenced code keeps its own scroll box. */}
-          <MarkdownProse className="markdown-demoted text-sm [overflow-wrap:anywhere]">
-            {seat.review!.feedback.trim()}
-          </MarkdownProse>
-        </div>
-        {collapse.clamped && (
-          <div
-            aria-hidden="true"
-            className={cn('spec-overflow-shadow pointer-events-none absolute inset-x-0 bottom-0', collapse.fadeClass)}
-          />
-        )}
-      </div>
-      {collapse.collapsible && (
-        <button
-          type="button"
-          aria-controls={viewportID}
-          aria-expanded={expanded}
-          aria-label={`${expanded ? 'Collapse' : 'Expand'} seat ${seat.seat} notes`}
-          className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:text-primary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? (
-            <ChevronUp aria-hidden="true" className="size-3" />
-          ) : (
-            <ChevronDown aria-hidden="true" className="size-3" />
-          )}
-          {expanded ? 'Less' : 'More'}
-        </button>
-      )}
+      <CollapsibleBlock
+        limit={128}
+        fade="surface"
+        moreLabel="More"
+        lessLabel="Less"
+        toggleName={(expanded) => `${expanded ? 'Collapse' : 'Expand'} seat ${seat.seat} notes`}
+        toggleClassName="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:text-primary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+        iconClassName="size-3"
+      >
+        {/* Long paths and identifiers break anywhere; fenced code keeps its own scroll box. */}
+        <MarkdownProse className="markdown-demoted text-sm [overflow-wrap:anywhere]">
+          {seat.review!.feedback.trim()}
+        </MarkdownProse>
+      </CollapsibleBlock>
       {seat.review?.truncatedEventId && (
         <div className="text-xs text-muted">
           <AuditDisclosure
