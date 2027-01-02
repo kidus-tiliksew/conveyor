@@ -42,6 +42,16 @@ execution plan. When a task needs no plan, describe the observable result and
 what must stay the same. A warning about length or implementation detail refuses
 no task.
 
+Choose a plan or a short description by the task's decision mode. A task's own
+mode comes first, then its crate's mode, then the workspace mode. In Ask mode,
+attach a plan that holds the choices the person settled. In Auto mode, attach a
+plan for settled architecture and fixed limits only. In Product-only mode, file a
+short outcome with checks a person can observe, and ask no technical question.
+When nothing technical is settled, attach no plan. Read the plan state that the
+server returns after filing, and promise no result. After filing, read each task
+back and report every gap before you delete a local list. The playbook sections
+"Choose a plan or a short description" and "After filing" have the full rules.
+
 People who never saw the filing session read the description:
 attribute actions and observations to people by name, never personal host aliases,
 SSH config names, home-directory paths, or IP addresses. In the plan, carry

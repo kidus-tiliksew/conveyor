@@ -156,8 +156,9 @@ func crateBranchesTx(ctx context.Context, tx pgx.Tx, workspaceID string) ([]stri
 }
 
 // UpdateCrate implements store.CrateStore. The crate row lock serializes the
-// edit with a join and with intake, which read the crate FOR SHARE, so a
-// closed crate never gains a task (component-crates invariant 6).
+// edit with a join and with intake, which lock the crate FOR NO KEY UPDATE,
+// so a closed crate never gains a task (component-crates invariant 6), and a
+// crate never takes a branch while a task from a second repository joins.
 func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePatch) (store.Crate, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "UpdateCrate")
 	actor, err := store.RequireActor(ctx)
@@ -202,6 +203,18 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 			}
 			now := time.Now()
 			next, kind, payload := store.ApplyCratePatch(current, patch, now)
+			if next.Branch != nil && (current.Branch == nil || *current.Branch != *next.Branch) {
+				// Every join holds the crate row lock that this edit holds,
+				// so this read sees each committed member and no new one
+				// arrives before the commit.
+				repos, err := crateRepositoriesTx(ctx, tx, workspaceID, id)
+				if err != nil {
+					return err
+				}
+				if err := store.CheckCrateBranchRepositories(id, next.Branch, repos); err != nil {
+					return err
+				}
+			}
 			if patch.ConsolidationTaskID != nil {
 				memberOf, err := lockTaskMembershipTx(ctx, tx, workspaceID, *patch.ConsolidationTaskID)
 				if err != nil {
@@ -637,8 +650,9 @@ func (s *Store) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, e
 // moveTaskCrate changes tasks.crate_id and, when invariant 40 applies,
 // base_branch, then appends one task event (component-crates invariants 1, 2,
 // 8, and 40; req-crates AC-2.2, AC-2.3, AC-4.1, AC-7.2; DEC-155(7)).
-// The crate is locked FOR SHARE before the task row FOR UPDATE so a concurrent
-// crate edit that locks the crate then members cannot deadlock with a join.
+// The crate is locked FOR NO KEY UPDATE before the task row FOR UPDATE so a
+// concurrent crate edit that locks the crate then members cannot deadlock
+// with a join.
 // changed is set inside the transaction function and read only after the
 // transaction commits, so a retried or rolled-back attempt never reports it.
 func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
@@ -674,6 +688,15 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 		}
 		if current.String == crateID {
 			return nil
+		}
+		if crateID != "" && crateBranch != nil {
+			repos, err := crateRepositoriesTx(ctx, tx, workspaceID, crateID)
+			if err != nil {
+				return err
+			}
+			if err := store.CheckCrateJoinRepository(crateID, crateBranch, repos, repo); err != nil {
+				return err
+			}
 		}
 		payload := store.TaskCrateMovePayload{TaskID: taskID, CrateID: crateID, LeftCrateID: current.String}
 		if crateID != "" && crateBranch != nil {
@@ -711,14 +734,19 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 	return task, changed, nil
 }
 
-// lockJoinableCrateTx reads the crate FOR SHARE, which waits for a close
-// that holds the row and then reads its committed state, and refuses a crate
-// that is missing, in another workspace, or closed (component-crates
-// invariants 3, 6, and 7). It returns the crate's branch for join retargets.
+// lockJoinableCrateTx locks the crate FOR NO KEY UPDATE, which waits for a
+// close or another join that holds the row and then reads its committed
+// state, and refuses a crate that is missing, in another workspace, or closed
+// (component-crates invariants 3, 6, and 7). It returns the crate's branch
+// for join retargets and for the single repository check. The lock is
+// exclusive so two first joins from different repositories cannot both read
+// an empty crate and both commit. It is taken at once and never upgraded from
+// a shared lock, which could deadlock two joins. It still allows the FOR KEY
+// SHARE lock that a task row's crate reference takes.
 func lockJoinableCrateTx(ctx context.Context, tx pgx.Tx, workspaceID, crateID string) (*string, error) {
 	var state string
 	var branch pgtype.Text
-	err := tx.QueryRow(ctx, `SELECT state, branch FROM crates WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspaceID, crateID).Scan(&state, &branch)
+	err := tx.QueryRow(ctx, `SELECT state, branch FROM crates WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, crateID).Scan(&state, &branch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, &store.CrateNotFoundError{ID: crateID}
 	}
@@ -897,6 +925,27 @@ func crateRequirementIDsTx(ctx context.Context, q crateQuerier, workspaceID, cra
 	return ids, rows.Err()
 }
 
+// crateRepositoriesTx reads at most store.CrateRepositoryLimit distinct
+// repository names of the crate's tasks in every state. The caller holds the
+// crate row lock that every join takes, and the statement starts after that
+// lock, so it reads every committed member.
+func crateRepositoriesTx(ctx context.Context, tx pgx.Tx, workspaceID, crateID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT repo_name FROM tasks WHERE workspace_id=$1 AND crate_id=$2 ORDER BY repo_name LIMIT $3`, workspaceID, crateID, store.CrateRepositoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var repos []string
+	for rows.Next() {
+		var repo string
+		if err := rows.Scan(&repo); err != nil {
+			return nil, err
+		}
+		repos = append(repos, repo)
+	}
+	return repos, rows.Err()
+}
+
 func crateMembersTx(ctx context.Context, tx pgx.Tx, workspaceID, crateID string) ([]store.CrateMember, error) {
 	rows, err := tx.Query(ctx, `SELECT id, state FROM tasks WHERE workspace_id=$1 AND crate_id=$2`, workspaceID, crateID)
 	if err != nil {
@@ -938,7 +987,8 @@ func lockTaskMembershipTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID st
 }
 
 // lockIntakeCrateTx takes the crate locks of one creation and checks its
-// branch choice under them. An ordinary join reads the crate FOR SHARE. A
+// repository and branch choice under them. An ordinary join locks the crate
+// FOR NO KEY UPDATE. A
 // consolidation task writes the crate's link later in this transaction, so it
 // reads the crate FOR UPDATE at once: upgrading a shared lock could deadlock
 // with another creation. A stated branch then takes the workspace
@@ -963,8 +1013,15 @@ func lockIntakeCrateTx(ctx context.Context, tx pgx.Tx, task core.Task) (*store.C
 			return nil, &store.CrateClosedError{ID: crateID}
 		}
 		consolidated = &crate
+		if err := checkIntakeCrateRepositoryTx(ctx, tx, task, crate.Branch); err != nil {
+			return nil, err
+		}
 	case crateID != "":
-		if _, err := lockJoinableCrateTx(ctx, tx, task.Workspace, crateID); err != nil {
+		branch, err := lockJoinableCrateTx(ctx, tx, task.Workspace, crateID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkIntakeCrateRepositoryTx(ctx, tx, task, branch); err != nil {
 			return nil, err
 		}
 	}
@@ -986,6 +1043,20 @@ func lockIntakeCrateTx(ctx context.Context, tx pgx.Tx, task core.Task) (*store.C
 		return nil, err
 	}
 	return consolidated, nil
+}
+
+// checkIntakeCrateRepositoryTx refuses a new task from a second repository
+// in a crate with a branch. The caller holds the crate row lock.
+func checkIntakeCrateRepositoryTx(ctx context.Context, tx pgx.Tx, task core.Task, branch *string) error {
+	if branch == nil {
+		return nil
+	}
+	crateID := task.TaskCrateID()
+	repos, err := crateRepositoriesTx(ctx, tx, task.Workspace, crateID)
+	if err != nil {
+		return err
+	}
+	return store.CheckCrateJoinRepository(crateID, branch, repos, task.Repo)
 }
 
 // linkCrateConsolidationTx writes the new task as the crate's consolidation

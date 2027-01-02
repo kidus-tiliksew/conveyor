@@ -497,6 +497,74 @@ func TestCrateRouteRefusalsRecordNothing(t *testing.T) {
 	}
 }
 
+// taskInRepo stores a task of repo, in crateID when it is not empty.
+func (f *crateFixture) taskInRepo(t *testing.T, repo, crateID string) core.Task {
+	t.Helper()
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: repo, Title: "Crate task", Body: "Crate task.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: "main"}
+	task.Branch = "conveyor/task-" + task.ID
+	if crateID != "" {
+		task.Crate = &core.TaskCrate{ID: crateID}
+	}
+	if err := f.store.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// TestCrateSingleRepositoryRoutes: a crate with a branch holds tasks from one
+// repository. A branch edit on a mixed crate, a join, and a move from a second
+// repository answer 409 crate_repository_conflict with a next step and
+// change nothing. Same repository acts and crates without a branch still work.
+func TestCrateSingleRepositoryRoutes(t *testing.T) {
+	f := newCrateFixture(t)
+	branched := f.createCrate(t, f.editor, map[string]any{"name": "API only", "branch": "crate/api-only"})
+	mixed := f.createCrate(t, f.editor, map[string]any{"name": "Mixed"})
+	f.taskInRepo(t, "api", branched.ID)
+	f.taskInRepo(t, "api", mixed.ID)
+	moving := f.taskInRepo(t, "ui", mixed.ID)
+	loose := f.taskInRepo(t, "ui", "")
+	before := f.recorded(t)
+	for _, tc := range []struct {
+		name, method, path string
+		body               any
+		crateID            string
+	}{
+		{"branch on a mixed crate", http.MethodPatch, "/v1/crates/" + mixed.ID, map[string]any{"branch": "crate/mixed"}, mixed.ID},
+		{"join from a second repository", http.MethodPut, "/v1/tasks/" + loose.ID + "/crate", map[string]any{"crate_id": branched.ID}, branched.ID},
+		{"move from a second repository", http.MethodPut, "/v1/tasks/" + moving.ID + "/crate", map[string]any{"crate_id": branched.ID}, branched.ID},
+	} {
+		status, raw := f.do(t, f.editor, tc.method, tc.path, tc.body)
+		payload := crateErrorCode(t, raw)
+		if status != http.StatusConflict || payload["error"] != "crate_repository_conflict" || payload["crate_id"] != tc.crateID {
+			t.Fatalf("%s: status=%d body=%s", tc.name, status, raw)
+		}
+		if message := payload["message"]; !strings.Contains(message, "api") || !strings.Contains(message, "ui") || !strings.Contains(message, "Conveyor changed nothing") {
+			t.Fatalf("%s: message %q names no repositories or outcome", tc.name, message)
+		}
+	}
+	if after := f.recorded(t); after != before {
+		t.Fatalf("repository refusals recorded state:\nbefore %s\nafter  %s", before, after)
+	}
+	if task, err := f.store.GetTask(f.ctx, moving.ID); err != nil || task.BaseBranch != "main" || task.TaskCrateID() != mixed.ID {
+		t.Fatalf("refused move changed the task: %+v %v", task, err)
+	}
+
+	// Same repository acts and a crate without a branch keep working.
+	if status, raw := f.do(t, f.editor, http.MethodPut, "/v1/tasks/"+loose.ID+"/crate", map[string]any{"crate_id": mixed.ID}); status != http.StatusOK {
+		t.Fatalf("join of a crate without a branch status=%d body=%s", status, raw)
+	}
+	apiLoose := f.taskInRepo(t, "api", "")
+	if status, raw := f.do(t, f.editor, http.MethodPut, "/v1/tasks/"+apiLoose.ID+"/crate", map[string]any{"crate_id": branched.ID}); status != http.StatusOK {
+		t.Fatalf("same repository join status=%d body=%s", status, raw)
+	}
+	if status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+branched.ID, map[string]any{"branch": "crate/api-only-2"}); status != http.StatusOK {
+		t.Fatalf("branch change on a crate for one repository status=%d body=%s", status, raw)
+	}
+	if status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+mixed.ID, map[string]any{"branch": nil}); status != http.StatusOK {
+		t.Fatalf("branch clear on a mixed crate status=%d body=%s", status, raw)
+	}
+}
+
 func TestCrateRoutesRequireCreateTasks(t *testing.T) {
 	f := newCrateFixture(t)
 	crate := f.createCrate(t, f.editor, map[string]any{"name": "Guarded"})

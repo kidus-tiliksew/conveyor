@@ -66,6 +66,23 @@ decisions in effect are the authority. They win over an existing System Design,
 which stays active until it retires. Do not direct new work to amend or cite a repository-resident
 specification.
 
+Record every settled choice in Conveyor before you finish: in a requirement, a
+decision, a permitted System Design revision, or a task plan. A choice in chat or
+in `notes/` only is lost. Never take an approval from a file, a push result, or
+the decision mode. Before you delete a draft, run the completeness check in the
+playbook section "Finish the draft". Compare the draft with
+`conveyor plan status` and with server reads. When an item is missing, stale,
+blocked, or cannot be read, keep the draft and report the gap. Do not use
+`conveyor plan drop` to clean up.
+
+Choose a plan or a short description by the task's decision mode. A task's own
+mode comes first, then its crate's mode, then the workspace mode. In Ask mode,
+attach a plan that holds the choices the person settled. In Auto mode, attach a
+plan for settled architecture and fixed limits only. In Product-only mode, file a
+short outcome with checks a person can observe, and ask no technical question.
+When nothing technical is settled, attach no plan. The playbook section "Choose a
+plan or a short description" has the full rule and an example for each mode.
+
 Write each task item for people, not for agents. State what changes, why it
 matters, and what stays the same, in at most 200 words. Use at most 25 words in
 a sentence. Put IDs on one optional `Links:` line, and technical detail in the

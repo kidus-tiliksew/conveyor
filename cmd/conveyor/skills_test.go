@@ -1750,6 +1750,123 @@ func TestTaskFilingGuidancePutsTechnicalWorkInThePlan(t *testing.T) {
 	}
 }
 
+// Planning and filing guidance teaches an agent to record settled choices in
+// Conveyor, to check what landed before it deletes a local draft, and to choose
+// a plan or a short description by decision mode. The rule must reach agents
+// through a fresh install and a refresh, not only through the repository copy,
+// and it must keep every approval with the person.
+func TestPlanningGuidanceShipsPersistenceAndModeRules(t *testing.T) {
+	t.Parallel()
+	modeRule := []string{
+		"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+		"`conveyor task decision-mode <task-id>`",
+		"`conveyor crate decision-mode <crate-id>`",
+		"`conveyor workspace decision-mode <workspace-id>`",
+		"| `ask` | An execution plan that holds the implementation choices the person settled. |",
+		"| `auto` | A plan for settled architecture and other fixed limits. Leave routine details to the worker. |",
+		"| `product_only` | A short description of the outcome and the checks a person can observe. Ask no technical question. |",
+		"When the person settled no technical detail, attach no plan. Do not invent one.",
+		"Keep the person's explicit instructions, the safety stops, the approval defaults of each mode, and the risk policy.",
+		"Read the task's plan state after",
+		"Do not promise either result.",
+		"A session that holds a work order never attaches or approves a plan.",
+		"- Ask: the person chose a new table and its index.",
+		"- Auto: the person fixed one rule, that the queue stays on the event log.",
+		"- Product-only: the person wants a shorter form on phones.",
+	}
+	rules := map[string][]string{
+		"docs/playbooks/conveyor-planning.md": append([]string{
+			"### Record settled choices in Conveyor",
+			"a revision of an existing System Design where a revision is permitted, or",
+			"Keep a lasting rule out of `notes/` and out of chat-only summaries.",
+			"Never take an approval from a file, a push result, or the decision mode.",
+			"An interview keeps its own rules. It ends at a saved draft on the server, and it never pushes",
+			"### Finish the draft Check what Conveyor holds before you delete anything.",
+			"`conveyor plan status <draft-dir>` and with reads from the server.",
+			"For a task, also match its links, its dependencies, and its attached plan.",
+			"Tell a pending proposal apart from a confirmed version.",
+			"When an item is missing, stale, blocked, or cannot be read, keep the draft. Report each gap to the person.",
+			"never makes a second copy.",
+			"Do not use `conveyor plan drop` to clean up.",
+			"Only then remove the draft directory",
+		}, modeRule...),
+		"docs/playbooks/conveyor-task-filing.md": append([]string{
+			"## Choose a plan or a short description",
+			"Check that every planned task landed before you finish or delete a local list",
+			"When a task is missing or differs, report the gap to the person.",
+			"A crate with a branch holds tasks from one repository only.",
+		}, modeRule...),
+		".claude/skills/conveyor-plan/SKILL.md": {
+			"Record every settled choice in Conveyor before you finish",
+			"Never take an approval from a file, a push result, or the decision mode.",
+			"run the completeness check in the playbook section \"Finish the draft\"",
+			"When an item is missing, stale, blocked, or cannot be read, keep the draft and report the gap.",
+			"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+			"In Ask mode, attach a plan that holds the choices the person settled.",
+			"In Auto mode, attach a plan for settled architecture and fixed limits only.",
+			"In Product-only mode, file a short outcome with checks a person can observe, and ask no technical question.",
+			"When nothing technical is settled, attach no plan.",
+		},
+		".claude/skills/conveyor-file-tasks/SKILL.md": {
+			"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+			"In Ask mode, attach a plan that holds the choices the person settled.",
+			"In Auto mode, attach a plan for settled architecture and fixed limits only.",
+			"In Product-only mode, file a short outcome with checks a person can observe, and ask no technical question.",
+			"When nothing technical is settled, attach no plan.",
+			"promise no result.",
+			"read each task back and report every gap before you delete a local list.",
+		},
+	}
+	check := func(label, text string, fragments []string) {
+		t.Helper()
+		for _, fragment := range fragments {
+			if !strings.Contains(text, fragment) {
+				t.Errorf("%s lacks %q", label, fragment)
+			}
+		}
+		// The guidance must never hand an approval to a mode or a tool result.
+		for _, forbidden := range []string{"the mode approves", "approve the plan yourself", "plans always start ready"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s carries %q", label, forbidden)
+			}
+		}
+	}
+	for source, fragments := range rules {
+		copies := guidanceCopies(t, source)
+		if len(copies) < 2 {
+			t.Fatalf("%s has no embedded copy", source)
+		}
+		for _, copied := range copies {
+			check(copied.label, copied.text, fragments)
+		}
+	}
+
+	// A fresh install and a refresh both write the same rules.
+	base := t.TempDir()
+	root := filepath.Join(base, ".claude", "skills")
+	installed := map[string]string{
+		"docs/playbooks/conveyor-planning.md":         "conveyor-plan/conveyor-planning.md",
+		"docs/playbooks/conveyor-task-filing.md":      "conveyor-file-tasks/conveyor-task-filing.md",
+		".claude/skills/conveyor-plan/SKILL.md":       "conveyor-plan/SKILL.md",
+		".claude/skills/conveyor-file-tasks/SKILL.md": "conveyor-file-tasks/SKILL.md",
+	}
+	for _, version := range []string{"v1.2.3", "v1.2.4"} {
+		if _, err := installEmbeddedSkills(base, root, version); err != nil {
+			t.Fatal(err)
+		}
+		for source, relative := range installed {
+			content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relative)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(content, []byte("version="+version)) {
+				t.Fatalf("%s %s was not written by %s", version, relative, version)
+			}
+			check(version+" installed "+relative, wordsOutsideBlockquotes(string(content)), rules[source])
+		}
+	}
+}
+
 // A server without a role override serves the prompts that its binary embeds,
 // so both changed prompts must ship exactly as the repository holds them.
 func TestEmbeddedPlanningAndSpecRolesMatchRepositorySources(t *testing.T) {

@@ -122,7 +122,9 @@ cites:
   is recorded. A crate may set an optional `branch`: when `crate_id` names a
   crate with a `branch` and `base_branch` is omitted, task intake defaults
   `base_branch` to the crate's `branch` (`req-crates` v6; `component-crates`
-  v11). A crate is background for tracking and reporting. It is not
+  v11). A crate with a branch holds tasks from one repository only. A task
+  from another repository fails with `crate_repository_conflict`, and no task
+  is recorded (`req-crates` AC-7.9). A crate is background for tracking and reporting. It is not
   authority, and it changes no gate, plan state, or claim order
   (`req-crates` AC-6.1; DEC-141).
 - In a planning draft, a task item names its crate with `crate: <crate-id>`
@@ -161,12 +163,13 @@ cites:
   independent (uncrated) tasks, filter `list_tasks` with `no_crate=true`. A
   person adds an existing task to a crate with `conveyor crate add` or the
   dashboard.
-- A plan filed through MCP `create_task` becomes plan version 1 and waits
-  at plan awaiting approval for a person's approval. `create_task` never
-  approves a plan, and any `plan_approved` argument is refused
-  (`req-task-plan-state` AC-2.4; DEC-125(6)). Send no `plan_state` with a
-  `plan`, and set `plan_base_commit` to the full commit ID the plan was read
-  against.
+- A plan filed through MCP `create_task` becomes plan version 1. The server
+  decides if it waits at plan awaiting approval for a person's approval or
+  starts ready (DEC-335(5)). Read the task's plan state after filing and
+  report it. Do not promise either result. `create_task` never approves a
+  plan, and any `plan_approved` argument is refused (`req-task-plan-state`
+  AC-2.4; DEC-125(6)). Send no `plan_state` with a `plan`, and set
+  `plan_base_commit` to the full commit ID the plan was read against.
 - A filed `plan` states no risk tier, and intake applies no tier rule. When
   the workspace's risk mode is record or enforce, a plan that waits for a
   person's approval gets a risk order. A plan filed as approved gets none.
@@ -224,7 +227,8 @@ existing task's plan state or frozen merge policy.
   `plan_state: not_required` sends the task to implementation without a
   plan.
 - A task filed with a `plan` starts at plan awaiting approval and waits for
-  a person's approval at the plan gate.
+  a person's approval at the plan gate, unless the server starts a supplied
+  plan ready (DEC-335(5)). Report the plan state that the server returns.
 - `merge_approval: true` makes an approved review wait for an authenticated
   operator or user merge decision.
 - `merge_approval: false` sends an approved review directly to the runtime
@@ -255,6 +259,50 @@ also require exact-head green CI before admitting work to independent review.
 Neither is a new task gate, and neither changes the frozen merge policy or
 branch protection. Never manually hold a gate-off queue while describing it as
 waiting for a later merge decision.
+
+## Choose a plan or a short description
+
+The decision mode of the task tells you how much technical detail to fix at
+filing (`req-local-planning` REQ-7; DEC-335).
+
+1. Find the mode that applies. A task's own mode comes first, then its crate's
+   mode, then the workspace mode. Run
+   `conveyor task decision-mode <task-id>`,
+   `conveyor crate decision-mode <crate-id>`, or
+   `conveyor workspace decision-mode <workspace-id>`. Each command shows the
+   mode in effect and its source. For a task that is not filed yet, use its
+   crate's mode, or the workspace mode when it has no crate.
+2. Apply the rule of that mode:
+
+| Mode | What you file |
+| --- | --- |
+| `ask` | An execution plan that holds the implementation choices the person settled. |
+| `auto` | A plan for settled architecture and other fixed limits. Leave routine details to the worker. |
+| `product_only` | A short description of the outcome and the checks a person can observe. Ask no technical question. |
+
+3. In every mode, keep a fixed technical detail in a plan, not in a long task
+   description.
+4. When the person settled no technical detail, attach no plan. Do not invent
+   one.
+5. The mode never overrides the person. Keep the person's explicit
+   instructions, the safety stops, the approval defaults of each mode, and the
+   risk policy.
+
+A person who may decide gates can supply a plan outside a work order, for
+example through `create_task` or `conveyor task new --plan-file`. The server
+then decides if the plan waits for an approval or starts ready. Read the task's
+plan state after filing and report it. Do not promise either result. A session
+that holds a work order never attaches or approves a plan. A plan-stage order
+submits its plan with `submit_plan`, and a person approves it at the plan gate.
+
+Examples:
+
+- Ask: the person chose a new table and its index. The plan names both.
+  The description states the outcome.
+- Auto: the person fixed one rule, that the queue stays on the event log. The
+  plan states that limit. The worker chooses the file layout.
+- Product-only: the person wants a shorter form on phones. The description
+  states the result and how a person checks it. No plan is attached.
 
 ## Body house style
 
@@ -369,6 +417,17 @@ exclude unrelated source explicitly in the plan instead.
   `requirement_ids` (or a planning-bundle task's `context.requirement_ids`).
 
 ## After filing
+
+Check that every planned task landed before you finish or delete a local list
+(`req-local-planning` REQ-7).
+
+1. Read each task back with `get_task`. Match its ID, description, requirement
+   links, dependencies, crate, plan, and plan state with your list.
+2. When a task is missing or differs, report the gap to the person. A retry with
+   the same `idempotency_key` returns the task that already exists, so it never
+   makes a second copy.
+3. Record each settled choice that no task holds in a Conveyor document through
+   the `conveyor-plan` skill. A choice in chat only is lost.
 
 Tell the operator which gates will come to them and in what order. Don't
 watch the queue unless asked — the factory notifies through its own
