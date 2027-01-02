@@ -49,13 +49,22 @@ func (s *Store) beginWith(ctx context.Context, options pgx.TxOptions) (pgx.Tx, e
 	if err != nil {
 		return nil, translateDriverError(err)
 	}
+	if options.AccessMode == pgx.ReadOnly {
+		// A read-only transaction cannot lock a row. It checks the token
+		// without the lock, as its reads change nothing.
+		return s.checkedTxWith(ctx, s.newNoticeTx(newBoundaryTx(tx)), false)
+	}
 	return s.checkedTx(ctx, s.newNoticeTx(newBoundaryTx(tx)))
 }
 
 // checkedTx checks the request's work-order token, when it has one, before the
 // transaction does anything else. A refused token rolls the transaction back.
 func (s *Store) checkedTx(ctx context.Context, tx pgx.Tx) (pgx.Tx, error) {
-	if err := checkWorkOrderTokenInTx(ctx, tx); err != nil {
+	return s.checkedTxWith(ctx, tx, true)
+}
+
+func (s *Store) checkedTxWith(ctx context.Context, tx pgx.Tx, lock bool) (pgx.Tx, error) {
+	if err := checkWorkOrderTokenInTxMode(ctx, tx, lock); err != nil {
 		_ = tx.Rollback(ctx)
 		return nil, err
 	}

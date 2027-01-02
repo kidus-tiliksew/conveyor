@@ -754,6 +754,9 @@ func (m *memory) WriteImplementerEvidence(ctx context.Context, request Implement
 		m.mu.Lock()
 	}
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return ImplementerEvidenceResult{}, err
+	}
 	order, ok := m.workOrders[request.WorkOrderID]
 	if !ok || m.tasks[order.TaskID].Workspace != workspace {
 		return ImplementerEvidenceResult{}, memoryWorkOrderNotFound(request.WorkOrderID)

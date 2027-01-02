@@ -539,11 +539,17 @@ func (s *Server) authenticateMCPWorkOrderToken(w http.ResponseWriter, r *http.Re
 }
 
 // admitWorkOrderTokenRead holds a token's document or decision read to what
-// the order pins: a decision of its governance pin, or a requirement or
-// System Design at the version the order pins. An omitted version reads the
-// pinned one, so a newer current version never replaces it, and any other
-// version, document, or reference document is refused before the read looks
-// anything up.
+// the order was delivered. A review or verify order reads what its
+// governance pin and served requirement snapshot hold, at the pinned version.
+// Any other order pins nothing and was delivered the task's live authority, so
+// it reads the decisions its claim listed, the designs attached to the task or
+// covering its change, and the task's served requirements, each at its
+// current version. An omitted version reads the delivered one, so a newer
+// current version never replaces a pinned one. After the check, the read may
+// find a delivered decision that was superseded since, or a delivered
+// document that was archived since, because the caller cannot ask for either.
+// Any other document, version, decision, or reference document is refused
+// before the read looks anything up.
 func (s *Server) admitWorkOrderTokenRead(ctx context.Context, name string, args map[string]any) error {
 	scope, scoped := workOrderTokenScopeFromContext(ctx)
 	if !scoped {
@@ -557,49 +563,100 @@ func (s *Server) admitWorkOrderTokenRead(ctx context.Context, name string, args 
 		}
 		return &workOrderTokenStoreFailure{err: err}
 	}
-	pin := order.GovernanceSnapshot
-	if pin == nil {
-		if pin, err = s.Store.GetWorkOrderGovernancePin(ctx, order.ID); err != nil {
-			return &workOrderTokenStoreFailure{err: err}
-		}
-	}
-	if pin == nil {
-		pin = &core.GovernanceSnapshot{}
+	delivered, err := s.workOrderTokenDelivered(ctx, order)
+	if err != nil {
+		return &workOrderTokenStoreFailure{err: err}
 	}
 	switch name {
 	case "get_decision":
-		id := readString(args, "decision_id")
-		if slices.ContainsFunc(pin.Decisions, func(decision core.Decision) bool { return decision.ID == id }) {
-			return nil
-		}
-		return errWorkOrderTokenRead
-	case "get_document":
-		id, pinned := readString(args, "document_id"), 0
-		switch readString(args, "kind") {
-		case "requirement":
-			for _, requirement := range order.ServedRequirementSnapshot {
-				if requirement.ID == id {
-					pinned = requirement.Version
-				}
-			}
-		case "system_design":
-			for _, design := range pin.Designs {
-				if design.ID == id {
-					pinned = design.Version
-				}
-			}
-		}
-		if pinned <= 0 {
+		if !delivered.decisions[readString(args, "decision_id")] {
 			return errWorkOrderTokenRead
 		}
-		if requested, supplied := readInteger(args, "version"); supplied {
-			if requested != pinned {
-				return errWorkOrderTokenRead
-			}
-			return nil
+		args["include_history"] = true
+		return nil
+	case "get_document":
+		id, version := readString(args, "document_id"), 0
+		switch readString(args, "kind") {
+		case "requirement":
+			version = delivered.requirements[id]
+		case "system_design":
+			version = delivered.designs[id]
 		}
-		args["version"] = float64(pinned)
+		if version <= 0 {
+			return errWorkOrderTokenRead
+		}
+		if requested, supplied := readInteger(args, "version"); supplied && requested != version {
+			return errWorkOrderTokenRead
+		}
+		args["version"], args["include_archived"] = float64(version), true
 		return nil
 	}
 	return errWorkOrderTokenRead
+}
+
+// workOrderTokenDelivery is the authority one order was delivered: decision
+// IDs, and requirement and design IDs with their versions.
+type workOrderTokenDelivery struct {
+	decisions    map[string]bool
+	requirements map[string]int
+	designs      map[string]int
+}
+
+func (s *Server) workOrderTokenDelivered(ctx context.Context, order core.WorkOrder) (workOrderTokenDelivery, error) {
+	delivered := workOrderTokenDelivery{decisions: map[string]bool{}, requirements: map[string]int{}, designs: map[string]int{}}
+	if order.Stage == core.StageReview || order.Stage == core.StageVerify {
+		pin := order.GovernanceSnapshot
+		if pin == nil {
+			var err error
+			if pin, err = s.Store.GetWorkOrderGovernancePin(ctx, order.ID); err != nil {
+				return delivered, err
+			}
+		}
+		if pin != nil {
+			for _, decision := range pin.Decisions {
+				delivered.decisions[decision.ID] = true
+			}
+			for _, design := range pin.Designs {
+				delivered.designs[design.ID] = design.Version
+			}
+		}
+		for _, requirement := range order.ServedRequirementSnapshot {
+			delivered.requirements[requirement.ID] = requirement.Version
+		}
+		return delivered, nil
+	}
+	task, err := s.Store.GetTask(ctx, order.TaskID)
+	if err != nil {
+		return delivered, err
+	}
+	record, found, err := s.Store.GetClaimDelivery(ctx, order.ID, order.AttemptID)
+	if err != nil {
+		return delivered, err
+	}
+	diffDesigns := map[string]bool{}
+	if found {
+		for _, id := range record.SelectedIDs {
+			delivered.decisions[id] = true
+		}
+		for _, id := range record.DiffDesignIDs {
+			diffDesigns[id] = true
+		}
+	}
+	live, err := store.GovernanceForTask(ctx, s.Store, task.ID, task.Repo)
+	if err != nil {
+		return delivered, err
+	}
+	for _, design := range live.Designs {
+		if design.PinnedAtAttachment || diffDesigns[design.ID] {
+			delivered.designs[design.ID] = design.Version
+		}
+	}
+	served, err := store.ServedRequirementsForTask(ctx, s.Store, task.ID)
+	if err != nil {
+		return delivered, err
+	}
+	for _, requirement := range served.Requirements {
+		delivered.requirements[requirement.ID] = requirement.Version
+	}
+	return delivered, nil
 }

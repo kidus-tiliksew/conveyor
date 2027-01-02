@@ -463,7 +463,8 @@ func (p pinnedOrderStore) GetWorkOrder(ctx context.Context, id string) (core.Wor
 func TestWorkOrderTokenReadsOnlyPinnedAuthority(t *testing.T) {
 	h := newMCPForumHarness(t)
 	executor := h.tokens[core.WorkspaceRoleExecutor]
-	order := h.queuedOrder(core.StageImplement, "")
+	// A review order reads what its claim pinned.
+	order := h.queuedOrder(core.StageReview, "")
 	secret := h.issueToken(executor, "alpha", order.ID, "")["token"].(string)
 	h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, "read-session"))
 	h.server.Store = pinnedOrderStore{Store: h.st, orderID: order.ID,
@@ -505,9 +506,12 @@ func TestWorkOrderTokenReadsOnlyPinnedAuthority(t *testing.T) {
 			continue
 		}
 		if read.version > 0 {
-			if version, _ := readInteger(read.args, "version"); version != read.version {
-				t.Errorf("%s: reads version %d, want the pinned %d", read.name, version, read.version)
+			if version, _ := readInteger(read.args, "version"); version != read.version || read.args["include_archived"] != true {
+				t.Errorf("%s: reads version %d archived=%v, want the pinned %d with archived lookup", read.name, version, read.args["include_archived"], read.version)
 			}
+		}
+		if read.tool == "get_decision" && read.admitted && read.args["include_history"] != true {
+			t.Errorf("%s: a pinned decision is not read with its history", read.name)
 		}
 	}
 	// Over /mcp an unpinned read is refused in band and reads nothing.
@@ -669,4 +673,53 @@ func TestWorkOrderTokenEndsOnBothTransports(t *testing.T) {
 			t.Fatalf("after deactivation the token answered /mcp %d and REST %d, reused=%v", mcp, rest, reused)
 		}
 	})
+}
+
+// TestWorkOrderTokenReadsImplementDelivery reads through a real implement
+// claim with no store stand-in: the task's served requirement reads at its
+// current version, a version the order was not delivered and an unrelated
+// requirement are refused, and a decision the claim did not list is refused.
+// case: AC-6.1
+func TestWorkOrderTokenReadsImplementDelivery(t *testing.T) {
+	h := newMCPForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	order := h.queuedOrder(core.StageImplement, "")
+	ctx := store.WithWorkspace(h.system, "alpha")
+	statement := core.RequirementStatement{ID: "REQ-1", Statement: "A worker shall read its delivered requirement.", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "When a worker reads the requirement, the system shall return it."}}}
+	content := "# Token reads\n\n```conveyor:requirements\n- id: REQ-1\n  statement: " + statement.Statement + "\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: " + statement.AcceptanceCriteria[0].Statement + "\n```"
+	served := func(id string) {
+		requirement, version, err := h.st.CreateRequirement(ctx, core.Requirement{ID: id, Title: id}, core.RequirementVersion{Content: content, Statements: []core.RequirementStatement{statement}, Origin: core.RequirementOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = h.st.ConfirmRequirementVersion(ctx, requirement.ID, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	served("req-token-served")
+	served("req-token-other")
+	if _, err := h.st.UpdateTaskContext(ctx, order.TaskID, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: []string{"req-token-served"}}}); err != nil {
+		t.Fatal(err)
+	}
+	secret := h.issueToken(executor, "alpha", order.ID, "")["token"].(string)
+	h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, "implement-read"))
+	own := func(extra map[string]any) map[string]any {
+		args := map[string]any{"work_order_id": order.ID, "session_id": "implement-read"}
+		for key, value := range extra {
+			args[key] = value
+		}
+		return args
+	}
+	read := h.mcpOK(secret, "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-token-served"}))
+	items, _ := read["items"].([]any)
+	if len(items) != 1 || fmt.Sprint(items[0].(map[string]any)["version"]) != "1" {
+		t.Fatalf("the served requirement read %v, want version 1", items)
+	}
+	h.mcpOK(secret, "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-token-served", "outline": true}))
+	const refused = "only the documents, versions, and decisions that its order pins"
+	h.mcpRefused(secret, "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-token-served", "version": 2}), refused)
+	h.mcpRefused(secret, "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-token-other"}), refused)
+	h.mcpRefused(secret, "get_decision", own(map[string]any{"decision_id": "DEC-1"}), refused)
+	// A person's read of the unrelated requirement still works.
+	h.mcpOK(executor, "get_document", map[string]any{"workspace_id": "alpha", "kind": "requirement", "document_id": "req-token-other"})
 }

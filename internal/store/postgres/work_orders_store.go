@@ -1459,7 +1459,11 @@ func workOrderTaskIDTx(ctx context.Context, tx pgx.Tx, workspaceID, id string) (
 
 func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClaimWorkOrderCommand")
-	tx, err := s.begin(ctx)
+	// The claim locks the task before any token row: it begins without the
+	// transaction-start token check and checks its own token with
+	// checkClaimWorkOrderTokenTx once the task and order are locked, so two
+	// claims of one order never wait on each other's token rows.
+	tx, err := s.begin(store.WithoutWorkOrderTokenBinding(ctx))
 	if err != nil {
 		return core.WorkOrder{}, err
 	}

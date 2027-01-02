@@ -239,6 +239,12 @@ func WithWorkOrderTokenBinding(ctx context.Context, binding WorkOrderTokenBindin
 	return context.WithValue(ctx, workOrderTokenBindingKey{}, binding)
 }
 
+// WithoutWorkOrderTokenBinding returns ctx with no token binding, for a
+// transaction that checks its token itself in a fixed lock order.
+func WithoutWorkOrderTokenBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, workOrderTokenBindingKey{}, WorkOrderTokenBinding{})
+}
+
 // WorkOrderTokenBindingFromContext returns the token a context is bound to.
 func WorkOrderTokenBindingFromContext(ctx context.Context) (WorkOrderTokenBinding, bool) {
 	binding, ok := ctx.Value(workOrderTokenBindingKey{}).(WorkOrderTokenBinding)

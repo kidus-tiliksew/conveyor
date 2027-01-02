@@ -44,6 +44,9 @@ func (m *volatileMemory) applyVerification(ctx context.Context, lease taskops.Ta
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return VerificationReceipt{}, err
+	}
 	now := time.Now().UTC()
 	if c.Kind == VerificationReconcileClaimLoss {
 		if err = VerifyVerificationClaimLoss(ctx, c.Access, m.tasks[c.Access.TaskID], m.workOrders[c.Access.WorkOrderID], now); err != nil {

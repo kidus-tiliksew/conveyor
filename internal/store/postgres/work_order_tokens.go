@@ -140,11 +140,21 @@ func (s *Store) ResolveWorkOrderToken(ctx context.Context, secret string) (store
 // deactivation, which update that row, commits either before this check or
 // after this transaction.
 func checkWorkOrderTokenInTx(ctx context.Context, tx pgx.Tx) error {
+	return checkWorkOrderTokenInTxMode(ctx, tx, true)
+}
+
+// checkWorkOrderTokenInTxMode is checkWorkOrderTokenInTx, with the share lock
+// only when lock is set. A read-only transaction reads without it.
+func checkWorkOrderTokenInTxMode(ctx context.Context, tx pgx.Tx, lock bool) error {
 	binding, bound := store.WorkOrderTokenBindingFromContext(ctx)
 	if !bound {
 		return nil
 	}
-	authority, err := scanWorkOrderTokenAuthority(tx.QueryRow(ctx, workOrderTokenAuthoritySelect+`WHERE t.token_id=$2 AND t.workspace_id=$3 AND t.work_order_id=$4 FOR SHARE OF t`,
+	query := workOrderTokenAuthoritySelect + `WHERE t.token_id=$2 AND t.workspace_id=$3 AND t.work_order_id=$4`
+	if lock {
+		query += ` FOR SHARE OF t`
+	}
+	authority, err := scanWorkOrderTokenAuthority(tx.QueryRow(ctx, query,
 		store.AccountActive, binding.TokenID, binding.WorkspaceID, binding.WorkOrderID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.ErrWorkOrderTokenEnded
@@ -186,8 +196,8 @@ func checkClaimWorkOrderTokenTx(ctx context.Context, tx pgx.Tx, workspaceID stri
 	if claim.WorkOrderTokenID == "" {
 		return nil
 	}
-	token, err := scanWorkOrderToken(tx.QueryRow(ctx, `SELECT `+workOrderTokenColumns+` FROM work_order_tokens
-		WHERE workspace_id=$1 AND work_order_id=$2 AND token_id=$3 FOR UPDATE`, workspaceID, order.ID, claim.WorkOrderTokenID))
+	authority, err := scanWorkOrderTokenAuthority(tx.QueryRow(ctx, workOrderTokenAuthoritySelect+`WHERE t.workspace_id=$2 AND t.work_order_id=$3 AND t.token_id=$4 FOR UPDATE OF t`,
+		store.AccountActive, workspaceID, order.ID, claim.WorkOrderTokenID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.ErrWorkOrderTokenBindingLost
 	}
@@ -196,7 +206,7 @@ func checkClaimWorkOrderTokenTx(ctx context.Context, tx pgx.Tx, workspaceID stri
 	}
 	// The clock is read after the row lock, so a token that expired while
 	// the claim waited is refused.
-	if token.AttemptID != "" || !store.WorkOrderTokenUsable(token, time.Now()) {
+	if authority.Token.AttemptID != "" || store.CheckWorkOrderTokenAuthority(authority, time.Now()) != nil {
 		return store.ErrWorkOrderTokenBindingLost
 	}
 	return nil

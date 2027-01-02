@@ -152,6 +152,9 @@ func (m *memory) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 func (m *memory) reportWorkOrder(ctx context.Context, lease taskops.TaskLease, report WorkOrderReport) (core.WorkOrder, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.WorkOrder{}, err
+	}
 	current, ok := m.workOrders[report.WorkOrderID]
 	if !ok {
 		return core.WorkOrder{}, fmt.Errorf("work order %s: %w", report.WorkOrderID, ErrNotFound)

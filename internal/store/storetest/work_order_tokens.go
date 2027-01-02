@@ -445,6 +445,15 @@ func workOrderTokenRevokedBeforeWrite(t *testing.T, c *workOrderTokenCase) {
 			})
 			return err
 		}},
+		{"progress report", func(ctx context.Context) error {
+			progress := "The worker reports after revocation."
+			reportCtx := store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: claim.SessionID, ClaimantID: claim.ClaimantID})
+			_, err := taskops.ExecuteWorkOrder(reportCtx, c.st, claimed.TaskID, taskops.WorkOrderMetadataCommand, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+				return c.st.ReportWorkOrderCommand(reportCtx, lease, store.WorkOrderReport{WorkOrderID: order.ID, Progress: &progress,
+					Event: core.Event{Kind: "work_order.progress_reported", Payload: core.JSONPayload(map[string]any{"progress": progress})}})
+			})
+			return err
+		}},
 		{"release", func(ctx context.Context) error {
 			_, err := ReleaseWorkerClaim(ctx, c.st, order.ID, "", core.WorkOrderRelease{SessionID: claim.SessionID, Reason: "work-order token conformance", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
 			return err
@@ -454,7 +463,7 @@ func workOrderTokenRevokedBeforeWrite(t *testing.T, c *workOrderTokenCase) {
 			t.Fatalf("a %s after revocation answered %v, want the ended-token refusal", write.name, err)
 		}
 		after := c.order(t, order.ID)
-		if after.State != before.State || after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) || after.HeadSHA != before.HeadSHA {
+		if after.State != before.State || after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) || after.HeadSHA != before.HeadSHA || after.Progress != before.Progress {
 			t.Fatalf("a refused %s changed the order: state %s lease %s head %q", write.name, after.State, after.LeaseExpiresAt, after.HeadSHA)
 		}
 	}
