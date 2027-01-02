@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -162,7 +163,13 @@ func runTaskEditConformance(t *testing.T, factory Factory) {
 	})
 
 	t.Run("repository move checks the open branch and defaults the base", func(t *testing.T) {
-		x := factory.fresh(t, nil)
+		// Tasks reference configured repositories, so the fixture names every
+		// repository a task moves to.
+		x := factory.fresh(t, []config.Repo{
+			{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"},
+			{Name: "edit-target", URL: "https://example.test/edit-target", Base: "trunk"},
+			{Name: "edit-busy", URL: "https://example.test/edit-busy", Base: "main"},
+		})
 		st, ctx := x.Backend, x.Context
 		mover := createTask(t, st, ctx, x.Workspace, core.TaskQueued, core.StageTriage)
 		moved, _, err := edit(ctx, st, store.EditTaskRequest{TaskID: mover, RequestID: "move-" + mover, Reason: "Wrong repository.", Repo: text("edit-target"), RepoBaseBranch: "trunk"})
