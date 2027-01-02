@@ -118,6 +118,7 @@ var f41292Capabilities = map[string]core.Capability{
 	"propose_verification_kit": core.CapabilityProposeDocuments,
 
 	"propose_environment_change": core.CapabilityProposeDocuments,
+	"put_reference_document":     core.CapabilityManageReferenceDocuments,
 	"list_environment_proposals": core.CapabilityViewWorkspace,
 }
 
