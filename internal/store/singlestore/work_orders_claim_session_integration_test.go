@@ -26,7 +26,7 @@ const claimSessionDigits = `(SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2
 // receives (component-work-orders invariant 23;
 // component-persistence, Metrics and database read accounting).
 func TestClaimSessionAndActivityReadsAtScaleSingleStoreIntegration(t *testing.T) {
-	st := openOwnedStore(t, false)
+	st := openOwnedStore(t, WithCompression(false))
 	workspace := "claim-session-scale-" + core.NewTaskID()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
 	cfg := &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}
@@ -44,7 +44,7 @@ func TestClaimSessionAndActivityReadsAtScaleSingleStoreIntegration(t *testing.T)
 // successful renewal keeps the fixed deadline and both snapshots
 // (component-work-orders invariant 23).
 func TestRenewalReadsAtScaleSingleStoreIntegration(t *testing.T) {
-	st := openOwnedStore(t, false)
+	st := openOwnedStore(t, WithCompression(false))
 	workspace := "claim-session-scale-" + core.NewTaskID()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
 	cfg := &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}
@@ -63,7 +63,7 @@ func TestRenewalReadsAtScaleSingleStoreIntegration(t *testing.T) {
 // the task body, its timeline, and the pinned design body each exceed it
 // (component-work-orders invariants 23 and 24).
 func TestRenewalDeliveryReadsAtScaleSingleStoreIntegration(t *testing.T) {
-	st := openOwnedStore(t, false)
+	st := openOwnedStore(t, WithCompression(false))
 	workspace := "claim-session-scale-" + core.NewTaskID()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
 	cfg := &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}

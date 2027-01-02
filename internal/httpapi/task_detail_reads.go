@@ -32,13 +32,27 @@ func taskDetailDocumentIDs(requirements map[string]bool, designs map[string]int,
 	for _, id := range sortedKeys(designs) {
 		add(id)
 	}
+	for _, id := range checkpointCitedDocumentIDs(orders) {
+		add(id)
+	}
+	return ids
+}
+
+// checkpointCitedDocumentIDs lists, once each and in citation order, the
+// requirement and System Design IDs that the orders' checkpoints cite.
+// Decision citations are left out because they read through the cited
+// decisions instead.
+func checkpointCitedDocumentIDs(orders []core.WorkOrder) []string {
+	seen := map[string]bool{}
+	var ids []string
 	for _, order := range orders {
 		if order.Checkpoint == nil {
 			continue
 		}
 		for _, citation := range order.Checkpoint.Citations {
-			if !core.IsDecisionID(citation.DocumentID) {
-				add(citation.DocumentID)
+			if !core.IsDecisionID(citation.DocumentID) && !seen[citation.DocumentID] {
+				seen[citation.DocumentID] = true
+				ids = append(ids, citation.DocumentID)
 			}
 		}
 	}

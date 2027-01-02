@@ -587,10 +587,17 @@ JOIN same b ON b.task_id = x.task_id AND b.rn = x.reset_rn AND b.kind = 'merge.b
 JOIN work_orders wo ON wo.workspace_id = ? AND wo.task_id = x.task_id AND wo.id = JSON_EXTRACT_STRING(x.p,'work_order_id')
 WHERE x.kind = 'merge.conflict_fix_dispatched' AND LEFT(JSON_EXTRACT_JSON(x.p,'work_order_id'),1) = '"'`
 
-// ListNextActionHistory computes store.NextActionHistory in two queries:
-// the typed latest values of the park-command, pull-request, bounce, and
-// gate-source folds, ranked with ROW_NUMBER, and the fixed-size merge-conflict summary
-// (component-persistence).
+// ListNextActionHistory computes store.NextActionHistory from one scan of
+// the batch's events and, only for the tasks that hold a merge-conflict
+// event, the fixed-size merge-conflict summary (component-persistence).
+//
+// The scan ranks each event three ways with ROW_NUMBER: within its task and
+// kind among the events its fold accepts, within its task among the
+// gate-source kinds, and within its task among the merge-conflict kinds. It
+// returns only the events that rank first in one of them, with every typed
+// value such an event can carry, and the caller applies the values of the
+// ranks each event won. One scan replaces one scan per fold, because each
+// scan reads the same workspace and shard-key partitions.
 func (s *Store) ListNextActionHistory(ctx context.Context, taskIDs []string) (map[string]store.NextActionHistory, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListNextActionHistory")
 	out := map[string]store.NextActionHistory{}
@@ -603,93 +610,111 @@ func (s *Store) ListNextActionHistory(ctx context.Context, taskIDs []string) (ma
 	}
 	marks := taskMapMarks(len(taskIDs))
 	window := `JSON_EXTRACT_JSON(payload_json,'window')`
-	// Each row carries only a typed value: the command's first 64
+	gateMarks := taskMapMarks(len(store.GateSourceEventKinds))
+	conflictMarks := taskMapMarks(len(store.MergeConflictEventKinds))
+	// Each event carries only typed values: the command's first 64
 	// characters, the number's digits, or the window's digits when the fold
-	// accepts it and 0 otherwise. The second branch carries the first 64
-	// characters of the latest gate-source event's string source, or an
-	// empty value when it records none.
-	rows, err := documentRows(ctx, s.db, `SELECT task_id, kind, value FROM (
-	SELECT task_id, kind,
-		CASE
-			WHEN kind='task.state_changed' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'command'), 64)
-			WHEN kind='pull_request.opened' THEN JSON_EXTRACT_JSON(payload_json,'number')
-			WHEN (LEFT(payload_json :> TEXT, 1) = '{' OR (payload_json :> TEXT) = 'null') AND `+positiveInt64SQL(window)+` THEN `+window+`
-			ELSE '0'
-		END AS value,
-		ROW_NUMBER() OVER (PARTITION BY task_id,kind ORDER BY at DESC,id DESC) AS position
-	FROM events_columnstore
-	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key
-		AND kind IN ('task.state_changed','pull_request.opened','pipeline.bounce_limit') AND (
-		(kind='task.state_changed' AND LEFT(JSON_EXTRACT_JSON(payload_json,'command'),1)='"' AND JSON_EXTRACT_STRING(payload_json,'command')<>'')
-		OR (kind='pull_request.opened' AND `+positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'number')`)+`)
-		OR kind='pipeline.bounce_limit')
-) latest
-WHERE position=1
-UNION ALL
-SELECT task_id, kind, value FROM (
-	SELECT task_id, ? AS kind,
-		CASE
-			WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'source'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'source'), 64)
-			ELSE ''
-		END AS value,
-		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
-	FROM events_columnstore
-	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind IN (`+taskMapMarks(len(store.GateSourceEventKinds))+`)
-) gate
-WHERE position=1
-UNION ALL
-SELECT task_id, kind, value FROM (
-	SELECT task_id, 'pipeline.bounce_limit.feedback' AS kind,
-		CASE
-			WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'feedback'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'feedback'), 512)
-			ELSE ''
-		END AS value,
-		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
-	FROM events_columnstore
-	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='pipeline.bounce_limit'
-) bounce_feedback
-WHERE position=1 AND value<>''
-UNION ALL
-SELECT task_id, kind, value FROM (
-	SELECT task_id, 'pipeline.bounce_limit.review_policy' AS kind,
-		CASE
-			WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'review_policy'),1)='{' THEN JSON_EXTRACT_JSON(payload_json,'review_policy') :> TEXT
-			ELSE ''
-		END AS value,
-		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
-	FROM events_columnstore
-	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='pipeline.bounce_limit'
-) bounce_policy
-WHERE position=1 AND value<>''
-UNION ALL
-SELECT task_id, kind, value FROM (
-	SELECT task_id, 'work_order.finding_dispute_escalated' AS kind,
-		CASE
-			WHEN LEFT(payload_json :> TEXT, 1)='{' THEN JSON_BUILD_OBJECT(
-				'head_sha', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'head_sha'),1)='"' THEN JSON_EXTRACT_STRING(payload_json,'head_sha') ELSE '' END,
-				'rationale', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'rationale'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'rationale'), 512) ELSE '' END,
-				'review_round', CASE WHEN `+positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'review_round')`)+` THEN JSON_EXTRACT_BIGINT(payload_json,'review_round') ELSE 0 END
-			) :> TEXT
-			ELSE ''
-		END AS value,
-		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
-	FROM events_columnstore
-	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='work_order.finding_dispute_escalated'
-) finding_dispute
-WHERE position=1 AND value<>''`, append(append(append(append(append(append(append([]any{ws}, taskMapArgs(taskIDs)...), store.GateSourceHistoryKind, ws), taskMapArgs(taskIDs)...), taskMapArgs(store.GateSourceEventKinds)...), ws), taskMapArgs(taskIDs)...), append(append([]any{ws}, taskMapArgs(taskIDs)...), append([]any{ws}, taskMapArgs(taskIDs)...)...)...)...)
+	// accepts it and 0 otherwise; the first 64 characters of a gate-source
+	// event's string source, or an empty value when it records none; and the
+	// bounded bounce feedback, frozen review policy, and finding-dispute
+	// summary of the events that record them.
+	query := `SELECT task_id, kind, in_fold AND fold_position=1, in_gate AND gate_position=1, in_conflict AND conflict_position=1,
+	value, gate_value, feedback, review_policy, dispute
+FROM (
+	SELECT task_id, kind, in_fold, in_gate, in_conflict, value, gate_value, feedback, review_policy, dispute,
+		ROW_NUMBER() OVER (PARTITION BY task_id, kind, in_fold ORDER BY at DESC, id DESC) AS fold_position,
+		ROW_NUMBER() OVER (PARTITION BY task_id, in_gate ORDER BY at DESC, id DESC) AS gate_position,
+		ROW_NUMBER() OVER (PARTITION BY task_id, in_conflict ORDER BY at DESC, id DESC) AS conflict_position
+	FROM (
+		SELECT task_id, kind, at, id,
+			COALESCE(
+				(kind='task.state_changed' AND LEFT(JSON_EXTRACT_JSON(payload_json,'command'),1)='"' AND JSON_EXTRACT_STRING(payload_json,'command')<>'')
+				OR (kind='pull_request.opened' AND ` + positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'number')`) + `)
+				OR kind IN ('pipeline.bounce_limit','work_order.finding_dispute_escalated'), 0) AS in_fold,
+			kind IN (` + gateMarks + `) AS in_gate,
+			kind IN (` + conflictMarks + `) AS in_conflict,
+			CASE
+				WHEN kind='task.state_changed' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'command'), 64)
+				WHEN kind='pull_request.opened' THEN JSON_EXTRACT_JSON(payload_json,'number')
+				WHEN kind='pipeline.bounce_limit' AND (LEFT(payload_json :> TEXT, 1) = '{' OR (payload_json :> TEXT) = 'null') AND ` + positiveInt64SQL(window) + ` THEN ` + window + `
+				ELSE '0'
+			END AS value,
+			CASE
+				WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'source'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'source'), 64)
+				ELSE ''
+			END AS gate_value,
+			CASE
+				WHEN kind='pipeline.bounce_limit' AND LEFT(JSON_EXTRACT_JSON(payload_json,'feedback'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'feedback'), 512)
+				ELSE ''
+			END AS feedback,
+			CASE
+				WHEN kind='pipeline.bounce_limit' AND LEFT(JSON_EXTRACT_JSON(payload_json,'review_policy'),1)='{' THEN JSON_EXTRACT_JSON(payload_json,'review_policy') :> TEXT
+				ELSE ''
+			END AS review_policy,
+			CASE
+				WHEN kind='work_order.finding_dispute_escalated' AND LEFT(payload_json :> TEXT, 1)='{' THEN JSON_BUILD_OBJECT(
+					'head_sha', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'head_sha'),1)='"' THEN JSON_EXTRACT_STRING(payload_json,'head_sha') ELSE '' END,
+					'rationale', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'rationale'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'rationale'), 512) ELSE '' END,
+					'review_round', CASE WHEN ` + positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'review_round')`) + ` THEN JSON_EXTRACT_BIGINT(payload_json,'review_round') ELSE 0 END
+				) :> TEXT
+				ELSE ''
+			END AS dispute
+		FROM events_columnstore
+		WHERE workspace_id=? AND event_shard_key IN (` + marks + `) AND task_id=event_shard_key
+			AND kind IN ('task.state_changed','pull_request.opened','pipeline.bounce_limit','work_order.finding_dispute_escalated',` + gateMarks + `,` + conflictMarks + `)
+	) scanned
+) ranked
+WHERE (in_fold AND fold_position=1) OR (in_gate AND gate_position=1) OR (in_conflict AND conflict_position=1)`
+	args := append([]any{}, taskMapArgs(store.GateSourceEventKinds)...)
+	args = append(args, taskMapArgs(store.MergeConflictEventKinds)...)
+	args = append(args, ws)
+	args = append(args, taskMapArgs(taskIDs)...)
+	args = append(args, taskMapArgs(store.GateSourceEventKinds)...)
+	args = append(args, taskMapArgs(store.MergeConflictEventKinds)...)
+	rows, err := documentRows(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
+	var conflicted []string
 	for rows.Next() {
-		var taskID, kind, value string
-		if err = rows.Scan(&taskID, &kind, &value); err != nil {
+		var taskID, kind string
+		var fold, gate, conflict bool
+		var value, gateValue, feedback, reviewPolicy, dispute sql.NullString
+		if err = rows.Scan(&taskID, &kind, &fold, &gate, &conflict, &value, &gateValue, &feedback, &reviewPolicy, &dispute); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		history := out[taskID]
-		if err = store.ApplyLatestHistoryValue(&history, kind, value); err != nil {
-			rows.Close()
-			return nil, err
+		var values [][2]string
+		if fold {
+			switch kind {
+			case "task.state_changed", "pull_request.opened":
+				values = append(values, [2]string{kind, value.String})
+			case "pipeline.bounce_limit":
+				values = append(values, [2]string{kind, value.String})
+				if feedback.String != "" {
+					values = append(values, [2]string{store.BounceFeedbackHistoryKind, feedback.String})
+				}
+				if reviewPolicy.String != "" {
+					values = append(values, [2]string{store.BounceReviewPolicyHistoryKind, reviewPolicy.String})
+				}
+			case store.FindingDisputeHistoryKind:
+				if dispute.String != "" {
+					values = append(values, [2]string{store.FindingDisputeHistoryKind, dispute.String})
+				}
+			}
+		}
+		if gate {
+			values = append(values, [2]string{store.GateSourceHistoryKind, gateValue.String})
+		}
+		for _, latest := range values {
+			if err = store.ApplyLatestHistoryValue(&history, latest[0], latest[1]); err != nil {
+				rows.Close()
+				return nil, err
+			}
+		}
+		if conflict {
+			conflicted = append(conflicted, taskID)
 		}
 		out[taskID] = history
 	}
@@ -697,10 +722,16 @@ WHERE position=1 AND value<>''`, append(append(append(append(append(append(appen
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	args := append([]any{ws}, taskMapArgs(taskIDs)...)
+	// The merge-conflict summary reads only merge-conflict events, so a task
+	// without one has no summary row, and a batch without one needs no read.
+	if len(conflicted) == 0 {
+		return store.CompactNextActionHistories(out), nil
+	}
+	slices.Sort(conflicted)
+	args = append([]any{ws}, taskMapArgs(conflicted)...)
 	args = append(args, taskMapArgs(store.MergeConflictEventKinds)...)
 	args = append(args, ws)
-	summary, err := documentRows(ctx, s.db, fmt.Sprintf(mergeConflictSummarySQL, marks, taskMapMarks(len(store.MergeConflictEventKinds))), args...)
+	summary, err := documentRows(ctx, s.db, fmt.Sprintf(mergeConflictSummarySQL, taskMapMarks(len(conflicted)), conflictMarks), args...)
 	if err != nil {
 		return nil, err
 	}

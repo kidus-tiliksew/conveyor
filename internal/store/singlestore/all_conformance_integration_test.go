@@ -136,10 +136,10 @@ func integrationStore(t *testing.T) *Store {
 }
 
 // openOwnedStore opens a private pool on the shared, emptied database.
-func openOwnedStore(t *testing.T, compress ...bool) *Store {
+func openOwnedStore(t *testing.T, options ...OpenOption) *Store {
 	t.Helper()
 	resetSharedDatabase(t)
-	st, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN(), compress...)
+	st, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN(), options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 			// These controls compare socket bytes against decoded body sizes.
 			// Keep compression off so their payload-elision bounds remain exact.
 			if strings.HasSuffix(t.Name(), "/InboxAttentionCountBodyFree") || strings.HasSuffix(t.Name(), "/ActivityMarkerCompactReads") {
-				st = openOwnedStore(t, false)
+				st = openOwnedStore(t, WithCompression(false))
 			}
 			ws := "conformance-" + core.NewTaskID()
 			ctx := store.WithActor(store.WithWorkspace(t.Context(), ws), store.SystemActor())

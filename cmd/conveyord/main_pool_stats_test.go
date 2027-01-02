@@ -202,9 +202,9 @@ func TestPoolStatsCloseLogsFinalSnapshotBeforeSingleClose(t *testing.T) {
 	}
 }
 
-// TestPoolStatsLoggerLogsReadsWithoutPool runs the worker as SingleStore
-// does: read statistics only, one read line per tick, and a final read line
-// through the wrapped close.
+// TestPoolStatsLoggerLogsReadsWithoutPool runs the worker for a backend
+// without pool statistics: read statistics only, one read line per tick, and
+// a final read line through the wrapped close.
 func TestPoolStatsLoggerLogsReadsWithoutPool(t *testing.T) {
 	logf, lines := lineSink()
 	tops := make(chan int, 4)

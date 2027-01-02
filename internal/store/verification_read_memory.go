@@ -56,9 +56,37 @@ func (m *volatileMemory) ReadVerificationPage(ctx context.Context, a Verificatio
 	if err = AuthorizeVerificationUserRead(ctx, m, a); err != nil {
 		return VerificationReadPage{}, err
 	}
-	ws, _ := WorkspaceFromContext(ctx)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.readVerificationPageLocked(ctx, a, p, cursor)
+}
+
+// ReadVerificationSummary checks access once and reads every page of the
+// summary under one hold of the store lock, so the pages agree.
+func (m *volatileMemory) ReadVerificationSummary(ctx context.Context, a VerificationAccess, p VerificationSummaryRequest) (VerificationSummary, error) {
+	contexts := VerificationSummaryContextsPage(p)
+	if _, err := ValidateVerificationPage(ctx, a, &contexts); err != nil {
+		return VerificationSummary{}, err
+	}
+	if err := AuthorizeVerificationUserRead(ctx, m, a); err != nil {
+		return VerificationSummary{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return ComposeVerificationSummary(p, func(page VerificationPageRequest) (VerificationReadPage, error) {
+		cursor, err := ValidateVerificationPage(ctx, a, &page)
+		if err != nil {
+			return VerificationReadPage{}, err
+		}
+		return m.readVerificationPageLocked(ctx, a, page, cursor)
+	})
+}
+
+// readVerificationPageLocked reads one validated page after the caller has
+// checked access. The caller holds m.mu.
+func (m *volatileMemory) readVerificationPageLocked(ctx context.Context, a VerificationAccess, p VerificationPageRequest, cursor VerificationReadCursor) (VerificationReadPage, error) {
+	var err error
+	ws, _ := WorkspaceFromContext(ctx)
 	if task, ok := m.tasks[a.TaskID]; !ok || task.Workspace != ws {
 		return VerificationReadPage{}, ErrVerificationAccess
 	}

@@ -1059,3 +1059,36 @@ func TestBoundedTaskActivityLoadsOneHistory(t *testing.T) {
 		t.Fatalf("bounded detail calls events:%d jobs:%d", observed.listEventsCalls, observed.listJobsCalls)
 	}
 }
+
+// The bounded detail builds its page from the ledger copy it already read,
+// and a task whose orders cite no document reads no pending proposals.
+func TestBoundedTaskActivityReadsNoSecondWindowOrProposals(t *testing.T) {
+	base := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(context.Background(), store.SystemActor()), historyWorkspace)
+	if err := base.CreateTask(ctx, core.Task{ID: "no-window", Workspace: historyWorkspace, State: core.TaskRunning}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range boundedDetailEventLimit + 5 {
+		if err := base.AppendEvent(ctx, core.Event{TaskID: "no-window", Kind: "merge.reconciled", At: historyEpoch.Add(time.Duration(i) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counting := newTaskDetailCountingStore(base)
+	h := newHistoryHarness(t, counting)
+	detail, response := h.bounded("no-window")
+	if response.Code != http.StatusOK || detail.EventPage.Returned != boundedDetailEventLimit || !detail.EventPage.HasOlder || detail.EventPage.OlderCursor == "" {
+		t.Fatalf("bounded page: %d %+v", response.Code, detail.EventPage)
+	}
+	calls := counting.reset()
+	for _, name := range []string{"ReadTaskEventWindow", "ListPendingProposals", "ListPendingProposalsForDocuments"} {
+		if calls[name] != 0 {
+			t.Fatalf("bounded detail called %s %d times: %v", name, calls[name], calls)
+		}
+	}
+	// The page's cursor continues in the history route under the boundary
+	// the detail captured from its own copy.
+	older, response := h.history(historyTokenA, "no-window", "?cursor="+url.QueryEscape(detail.EventPage.OlderCursor))
+	if response.Code != http.StatusOK || len(older.Events) != 5 || older.HasOlder {
+		t.Fatalf("older page: %d events=%d has_older=%v", response.Code, len(older.Events), older.HasOlder)
+	}
+}
