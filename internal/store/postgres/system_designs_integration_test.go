@@ -965,10 +965,10 @@ var historyLinksStatements = []historyLinksStatement{
 	{"count", "SELECT COUNT(*) ", nil},
 	{"artifact key", "SELECT created_at,id FROM artifacts ", func(_ int, _ string) []any { return []any{historyLinksAt, "newest"} }},
 	{"artifacts", " FROM artifacts a LEFT JOIN artifact_links l ", func(_ int, id string) []any {
-		return historyLinksRow(10, map[int]any{0: id, 1: "demo", 5: historyLinksAt})
+		return historyLinksRow(11, map[int]any{0: id, 1: "demo", 5: historyLinksAt})
 	}},
 	{"owned artifacts", " FROM artifact_links l JOIN artifacts a ", func(_ int, id string) []any {
-		return historyLinksRow(10, map[int]any{0: "file-" + id, 1: "demo", 5: historyLinksAt, 7: id})
+		return historyLinksRow(11, map[int]any{0: "file-" + id, 1: "demo", 5: historyLinksAt, 7: id})
 	}},
 	{"crates", " FROM crates WHERE", func(_ int, id string) []any {
 		return historyLinksRow(9, map[int]any{0: id, 1: id, 4: "open", 6: historyLinksAt})
@@ -1077,7 +1077,7 @@ var historyLinksReads = []struct {
 	{"ListArtifactPage", []corpusWindowStatement{
 		{"artifact key", "FROM artifacts WHERE workspace_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1", []any{"demo"}},
 		{"count", "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id WHERE a.workspace_id=$1 AND (a.created_at<$2 OR (a.created_at=$2 AND a.id<=$3))", []any{"demo", historyLinksAt, "newest"}},
-		{"artifacts", "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id WHERE a.workspace_id=$1 AND (a.created_at<$2 OR (a.created_at=$2 AND a.id<=$3)) ORDER BY a.created_at,a.id,l.role,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') LIMIT $4 OFFSET $5", []any{"demo", historyLinksAt, "newest", 2, 3}},
+		{"artifacts", "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id WHERE a.workspace_id=$1 AND (a.created_at<$2 OR (a.created_at=$2 AND a.id<=$3)) ORDER BY a.created_at,a.id,l.role,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'') LIMIT $4 OFFSET $5", []any{"demo", historyLinksAt, "newest", 2, 3}},
 	}, func(ctx context.Context, s *Store) (int, int, error) {
 		rows, total, err := s.ListArtifactPage(ctx, corpusWindowPage)
 		return corpusWindowLength(rows), total, err

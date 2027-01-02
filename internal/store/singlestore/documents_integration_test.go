@@ -1073,10 +1073,10 @@ var historyLinksStatements = []historyLinksStatement{
 	{"count", "SELECT COUNT(*) ", nil},
 	{"artifact key", "SELECT created_at,id FROM artifacts ", func(string) []driver.Value { return []driver.Value{historyLinksAt, "newest"} }},
 	{"artifacts", " FROM artifacts a LEFT JOIN artifact_links l ", func(id string) []driver.Value {
-		return historyLinksRow(10, map[int]driver.Value{0: id, 4: int64(0), 5: historyLinksAt})
+		return historyLinksRow(11, map[int]driver.Value{0: id, 4: int64(0), 5: historyLinksAt})
 	}},
 	{"owned artifacts", " FROM artifact_links l JOIN artifacts a ", func(id string) []driver.Value {
-		return historyLinksRow(10, map[int]driver.Value{0: "file-" + id, 4: int64(0), 5: historyLinksAt, 7: id})
+		return historyLinksRow(11, map[int]driver.Value{0: "file-" + id, 4: int64(0), 5: historyLinksAt, 7: id})
 	}},
 	{"crates", " FROM crates WHERE", func(id string) []driver.Value {
 		return historyLinksRow(9, map[int]driver.Value{0: id, 1: id, 2: nil, 3: nil, 4: "open", 6: historyLinksAt, 7: nil, 8: nil})
@@ -1177,7 +1177,7 @@ var historyLinksReads = []struct {
 	{"ListArtifactPage", []monitorPageStatement{
 		{label: "artifact key", query: "FROM artifacts WHERE workspace_id=? ORDER BY created_at DESC,id DESC LIMIT 1", args: []any{"demo"}},
 		{label: "count", query: "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?))", args: []any{"demo", historyLinksAt, historyLinksAt, "newest"}},
-		{label: "artifacts", query: "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?)) ORDER BY a.created_at,a.id,l.role,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') LIMIT ? OFFSET ?", args: []any{"demo", historyLinksAt, historyLinksAt, "newest", 2, 3}},
+		{label: "artifacts", query: "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?)) ORDER BY a.created_at,a.id,l.role,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'') LIMIT ? OFFSET ?", args: []any{"demo", historyLinksAt, historyLinksAt, "newest", 2, 3}},
 	}, func(ctx context.Context, s *Store) (int, int, error) {
 		rows, total, err := s.ListArtifactPage(ctx, corpusWindowPage)
 		return corpusWindowLength(rows), total, err
