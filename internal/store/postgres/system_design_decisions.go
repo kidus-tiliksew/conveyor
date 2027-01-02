@@ -270,17 +270,29 @@ func (s *Store) SetDecisionScope(ctx context.Context, id string, links core.Deci
 	if err = store.CheckDecisionRepositories(ctx, s, core.Decision{Governs: links.Governs}); err != nil {
 		return core.Decision{}, err
 	}
-	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
-		if err := lockDecisionReplacementTx(ctx, rows.tx, id); err != nil {
-			return core.Decision{}, err
+	// The answer is read inside the transaction. A read after the commit could
+	// show the links of another change that committed in between.
+	var saved core.Decision
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockDecisionReplacementTx(ctx, tx, id); err != nil {
+			return err
 		}
 		// An archive takes this lock before it changes a requirement, so the
 		// requirement check below cannot pass for one that is being archived.
-		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
-			return core.Decision{}, err
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
 		}
-		return store.SetDecisionScope(ctx, rows, id, links)
+		decision, err := store.SetDecisionScope(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, id, links)
+		if err != nil {
+			return err
+		}
+		saved, err = readDecisionTx(ctx, tx, q, decision.ID)
+		return err
 	})
+	if err != nil {
+		return core.Decision{}, err
+	}
+	return saved, nil
 }
 
 // WithDecisionReplaceLocks nests session locks, which all sit on the one

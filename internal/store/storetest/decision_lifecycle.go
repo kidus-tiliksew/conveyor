@@ -58,6 +58,7 @@ func runDecisionLifecycle(t *testing.T, x Fixture) {
 		{"ScopeChange", (*decisionWorld).scopeChange},
 		{"RefusedScopeChange", (*decisionWorld).refusedScopeChange},
 		{"ScopeChangeRace", (*decisionWorld).scopeChangeRace},
+		{"ScopeChangeOverlap", (*decisionWorld).scopeChangeOverlap},
 	} {
 		t.Run(run.name, func(t *testing.T) { run.run(w, t) })
 	}
@@ -967,8 +968,9 @@ func (w *decisionWorld) scopeChangeRace(t *testing.T) {
 		requireOK(t, err)
 		var group sync.WaitGroup
 		var scopeErr, confirmErr error
+		var answered core.Decision
 		group.Add(2)
-		go func() { defer group.Done(); _, scopeErr = w.st.SetDecisionScope(w.person, prior.ID, links) }()
+		go func() { defer group.Done(); answered, scopeErr = w.st.SetDecisionScope(w.person, prior.ID, links) }()
 		go func() { defer group.Done(); _, confirmErr = w.st.ConfirmDecision(w.person, successor.ID) }()
 		group.Wait()
 		requireOK(t, confirmErr)
@@ -978,8 +980,10 @@ func (w *decisionWorld) scopeChangeRace(t *testing.T) {
 		}
 		switch events := w.scopeEvents(t, prior.ID); {
 		case scopeErr == nil:
-			if !after.Links().Equal(links) || len(events) != 1 {
-				t.Fatalf("the change won but links=%+v events=%+v", after.Links(), events)
+			// The answer shows the decision as the change saved it, still in
+			// effect, even when the replacement commits before it returns.
+			if !after.Links().Equal(links) || len(events) != 1 || !answered.Links().Equal(links) || !answered.IsActive() {
+				t.Fatalf("the change won but links=%+v answer=%+v events=%+v", after.Links(), answered, events)
 			}
 		case errors.Is(scopeErr, store.ErrDecisionScopeInactive):
 			if !after.Links().Equal(prior.Links()) || len(events) != 0 {
@@ -988,5 +992,62 @@ func (w *decisionWorld) scopeChangeRace(t *testing.T) {
 		default:
 			t.Fatalf("link change error=%v", scopeErr)
 		}
+	}
+}
+
+// scopeChangeOverlap runs several link changes of one decision at once. Each
+// answer must hold the links that its own request saved, as its own event
+// records them, even when another change commits before the answer returns.
+func (w *decisionWorld) scopeChangeOverlap(t *testing.T) {
+	const writers = 6
+	for round := range 3 {
+		decision := w.initialDecision(t, fmt.Sprintf("Overlapping scope %d %s", round, core.NewTaskID()))
+		requests := make([]core.DecisionLinks, writers)
+		answers := make([]core.Decision, writers)
+		errs := make([]error, writers)
+		for i := range requests {
+			requests[i] = core.DecisionLinks{Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{fmt.Sprintf("internal/overlap%d/**", i)}}}}
+		}
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		for i := range requests {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				<-start
+				answers[i], errs[i] = w.st.SetDecisionScope(w.person, decision.ID, requests[i])
+			}()
+		}
+		close(start)
+		group.Wait()
+		events := w.scopeEvents(t, decision.ID)
+		if len(events) != writers {
+			t.Fatalf("round %d: %d link change events, want %d", round, len(events), writers)
+		}
+		for i := range requests {
+			requireOK(t, errs[i])
+			if answers[i].ID != decision.ID || !answers[i].Links().Equal(requests[i]) {
+				t.Fatalf("round %d: request %d saved %+v but answered %+v", round, i, requests[i], answers[i].Links())
+			}
+			own := 0
+			for _, event := range events {
+				if event.Current.Equal(requests[i]) {
+					own++
+				}
+			}
+			if own != 1 {
+				t.Fatalf("round %d: request %d has %d events of its own", round, i, own)
+			}
+		}
+		// The events form one chain, each starting from the links the one
+		// before it saved, and the last one holds the stored links.
+		previous := decision.Links()
+		for i, event := range events {
+			if !event.Previous.Equal(previous) {
+				t.Fatalf("round %d: event %d starts from %+v, want %+v", round, i, event.Previous, previous)
+			}
+			previous = event.Current
+		}
+		requireLinks(t, "stored after the overlap", w.read(t, decision.ID), previous)
 	}
 }
