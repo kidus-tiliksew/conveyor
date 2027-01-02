@@ -466,14 +466,18 @@ func (s *Server) callMCPRead(r *http.Request, name string, args map[string]any) 
 var errMCPDocumentOverBudget = errors.New("read exceeds 65536-byte output budget: this document is too large for a whole-document read; call get_document with outline=true for its section IDs and sizes, then get_document with section_id and the returned version for each section")
 
 // activeCorpusItemsCurrent checks that each snapshot item of an active-only
-// document or decision list is still active authority. Any other item answers
-// the snapshot restart refusal.
+// document or decision list is still active authority, and that a document
+// still has the current version the snapshot froze. A newer confirmation
+// keeps a document active, so the version check keeps a later page from
+// naming a replaced version as current. Any other item answers the snapshot
+// restart refusal.
 func (s *Server) activeCorpusItemsCurrent(ctx context.Context, name string, items []json.RawMessage) error {
 	restart := errors.New("snapshot unavailable: restart read")
 	for _, item := range items {
 		var identity struct {
-			ID   string `json:"id"`
-			Kind string `json:"kind"`
+			ID             string `json:"id"`
+			Kind           string `json:"kind"`
+			CurrentVersion *int   `json:"current_version"`
 		}
 		if json.Unmarshal(item, &identity) != nil || identity.ID == "" {
 			return restart
@@ -487,7 +491,7 @@ func (s *Server) activeCorpusItemsCurrent(ctx context.Context, name string, item
 				}
 				return restart
 			}
-			if current["active_authority"] != true {
+			if current["active_authority"] != true || identity.CurrentVersion == nil || current["current_version"] != *identity.CurrentVersion {
 				return restart
 			}
 		case "list_decisions":

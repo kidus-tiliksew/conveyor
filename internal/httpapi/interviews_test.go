@@ -813,3 +813,66 @@ func TestCompanionClaimDocumentReads(t *testing.T) {
 	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"})
 	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_decisions", map[string]any{"workspace_id": "alpha", "include_history": true, "work_order_id": "x", "session_id": "y"})
 }
+
+// A later snapshot page of an active-only list restarts once a listed
+// document has a newer confirmed version, on the interview route and on the
+// Companion claim route alike. The document stays active, so only the
+// version check keeps the page from naming the replaced version as current.
+//
+// case: req-companion-connections REQ-6
+func TestActiveCorpusSnapshotPageRestartsAfterNewConfirmation(t *testing.T) {
+	h := newMCPForumHarness(t)
+	operatorCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	for _, id := range []string{"req-one", "req-two"} {
+		_, version, err := h.st.CreateRequirement(operatorCtx, core.Requirement{ID: id, Slug: id, Title: id}, core.RequirementVersion{Content: "# " + id + "\n\nFirst text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship."}}})
+		requireOKHTTP(t, err)
+		_, _, err = h.st.ConfirmRequirementVersion(operatorCtx, id, version.Version)
+		requireOKHTTP(t, err)
+	}
+	interviewID := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	_, interviewer := h.interviewCompanion("Interviewer", "run_interviews")
+	_, worker, order := h.companionClaimReader("Worker", "worker-session")
+	type route struct {
+		name, token string
+		args        func(map[string]any) map[string]any
+		snapshot    any
+	}
+	routes := []*route{
+		{name: "interview", token: interviewer, args: func(fields map[string]any) map[string]any {
+			fields["workspace_id"], fields["interview_id"] = "alpha", interviewID
+			return fields
+		}},
+		{name: "claim", token: worker, args: func(fields map[string]any) map[string]any {
+			fields["workspace_id"], fields["work_order_id"], fields["session_id"] = "alpha", order.ID, "worker-session"
+			return fields
+		}},
+	}
+	page := func(r *route, offset int) map[string]any {
+		return r.args(map[string]any{"kind": "requirement", "limit": 1, "offset": offset, "snapshot": r.snapshot})
+	}
+	for _, r := range routes {
+		first := h.mcpOK(r.token, "list_documents", r.args(map[string]any{"kind": "requirement", "limit": 1}))
+		if first["snapshot"] == nil || first["total"].(float64) != 2 {
+			t.Fatalf("%s first page = %v", r.name, first)
+		}
+		r.snapshot = first["snapshot"]
+		second := h.mcpOK(r.token, "list_documents", page(r, 1))
+		if item := second["items"].([]any)[0].(map[string]any); item["id"] != "req-two" || item["current_version"].(float64) != 1 {
+			t.Fatalf("%s second page before the confirmation = %v", r.name, second)
+		}
+	}
+	proposed, err := h.st.ProposeRequirementVersion(operatorCtx, core.RequirementVersion{RequirementID: "req-two", Content: "# req-two\n\nSecond text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship later."}}})
+	requireOKHTTP(t, err)
+	_, _, err = h.st.ConfirmRequirementVersion(operatorCtx, "req-two", proposed.Version)
+	requireOKHTTP(t, err)
+	for _, r := range routes {
+		h.mcpRefused(r.token, "list_documents", page(r, 1), "snapshot unavailable: restart read")
+		// The unchanged first page still serves, and a fresh read names the
+		// new version.
+		h.mcpOK(r.token, "list_documents", page(r, 0))
+		fresh := h.mcpOK(r.token, "list_documents", r.args(map[string]any{"kind": "requirement", "query": "req-two"}))
+		if item := fresh["items"].([]any)[0].(map[string]any); item["current_version"].(float64) != float64(proposed.Version) {
+			t.Fatalf("%s fresh read = %v", r.name, fresh)
+		}
+	}
+}
