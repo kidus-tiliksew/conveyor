@@ -36,52 +36,91 @@ func (s *Store) ReadVerificationPage(ctx context.Context, a store.VerificationAc
 		if _, err := s.verificationScopeTx(ctx, tx, a, false); err != nil {
 			return err
 		}
-		ws := documentWorkspace(ctx)
-		if p.ContextID != "" {
-			var found string
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM verification_contexts WHERE workspace_id=? AND task_id=? AND id=?`, ws, a.TaskID, p.ContextID).Scan(&found); err != nil {
-				return verificationReadMissing(err)
-			}
-		}
-		// ValidateVerificationPage selects kind from the closed collection set.
-		rows, err := tx.QueryContext(ctx, `SELECT id,context_id,run_id,state,read_at,metadata FROM (`+verificationReadProjection(p.Kind)+`) projected`+` WHERE workspace_id=? AND task_id=? AND (?='' OR context_id=?) AND (?='' OR read_at<? OR (read_at=? AND id<?)) ORDER BY read_at DESC,id DESC LIMIT ?`, ws, a.TaskID, p.ContextID, p.ContextID, cursor.At, cursor.At, cursor.At, cursor.ID, p.Limit+1)
-		if err != nil {
+		result, err = readVerificationPageTx(ctx, tx, a, p, cursor)
+		return err
+	})
+	return result, err
+}
+
+// ReadVerificationSummary authorizes the caller once and reads every page of
+// the summary inside one transaction, instead of one transaction and one
+// access check per page.
+func (s *Store) ReadVerificationSummary(ctx context.Context, a store.VerificationAccess, p store.VerificationSummaryRequest) (store.VerificationSummary, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReadVerificationSummary")
+	contexts := store.VerificationSummaryContextsPage(p)
+	if _, err := store.ValidateVerificationPage(ctx, a, &contexts); err != nil {
+		return store.VerificationSummary{}, err
+	}
+	if err := store.AuthorizeVerificationUserRead(ctx, s, a); err != nil {
+		return store.VerificationSummary{}, err
+	}
+	var result store.VerificationSummary
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.verificationScopeTx(ctx, tx, a, false); err != nil {
 			return err
 		}
-		defer rows.Close()
-		items := []store.VerificationReadItem{}
-		for rows.Next() {
-			var v store.VerificationReadItem
-			if err = rows.Scan(&v.ID, &v.ContextID, &v.RunID, &v.State, &v.At, &v.Metadata); err != nil {
-				return err
+		var err error
+		result, err = store.ComposeVerificationSummary(p, func(page store.VerificationPageRequest) (store.VerificationReadPage, error) {
+			cursor, err := store.ValidateVerificationPage(ctx, a, &page)
+			if err != nil {
+				return store.VerificationReadPage{}, err
 			}
-			items = append(items, v)
+			return readVerificationPageTx(ctx, tx, a, page, cursor)
+		})
+		return err
+	})
+	if err != nil {
+		return store.VerificationSummary{}, err
+	}
+	return result, nil
+}
+
+// readVerificationPageTx reads one validated page inside a transaction whose
+// scope the caller already checked.
+func readVerificationPageTx(ctx context.Context, tx *sql.Tx, a store.VerificationAccess, p store.VerificationPageRequest, cursor store.VerificationReadCursor) (store.VerificationReadPage, error) {
+	ws := documentWorkspace(ctx)
+	if p.ContextID != "" {
+		var found string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM verification_contexts WHERE workspace_id=? AND task_id=? AND id=?`, ws, a.TaskID, p.ContextID).Scan(&found); err != nil {
+			return store.VerificationReadPage{}, verificationReadMissing(err)
 		}
-		if err = rows.Err(); err != nil {
-			return err
+	}
+	// ValidateVerificationPage selects kind from the closed collection set.
+	rows, err := tx.QueryContext(ctx, `SELECT id,context_id,run_id,state,read_at,metadata FROM (`+verificationReadProjection(p.Kind)+`) projected`+` WHERE workspace_id=? AND task_id=? AND (?='' OR context_id=?) AND (?='' OR read_at<? OR (read_at=? AND id<?)) ORDER BY read_at DESC,id DESC LIMIT ?`, ws, a.TaskID, p.ContextID, p.ContextID, cursor.At, cursor.At, cursor.At, cursor.ID, p.Limit+1)
+	if err != nil {
+		return store.VerificationReadPage{}, err
+	}
+	defer rows.Close()
+	items := []store.VerificationReadItem{}
+	for rows.Next() {
+		var v store.VerificationReadItem
+		if err = rows.Scan(&v.ID, &v.ContextID, &v.RunID, &v.State, &v.At, &v.Metadata); err != nil {
+			return store.VerificationReadPage{}, err
 		}
-		rows.Close()
-		if p.Kind == "publications" && len(items) > 0 {
-			sources := make([]string, 0, len(items))
-			for _, item := range items {
-				sources = append(sources, item.ID)
-			}
-			deliveries, e := deliveryMetadataBatchTx(ctx, tx, a.TaskID, sources)
-			if e != nil {
-				return e
-			}
-			for i := range items {
-				if d, found := deliveries[items[i].ID]; found && d.ContextID == items[i].ContextID {
-					if e = store.JoinVerificationDelivery(&items[i], d); e != nil {
-						return e
-					}
+		items = append(items, v)
+	}
+	if err = rows.Err(); err != nil {
+		return store.VerificationReadPage{}, err
+	}
+	rows.Close()
+	if p.Kind == "publications" && len(items) > 0 {
+		sources := make([]string, 0, len(items))
+		for _, item := range items {
+			sources = append(sources, item.ID)
+		}
+		deliveries, e := deliveryMetadataBatchTx(ctx, tx, a.TaskID, sources)
+		if e != nil {
+			return store.VerificationReadPage{}, e
+		}
+		for i := range items {
+			if d, found := deliveries[items[i].ID]; found && d.ContextID == items[i].ContextID {
+				if e = store.JoinVerificationDelivery(&items[i], d); e != nil {
+					return store.VerificationReadPage{}, e
 				}
 			}
 		}
-		result = store.VerificationPageResult(ctx, a, p, items)
-		return nil
-	})
-	return result, err
+	}
+	return store.VerificationPageResult(ctx, a, p, items), nil
 }
 
 func (s *Store) ReadVerificationDetail(ctx context.Context, a store.VerificationAccess, contextID, evidenceID string) (store.VerificationEvidenceRecord, error) {

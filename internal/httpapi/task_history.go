@@ -365,21 +365,33 @@ func (s *Server) omittedTaskEventPayloads(ctx context.Context, read store.TaskEv
 	return full, nil
 }
 
-// boundedTaskEventSection reads the bounded view's presentation page: the
+// boundedTaskEventSection builds the bounded view's presentation page: the
 // newest human-timeline events under one captured boundary, fitted newest
 // first so events plus event_page stay within 65,536 bytes.
-func (s *Server) boundedTaskEventSection(r *http.Request, taskID string, complete []core.Event) ([]json.RawMessage, taskEventPageView, error) {
+//
+// The detail read already holds every stored event of the task, so the page
+// and its boundary come from that copy rather than a second ledger scan. The
+// window selection charges the stored payloads in ledger, exactly as a
+// backend window read does, and shown supplies the redacted payloads that
+// the payload indexes are built from. The ledger copy carries no workspace
+// scope of its own, so a task outside the request's workspace is refused as a
+// backend window read refuses it.
+func (s *Server) boundedTaskEventSection(r *http.Request, task core.Task, ledger, shown []core.Event) ([]json.RawMessage, taskEventPageView, error) {
 	ctx := r.Context()
+	taskID := task.ID
+	if workspace, scoped := store.WorkspaceFromContext(ctx); scoped && task.Workspace != workspace {
+		return nil, taskEventPageView{}, fmt.Errorf("%w: task %s", store.ErrNotFound, taskID)
+	}
 	read := store.TaskEventWindowQuery{
 		TaskID: taskID, Kinds: humanTimelineEventKinds, Descending: true, Limit: boundedDetailEventLimit,
 		MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: taskEventPayloadLimit,
 	}
-	window, err := s.Store.ReadTaskEventWindow(ctx, read)
+	window, err := store.SelectTaskEventWindow(read, ledger)
 	if err != nil {
 		return nil, taskEventPageView{}, err
 	}
 	known := map[int64]json.RawMessage{}
-	for _, event := range complete {
+	for _, event := range shown {
 		if _, omitted := window.OmittedPayloadBytes[event.ID]; omitted {
 			known[event.ID] = event.Payload
 		}
