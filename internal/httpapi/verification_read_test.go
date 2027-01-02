@@ -119,6 +119,13 @@ func TestTaskVerificationReadAndObservationBoundary(t *testing.T) {
 			t.Fatalf("summary leaked detail: %d %s", w.Code, w.Body)
 		}
 	}
+	// The summary is one store read, never one page read per collection.
+	counting := &verificationReadCounter{Backend: b}
+	s.Store = counting
+	if w = serve(operator, "GET", base, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"current_context_id":"`+contextID+`"`) || counting.summaries != 1 || counting.pages != 0 {
+		t.Fatalf("summary reads: summaries=%d pages=%d %d %s", counting.summaries, counting.pages, w.Code, w.Body)
+	}
+	s.Store = b
 	detail := base + "/contexts/" + contextID + "/evidence/" + receipt.EvidenceIDs[0]
 	w = serve(user(viewer.ID), "GET", detail, nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Unique private observation") {
@@ -141,4 +148,24 @@ func TestTaskVerificationReadAndObservationBoundary(t *testing.T) {
 			t.Fatalf("bad pagination %s: %d", query, w.Code)
 		}
 	}
+}
+
+// verificationReadCounter counts the bounded verification reads a route makes.
+type verificationReadCounter struct {
+	store.Backend
+	pages, summaries int
+}
+
+func (c *verificationReadCounter) ReadVerificationPage(ctx context.Context, a store.VerificationAccess, p store.VerificationPageRequest) (store.VerificationReadPage, error) {
+	c.pages++
+	return c.Backend.(store.VerificationReader).ReadVerificationPage(ctx, a, p)
+}
+
+func (c *verificationReadCounter) ReadVerificationSummary(ctx context.Context, a store.VerificationAccess, p store.VerificationSummaryRequest) (store.VerificationSummary, error) {
+	c.summaries++
+	return c.Backend.(store.VerificationReader).ReadVerificationSummary(ctx, a, p)
+}
+
+func (c *verificationReadCounter) ReadVerificationDetail(ctx context.Context, a store.VerificationAccess, contextID, evidenceID string) (store.VerificationEvidenceRecord, error) {
+	return c.Backend.(store.VerificationReader).ReadVerificationDetail(ctx, a, contextID, evidenceID)
 }

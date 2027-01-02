@@ -318,10 +318,18 @@ func (m *memory) readActivityValidationLocked(ctx context.Context, now time.Time
 		if taskID != "" && !ownTask[taskID] {
 			continue
 		}
-		if taskID == "" && scoped {
-			continue
-		}
 		for _, event := range events {
+			// A workspace event, such as a crate rename, holds no task. The
+			// durable backends count it in its own workspace, which its
+			// payload names, so a scoped read counts only those.
+			if taskID == "" && scoped {
+				var payload struct {
+					WorkspaceID string `json:"workspace_id"`
+				}
+				if json.Unmarshal(event.Payload, &payload) != nil || payload.WorkspaceID != workspace {
+					continue
+				}
+			}
 			out.EventCount++
 			out.EventMaxID = max(out.EventMaxID, event.ID)
 		}

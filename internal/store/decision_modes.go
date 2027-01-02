@@ -161,18 +161,17 @@ type TaskApprovalDefaults struct {
 	MergeApproval bool           `json:"merge_approval"`
 }
 
-// TaskApprovalDefaultsFor gives the defaults under one effective mode.
-// Product-only leaves both approvals off unless the workspace turned one on.
-// Every other mode keeps the workspace's ordinary defaults, and a server
-// without configuration asks for both approvals.
+// TaskApprovalDefaultsFor gives the defaults under one effective mode, and it
+// is the only place that maps a mode's settings onto a task. Auto and
+// Product-only leave both approvals off unless the workspace turned one on for
+// that mode. Ask keeps the workspace's ordinary defaults, and a server without
+// configuration asks for both approvals in Ask. A mode without its own pair,
+// such as an unknown value, takes Ask's, so it never loses an approval.
 func TaskApprovalDefaultsFor(cfg *config.Config, mode core.DecisionMode) TaskApprovalDefaults {
-	if mode == core.DecisionModeProductOnly {
-		defaults := TaskApprovalDefaults{PlanState: core.PlanNotRequired}
-		if cfg != nil {
-			defaults.MergeApproval = cfg.Execution.ProductOnlyMergeApproval
-			if cfg.Execution.ProductOnlyPlanApproval {
-				defaults.PlanState = core.PlanNeeded
-			}
+	if plan, merge, ok := modeApprovalChoices(cfg, mode); ok {
+		defaults := TaskApprovalDefaults{PlanState: core.PlanNotRequired, MergeApproval: merge}
+		if plan {
+			defaults.PlanState = core.PlanNeeded
 		}
 		return defaults
 	}
@@ -184,6 +183,23 @@ func TaskApprovalDefaultsFor(cfg *config.Config, mode core.DecisionMode) TaskApp
 		}
 	}
 	return defaults
+}
+
+// modeApprovalChoices reads the plan and merge choices of a mode whose
+// approvals start off. It answers false for Ask, which keeps the ordinary
+// defaults. A missing configuration leaves both off.
+func modeApprovalChoices(cfg *config.Config, mode core.DecisionMode) (plan, merge, ok bool) {
+	var execution config.ExecutionPolicy
+	if cfg != nil {
+		execution = cfg.Execution
+	}
+	switch mode {
+	case core.DecisionModeAuto:
+		return execution.AutoPlanApproval, execution.AutoMergeApproval, true
+	case core.DecisionModeProductOnly:
+		return execution.ProductOnlyPlanApproval, execution.ProductOnlyMergeApproval, true
+	}
+	return false, false, false
 }
 
 // ResolveTaskApprovalDefaults reads the mode that a new task of the bound

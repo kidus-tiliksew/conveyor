@@ -27,7 +27,7 @@ work_order_queue_timeout: 24h    # unclaimed orders go stale after this
 
 database:
   backend: postgres              # the URL comes from CONVEYOR_DATABASE_URL
-  # max_conns: 32                # PostgreSQL pool size; see Database selection
+  # max_conns: 32                # database pool size; see Database selection
   # singlestore_compress: true   # SingleStore wire compression; see Database selection
 
 execution_settings:              # optional; conveyor init writes none
@@ -43,12 +43,14 @@ review:
   distinct_models: false         # refuse a seat claim that repeats a round's model name
 
 execution:
-  default_plan_state: needed     # plan state of a task filed with none: needed or not_required
+  default_plan_state: needed     # Ask mode: plan state of a task filed with none: needed or not_required
                                  # spec_approval supplies the default only when this is absent;
                                  # both keys with different meanings are rejected
-  merge_approval: true           # workspace default for the merge gate
-  product_only_plan_approval: false   # in Product-only mode, new tasks need a plan and its approval
-  product_only_merge_approval: false  # in Product-only mode, new tasks wait at the merge gate
+  merge_approval: true           # Ask mode: default for the merge gate
+  auto_plan_approval: false           # true: new Auto tasks need a plan and its approval
+  auto_merge_approval: false          # true: new Auto tasks wait at the merge gate
+  product_only_plan_approval: false   # true: new Product-only tasks need a plan and its approval
+  product_only_merge_approval: false  # true: new Product-only tasks wait at the merge gate
   verify_stage: false            # workspace default for the kit verify stage
   implement_concurrency: 1
   verify_concurrency: 1
@@ -67,6 +69,23 @@ monitor:
   startup_window: 24h
   merge_deferral_bound: 10m
 ```
+
+Each decision mode has its own plan and merge approval settings for new tasks.
+`default_plan_state` and `merge_approval` are Ask's. An unset
+`default_plan_state` is `needed`. An `execution` block that sets other keys,
+such as `implement_concurrency`, leaves merge approval off unless it states
+`merge_approval: true`. State it whenever new Ask tasks must wait at the merge
+gate. The `auto_*` keys belong to Auto, and the
+`product_only_*` keys belong to Product-only. Both modes start with both
+approvals off, and an absent key is off. Changing one mode's keys leaves the
+other modes alone. Tasks that exist keep the approvals they were filed with.
+Safety stops and a risk policy under `enforce` apply in every mode.
+
+Before this release, Auto used Ask's `default_plan_state` and
+`merge_approval`. After the upgrade, new Auto tasks skip both approvals. If
+you relied on Ask's values in Auto, set `auto_plan_approval` and
+`auto_merge_approval` to `true`, or turn them on in the Auto column of the
+dashboard's Policy tab.
 
 `planning_models` optionally lists the planning models the dashboard may
 select. The `workspace:` and `repos:` entries are optional; leave them out to
@@ -206,37 +225,48 @@ The daemon logs its peer mode at startup: `runtime peers: off`,
 `runtime peers: PostgreSQL change notification`, or
 `runtime peers: one peer check every 30s for the whole daemon`.
 
-#### PostgreSQL pool size
+#### Database pool size
 
 `database.max_conns` sets the maximum number of connections in each
-`conveyord` process's PostgreSQL pool, and `CONVEYOR_DATABASE_MAX_CONNS` is
-its fallback. The pool serves API requests, the job queue, reconciliation,
-the monitor, and long-held side-effect and planning locks. The size resolves
-in this order:
+`conveyord` process's database pool, on PostgreSQL and on SingleStore, and
+`CONVEYOR_DATABASE_MAX_CONNS` is its fallback. The pool serves API requests,
+the job queue, reconciliation, the monitor, and long-held side-effect and
+planning locks. The size resolves in this order:
 
-1. An explicit `pool_max_conns` parameter in the connection string, for
-   example `postgres://...?pool_max_conns=40`.
+1. On PostgreSQL only, an explicit `pool_max_conns` parameter in the
+   connection string, for example `postgres://...?pool_max_conns=40`.
 2. `database.max_conns` in the deployment file.
 3. `CONVEYOR_DATABASE_MAX_CONNS`.
 4. The default, 32.
 
-Each value must be an integer from 1 to 2147483647. The file value and a
-present variable are validated when the deployment file loads, even when a
-higher-precedence value wins; an empty variable counts as unset. An
+Each value must be an integer from 1 to 2147483647. SingleStore needs at
+least 4: a session lock holds one connection for its whole critical section
+while the statements inside it take another, and the deepest nested locks
+hold two while their statements need a third. `conveyord` refuses a smaller
+SingleStore size before it connects, with an error that names the setting and
+the minimum.
+
+The file value and a present variable are validated when the deployment file
+loads, even when a higher-precedence value wins; an empty variable counts as
+unset. An
 out-of-range file value and any invalid variable value are refused with an
 error that names the setting, never its value. A file value that is not an
 integer at all fails YAML decoding like any other typed key, and that parser
 error quotes the offending scalar. Thirty-two is a starting point, not a measured
 optimum: keep the total across every `conveyord` replica within your
-database's connection limit. The setting changes nothing for SingleStore,
-whose pool stays at 16 open and 4 idle connections.
+database's connection limit. A SingleStore pool keeps a quarter of its
+maximum open while idle, at least 4 and never more than the maximum, so the
+default keeps 8. It sets no minimum connection count and sends no keep-alive
+statement. A restart applies a new size.
 
 Startup logs the effective size read from the opened pool
 (`database pool max_conns=<n> (effective)`). Every 30 seconds, and once just
 before shutdown closes the store, the daemon logs a pool snapshot:
 `database pool stats (periodic|final): acquired_conns=… idle_conns=…
 max_conns=… empty_acquire_count=… acquire_duration_ms=…`. The last two are
-cumulative since startup.
+cumulative since startup. On SingleStore they count only the requests that
+waited because every allowed connection was open, and the time those requests
+waited. Reading the snapshot sends no statement to either database.
 
 Every `/v1` response from a store that measures it carries a
 `Server-Timing` header with that request's database time:
@@ -324,7 +354,7 @@ Server (read by `conveyord`):
 | Variable | Purpose |
 |---|---|
 | `CONVEYOR_DATABASE_URL` | PostgreSQL URL or SingleStore URL/DSN. Required unless `database.url` is set. |
-| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL pool size when `database.max_conns` is not set (default 32); an explicit `pool_max_conns` in the URL wins. See [PostgreSQL pool size](#postgresql-pool-size). |
+| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL or SingleStore pool size when `database.max_conns` is not set (default 32; SingleStore needs at least 4); on PostgreSQL an explicit `pool_max_conns` in the URL wins. See [Database pool size](#database-pool-size). |
 | `CONVEYOR_SINGLESTORE_COMPRESS` | Request SingleStore wire compression for `conveyord`. Defaults to `true`; set to `false` to disable it. `database.singlestore_compress` in the deployment file takes precedence. Direct `conveyor` CLI database connections do not read this setting; use `compress=false` in the SingleStore DSN or URL to opt them out. |
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |

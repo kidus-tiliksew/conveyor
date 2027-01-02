@@ -541,7 +541,7 @@ func TestConcurrentStartupAndConnectionSettingsIntegration(t *testing.T) {
 	if zone != "UTC" || !strings.Contains(mode, "STRICT_ALL_TABLES") {
 		t.Fatalf("settings: %s %s", zone, mode)
 	}
-	if st.db.Stats().MaxOpenConnections != 16 {
+	if st.db.Stats().MaxOpenConnections != DefaultMaxConns {
 		t.Fatal("unbounded pool")
 	}
 	st.Close()

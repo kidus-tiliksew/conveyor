@@ -150,7 +150,7 @@ func openProxiedStore(t *testing.T) (*Store, *statementProxy) {
 	proxied := sharedDatabase.cfg.Clone()
 	proxied.Addr = proxy.addr()
 	proxied.TLSConfig = "false"
-	st, err := Open(t.Context(), proxied.FormatDSN(), false)
+	st, err := Open(t.Context(), proxied.FormatDSN(), WithCompression(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestSingleStoreCompressionWireIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("server %s (memsql_version %s) capability flags 0x%08x; CLIENT_COMPRESS offered: %t", version, memsqlVersion, flags, advertised)
-	off, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN(), false)
+	off, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN(), WithCompression(false))
 	if err != nil {
 		t.Fatal(err)
 	}

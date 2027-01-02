@@ -3503,10 +3503,15 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 	if core.TaskTerminal(task.State) {
 		stalled = nil
 	}
-	proposals, err := s.Store.ListPendingProposals(r.Context())
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
+	// A checkpoint card lists only the pending requirement and System Design
+	// revisions of the documents its citations name, so the read selects
+	// those documents alone and reads nothing when no order cites one.
+	var proposals []core.PendingProposal
+	if documentIDs := checkpointCitedDocumentIDs(workOrders); len(documentIDs) > 0 {
+		if proposals, err = s.Store.ListPendingProposalsForDocuments(r.Context(), documentIDs); err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
 	}
 	// The checkpoint cards and the next action share one read of the cited
 	// decisions, so both state the same replacements and proposals (DEC-199).
@@ -3578,7 +3583,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	// Every derivation above ran on the complete ledger; the bounded view
 	// changes only how events are presented and adds the summaries.
-	pageEvents, eventPage, err := s.boundedTaskEventSection(r, id, shownEvents)
+	pageEvents, eventPage, err := s.boundedTaskEventSection(r, task, events, shownEvents)
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return

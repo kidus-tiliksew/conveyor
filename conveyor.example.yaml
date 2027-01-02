@@ -54,8 +54,15 @@ execution_settings:
     timeout: 1h
 
 execution:
+  # Ask mode asks for a plan and merge approval on new tasks.
   default_plan_state: needed
   merge_approval: true
+  # Auto and Product-only start with both approvals off. Each key turns one
+  # on for its own mode. An absent key is off.
+  auto_plan_approval: false
+  auto_merge_approval: false
+  product_only_plan_approval: false
+  product_only_merge_approval: false
   implement_concurrency: 1
   review_concurrency: 1
   first_activity_timeout: 2m
