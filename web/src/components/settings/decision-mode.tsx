@@ -268,7 +268,9 @@ function ModeLine({ read, ...props }: Props & { read: Read }) {
           </div>
         )}
         {setting && open && (
-          <div id={panelId} className="space-y-3 border-t border-border px-4 py-3">
+          // The panel can sit in a narrow side column on a wide screen, so the four
+          // choices follow the panel's width and not the screen's.
+          <div id={panelId} className="@container space-y-3 border-t border-border px-4 py-3">
             {canEdit && (
               <ChoiceSegments
                 label="Decision mode"
@@ -276,7 +278,7 @@ function ModeLine({ read, ...props }: Props & { read: Read }) {
                 value={choice.selected}
                 onChange={choice.choose}
                 disabled={choice.save.isPending}
-                className="max-sm:grid-flow-row max-sm:grid-cols-2"
+                className="grid-flow-row grid-cols-2 @min-[22rem]:grid-flow-col @min-[22rem]:grid-cols-none"
               />
             )}
             <Facts mode={choice.shown} />

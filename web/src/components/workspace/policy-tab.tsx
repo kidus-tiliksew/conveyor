@@ -61,15 +61,16 @@ export function ChoiceSegments<T extends string | null>({
           <label
             key={String(option.value)}
             className={cn(
-              'flex min-h-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-2.5 text-center text-sm font-medium transition-colors pointer-coarse:min-h-10 has-focus-visible:outline-2 has-focus-visible:outline-offset-1 has-focus-visible:outline-primary',
+              'relative flex min-h-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-2.5 text-center text-sm font-medium transition-colors pointer-coarse:min-h-10 has-focus-visible:outline-2 has-focus-visible:outline-offset-1 has-focus-visible:outline-primary',
               checked ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground',
               disabled && 'cursor-not-allowed opacity-60',
             )}
           >
+            {/* The radio covers its whole segment, so a click anywhere on it chooses it. */}
             <input
               type="radio"
               name={name}
-              className="sr-only"
+              className="absolute inset-0 m-0 cursor-pointer appearance-none opacity-0 disabled:cursor-not-allowed"
               checked={checked}
               disabled={disabled}
               onChange={() => onChange(option.value)}
@@ -228,7 +229,7 @@ export function PolicyTab({
   const update = (change: Partial<WorkspaceConfigDocument>) => setDraft({ ...draft, ...change })
   const fieldErrors = (field: string) => errors.filter((error) => error.field === field)
   return (
-    <div className="mx-auto max-w-2xl space-y-4">
+    <div className="max-w-2xl space-y-4">
       {decisionMode}
       <ApprovalCard workspace={workspace} draft={draft} update={update} />
       <ReviewCard draft={draft} update={update} fieldErrors={fieldErrors} />
@@ -323,8 +324,7 @@ function ApprovalCard({
       ],
     },
   ]
-  const grid =
-    'grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] items-center gap-x-2 sm:grid-cols-[minmax(0,1fr)_7rem_7rem]'
+  const grid = 'grid grid-cols-[minmax(0,1fr)_4rem_5rem] items-center gap-x-2 sm:grid-cols-[minmax(0,1fr)_7rem_7rem]'
   return (
     <SettingsCard title="New tasks wait for">
       <div className={cn(grid, 'pb-2 text-xs')}>

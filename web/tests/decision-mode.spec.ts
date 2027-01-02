@@ -135,7 +135,22 @@ function decision(id: string, fields: Partial<Decision>): Decision {
   }
 }
 
-async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Partial<Choices> = {}) {
+// A maintainer who also holds confirm_documents: the person can change a mode
+// but cannot manage the workspace.
+const confirmerCapabilities = [
+  'claim_work',
+  'confirm_documents',
+  'create_tasks',
+  'manage_reference_documents',
+  'operate_gates',
+  'propose_documents',
+  'recover_work',
+  'request_changes',
+  'set_assignee',
+  'view_workspace',
+]
+
+async function mockServer(page: Page, role: 'viewer' | 'operator' | 'confirmer', initial: Partial<Choices> = {}) {
   const state = {
     choices: { workspace: null, crate: null, task: null, ...initial } as Choices,
     writes: [] as { path: string; body: unknown; proof: string | undefined }[],
@@ -186,7 +201,15 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
       return state.failDecisions
         ? route.fulfill({ status: 500, body: 'internal server error' })
         : route.fulfill({ json: state.decisions, headers: { 'X-Conveyor-Total': String(state.decisions.length) } })
-    if (path === '/v1/me') return route.fulfill({ json: callerIdentity({ id: `usr_${role}`, role }, request) })
+    if (path === '/v1/me')
+      return route.fulfill({
+        json: callerIdentity(
+          role === 'confirmer'
+            ? { id: 'usr_confirmer', role: 'maintainer', capabilities: confirmerCapabilities }
+            : { id: `usr_${role}`, role },
+          request,
+        ),
+      })
     if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
     if (path === '/v1/workspace')
       return route.fulfill({
@@ -213,29 +236,59 @@ async function mockServer(page: Page, role: 'viewer' | 'operator', initial: Part
 }
 
 const section = (page: Page) => page.getByRole('region', { name: 'Decision mode' })
+const line = (page: Page) => section(page).getByRole('button', { name: /^Decision mode/ })
+const factRows = (page: Page) => section(page).locator('dl > div')
+
+async function openPolicyTab(page: Page) {
+  await page.getByRole('tab', { name: 'Policy' }).click()
+  await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute('aria-selected', 'true')
+}
 
 test('each page shows the served mode and its source, and a viewer gets no control', async ({ page }) => {
   const state = await mockServer(page, 'viewer')
   await page.goto(pages.workspace)
   await expect(section(page)).toContainText('Ask')
-  await expect(section(page)).toContainText('Nobody set a mode, so the default applies.')
-  await expect(section(page)).toContainText('Agents can record choices within this mode.')
-  await expect(section(page)).toContainText('New tasks here wait for a person to approve the plan and the merge.')
+  await expect(section(page)).toContainText('Default')
+  // A member reads the mode below the workspace summary.
+  const headings = await page.locator('main').getByRole('heading').allTextContents()
+  expect(headings.indexOf('demo')).toBeGreaterThan(-1)
+  expect(headings.indexOf('Decision mode')).toBe(headings.indexOf('demo') + 1)
+  // Ask: a person decides all three, and no text says an agent can choose.
+  await expect(factRows(page)).toHaveText([
+    'Routine engineeringA person decides',
+    'ArchitectureA person decides',
+    'Product, cost, data access, acts nobody can undoA person decides',
+  ])
+  await expect(section(page)).not.toContainText('Conveyor decides')
+  await expect(section(page)).not.toContainText(/agents can (make|record)/i)
+  await expect(section(page).getByRole('radio')).toHaveCount(0)
 
   state.choices.workspace = 'product_only'
   await page.goto(pages.crate)
-  await expect(section(page)).toContainText('Product-only')
-  await expect(section(page)).toContainText('Set on the workspace.')
-  await expect(section(page)).toContainText('New tasks here need no plan, and no person has to approve the merge.')
-  await expect(section(page)).toContainText('The risk policy can still require people to approve a merge.')
+  await expect(line(page)).toHaveAttribute('aria-expanded', 'false')
+  await expect(line(page)).toContainText('Product-only')
+  await expect(line(page)).toContainText('From the workspace')
+  await expect(factRows(page)).toHaveCount(0)
+  await line(page).click()
+  await expect(factRows(page)).toHaveText([
+    'Routine engineeringConveyor decides',
+    'ArchitectureConveyor decides',
+    'Product, cost, data access, acts nobody can undoA person decides',
+  ])
 
   state.choices.crate = 'auto'
   await page.goto(pages.task)
-  await expect(section(page)).toContainText('Auto')
-  await expect(section(page)).toContainText('Set on the crate of this task.')
-  await expect(section(page).getByRole('button')).toHaveCount(0)
+  await expect(line(page)).toContainText('Auto')
+  await expect(line(page)).toContainText('From the crate')
+  await line(page).click()
+  await expect(line(page)).toHaveAttribute('aria-expanded', 'true')
+  await expect(factRows(page)).toHaveText([
+    'Routine engineeringConveyor decides',
+    'ArchitectureA person decides',
+    'Product, cost, data access, acts nobody can undoA person decides',
+  ])
   await expect(section(page).getByRole('radio')).toHaveCount(0)
-  await expect(section(page)).toContainText('This task keeps the plan and merge approvals it was created with.')
+  await expect(section(page).getByRole('button')).toHaveCount(1)
 })
 
 test('both task views show the decisions of the task in plain words and ask for nothing', async ({ page }) => {
@@ -277,29 +330,38 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   const state = await mockServer(page, 'operator', { workspace: 'auto' })
   await page.goto(pages.task)
   const card = section(page)
-  await card.getByRole('button', { name: 'Change' }).click()
-  await expect(card).toContainText('When you allow less, you must adopt or dismiss each waiting choice')
+  await expect(card.getByRole('radio')).toHaveCount(0)
+  await line(page).click()
   await expect(card.getByRole('radio')).toHaveCount(4)
-  await expect(card.getByRole('radio', { name: 'Use the mode of its crate or workspace' })).toBeChecked()
-  await expect(card.getByRole('button', { name: 'Save mode' })).toBeDisabled()
+  await expect(card.getByRole('radio', { name: 'Inherit' })).toBeChecked()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
 
   let release = () => {}
   state.hold = new Promise((resolve) => {
     release = resolve
   })
+  // Ask allows less than Auto, so the footer says what that asks of a person.
   await card.getByRole('radio', { name: 'Ask' }).check()
+  await expect(card).toContainText('You must adopt or dismiss each waiting choice that goes beyond this mode.')
+  await expect(factRows(page).first()).toHaveText('Routine engineeringA person decides')
+  expect(state.writes).toEqual([])
   await card.getByRole('button', { name: 'Save mode' }).click()
   // The save is on its way, so nothing here can send it again.
   await expect(card.getByRole('button', { name: 'Saving' })).toBeDisabled()
   await expect(card.getByRole('radio', { name: 'Ask' })).toBeDisabled()
   release()
-  await expect(card).toContainText('Set on this task.')
-  await expect(card.getByRole('radio')).toHaveCount(0)
+  await expect(line(page)).toContainText('Set here')
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
+  await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
 
-  await card.getByRole('button', { name: 'Change' }).click()
-  await card.getByRole('radio', { name: 'Use the mode of its crate or workspace' }).check()
+  // The read does not say which mode the crate or workspace would give.
+  await card.getByRole('radio', { name: 'Inherit' }).check()
+  await expect(card).toContainText('Uses the mode of the crate or workspace')
+  await expect(factRows(page)).toHaveCount(0)
+  await expect(card).not.toContainText('You must adopt or dismiss')
   await card.getByRole('button', { name: 'Save mode' }).click()
-  await expect(card).toContainText('Set on the workspace.')
+  await expect(line(page)).toContainText('From the workspace')
+  await expect(factRows(page)).toHaveCount(3)
   const path = `/v1/tasks/${taskId}/decision-mode`
   expect(state.writes).toEqual([
     { path, body: { mode: 'ask' }, proof: '1' },
@@ -307,20 +369,62 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   ])
 })
 
-test('a workspace offers three modes, and its save leaves the settings form alone', async ({ page }) => {
+test('a workspace manager changes the mode in the Policy tab, apart from the settings draft', async ({ page }) => {
   const state = await mockServer(page, 'operator')
   await page.goto(pages.workspace)
+  await expect(page.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true')
+  await expect(section(page)).toHaveCount(0)
+  await openPolicyTab(page)
   const card = section(page)
-  await card.getByRole('button', { name: 'Change' }).click()
+  await expect(page.getByRole('tabpanel').getByRole('heading').first()).toHaveText('Decision mode')
   await expect(card.getByRole('radio')).toHaveCount(3)
   await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
+
+  // A choice shows its facts at once and saves nothing until Save mode.
   await card.getByRole('radio', { name: 'Product-only' }).check()
+  await expect(factRows(page).nth(1)).toHaveText('ArchitectureConveyor decides')
+  await expect(card).not.toContainText('You must adopt or dismiss')
   await expect(page.getByText('Unsaved changes')).toHaveCount(0)
+  await card.getByRole('button', { name: 'Cancel' }).click()
+  await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
+  // Choosing the saved mode again closes the footer too.
+  await card.getByRole('radio', { name: 'Auto' }).check()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toBeVisible()
+  await card.getByRole('radio', { name: 'Ask' }).check()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
+  expect(state.writes).toEqual([])
+
+  await card.getByRole('radio', { name: 'Product-only' }).check()
   await card.getByRole('button', { name: 'Save mode' }).click()
-  await expect(card).toContainText('Set on this workspace.')
+  await expect(card).toContainText('Set here')
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
   expect(state.writes).toEqual([
     { path: '/v1/workspaces/demo/decision-mode', body: { mode: 'product_only' }, proof: '1' },
   ])
+  // The mode's column of the approval grid has the stronger text.
+  await expect(page.getByText('Product-only', { exact: true }).last()).toHaveClass(/text-foreground/)
+  await expect(page.getByText('Ask, Auto', { exact: true })).toHaveClass(/text-faint/)
+})
+
+test('a member who can confirm decisions but not manage the workspace changes the mode below the summary', async ({
+  page,
+}) => {
+  const state = await mockServer(page, 'confirmer', { workspace: 'auto' })
+  await page.goto(pages.workspace)
+  const card = section(page)
+  await expect(card).toContainText('Set here')
+  await expect(page.getByRole('tab', { name: 'Policy' })).toHaveCount(0)
+  const headings = await page.locator('main').getByRole('heading').allTextContents()
+  expect(headings.indexOf('demo')).toBeGreaterThan(-1)
+  expect(headings.indexOf('Decision mode')).toBe(headings.indexOf('demo') + 1)
+  await expect(card.getByRole('radio', { name: 'Auto' })).toBeChecked()
+  await card.getByRole('radio', { name: 'Ask' }).check()
+  await expect(card).toContainText('You must adopt or dismiss each waiting choice that goes beyond this mode.')
+  await card.getByRole('button', { name: 'Save mode' }).click()
+  await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
+  expect(state.writes).toEqual([{ path: '/v1/workspaces/demo/decision-mode', body: { mode: 'ask' }, proof: '1' }])
 })
 
 test('a failed save keeps the confirmed mode, and a failed read offers another try', async ({ page }) => {
@@ -328,64 +432,81 @@ test('a failed save keeps the confirmed mode, and a failed read offers another t
   state.failWrites = true
   await page.goto(pages.crate)
   const card = section(page)
-  await card.getByRole('button', { name: 'Change' }).click()
+  await line(page).click()
   await card.getByRole('radio', { name: 'Product-only' }).check()
   await card.getByRole('button', { name: 'Save mode' }).click()
   await expect(card.getByRole('alert')).toContainText('Conveyor did not confirm the change.')
-  await expect(card.locator('[data-effective-mode="auto"]')).toContainText('Set on this crate.')
+  await expect(card.locator('[data-effective-mode="auto"]')).toContainText('Set here')
   await card.getByRole('button', { name: 'Cancel' }).click()
   await expect(card.getByRole('alert')).toHaveCount(0)
+  await expect(card.getByRole('radio', { name: 'Auto' })).toBeChecked()
 
   state.failReads = true
   await page.reload()
   await expect(card).toContainText('The decision mode did not load.', { timeout: 20_000 })
   state.failReads = false
   await card.getByRole('button', { name: 'Try again' }).click()
-  await expect(card).toContainText('Set on this crate.')
+  await expect(line(page)).toContainText('Set here')
 })
 
 // The screenshots go to the Playwright report, which CI keeps as an artifact.
-test('decision mode screenshots at 375 px and 1280 px', async ({ page }, testInfo) => {
-  const state = await mockServer(page, 'operator', { workspace: 'auto', crate: 'product_only' })
-  state.decisions = [
-    decision('DEC-7', {
-      origin_task_id: taskId,
-      summary: 'A lost payment is tried again three times, with a longer wait each time.',
-    }),
-    decision('DEC-9', {
-      origin_task_id: taskId,
-      status: 'confirmed',
-      lifecycle: 'active',
-      summary: 'Each try has its own record.',
-    }),
-  ]
+// With CONVEYOR_VISUAL_CHECK_DIR set, the test also saves them there in the
+// dark theme for the visual check.
+test('decision mode screenshots at 320, 375 and 1280 px', async ({ page }, testInfo) => {
+  test.setTimeout(120_000)
   const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
   if (dir) mkdirSync(dir, { recursive: true })
+  const themes = dir ? (['light', 'dark'] as const) : (['light'] as const)
+  let prefix = ''
   const attach = async (name: string) => {
-    const body = await page.screenshot({ animations: 'disabled', ...(dir ? { path: join(dir, name) } : {}) })
-    await testInfo.attach(name, { body, contentType: 'image/png' })
+    const file = `${prefix}${name}.png`
+    // A pointer left over a control would show its hover state.
+    await page.mouse.move(0, 0)
+    const body = await page.screenshot({ animations: 'disabled', ...(dir ? { path: join(dir, file) } : {}) })
+    await testInfo.attach(file, { body, contentType: 'image/png' })
   }
-  for (const [level, path] of Object.entries(pages)) {
-    for (const width of [375, 1280]) {
+  // No part of the page is wider than the screen.
+  const fits = async (width: number) =>
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+  for (const theme of themes) {
+    await page.emulateMedia({ colorScheme: theme })
+    for (const width of [320, 375, 1280]) {
+      prefix = `${theme}-${width}-`
+      await page.unrouteAll({ behavior: 'wait' })
+      await mockServer(page, 'operator', { crate: 'product_only' })
+      // A tall screen holds the whole Policy tab in one image.
+      await page.setViewportSize({ width, height: width === 1280 ? 1800 : 2300 })
+      await page.goto(pages.workspace)
+      await openPolicyTab(page)
+      await page.getByRole('radiogroup', { name: 'Risk mode' }).getByRole('radio', { name: 'Enforce' }).check()
+      await expect(page.getByRole('table', { name: 'Risk tier requirements' })).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
+      await attach('policy-ask-enforce')
+      await fits(width)
       await page.setViewportSize({ width, height: 900 })
-      await page.goto(path)
-      const card = section(page)
-      await expect(card.getByRole('button', { name: 'Change' })).toBeVisible()
-      await card.scrollIntoViewIfNeeded()
-      await attach(`decision-mode-${level}-${width}.png`)
-      await card.getByRole('button', { name: 'Change' }).click()
-      await card.getByRole('radio', { name: 'Ask' }).check()
-      await card.getByRole('button', { name: 'Save mode' }).scrollIntoViewIfNeeded()
-      await attach(`decision-mode-${level}-${width}-edit.png`)
-      if (level === 'task') {
-        await page.getByRole('region', { name: 'Engineering decisions' }).scrollIntoViewIfNeeded()
-        await attach(`task-decisions-full-${width}.png`)
-        await page.goto(path.replace('/full', ''))
-        await page.getByRole('region', { name: 'Engineering decisions' }).scrollIntoViewIfNeeded()
-        await attach(`task-decisions-sheet-${width}.png`)
+      await section(page).getByRole('radio', { name: 'Product-only' }).check()
+      await expect(section(page).getByRole('button', { name: 'Save mode' })).toBeVisible()
+      await attach('decision-mode-unsaved')
+      await fits(width)
+
+      for (const level of ['task', 'crate'] as const) {
+        await page.goto(pages[level])
+        await line(page).scrollIntoViewIfNeeded()
+        await attach(`${level}-line-closed`)
+        await line(page).click()
+        await section(page).getByRole('radio', { name: 'Auto' }).check()
+        await section(page).getByRole('button', { name: 'Save mode' }).scrollIntoViewIfNeeded()
+        await attach(`${level}-line-open`)
+        await fits(width)
       }
-      // No part of the page is wider than the screen.
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+
+      await page.unrouteAll({ behavior: 'wait' })
+      await mockServer(page, 'viewer', { workspace: 'auto' })
+      await page.goto(pages.workspace)
+      await section(page).scrollIntoViewIfNeeded()
+      await expect(section(page)).toContainText('Set here')
+      await attach('member-view')
+      await fits(width)
     }
   }
 })
