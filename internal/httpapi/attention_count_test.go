@@ -185,3 +185,64 @@ func TestAttentionCountSharesConcurrentMisses(t *testing.T) {
 		t.Fatalf("counts = %d, want 3", blocking.counted())
 	}
 }
+
+// TestAttentionCountHandoffAfterFinish proves that a caller whose count
+// finished and left the running set hands its stored count to the next
+// caller. The cache check and the join decide under one lock, so the next
+// caller never starts a second count, whether it arrives while the count
+// runs or after it finished.
+func TestAttentionCountHandoffAfterFinish(t *testing.T) {
+	cache := &attentionCountCache{}
+	now := time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
+	cache.clock = func() time.Time { return now }
+
+	_, cached, first, leader := cache.acquire("demo")
+	if cached || !leader {
+		t.Fatalf("the first miss cached=%v leader=%v, want a new count", cached, leader)
+	}
+	if _, cached, joined, follower := cache.acquire("demo"); cached || follower || joined != first {
+		t.Fatalf("a caller during the count cached=%v leader=%v joined its own=%v, want to join the running count", cached, follower, joined != first)
+	}
+	cache.finish("demo", first, 4, nil)
+	select {
+	case <-first.done:
+	default:
+		t.Fatal("finish left its waiters waiting")
+	}
+	// The count left the running set. The next caller takes its stored
+	// result and starts nothing.
+	count, cached, flight, leader := cache.acquire("demo")
+	if !cached || count != 4 || flight != nil || leader {
+		t.Fatalf("the caller after the handoff got count=%d cached=%v flight=%v leader=%v, want the stored 4", count, cached, flight != nil, leader)
+	}
+	cache.mu.Lock()
+	running := len(cache.flights)
+	cache.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("%d counts run after the handoff, want none", running)
+	}
+
+	// Many callers racing through misses and finishes count once.
+	counted := &countingAttentionStore{Store: store.NewMemory()}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	server := NewServer(counted)
+	server.Workspace = "demo"
+	server.attention.clock = func() time.Time { return now }
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if _, err := server.attentionCount(ctx); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if counted.counted() != 1 {
+		t.Fatalf("640 reads inside one window counted %d times, want 1", counted.counted())
+	}
+}

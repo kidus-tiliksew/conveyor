@@ -1349,6 +1349,51 @@ func testBoardLaneSingleton(t *testing.T) {
 		t.Fatalf("done made %d unscoped reads in %v, want one", count(trace, "unscoped"), trace)
 	}
 	boardLaneOne(t, response).want(t, "done", []string{"single-3"}, 3, 2, 2)
+	// This server lists the tasks of every workspace, and its validation read
+	// covers one stand-in workspace. A task write it does not count still
+	// gives a fresh answer to the old tag, because the tag digests the body
+	// and no tag answers before the read.
+	sendTagged := func(path, tag string) (*httptest.ResponseRecorder, []string) {
+		t.Helper()
+		f.st.reset()
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("If-None-Match", tag)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response, boardLaneTrace(f.st.reset())
+	}
+	for _, c := range []struct {
+		path, id, lane string
+	}{
+		{"/v1/board/lanes?limit=2", "single-new-open", "implement"},
+		{"/v1/board/lanes/implement?limit=2", "single-new-lane", "implement"},
+		{"/v1/board/lanes/done?limit=2", "single-new-done", "done"},
+	} {
+		cold, _ := get(c.path)
+		tag := boardLaneTagOf(t, cold)
+		if again, trace := sendTagged(c.path, tag); again.Code != http.StatusNotModified || count(trace, "unscoped")+count(trace, "open") == 0 {
+			t.Fatalf("%s unchanged status=%d reads=%v, want 304 after the read", c.path, again.Code, trace)
+		}
+		before, err := f.base.ReadActivityValidation(store.WithWorkspace(ctx, "default"), f.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := boardLaneTask(c.lane, c.id)
+		task.CreatedAt = f.now.Add(-time.Second)
+		if err := f.base.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if after, err := f.base.ReadActivityValidation(store.WithWorkspace(ctx, "default"), f.now); err != nil || after != before {
+			t.Fatalf("the stand-in workspace's validation read counted a task of no workspace: equal=%v (%v)", after == before, err)
+		}
+		changed, _ := sendTagged(c.path, tag)
+		if changed.Code != http.StatusOK || boardLaneTagOf(t, changed) == tag || !strings.Contains(changed.Body.String(), c.id) {
+			t.Fatalf("%s after a new task status=%d body=%s, want 200 with the new task and a new tag", c.path, changed.Code, changed.Body)
+		}
+	}
+	lanes = boardLaneAll(t, func() *httptest.ResponseRecorder { r, _ := get("/v1/board/lanes?limit=2"); return r }())
+	lanes["implement"].want(t, "implement", []string{"single-new-lane", "single-new-open"}, 3, 2, 0)
+	lanes["done"].want(t, "done", []string{"single-new-done", "single-1"}, 4, 2, 0)
 	// With workspaces, a failed page read never falls back to that path.
 	f.st.reset()
 	f.st.failures["page"] = 1

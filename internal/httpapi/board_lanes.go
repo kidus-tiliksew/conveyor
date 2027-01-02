@@ -63,6 +63,12 @@ type boardLaneRequest struct {
 	// rows are read: the rows peek readiness values that no table holds.
 	readiness string
 	horizon   *readMemoHorizon
+	// unscoped marks the compatibility server that lists the tasks of every
+	// workspace while its validation read covers one stand-in workspace.
+	// Its tag digests the body too, and no tag of it answers before the read.
+	unscoped bool
+	// body is the encoded answer an unscoped tag digests.
+	body []byte
 	// attention receives the workspace attention count when the open
 	// selection read every open task of the workspace.
 	attention *boardAttentionSeed
@@ -214,14 +220,17 @@ func (s *Server) beginBoardLaneRead(w http.ResponseWriter, r *http.Request, valu
 	request = boardLaneRequest{
 		ctx: context.WithValue(ctx, readMemoHorizonKey{}, horizon), filter: filter, page: page, opts: opts,
 		scope: scope, validation: validation, readiness: readiness, horizon: horizon,
+		unscoped: s.readsUnscopedTasks(),
 	}
-	if unfiltered && s.attention != nil && !s.readsUnscopedTasks() {
+	if unfiltered && s.attention != nil && !request.unscoped {
 		request.attention = &boardAttentionSeed{}
 	}
 	// Every input of the body is named by the tag: the tables through the
 	// validation read, the readiness values through their state, the clock
 	// through the tag's expiry, and the caller and configuration through the
 	// scope. A tag that matches them now certifies the body without reading it.
+	// The unscoped server's validation read misses the rows of other
+	// workspaces, so its tags never answer here.
 	if tag, admitted := request.admits(r.Header.Values("If-None-Match")); admitted {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Vary", "Accept-Encoding")
@@ -382,6 +391,9 @@ func (s *Server) finishBoardLaneRead(w http.ResponseWriter, r *http.Request, req
 		if seed := request.attention; seed != nil && seed.counted {
 			s.attention.seed(workspace, seed.count, seed.started, seed.generation)
 		}
+		if request.unscoped {
+			request.body = encoded
+		}
 		tag := request.tag(request.horizon.until)
 		w.Header().Set("ETag", tag)
 		if boardLaneUnchanged(r.Header.Values("If-None-Match"), tag) {
@@ -406,15 +418,20 @@ func (s *Server) finishBoardLaneRead(w http.ResponseWriter, r *http.Request, req
 const boardLaneTagVersion = "b2"
 
 // validator digests the request's scope, its validation read, its readiness
-// state, its UTC minute, and the tag's expiry. Each part carries its length,
-// so no two requests share one digest input.
+// state, its UTC minute, and the tag's expiry, and on the unscoped server the
+// encoded body. Each part carries its length, so no two requests share one
+// digest input.
 func (request boardLaneRequest) validator(validUntil time.Time) string {
 	state := slices.Clone(request.validation.Signature[:])
 	for _, count := range []int64{request.validation.EventCount, request.validation.EventMaxID, request.validation.PassedDeadlines, request.opts.Now.Truncate(time.Minute).Unix(), validUntil.UnixMicro()} {
 		state = binary.BigEndian.AppendUint64(state, uint64(count))
 	}
 	hash := sha256.New()
-	for _, part := range [][]byte{request.scope, state, []byte(request.readiness)} {
+	parts := [][]byte{request.scope, state, []byte(request.readiness)}
+	if request.unscoped {
+		parts = append(parts, request.body)
+	}
+	for _, part := range parts {
 		hash.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
 		hash.Write(part)
 	}
@@ -431,6 +448,9 @@ func (request boardLaneRequest) tag(validUntil time.Time) string {
 // recomputed from the request's own state matches. A `*` names no state the
 // caller holds, so a request that carries one always gets the body.
 func (request boardLaneRequest) admits(fields []string) (string, bool) {
+	if request.unscoped {
+		return "", false
+	}
 	var candidates []string
 	for _, field := range fields {
 		members := splitEntityTags(field)

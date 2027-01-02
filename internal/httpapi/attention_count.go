@@ -142,20 +142,25 @@ func (c *attentionCountCache) seed(workspace string, count int, started time.Tim
 	c.storeLocked(workspace, count, started)
 }
 
-// join returns the workspace's running count, or starts one. leader is true
-// when the caller started it and must finish it.
-func (c *attentionCountCache) join(workspace string) (flight *attentionCountFlight, leader bool) {
+// acquire answers from a fresh cached count, or else joins the workspace's
+// running count, or else starts one. It decides under one hold of the mutex,
+// so a count that finishes between a miss and a join is never run twice.
+// leader is true when the caller started the count and must finish it.
+func (c *attentionCountCache) acquire(workspace string) (count int, cached bool, flight *attentionCountFlight, leader bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if count, ok := c.getLocked(workspace); ok {
+		return count, true, nil, false
+	}
 	if flight := c.flights[workspace]; flight != nil {
-		return flight, false
+		return 0, false, flight, false
 	}
 	flight = &attentionCountFlight{done: make(chan struct{}), started: c.now(), generation: c.generationLocked(workspace)}
 	if c.flights == nil {
 		c.flights = map[string]*attentionCountFlight{}
 	}
 	c.flights[workspace] = flight
-	return flight, true
+	return 0, false, flight, true
 }
 
 // finish answers the flight's waiters and stores its count when it succeeded
@@ -190,6 +195,11 @@ func (c *attentionCountCache) now() time.Time {
 func (c *attentionCountCache) get(workspace string) (int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(workspace)
+}
+
+// getLocked is get for a caller that holds the mutex.
+func (c *attentionCountCache) getLocked(workspace string) (int, bool) {
 	entry, ok := c.entries[workspace]
 	if !ok || c.now().Sub(entry.at) >= attentionCountReuse {
 		return 0, false
@@ -214,10 +224,10 @@ func (s *Server) attentionCount(ctx context.Context) (int, error) {
 	workspace, _ := store.WorkspaceFromContext(ctx)
 	for {
 		s.attention.drain()
-		if count, ok := s.attention.get(workspace); ok {
+		count, cached, flight, leader := s.attention.acquire(workspace)
+		if cached {
 			return count, nil
 		}
-		flight, leader := s.attention.join(workspace)
 		if leader {
 			count, err := s.Store.CountOperatorAttention(ctx)
 			s.attention.finish(workspace, flight, count, err)
