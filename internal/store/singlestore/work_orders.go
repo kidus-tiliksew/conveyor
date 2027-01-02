@@ -1213,7 +1213,7 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 			return fmt.Errorf("work order %s does not match its submission", order.ID)
 		}
 		var err error
-		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, current, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview)
+		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, current, lease, order, request.ReviewSeats, request.Governance, request.SubmissionNotes, core.WorkOrderCmdSubmitForReview)
 		if err != nil || lifecycleErr != nil {
 			return err
 		}
@@ -1338,13 +1338,13 @@ func (s *Store) HasFreshVerificationAttempt(ctx context.Context, task core.Task,
 }
 
 func (s *Store) updateWorkOrderCommandTx(ctx context.Context, tx *sql.Tx, current core.WorkOrder, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
-	return s.updateWorkOrderSubmissionTx(ctx, tx, current, lease, order, store.SubmissionReviewSeats{}, nil, commands...)
+	return s.updateWorkOrderSubmissionTx(ctx, tx, current, lease, order, store.SubmissionReviewSeats{}, nil, "", commands...)
 }
 
 // updateWorkOrderSubmissionTx is the work-order update; only
 // SubmitImplementationCommand passes review seats (feature-review-seat-minimum
 // RS-4), and every other caller passes none.
-func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, current core.WorkOrder, lease taskops.TaskLease, order core.WorkOrder, seats store.SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
+func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, current core.WorkOrder, lease taskops.TaskLease, order core.WorkOrder, seats store.SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, notes string, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
 	err = func() error {
 		var err error
 		now := time.Now().UTC()
@@ -1471,7 +1471,7 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, cur
 			declared := *seats.Declared
 			order.DeclaredReviewSeats = &declared
 		}
-		if err = taskEvent(ctx, tx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: store.SubmissionWorkOrderEventPayload(order, seats, governance)}); err != nil {
+		if err = taskEvent(ctx, tx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: store.SubmissionWorkOrderEventPayload(order, seats, governance, notes)}); err != nil {
 			return err
 		}
 		if current.State != core.WorkOrderCompleted && order.State == core.WorkOrderCompleted {

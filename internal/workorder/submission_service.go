@@ -42,6 +42,11 @@ type SubmissionOptions struct {
 	// Decisions are the pending decisions that the session records with its
 	// change.
 	Decisions []core.Decision
+	// SubmissionNotes is the implementer's optional review handoff text. It
+	// is stored with the accepted submission and delivered to the review
+	// and head-risk orders of the submitted head. A replay at the recorded
+	// head keeps the notes the first submission recorded.
+	SubmissionNotes string
 }
 
 // SubmitForReviewWithReviewSeats is SubmitForReview with an optional declared
@@ -61,6 +66,14 @@ func (s *Service) SubmitForReviewWithOptions(ctx context.Context, id, session, h
 		declared := *opts.ReviewSeats
 		opts.ReviewSeats = &declared
 	}
+	// Malformed or oversized notes are refused before admission reads or
+	// writes anything, so the order stays claimed and the same session can
+	// submit again with shorter notes.
+	notes, err := store.NormalizeSubmissionNotes(opts.SubmissionNotes)
+	if err != nil {
+		return nil, err
+	}
+	opts.SubmissionNotes = notes
 	order, _, err := s.admitSubmission(ctx, id, session, headSHA)
 	if err != nil {
 		return nil, err
@@ -222,7 +235,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if gateErr != nil {
 			return nil, gateErr
 		}
-		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, target, checked, documentation, reviewSeats, findingDispositions)
+		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, target, checked, documentation, reviewSeats, findingDispositions, opts.SubmissionNotes)
 	}
 	// Read-only admission: the task must accept stage.advance (or gate.finding_dispute
 	// for dispute escalation) and the order's own job must be completable before
@@ -340,7 +353,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if err = s.admitTaskLink(cfg, task); err != nil {
 			return nil, err
 		}
-		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions, opts.SubmissionNotes); err != nil {
 			return nil, err
 		}
 		result := map[string]any{
@@ -387,7 +400,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if err = s.admitTaskLink(cfg, task); err != nil {
 			return nil, err
 		}
-		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions, opts.SubmissionNotes); err != nil {
 			return nil, err
 		}
 		result := map[string]any{
@@ -620,7 +633,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if plan, ok := reviewScope["carry_forward_plan"].(*store.SubmissionCarryForwardPlan); ok && plan != nil && plan.Reset {
 		resetSeatCoverage = true
 	}
-	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage, decisions); err != nil {
+	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage, decisions, opts.SubmissionNotes); err != nil {
 		if decisions != nil {
 			err = refuseTaskDecision(err, core.RefusalUnchangedChange)
 		}
@@ -1431,11 +1444,11 @@ func (s *Service) submissionJobReady(ctx context.Context, order core.WorkOrder) 
 	return store.ValidateSubmissionJob(order, core.Job{}, false)
 }
 
-func (s *Service) completeDisputeEscalation(ctx context.Context, order core.WorkOrder, headSHA string, escalation *store.DisputeEscalation, findingDispositions []core.FindingDisposition) error {
+func (s *Service) completeDisputeEscalation(ctx context.Context, order core.WorkOrder, headSHA string, escalation *store.DisputeEscalation, findingDispositions []core.FindingDisposition, notes string) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DisputeEscalation: escalation, FindingDispositions: findingDispositions})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DisputeEscalation: escalation, FindingDispositions: findingDispositions, SubmissionNotes: notes})
 	})
 	return err
 }
@@ -1444,7 +1457,7 @@ func (s *Service) completeDisputeEscalation(ctx context.Context, order core.Work
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
 // (component-submission-merge invariants 20 and 68).
-func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition, resetSeatCoverage bool, decisions *taskops.DecisionBatch) error {
+func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition, resetSeatCoverage bool, decisions *taskops.DecisionBatch, notes string) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	if governance.Attached == nil {
@@ -1454,7 +1467,7 @@ func (s *Service) completeImplementationSubmission(ctx context.Context, order co
 		governance.Skipped = []core.SubmissionGovernanceCandidate{}
 	}
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions, ResetSeatCoverage: resetSeatCoverage, Decisions: decisions})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions, ResetSeatCoverage: resetSeatCoverage, Decisions: decisions, SubmissionNotes: notes})
 	})
 	return err
 }
@@ -1553,7 +1566,7 @@ func refreshScopeCovers(scope, minimum string) bool {
 // own job once. The existing refresh keeps its round, seats, and dispatch; an
 // admitted review seat count is recorded unused and never becomes the order's
 // declaration (feature-review-seat-minimum RS-4).
-func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, target github.SubmissionPullRequest, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int, findingDispositions []core.FindingDisposition) (map[string]any, error) {
+func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, target github.SubmissionPullRequest, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int, findingDispositions []core.FindingDisposition, notes string) (map[string]any, error) {
 	if err := s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
 	}
@@ -1575,7 +1588,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions, task.ApprovalStale, nil); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions, task.ApprovalStale, nil, notes); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}

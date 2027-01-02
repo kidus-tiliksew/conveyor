@@ -214,6 +214,13 @@ func (s *failingStore) AttachTaskBranch(ctx context.Context, id, branch string) 
 	return s.Store.AttachTaskBranch(ctx, id, branch)
 }
 
+func (s *failingStore) EditTaskCommand(ctx context.Context, request store.EditTaskRequest) (store.EditTaskResult, error) {
+	if err := s.failure("EditTaskCommand"); err != nil {
+		return store.EditTaskResult{}, err
+	}
+	return s.Store.EditTaskCommand(ctx, request)
+}
+
 func (s *failingStore) UpdateTaskContext(ctx context.Context, id string, change store.TaskContextChange) (core.TaskContext, error) {
 	if err := s.failure("UpdateTaskContext"); err != nil {
 		return core.TaskContext{}, err

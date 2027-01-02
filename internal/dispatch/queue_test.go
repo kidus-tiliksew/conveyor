@@ -184,6 +184,42 @@ func assertForgeWriteAuthor(t *testing.T, st store.Store, ctx context.Context, t
 	t.Fatalf("event %s not found", kind)
 }
 
+// The review comment links to the task page in Conveyor, and falls back to the
+// task's issue only when the deployment has no usable public address.
+func TestReviewPublicationLinksTheTaskPage(t *testing.T) {
+	t.Parallel()
+	ctx, _, worker, publication := reviewPublicationFixture(t, "approve")
+	worker.dispatcher.PublicURL = "https://conveyor.example/"
+	var got string
+	worker.dispatcher.PublishReview = func(_ context.Context, request githubtrigger.ReviewPublication) (githubtrigger.ReviewPublicationResult, error) {
+		got = request.TaskLink
+		return githubtrigger.ReviewPublicationResult{CommentID: 51, ReviewedCommitSHA: "head-1"}, nil
+	}
+	if err := worker.Work(ctx, reviewPublicationJob(publication.ReviewWorkOrderID, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://conveyor.example/w/test/tasks/" + publication.TaskID; got != want {
+		t.Fatalf("task link=%q, want %q", got, want)
+	}
+
+	issue := &core.GitHubLifecycle{IssueURL: "https://github.com/acme/app/issues/9"}
+	for _, tc := range []struct {
+		name, publicURL string
+		task            core.Task
+		want            string
+	}{
+		{"task page over the issue", "https://conveyor.example", core.Task{ID: "t-1", Workspace: "demo", Source: "github:acme/app#7", GitHub: issue}, "https://conveyor.example/w/demo/tasks/t-1"},
+		{"published issue without an address", "", core.Task{ID: "t-1", Workspace: "demo", Source: "github:acme/app#7", GitHub: issue}, "https://github.com/acme/app/issues/9"},
+		{"source address with an unusable address", "ftp://conveyor.example", core.Task{ID: "t-1", Workspace: "demo", Source: "https://github.com/acme/app/issues/7"}, "https://github.com/acme/app/issues/7"},
+		{"source issue without an address", "", core.Task{ID: "t-1", Workspace: "demo", Source: "github:acme/app#7"}, "https://github.com/acme/app/issues/7"},
+		{"nothing to link", "", core.Task{ID: "t-1", Workspace: "demo", Source: "mcp"}, ""},
+	} {
+		if link := reviewTaskLink(tc.publicURL, tc.task); link != tc.want {
+			t.Errorf("%s: link=%q, want %q", tc.name, link, tc.want)
+		}
+	}
+}
+
 func TestReviewPublicationFailureKeepsInternalReviewAuthoritative(t *testing.T) {
 	t.Parallel()
 	ctx, st, worker, publication := reviewPublicationFixture(t, "approve")

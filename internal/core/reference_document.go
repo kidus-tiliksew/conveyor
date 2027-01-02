@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -33,6 +34,23 @@ type ReferenceDocumentVersion struct {
 	SupersedesVersion int       `json:"supersedes_version,omitempty"`
 	CreatedBy         string    `json:"created_by"`
 	CreatedAt         time.Time `json:"created_at"`
+}
+
+// MaxReferenceDocumentBytes is the largest reference document body that any
+// client may publish. Every transport counts the bytes it received, before
+// trimming, so one limit holds for the command line, drafts, REST, and MCP.
+const MaxReferenceDocumentBytes = 2 << 20
+
+// ErrReferenceDocumentTooLarge reports a body above MaxReferenceDocumentBytes.
+var ErrReferenceDocumentTooLarge = errors.New("reference document exceeds 2 MiB")
+
+// CheckReferenceDocumentSize refuses a body above the shared byte limit. It
+// runs on the raw bytes, so trailing whitespace counts toward the limit.
+func CheckReferenceDocumentSize(content []byte) error {
+	if len(content) > MaxReferenceDocumentBytes {
+		return ErrReferenceDocumentTooLarge
+	}
+	return nil
 }
 
 func ValidateReferenceDocumentName(name string) error {

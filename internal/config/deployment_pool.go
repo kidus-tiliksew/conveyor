@@ -15,13 +15,14 @@ var (
 	errDatabaseMaxConnsEnv = errors.New(DatabaseMaxConnsEnv + " must be an integer from 1 to 2147483647")
 )
 
-// resolveDeploymentDatabaseMaxConns validates the PostgreSQL pool size when
-// the deployment file loads, before and independent of any connection
-// string, and applies the environment fallback with the same
-// file-over-environment precedence as database.url. A present variable is
-// validated even when the file value wins. Errors name the setting, never
-// its value. An explicit pool_max_conns in the connection string still wins
-// when the pool is built (component-runtime, Durable backend selection).
+// resolveDeploymentDatabaseMaxConns validates the database pool size of
+// either durable backend when the deployment file loads, before and
+// independent of any connection string, and applies the environment fallback
+// with the same file-over-environment precedence as database.url. A present
+// variable is validated even when the file value wins. Errors name the
+// setting, never its value. On PostgreSQL an explicit pool_max_conns in the
+// connection string still wins when the pool is built (component-runtime,
+// Durable backend selection).
 func resolveDeploymentDatabaseMaxConns(database *Database, lookupEnv func(string) (string, bool)) error {
 	if database.MaxConns != nil && !validMaxConns(*database.MaxConns) {
 		return errDatabaseMaxConns

@@ -110,12 +110,12 @@ const activity: CompleteActivity = {
 
 type Choices = Record<DecisionModeLevel, DecisionMode | null>
 
-// Product-only leaves both approvals off. The workspace of this file asks for
-// both in every other mode.
+// The workspace of this file asks for both approvals in Ask and keeps the
+// Auto and Product-only defaults, which leave both off.
 function defaultsOf(mode: DecisionMode): TaskApprovalDefaults {
-  return mode === 'product_only'
-    ? { plan_state: 'not_required', merge_approval: false }
-    : { plan_state: 'needed', merge_approval: true }
+  return mode === 'ask'
+    ? { plan_state: 'needed', merge_approval: true }
+    : { plan_state: 'not_required', merge_approval: false }
 }
 
 function decision(id: string, fields: Partial<Decision>): Decision {
@@ -167,6 +167,8 @@ async function mockServer(page: Page, role: Role, initial: Partial<Choices> = {}
     failWrites: false,
     decisions: [] as Decision[],
     failDecisions: false,
+    // The origin_task_id of each decision list read, or null for an unfiltered read.
+    decisionFilters: [] as (string | null)[],
   }
   const served = (level: DecisionModeLevel): DecisionModeSetting => {
     const above: DecisionModeLevel[] = {
@@ -204,10 +206,16 @@ async function mockServer(page: Page, role: Role, initial: Partial<Choices> = {}
         ? route.fulfill({ status: 500, body: 'internal server error' })
         : route.fulfill({ json: served(level) })
     }
-    if (path === '/v1/decisions')
+    if (path === '/v1/decisions') {
+      // Like the server, origin_task_id narrows the rows and the total.
+      const originTaskId = url.searchParams.get('origin_task_id')
+      state.decisionFilters.push(originTaskId)
+      const rows =
+        originTaskId === null ? state.decisions : state.decisions.filter((d) => d.origin_task_id === originTaskId)
       return state.failDecisions
         ? route.fulfill({ status: 500, body: 'internal server error' })
-        : route.fulfill({ json: state.decisions, headers: { 'X-Conveyor-Total': String(state.decisions.length) } })
+        : route.fulfill({ json: rows, headers: { 'X-Conveyor-Total': String(rows.length) } })
+    }
     if (path === '/v1/me' && state.failIdentity) return route.fulfill({ status: 500, body: 'internal server error' })
     if (path === '/v1/me')
       return route.fulfill({
@@ -373,6 +381,7 @@ test('both task views show the decisions of the task in plain words and ask for 
   ]
   const list = page.getByRole('region', { name: 'Engineering decisions' })
   for (const view of [pages.task, pages.task.replace('/full', '')]) {
+    state.decisionFilters = []
     await page.goto(view)
     await expect(list.getByRole('listitem')).toHaveCount(2)
     await expect(list.getByRole('listitem').first()).toContainText('Each try has its own record.In force now')
@@ -384,6 +393,10 @@ test('both task views show the decisions of the task in plain words and ask for 
     )
     await expect(list.getByRole('button')).toHaveCount(0)
     await expect(page.getByRole('button', { name: /^(Approve|Confirm|Merge)/ })).toHaveCount(0)
+    // The task view asks the server for its own decisions and never reads the
+    // whole workspace list.
+    expect(state.decisionFilters.length).toBeGreaterThan(0)
+    expect(state.decisionFilters.every((filter) => filter === taskId)).toBe(true)
   }
 
   state.failDecisions = true
@@ -504,9 +517,13 @@ test('a workspace manager changes the mode in the Policy tab, apart from the set
   expect(state.writes).toEqual([
     { path: '/v1/workspaces/demo/decision-mode', body: { mode: 'product_only' }, proof: '1' },
   ])
-  // The mode's column of the approval grid has the stronger text.
-  await expect(page.getByText('Product-only', { exact: true }).last()).toHaveClass(/text-foreground/)
-  await expect(page.getByText('Ask, Auto', { exact: true })).toHaveClass(/text-faint/)
+  // The mode's column of the approval grid has the stronger text, and the
+  // other two columns stay faint.
+  const columns = page.getByRole('heading', { name: 'New tasks wait for' }).locator('xpath=..').locator('span')
+  await expect(columns).toHaveText(['Ask', 'Auto', 'Product-only'])
+  await expect(columns.nth(2)).toHaveClass(/text-foreground/)
+  await expect(columns.nth(2)).toHaveAttribute('aria-current', 'true')
+  for (const index of [0, 1]) await expect(columns.nth(index)).toHaveClass(/text-faint/)
 })
 
 test('a member who can confirm decisions but not manage the workspace changes the mode below the summary', async ({

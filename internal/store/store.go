@@ -29,15 +29,19 @@ var (
 	ErrNotFound                      = errors.New("resource not found")
 	ErrDispatchJobConflict           = errors.New("dispatch job already exists")
 	ErrReferenceDocumentNameConflict = errors.New("reference document name already exists")
-	ErrLastWorkspaceOperator         = errors.New("cannot revoke the sole workspace operator; grant another operator first")
-	ErrWorkspaceConflict             = errors.New("workspace id or name already exists")
-	ErrRequirementSlugConflict       = errors.New("requirement slug already exists")
-	ErrSystemDesignIDConflict        = errors.New("system design id already exists")
-	ErrSystemDesignSlugConflict      = errors.New("system design slug already exists")
-	ErrDecisionIDConflict            = errors.New("decision id already exists")
-	ErrDecisionSupersessionConflict  = errors.New("decision supersession conflicts with current state")
-	ErrDecisionSweepTransition       = errors.New("invalid decision supersession sweep transition")
-	ErrTaskContextProposalTransition = errors.New("invalid task context proposal transition")
+	// ErrReferenceDocumentVersionConflict reports that a new version named a
+	// predecessor that is no longer the document's current version, so the
+	// writer would otherwise replace text it never read.
+	ErrReferenceDocumentVersionConflict = errors.New("reference document version conflict")
+	ErrLastWorkspaceOperator            = errors.New("cannot revoke the sole workspace operator; grant another operator first")
+	ErrWorkspaceConflict                = errors.New("workspace id or name already exists")
+	ErrRequirementSlugConflict          = errors.New("requirement slug already exists")
+	ErrSystemDesignIDConflict           = errors.New("system design id already exists")
+	ErrSystemDesignSlugConflict         = errors.New("system design slug already exists")
+	ErrDecisionIDConflict               = errors.New("decision id already exists")
+	ErrDecisionSupersessionConflict     = errors.New("decision supersession conflicts with current state")
+	ErrDecisionSweepTransition          = errors.New("invalid decision supersession sweep transition")
+	ErrTaskContextProposalTransition    = errors.New("invalid task context proposal transition")
 	// ErrRequirementServesTransition is the compatibility name retained for
 	// callers migrated onto the unified task-context proposal lifecycle.
 	ErrRequirementServesTransition = ErrTaskContextProposalTransition
@@ -249,6 +253,10 @@ type TaskStore interface {
 	// AttachTaskBranch remaps Task.Branch under WithTaskSideEffectLock.
 	// Same-name is a no-op. A collision names the other open task id.
 	AttachTaskBranch(ctx context.Context, taskID, branch string) (core.Task, error)
+	// TaskEditStore edits an open task's title, body, repository, base
+	// branch, and links before any implement, verify, or review work order
+	// has been claimed.
+	TaskEditStore
 	SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error)
 	RequestChangesCommand(ctx context.Context, lease taskops.TaskLease, request taskops.RequestChanges) (core.Task, error)
 	RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error)
@@ -630,8 +638,9 @@ type DocumentStore interface {
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	ListDecisions(ctx context.Context) ([]core.Decision, error)
 	// ListDecisionPage also loads the supersession records of the page's
-	// decisions, on every backend.
-	ListDecisionPage(ctx context.Context, page PageQuery) ([]core.Decision, int, error)
+	// decisions, on every backend. The filter narrows both the page and its
+	// total; the zero filter selects every decision of the workspace.
+	ListDecisionPage(ctx context.Context, page PageQuery, filter DecisionPageFilter) ([]core.Decision, int, error)
 	// ListDecisionCitations derives every pair of a workspace decision and a
 	// live requirement or System Design document whose current confirmed
 	// version names it as a whole token, in bounded batches and ordered as

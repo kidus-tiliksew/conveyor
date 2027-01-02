@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -255,6 +257,11 @@ type ImplementationSubmission struct {
 	// Decisions are the pending decisions that the submitting session records.
 	// They commit with the submission or not at all.
 	Decisions *taskops.DecisionBatch
+	// SubmissionNotes is the implementer's optional review handoff text. It
+	// is written into the submission's work_order.updated payload, so it
+	// commits with the submission or not at all, and reviewers of the
+	// submitted head read it back from that event. Empty records no notes.
+	SubmissionNotes string
 }
 
 // SubmissionReviewSeats is a submission's admitted review seat declaration
@@ -285,7 +292,11 @@ func (s SubmissionReviewSeats) normalize() (SubmissionReviewSeats, error) {
 // false appended when the submission records an unused count
 // (feature-review-seat-minimum RS-4). A non-nil governance receipt is
 // appended as "governance", including when both lists are empty.
-func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult) json.RawMessage {
+//
+// Non-empty submission notes are appended as "submission_notes". Empty notes
+// add no key, so a submission without notes writes the same payload as before
+// notes existed.
+func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, notes string) json.RawMessage {
 	payload := WorkOrderEventPayload(order)
 	if governance != nil {
 		encoded, err := json.Marshal(normalizeSubmissionGovernanceReceipt(*governance))
@@ -293,6 +304,12 @@ func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionRevie
 			return payload
 		}
 		payload = core.AppendJSONObjectField(payload, `"governance":`+string(encoded))
+	}
+	if notes != "" {
+		encoded, err := json.Marshal(notes)
+		if err == nil {
+			payload = core.AppendJSONObjectField(payload, `"submission_notes":`+string(encoded))
+		}
 	}
 	if seats.Unused == nil {
 		return payload
@@ -342,6 +359,11 @@ func NormalizeImplementationSubmission(ctx context.Context, request Implementati
 		return request, err
 	}
 	request.ReviewSeats = seats
+	notes, err := NormalizeSubmissionNotes(request.SubmissionNotes)
+	if err != nil {
+		return request, err
+	}
+	request.SubmissionNotes = notes
 	if request.HeadRisk != nil {
 		headRisk := *request.HeadRisk
 		if headRisk.TaskID != order.TaskID || headRisk.Subject.HeadSHA != order.HeadSHA {
@@ -565,7 +587,7 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	if err != nil {
 		return core.Job{}, err
 	}
-	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
+	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, request.SubmissionNotes, core.WorkOrderCmdSubmitForReview); err != nil {
 		return core.Job{}, err
 	}
 	if err := m.recordSubmittedDecisionsLocked(ctx, order, order.HeadSHA, recordDecisions); err != nil {
@@ -902,4 +924,77 @@ func (m *memory) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease 
 func refuseCoverage(code, step, format string, args ...any) error {
 	err := fmt.Errorf(format, args...)
 	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedVerdict, step)
+}
+
+// MaxSubmissionNotesBytes bounds an implementer's submission notes in UTF-8
+// bytes. The notes reach every review and head-risk order of the submitted
+// head next to the inline diff and pull request description, so the bound
+// keeps that delivery small enough to read in one response.
+const MaxSubmissionNotesBytes = 32 << 10
+
+// NormalizeSubmissionNotes trims surrounding whitespace and refuses notes
+// that are not valid UTF-8, hold a control character other than tab, line
+// feed, or carriage return, or exceed MaxSubmissionNotesBytes after trimming.
+// Control characters are refused because PostgreSQL cannot store a NUL in a
+// JSON payload, and every backend must accept or refuse the same notes.
+func NormalizeSubmissionNotes(notes string) (string, error) {
+	notes = strings.TrimSpace(notes)
+	if notes == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(notes) {
+		cause := errors.New("submission_notes must be valid UTF-8 text")
+		return "", core.RefuseInput(cause, "submission_notes_invalid", cause.Error(), core.RefusalUnchangedChange, "Send submission_notes as plain UTF-8 text.")
+	}
+	for _, r := range notes {
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
+			cause := errors.New("submission_notes must not contain control characters other than tab and line breaks")
+			return "", core.RefuseInput(cause, "submission_notes_invalid", cause.Error(), core.RefusalUnchangedChange, "Remove control characters from submission_notes.")
+		}
+	}
+	if len(notes) > MaxSubmissionNotesBytes {
+		cause := fmt.Errorf("submission_notes is %d bytes; the limit is %d bytes", len(notes), MaxSubmissionNotesBytes)
+		return "", core.RefuseInput(cause, "submission_notes_too_long", cause.Error(), core.RefusalUnchangedChange, fmt.Sprintf("Shorten submission_notes to at most %d bytes.", MaxSubmissionNotesBytes))
+	}
+	return notes, nil
+}
+
+// LatestSubmissionNotes returns the notes of the latest accepted
+// implementation submission at headSHA, read from the task's events in
+// order. An order's submission is its first work_order.updated event in the
+// submitted state. Later events of the same order, such as a usage report
+// after submission, are not submissions and never replace its notes. Only
+// the latest submission at that head counts, so a later submission without
+// notes at the same head delivers none, and notes never carry over from
+// another head. With an empty headSHA the latest submission of any head
+// counts. It returns empty when no such submission exists or the submission
+// recorded no notes.
+func LatestSubmissionNotes(events []core.Event, headSHA string) string {
+	headSHA = strings.TrimSpace(headSHA)
+	submitted := map[string]bool{}
+	notes := ""
+	for _, event := range events {
+		if event.Kind != "work_order.updated" {
+			continue
+		}
+		var recorded struct {
+			ID              string              `json:"id"`
+			Stage           core.Stage          `json:"stage"`
+			State           core.WorkOrderState `json:"state"`
+			HeadSHA         string              `json:"head_sha"`
+			SubmissionNotes string              `json:"submission_notes"`
+		}
+		if json.Unmarshal(event.Payload, &recorded) != nil || recorded.ID == "" || recorded.Stage != core.StageImplement || recorded.State != core.WorkOrderSubmitted || recorded.HeadSHA == "" {
+			continue
+		}
+		if submitted[recorded.ID] {
+			continue
+		}
+		submitted[recorded.ID] = true
+		if headSHA != "" && recorded.HeadSHA != headSHA {
+			continue
+		}
+		notes = recorded.SubmissionNotes
+	}
+	return notes
 }

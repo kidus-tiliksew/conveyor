@@ -242,10 +242,19 @@ existing task's plan state or frozen merge policy.
 Settle these values before filing, not after. State a task's `plan_state` or
 `merge_approval` only on the operator's direct instruction; otherwise omit it
 so the workspace default applies. Before the first `create_task` of a task or
-a set, read the workspace's effective defaults: the
-`execution.default_plan_state` and `execution.merge_approval` values of the
-workspace configuration, which `conveyor config export` prints. When the
-filer cannot read them, ask the operator for them. An omitted value takes the
+a set, read the defaults of the mode that the tasks will run in:
+
+1. Read the effective decision mode with `conveyor workspace decision-mode
+   <workspace>`, or with `conveyor crate decision-mode <crate>` for a task in
+   a crate.
+2. Read that mode's keys in the output of `conveyor config export`. Ask uses
+   `execution.default_plan_state` and `execution.merge_approval`. Auto uses
+   `execution.auto_plan_approval` and `execution.auto_merge_approval`.
+   Product-only uses `execution.product_only_plan_approval` and
+   `execution.product_only_merge_approval`.
+3. Treat an absent Auto or Product-only key as off.
+
+When the filer cannot read them, ask the operator for them. An omitted value takes the
 workspace default, and a value you supply applies, `false` included
 (DEC-116(5)). A null or non-boolean gate is refused with
 `invalid_agent_gate_override`. When the operator wants a value other than the
@@ -370,8 +379,10 @@ planner finds the detail in the checkout. Do not move it into the description.
 - **Done criteria.** Write observable, agent-satisfiable criteria ending with the
   gates the repository's validation documentation names for the touched scope.
   Where that documentation designates CI as a gate's evidence, the gate is
-  exact-head green CI recorded in the pull request body: run URL, attempt, each
-  job's conclusion, head SHA, and any failed attempts.
+  exact-head green CI in the GitHub checks of the pull request. Reviewers read
+  each job's conclusion there. Ask for no CI job table in the pull request
+  body. Ask for the evidence map, local check results, and any failed
+  attempts in the implementer's submission notes.
 - **Verification notes.** Add them only where they apply.
 
 ## Authority boundary in acceptance criteria

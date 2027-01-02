@@ -153,11 +153,19 @@ func compressionRequested(cfg *mysql.Config) bool {
 	return params.Get("compress") == "true"
 }
 
-// Open connects, migrates, and checks the server. It logs nothing about
-// compression: conveyord reports it once at startup through Compression,
-// and CLI opens report nothing (component-runtime invariant 43).
-func Open(ctx context.Context, raw string, compress ...bool) (*Store, error) {
-	cfg, err := connectionConfig(raw, compress...)
+// Open connects, migrates, and checks the server. Without options the pool
+// holds DefaultMaxConns connections and compression follows the connection
+// string. It logs nothing about compression: conveyord reports it once at
+// startup through Compression, and CLI opens report nothing
+// (component-runtime invariant 43).
+func Open(ctx context.Context, raw string, options ...OpenOption) (*Store, error) {
+	// Options resolve before the connection string parses, so a bad pool size
+	// is refused without dialing and without echoing the string.
+	resolved, err := resolveOpenOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := connectionConfig(raw, resolved.compression()...)
 	if err != nil {
 		return nil, err
 	}
@@ -176,9 +184,7 @@ func Open(ctx context.Context, raw string, compress ...bool) (*Store, error) {
 	// The metered connector records request query counts and durations
 	// (component-persistence, Request database metrics and pool sizing).
 	db := sql.OpenDB(newMeteredConnector(connector, time.Now))
-	db.SetMaxOpenConns(16)
-	db.SetMaxIdleConns(4)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	configurePool(db, resolved)
 	hub := changes.NewHub()
 	st := &Store{db: db, log: logqueue.Notify(s2log.New(db), hub), changes: hub, reads: reads, compression: compression}
 	if err = db.PingContext(ctx); err == nil {

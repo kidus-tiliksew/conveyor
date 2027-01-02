@@ -102,6 +102,7 @@ var f41292Capabilities = map[string]core.Capability{
 	"set_assignee":        core.CapabilitySetAssignee,
 	"add_task_dependency": core.CapabilityOperateGates,
 	"attach_task_branch":  core.CapabilityOperateGates,
+	"edit_task":           core.CapabilityOperateGates,
 
 	"get_forum_thread":     core.CapabilityViewWorkspace,
 	"list_forum_threads":   core.CapabilityViewWorkspace,
@@ -117,6 +118,7 @@ var f41292Capabilities = map[string]core.Capability{
 	"propose_verification_kit": core.CapabilityProposeDocuments,
 
 	"propose_environment_change": core.CapabilityProposeDocuments,
+	"put_reference_document":     core.CapabilityManageReferenceDocuments,
 	"list_environment_proposals": core.CapabilityViewWorkspace,
 }
 

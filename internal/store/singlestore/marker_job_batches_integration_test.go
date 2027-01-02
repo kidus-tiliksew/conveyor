@@ -24,7 +24,7 @@ import (
 // fifth seat's job, which only the third execution reads, and a renewal of
 // the last job only the last execution reads.
 func TestMarkerLifecycleJobBatchesIntegration(t *testing.T) {
-	st := openOwnedStore(t, false)
+	st := openOwnedStore(t, WithCompression(false))
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "marker-jobs")
 	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Marker jobs", Email: "owner@example.test", DisplayName: "Owner"}, "marker-jobs-token"); err != nil {
 		t.Fatal(err)

@@ -70,7 +70,80 @@ type VerificationReadPage struct {
 
 type VerificationReader interface {
 	ReadVerificationPage(context.Context, VerificationAccess, VerificationPageRequest) (VerificationReadPage, error)
+	// ReadVerificationSummary reads the task's verification summary with one
+	// access check and, on a SQL backend, in one read transaction, so every
+	// page it returns comes from the same view of the records.
+	ReadVerificationSummary(context.Context, VerificationAccess, VerificationSummaryRequest) (VerificationSummary, error)
 	ReadVerificationDetail(context.Context, VerificationAccess, string, string) (VerificationEvidenceRecord, error)
+}
+
+// VerificationOverviewKinds are the collections a summary reads for its
+// current context.
+var VerificationOverviewKinds = []string{"selections", "obligations", "assertions", "operations", "publications"}
+
+// VerificationOverviewLimit bounds each overview collection of a summary.
+const VerificationOverviewLimit = 5
+
+// VerificationSummaryRequest pages the contexts of a summary. HeadSHA is the
+// head the verify stage judges now; the newest context is current only when
+// it verified that head.
+type VerificationSummaryRequest struct {
+	Cursor  string
+	Limit   int
+	HeadSHA string
+}
+
+// VerificationSummary is one page of contexts, the current context, and the
+// first overview page of each collection of that context. The overview is
+// read only on the first contexts page and only when a context is current.
+type VerificationSummary struct {
+	Contexts         VerificationReadPage
+	CurrentContextID string
+	Overview         map[string]VerificationReadPage
+}
+
+// VerificationSummaryContextsPage is the contexts page request of a summary.
+func VerificationSummaryContextsPage(p VerificationSummaryRequest) VerificationPageRequest {
+	return VerificationPageRequest{Kind: "contexts", Cursor: p.Cursor, Limit: p.Limit}
+}
+
+// ComposeVerificationSummary assembles a summary from page reads that the
+// backend runs after one access check and inside one read view. read must
+// validate each request as ReadVerificationPage does and must not check
+// access again. Every backend composes the same pages, so the summary has
+// one shape everywhere.
+func ComposeVerificationSummary(p VerificationSummaryRequest, read func(VerificationPageRequest) (VerificationReadPage, error)) (VerificationSummary, error) {
+	contexts, err := read(VerificationSummaryContextsPage(p))
+	if err != nil {
+		return VerificationSummary{}, err
+	}
+	// A later contexts page does not start at the newest context, so the
+	// newest one is read on its own to decide which context is current.
+	latest := contexts
+	if p.Cursor != "" {
+		if latest, err = read(VerificationPageRequest{Kind: "contexts", Limit: 1}); err != nil {
+			return VerificationSummary{}, err
+		}
+	}
+	summary := VerificationSummary{Contexts: contexts, Overview: map[string]VerificationReadPage{}}
+	if len(latest.Items) > 0 {
+		var metadata map[string]string
+		_ = json.Unmarshal(latest.Items[0].Metadata, &metadata)
+		if metadata["source_sha"] == p.HeadSHA {
+			summary.CurrentContextID = latest.Items[0].ID
+		}
+	}
+	if p.Cursor != "" || summary.CurrentContextID == "" {
+		return summary, nil
+	}
+	for _, kind := range VerificationOverviewKinds {
+		page, err := read(VerificationPageRequest{Kind: kind, ContextID: summary.CurrentContextID, Limit: VerificationOverviewLimit})
+		if err != nil {
+			return VerificationSummary{}, err
+		}
+		summary.Overview[kind] = page
+	}
+	return summary, nil
 }
 
 func ValidateVerificationPage(ctx context.Context, a VerificationAccess, p *VerificationPageRequest) (VerificationReadCursor, error) {

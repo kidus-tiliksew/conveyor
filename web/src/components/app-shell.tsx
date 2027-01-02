@@ -327,17 +327,20 @@ interface BoardLaneMarks {
 // The Board's columns, read as one cache entry. Every read of it goes through
 // the workspace's request queue, so a refresh and a Show more never overlap.
 // WorkspaceProvider refreshes the entry; nothing here runs on a timer.
-export function useBoardLanes(filter?: ActivityFilter, enabled = true) {
+// `holdUncached` holds back a read only while this selection has nothing
+// cached, so columns already on screen keep refreshing as before.
+export function useBoardLanes(filter?: ActivityFilter, enabled = true, holdUncached = false) {
   const { workspace } = useWorkspaceSelection()
   const queryClient = useQueryClient()
   const lanesOf = { workspace, filter: normalizeActivityFilter(filter) }
   const queryKey = boardLanesQueryKey(lanesOf)
   const selection = JSON.stringify(queryKey)
+  const held = holdUncached && queryClient.getQueryData(queryKey) === undefined
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) =>
       enqueueActivityRequest(queryClient, signal, () => refreshBoardLanes(queryClient, lanesOf, signal)),
-    enabled: enabled && !!workspace,
+    enabled: enabled && !held && !!workspace,
     // Only a Board with nothing to show tries again by itself. A failed refresh
     // keeps the columns and waits for the next change.
     retry: (failures) => failures < 1 && queryClient.getQueryData(queryKey) === undefined,
@@ -364,7 +367,7 @@ export function useBoardLanes(filter?: ActivityFilter, enabled = true) {
     }
   }, [queryClient, selection])
 
-  const canPage = enabled && data !== undefined && !query.isPlaceholderData
+  const canPage = enabled && !held && data !== undefined && !query.isPlaceholderData
   const showMore = (lane: GroupKey) => {
     const scope = paging.current
     // The set is read and written in the same turn, so a second press cannot

@@ -94,6 +94,61 @@ func runListPages(t *testing.T, x Fixture) {
 		}
 	})
 
+	// A caller that already read the whole ledger selects a window from that
+	// copy, so the copy must yield exactly the page, boundary, continuation,
+	// and omitted payload lengths that the backend window read returns.
+	t.Run("ledger window matches backend window", func(t *testing.T) {
+		ledgerTask := core.Task{ID: "list-pages-" + core.NewTaskID(), Workspace: x.Workspace, Repo: "conveyor", Branch: "list-pages-" + core.NewTaskID(), State: core.TaskRunning, CreatedAt: now}
+		requireOK(t, st.CreateTask(ctx, ledgerTask))
+		large := `{"text":"` + strings.Repeat("L", 600) + `"}`
+		for i := range 9 {
+			kind, payload := "ledger.shown", `{"step":`+fmt.Sprint(i)+`}`
+			switch {
+			case i%3 == 1:
+				kind = "ledger.hidden"
+			case i%4 == 0:
+				payload = large
+			}
+			// Two events share each instant so the ID breaks the tie.
+			requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: ledgerTask.ID, Kind: kind, ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now.Add(time.Duration(i/2) * time.Second), Payload: json.RawMessage(payload)}))
+		}
+		ledger, err := st.ListEvents(ctx, ledgerTask.ID)
+		requireOK(t, err)
+		shown := []string{"ledger.shown"}
+		queries := []store.TaskEventWindowQuery{
+			{TaskID: ledgerTask.ID, Kinds: shown, Descending: true, Limit: 3, MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: 100},
+			{TaskID: ledgerTask.ID, Kinds: shown, Descending: true, Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: 100},
+			{TaskID: ledgerTask.ID, Limit: 4, MaxBytes: store.TaskEventWindowMaxBytes},
+			{TaskID: ledgerTask.ID, Kind: "ledger.hidden", Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes},
+			{TaskID: ledgerTask.ID, Descending: true, Limit: 50, MaxBytes: 1000},
+		}
+		for i, query := range queries {
+			want, err := st.ReadTaskEventWindow(ctx, query)
+			requireOK(t, err)
+			got, err := store.SelectTaskEventWindow(query, ledger)
+			requireOK(t, err)
+			requireSameTaskEventWindow(t, fmt.Sprintf("query %d", i), got, want)
+			if !want.More || len(want.Events) == 0 {
+				continue
+			}
+			// The captured boundary continues through the backend exactly as a
+			// boundary the backend captured itself.
+			next := query
+			next.Boundary = &got.Boundary
+			if query.Descending {
+				next.Before = &store.TaskEventPosition{At: got.Events[0].At, ID: got.Events[0].ID}
+			} else {
+				last := got.Events[len(got.Events)-1]
+				next.After = &store.TaskEventPosition{At: last.At, ID: last.ID}
+			}
+			want, err = st.ReadTaskEventWindow(ctx, next)
+			requireOK(t, err)
+			got, err = store.SelectTaskEventWindow(next, ledger)
+			requireOK(t, err)
+			requireSameTaskEventWindow(t, fmt.Sprintf("query %d continuation", i), got, want)
+		}
+	})
+
 	t.Run("compact window and revision", func(t *testing.T) {
 		reviser, ok := st.(store.EventPageReviser)
 		if !ok {
@@ -489,7 +544,10 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 		},
 	}.run(t, ctx, away)
 	corpusWindowRead[core.Decision]{name: "decisions", limit: 40, key: func(row core.Decision) string { return row.ID }, want: decisionIDs, away: []string{"DEC-1", "DEC-101"},
-		page: st.ListDecisionPage, whole: st.ListDecisions,
+		page: func(ctx context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+			return st.ListDecisionPage(ctx, page, store.DecisionPageFilter{})
+		},
+		whole: st.ListDecisions,
 		// SingleStore's unpaged read loads no supersession record. The next
 		// case compares the records.
 		strip: func(row core.Decision) core.Decision { row.Sweep = core.DecisionSupersessionSweep{}; return row },
@@ -526,7 +584,7 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 				"system_design design-window-b open"},
 		}
 		for offset := 0; offset < decisions; offset += 40 {
-			rows, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 40, Offset: offset})
+			rows, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 40, Offset: offset}, store.DecisionPageFilter{})
 			requireOK(t, err)
 			for _, row := range rows {
 				if got := statuses(row.Sweep); !slices.Equal(got, want[row.ID]) || row.Sweep.Clean != (want[row.ID] == nil) {
@@ -539,14 +597,106 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 				}
 			}
 		}
-		rows, _, err := st.ListDecisionPage(away, store.PageQuery{Limit: 1, Offset: 1})
+		rows, _, err := st.ListDecisionPage(away, store.PageQuery{Limit: 1, Offset: 1}, store.DecisionPageFilter{})
 		requireOK(t, err)
 		if got := statuses(rows[0].Sweep); !slices.Equal(got, []string{"requirement req-window-a open", "system_design design-window-a open"}) {
 			t.Fatalf("second workspace records = %v", got)
 		}
 	})
 
+	t.Run("decisions by origin task", func(t *testing.T) { runCorpusWindowDecisionOrigin(t, x, away) })
 	t.Run("drift of one page", func(t *testing.T) { runCorpusWindowDrift(t, x, away) })
+}
+
+// runCorpusWindowDecisionOrigin pins the origin task filter of the decision
+// page. It runs after the 101 operator decisions exist, so the filter must
+// pick the few task decisions out of a list longer than one page. Each
+// backend keeps the unfiltered order, counts only the matching decisions,
+// and stays in its workspace even where another workspace holds a decision
+// that names the same task ID.
+func runCorpusWindowDecisionOrigin(t *testing.T, x Fixture, away context.Context) {
+	st, ctx := x.Backend, x.Context
+	recorder, other, silent := newAggregateTask(t, x), newAggregateTask(t, x), newAggregateTask(t, x)
+	record := func(ctx context.Context, id, taskID string, confirm bool) {
+		t.Helper()
+		_, err := st.ProposeDecision(ctx, core.Decision{ID: id, Statement: "Origin " + id + ".", Context: "Origin fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginImplementation, OriginTaskID: taskID})
+		requireOK(t, err)
+		if confirm {
+			_, err = st.ConfirmDecision(ctx, id)
+			requireOK(t, err)
+		}
+	}
+	// DEC-110 sorts after DEC-102 by number even though it sorts first as
+	// text, so the filtered page keeps the numeric order.
+	record(ctx, "DEC-110", recorder.ID, false)
+	record(ctx, "DEC-102", recorder.ID, true)
+	record(ctx, "DEC-105", other.ID, true)
+	record(ctx, "DEC-103", recorder.ID, false)
+	_, err := st.DismissDecision(ctx, "DEC-103")
+	requireOK(t, err)
+	record(away, "DEC-104", recorder.ID, true)
+
+	ids := func(rows []core.Decision) []string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.ID
+		}
+		return out
+	}
+	byRecorder := store.DecisionPageFilter{OriginTaskID: recorder.ID}
+	for _, c := range []struct {
+		name   string
+		ctx    context.Context
+		filter store.DecisionPageFilter
+		page   store.PageQuery
+		want   []string
+		total  int
+	}{
+		{name: "whole list", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 200}, want: []string{"DEC-102", "DEC-103", "DEC-110"}, total: 3},
+		{name: "first window", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2}, want: []string{"DEC-102", "DEC-103"}, total: 3},
+		{name: "second window", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2, Offset: 2}, want: []string{"DEC-110"}, total: 3},
+		{name: "past the end", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2, Offset: 3}, want: []string{}, total: 3},
+		{name: "another task", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: other.ID}, page: store.PageQuery{Limit: 200}, want: []string{"DEC-105"}, total: 1},
+		{name: "task without decisions", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: silent.ID}, page: store.PageQuery{Limit: 200}, want: []string{}, total: 0},
+		{name: "unknown task", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: "task-absent"}, page: store.PageQuery{Limit: 200}, want: []string{}, total: 0},
+		{name: "second workspace", ctx: away, filter: byRecorder, page: store.PageQuery{Limit: 200}, want: []string{"DEC-104"}, total: 1},
+	} {
+		rows, total, err := st.ListDecisionPage(c.ctx, c.page, c.filter)
+		requireOK(t, err)
+		if got := ids(rows); rows == nil || !slices.Equal(got, c.want) || total != c.total {
+			t.Fatalf("%s: rows %v of %d, want %v of %d", c.name, got, total, c.want, c.total)
+		}
+	}
+
+	// A filtered row is the same record that the unfiltered page serves,
+	// supersession records included.
+	filtered, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 200}, byRecorder)
+	requireOK(t, err)
+	for _, row := range filtered {
+		if row.OriginTaskID != recorder.ID || row.Origin != core.DecisionOriginImplementation {
+			t.Fatalf("%s: origin %s task %q, want implementation by %s", row.ID, row.Origin, row.OriginTaskID, recorder.ID)
+		}
+		single, err := st.GetDecision(ctx, row.ID)
+		requireOK(t, err)
+		if !reflect.DeepEqual(row, single) {
+			t.Fatalf("%s: filtered page row %+v, single read %+v", row.ID, row, single)
+		}
+	}
+
+	// The zero filter still serves every decision of the workspace.
+	_, total, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 1}, store.DecisionPageFilter{})
+	requireOK(t, err)
+	if total != 105 {
+		t.Fatalf("unfiltered total = %d, want 105", total)
+	}
+	if _, total, err = st.ListDecisionPage(away, store.PageQuery{Limit: 1}, store.DecisionPageFilter{}); err != nil || total != 3 {
+		t.Fatalf("second workspace unfiltered total = %d, err %v, want 3", total, err)
+	}
+	for _, page := range []store.PageQuery{{Limit: 0}, {Limit: 1, Offset: -1}} {
+		if rows, total, err := st.ListDecisionPage(ctx, page, byRecorder); err == nil || rows != nil || total != 0 {
+			t.Fatalf("page %+v: rows %v of %d, err %v, want a refusal", page, ids(rows), total, err)
+		}
+	}
 }
 
 // runCorpusWindowDrift pins the drift reads that a requirement page and a
@@ -1131,4 +1281,20 @@ func SeedHistoryLinks(t *testing.T, st store.Backend, home string, anchors int) 
 		requireOK(t, err)
 	}
 	return id("anchor", anchors)
+}
+
+func requireSameTaskEventWindow(t *testing.T, label string, got, want store.TaskEventWindow) {
+	t.Helper()
+	if got.Boundary != want.Boundary || got.More != want.More || !reflect.DeepEqual(eventIDs(got.Events), eventIDs(want.Events)) {
+		t.Fatalf("%s: ledger window boundary=%+v more=%v ids=%v, backend boundary=%+v more=%v ids=%v", label, got.Boundary, got.More, eventIDs(got.Events), want.Boundary, want.More, eventIDs(want.Events))
+	}
+	if len(got.OmittedPayloadBytes)+len(want.OmittedPayloadBytes) > 0 && !reflect.DeepEqual(got.OmittedPayloadBytes, want.OmittedPayloadBytes) {
+		t.Fatalf("%s: ledger omitted %v, backend omitted %v", label, got.OmittedPayloadBytes, want.OmittedPayloadBytes)
+	}
+	for i := range want.Events {
+		g, w := got.Events[i], want.Events[i]
+		if g.Kind != w.Kind || g.ActorID != w.ActorID || g.ActorRole != w.ActorRole || g.JobID != w.JobID || !g.At.Equal(w.At) || string(g.Payload) != string(w.Payload) {
+			t.Fatalf("%s: event %d differs: ledger %+v, backend %+v", label, w.ID, g, w)
+		}
+	}
 }

@@ -110,17 +110,27 @@ Method:
   corrupt, or truncated evidence. A transcript tail is diagnostic context, not
   the original complete log and not proof that the mandatory run passed.
 - For a gate that the documentation assigns to CI, the evidence is the
-  exact-head CI record in the pull request body: run URL, attempt, head SHA,
-  and each job's conclusion, including failed attempts (DEC-108). Do not
-  require local manifest or complete-log references for that gate.
+  GitHub checks of the pull request at the reviewed head: each job's
+  conclusion, including failed attempts (DEC-108; DEC-200; DEC-319). Read
+  them on GitHub yourself. Do not require a CI job table in the pull request
+  body. Do not require local manifest or complete-log references for that
+  gate.
+- Read `submission_notes` in `get_work_order` beside the pull request
+  description. The notes carry the implementer's served requirement
+  citations, done-criteria evidence, local check results, and review-bot
+  outcomes. A submission made before submission notes existed can carry these
+  items in the pull request body instead, so read the body when the notes are
+  empty.
 - When you cannot run a local gate or resolve its evidence in your own
   environment, state in the verdict that the evidence is unresolvable and
   why, separately from any code defect.
 - When the repository has automated pull-request reviewers, such as CodeRabbit
   or a repository review bot, read their findings on the pull request at the
   reviewed head. Judge each finding against the change and the outcome the
-  implementer noted in the pull request body.
-  Check the pull request body for a bot's rate limit on the reviewed head.
+  implementer noted in the submission notes, or in the pull request body for
+  an older submission.
+  Check the submission notes, then the pull request body, for a bot's rate
+  limit on the reviewed head.
   Accept that record in place of that bot's review only.
   Do not request changes just because that bot's review is absent.
   The record does not cover another bot or another head.
