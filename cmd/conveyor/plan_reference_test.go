@@ -45,6 +45,10 @@ func TestPlanReferenceCheck(t *testing.T) {
 		{"revise", "guide", "---\nmode: revise\ndocument_id: ref-1\nbase_version: 2\n---\n" + body, ""},
 		{"exact limit multibyte", "guide", "---\nmode: create\nname: Guide\n---\n" + strings.Repeat("é", core.MaxReferenceDocumentBytes/2), ""},
 		{"one byte over before trimming", "guide", "---\nmode: create\nname: Guide\n---\n" + strings.Repeat("a", core.MaxReferenceDocumentBytes) + "\n", "exceeds 2 MiB"},
+		{"exact limit with LF ending", "guide", "---\nmode: create\nname: Guide\n---\n" + strings.Repeat("a", core.MaxReferenceDocumentBytes-1) + "\n", ""},
+		{"over by one with LF ending", "guide", "---\nmode: create\nname: Guide\n---\n" + strings.Repeat("a", core.MaxReferenceDocumentBytes-1) + "\n\n", "exceeds 2 MiB"},
+		{"exact limit with CRLF ending", "guide", "---\r\nmode: create\r\nname: Guide\r\n---\r\n" + strings.Repeat("a", core.MaxReferenceDocumentBytes-2) + "\r\n", ""},
+		{"over by one with CRLF ending", "guide", "---\r\nmode: create\r\nname: Guide\r\n---\r\n" + strings.Repeat("a", core.MaxReferenceDocumentBytes-1) + "\r\n", "exceeds 2 MiB"},
 		{"no front matter", "guide", body, "front matter with mode"},
 		{"unknown field", "guide", "---\nmode: create\nname: Guide\ntitle: X\n---\n" + body, "field title not found"},
 		{"create without name", "guide", "---\nmode: create\n---\n" + body, "needs name"},
@@ -235,12 +239,20 @@ func TestPlanReferencePushRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest, _ := PlanReferenceDigest(draft.References[0])
-	draft.State.References = map[string]PlanReferenceRecord{"draft:ref/alpha": {Digest: digest, Phase: PlanReferenceIntent, Server: f.api.base, Workspace: "demo"}}
+	draft.State.References = map[string]PlanReferenceRecord{"draft:ref/alpha": {Digest: digest, Phase: PlanReferenceIntent, Server: f.api.base, Workspace: "demo", Name: "Alpha", Filename: "alpha.md", ContentSHA256: planReferenceTextSHA256("# Other alpha")}}
 	if err = SavePlanState(root, draft.State); err != nil {
 		t.Fatal(err)
 	}
 	if out, err = planReferencePush(t, f, root, planPushOptions{}); err == nil || !strings.Contains(out, "holds other text") {
 		t.Fatalf("collision out=%q err=%v", out, err)
+	}
+	// An intent that records no target is never reconciled by guesswork.
+	draft.State.References["draft:ref/alpha"] = PlanReferenceRecord{Digest: digest, Phase: PlanReferenceIntent, Server: f.api.base, Workspace: "demo"}
+	if err = SavePlanState(root, draft.State); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = planReferencePush(t, f, root, planPushOptions{}); err == nil || !strings.Contains(out, "names no target") {
+		t.Fatalf("targetless intent out=%q err=%v", out, err)
 	}
 	// A record from another factory is refused.
 	draft.State.References["draft:ref/alpha"] = PlanReferenceRecord{Digest: digest, Phase: PlanReferencePublished, Server: "https://other.example", Workspace: "demo", DocumentID: "ref-x", Version: 1}
@@ -249,6 +261,40 @@ func TestPlanReferencePushRecovery(t *testing.T) {
 	}
 	if out, err = planReferencePush(t, f, root, planPushOptions{}); err == nil || !strings.Contains(out, "push it from that factory") {
 		t.Fatalf("other factory out=%q err=%v", out, err)
+	}
+}
+
+// A publication whose reply is lost is found by its recorded target, even
+// after the item changes. A changed create never posts a second document, and
+// a revision of the landed document continues from it.
+func TestPlanReferenceLostReplyThenChangedItem(t *testing.T) {
+	clearReferenceClaimEnv(t)
+	f := newReferenceTestFactory(t)
+	root := t.TempDir()
+	writePlanReference(t, root, "guide", "---\nmode: create\nname: Alpha\n---\n# Alpha\r\n")
+	f.transport.fail = func(post int) (bool, bool) { return false, post == 1 }
+	if _, err := planReferencePush(t, f, root, planPushOptions{}); err == nil {
+		t.Fatal("lost reply reported success")
+	}
+	f.transport.fail = nil
+	documents := f.documents(t)
+	if len(documents) != 1 {
+		t.Fatalf("documents=%+v", documents)
+	}
+	alpha := documents[0].ID
+	if stored := f.versions(t, alpha); stored[0].Content != "# Alpha" {
+		t.Fatalf("stored=%q", stored[0].Content)
+	}
+
+	writePlanReference(t, root, "guide", "---\nmode: create\nname: Beta\n---\n# Beta\n")
+	posts := f.transport.post
+	out, err := planReferencePush(t, f, root, planPushOptions{})
+	if err == nil || !strings.Contains(out, "set mode: revise, document_id: "+alpha+", and base_version: 1") || f.transport.post != posts || len(f.documents(t)) != 1 {
+		t.Fatalf("changed create out=%q err=%v posts=%d->%d documents=%d", out, err, posts, f.transport.post, len(f.documents(t)))
+	}
+	writePlanReference(t, root, "guide", "---\nmode: revise\ndocument_id: "+alpha+"\nbase_version: 1\n---\n# Alpha two\n")
+	if out, err = planReferencePush(t, f, root, planPushOptions{}); err != nil || !strings.Contains(out, "published draft:ref/guide as "+alpha+" version 2") || len(f.documents(t)) != 1 {
+		t.Fatalf("revision out=%q err=%v", out, err)
 	}
 }
 

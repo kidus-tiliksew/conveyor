@@ -119,8 +119,9 @@ func mcpNamedClaim(args map[string]any) (namedClaim, error) {
 // order claim. It reads the one named order, so the cost never grows with the
 // workspace's orders. It fails closed: a named order that is missing, held by
 // another session or owner, or unreadable refuses the write. A claim whose
-// lease or deadline has passed, or that was released or submitted, is not live
-// and does not refuse the write. A call that names no pair runs only the
+// lease or deadline has passed, or that the caller released or submitted, is
+// not live and does not refuse the write. A pair that names an order nobody
+// claimed under that session is refused. A call that names no pair runs only the
 // ordinary capability checks that already admitted it.
 func (s *Server) refuseNamedLiveClaim(ctx context.Context, claim namedClaim) error {
 	if !claim.named() {
@@ -135,7 +136,17 @@ func (s *Server) refuseNamedLiveClaim(ctx context.Context, claim namedClaim) err
 		return err
 	}
 	if order.SessionID == "" {
-		// The order records no session now, so the named claim has ended.
+		// The order records no session now. The pair names an ended claim
+		// only when the claim event of the order's last attempt records this
+		// session and the caller. An order that nobody claimed has no such
+		// event, so its pair is refused.
+		ended, err := s.namedClaimEnded(ctx, order, claim)
+		if err != nil {
+			return err
+		}
+		if !ended {
+			return namedClaimUnverified(store.ErrWorkOrderClaimUnauthorized)
+		}
 		return nil
 	}
 	if order.SessionID != claim.SessionID {
@@ -151,6 +162,26 @@ func (s *Server) refuseNamedLiveClaim(ctx context.Context, claim namedClaim) err
 			&core.RefusalStep{Actor: core.RefusalOperator, Text: "Publish the reference document with your personal credential outside a work order."})
 	}
 	return nil
+}
+
+// namedClaimEnded reports whether the order's last attempt was a claim by
+// the caller under the named session. It reads only that task's events.
+func (s *Server) namedClaimEnded(ctx context.Context, order core.WorkOrder, claim namedClaim) (bool, error) {
+	claimant, ok := mcpCallerClaimant(ctx)
+	if !ok || order.LastAttemptID == "" {
+		return false, nil
+	}
+	events, err := s.Store.ListCompactEvents(ctx, order.TaskID)
+	if err != nil {
+		return false, err
+	}
+	identity := core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: claim.SessionID}
+	for i := len(events) - 1; i >= 0; i-- {
+		if store.ReleasedCheckpointClaimEventMatches(events[i], order, identity) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // namedClaimUnverified is the refusal for a pair that Conveyor cannot match to

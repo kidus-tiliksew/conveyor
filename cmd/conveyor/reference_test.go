@@ -194,14 +194,21 @@ func TestReferencePushRefusals(t *testing.T) {
 		t.Fatalf("exact 2 MiB: %v", err)
 	}
 
-	order, session := f.liveClaim(t, "direct", core.StageImplement)
-	t.Setenv("CONVEYOR_WORK_ORDER_ID", order)
-	t.Setenv("CONVEYOR_SESSION_ID", session)
-	err := runReferencePush(t.Context(), f.api, small, "Claimed", "", &bytes.Buffer{})
-	if err == nil || planAPIStatus(err) != http.StatusForbidden || !strings.Contains(err.Error(), "named_claim_live") {
-		t.Fatalf("live claim err=%v", err)
-	}
-	if documents := f.documents(t); len(documents) != 1 {
-		t.Fatalf("live claim stored a document: %+v", documents)
+	// Every live stage refuses the direct command, for a create and for a
+	// new version, and stores nothing.
+	existing := f.documents(t)[0]
+	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageVerify, core.StageReview, core.StageRisk} {
+		order, session := f.liveClaim(t, "direct-"+string(stage), stage)
+		t.Setenv("CONVEYOR_WORK_ORDER_ID", order)
+		t.Setenv("CONVEYOR_SESSION_ID", session)
+		for _, target := range [][2]string{{"Claimed " + string(stage), ""}, {"", existing.ID}} {
+			err := runReferencePush(t.Context(), f.api, small, target[0], target[1], &bytes.Buffer{})
+			if err == nil || planAPIStatus(err) != http.StatusForbidden || !strings.Contains(err.Error(), "named_claim_live") {
+				t.Fatalf("%s live claim target=%v err=%v", stage, target, err)
+			}
+		}
+		if documents := f.documents(t); len(documents) != 1 || len(f.versions(t, existing.ID)) != 1 {
+			t.Fatalf("%s live claim stored a change: %+v", stage, documents)
+		}
 	}
 }

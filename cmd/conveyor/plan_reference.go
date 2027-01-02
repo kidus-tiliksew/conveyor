@@ -7,6 +7,7 @@ package main
 // it, and its prose is never read for prerequisites.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -52,8 +53,9 @@ type PlanReferenceItem struct {
 	BaseVersion int
 	// Filename is the name that the upload carries.
 	Filename string
-	// Content is the body after the front matter, with CRLF normalized to LF.
-	// Push sends these bytes, and the server trims them.
+	// Content is the body after the front matter, byte for byte as the file
+	// holds it. The size limit counts these bytes, push sends them, and the
+	// server trims them.
 	Content []byte
 	Invalid error
 }
@@ -69,6 +71,14 @@ type PlanReferenceRecord struct {
 	Workspace  string     `json:"workspace"`
 	DocumentID string     `json:"document_id,omitempty"`
 	Version    int        `json:"version,omitempty"`
+	// An intent also records the target and the text that it sent, so a
+	// rerun can find that publication even after the item changes. Name is
+	// the created name. BaseVersion is the version a revision replaced.
+	// ContentSHA256 covers the text that the server stores.
+	Name          string `json:"name,omitempty"`
+	BaseVersion   int    `json:"base_version,omitempty"`
+	Filename      string `json:"filename,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
 }
 
 type planReferenceFrontMatter struct {
@@ -122,7 +132,7 @@ func readPlanReferences(root string) ([]PlanReferenceItem, []PlanDiagnostic, err
 // with the server's own Markdown rules, so check finds what push would be
 // refused for.
 func parsePlanReferenceItem(item *PlanReferenceItem, data []byte) error {
-	frontMatter, body, present, err := splitPlanFrontMatter(data)
+	frontMatter, body, present, err := splitPlanReferenceFrontMatter(data)
 	if err != nil {
 		return err
 	}
@@ -163,7 +173,7 @@ func parsePlanReferenceItem(item *PlanReferenceItem, data []byte) error {
 	default:
 		return fmt.Errorf("front matter mode must be create or revise, not %q", fields.Mode)
 	}
-	item.Content = []byte(body)
+	item.Content = body
 	if err := core.CheckReferenceDocumentSize(item.Content); err != nil {
 		return fmt.Errorf("the body after the front matter holds %d bytes: %w", len(item.Content), err)
 	}
@@ -171,6 +181,36 @@ func parsePlanReferenceItem(item *PlanReferenceItem, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// splitPlanReferenceFrontMatter separates the `---` front matter from the
+// body. Only the front matter has its line endings normalized for YAML. The
+// body keeps its exact bytes, so a CRLF file is counted and sent as written.
+func splitPlanReferenceFrontMatter(data []byte) (string, []byte, bool, error) {
+	line, rest, ok := planReferenceLine(data)
+	if !ok || line != "---" {
+		return "", data, false, nil
+	}
+	var header []string
+	for len(rest) > 0 {
+		line, next, _ := planReferenceLine(rest)
+		if line == "---" {
+			return strings.Join(header, "\n"), next, true, nil
+		}
+		header = append(header, line)
+		rest = next
+	}
+	return "", nil, true, errors.New("front matter opened with --- is not closed by a --- line")
+}
+
+// planReferenceLine returns the first line of data without its LF or CRLF
+// ending, the bytes after that ending, and whether the line ended with one.
+func planReferenceLine(data []byte) (string, []byte, bool) {
+	index := bytes.IndexByte(data, '\n')
+	if index < 0 {
+		return strings.TrimSuffix(string(data), "\r"), nil, false
+	}
+	return strings.TrimSuffix(string(data[:index]), "\r"), data[index+1:], true
 }
 
 // normalized is the text the server stores for this item.
@@ -371,6 +411,31 @@ func preparePlanReferences(ctx context.Context, api *planAPI, draft *PlanDraft) 
 			refuse(item, "the draft published this item to workspace %q on %s; push it from that factory and workspace", record.Workspace, record.Server)
 			continue
 		}
+		if hasRecord && record.Phase == PlanReferenceIntent {
+			// An earlier publication has an unknown outcome. Push finds it by
+			// the target and text that the intent recorded, even when the item
+			// has changed since, and never publishes past it.
+			adopted, found, reason, err := reconcilePlanReference(ctx, api, record, byName)
+			if err != nil {
+				return nil, nil, err
+			}
+			if reason != "" {
+				refuse(item, "an earlier push has an unknown outcome and %s; check the document before you push again", reason)
+				continue
+			}
+			switch {
+			case found && record.Digest == digest:
+				entry.Action, entry.Adopted = planReferenceAdopt, adopted
+				entries = append(entries, entry)
+				continue
+			case found:
+				// The earlier text landed. Judge the changed item as a change
+				// to that publication.
+				record = PlanReferenceRecord{Digest: record.Digest, Phase: PlanReferencePublished, Server: record.Server, Workspace: record.Workspace, DocumentID: adopted.DocumentID, Version: adopted.Version}
+			default:
+				hasRecord = false
+			}
+		}
 		if hasRecord && record.Phase == PlanReferencePublished {
 			if record.Digest == digest {
 				entry.Action, entry.Adopted = planReferenceUnchanged, referencePublishResult{DocumentID: record.DocumentID, Version: record.Version}
@@ -379,21 +444,6 @@ func preparePlanReferences(ctx context.Context, api *planAPI, draft *PlanDraft) 
 			}
 			if item.Mode == PlanModeCreate || item.DocumentID != record.DocumentID || item.BaseVersion < record.Version {
 				refuse(item, "the item changed after push published %s version %d; set mode: revise, document_id: %s, and base_version: %d", record.DocumentID, record.Version, record.DocumentID, record.Version)
-				continue
-			}
-		}
-		if hasRecord && record.Phase == PlanReferenceIntent && record.Digest == digest {
-			adopted, found, reason, err := reconcilePlanReference(ctx, api, item, byName)
-			if err != nil {
-				return nil, nil, err
-			}
-			if reason != "" {
-				refuse(item, "an earlier push has an unknown outcome and %s; check the document before you push again", reason)
-				continue
-			}
-			if found {
-				entry.Action, entry.Adopted = planReferenceAdopt, adopted
-				entries = append(entries, entry)
 				continue
 			}
 		}
@@ -418,19 +468,23 @@ func preparePlanReferences(ctx context.Context, api *planAPI, draft *PlanDraft) 
 	return entries, refusals, nil
 }
 
-// reconcilePlanReference looks for the version that an interrupted push
-// would have made. found reports a version with the item's exact filename and
-// stored text. A nonempty reason reports a version that differs, which push
-// never adopts. Neither means the publication did not land.
-func reconcilePlanReference(ctx context.Context, api *planAPI, item PlanReferenceItem, byName map[string][]core.ReferenceDocument) (referencePublishResult, bool, string, error) {
-	documentID, version := item.DocumentID, item.BaseVersion+1
-	if item.Mode == PlanModeCreate {
-		matches := byName[strings.ToLower(item.DocumentName)]
+// reconcilePlanReference looks for the version that the intent's
+// publication would have made. found reports a version with the recorded
+// filename and text. A nonempty reason reports a version that differs, or an
+// intent that names no target, and push never adopts either. Neither means the
+// publication did not land.
+func reconcilePlanReference(ctx context.Context, api *planAPI, record PlanReferenceRecord, byName map[string][]core.ReferenceDocument) (referencePublishResult, bool, string, error) {
+	if record.Filename == "" || record.ContentSHA256 == "" || (record.Name == "") == (record.DocumentID == "") {
+		return referencePublishResult{}, false, "its record names no target", nil
+	}
+	documentID, version := record.DocumentID, record.BaseVersion+1
+	if record.Name != "" {
+		matches := byName[strings.ToLower(record.Name)]
 		if len(matches) == 0 {
 			return referencePublishResult{}, false, "", nil
 		}
 		if len(matches) > 1 {
-			return referencePublishResult{}, false, fmt.Sprintf("%d live documents share the name %q", len(matches), item.DocumentName), nil
+			return referencePublishResult{}, false, fmt.Sprintf("%d live documents share the name %q", len(matches), record.Name), nil
 		}
 		documentID, version = matches[0].ID, 1
 	}
@@ -438,14 +492,16 @@ func reconcilePlanReference(ctx context.Context, api *planAPI, item PlanReferenc
 	if err != nil || !found {
 		return referencePublishResult{}, false, "", err
 	}
-	text, err := item.normalized()
-	if err != nil {
-		return referencePublishResult{}, false, "", err
-	}
-	if stored.Filename != item.Filename || stored.Content != text {
+	if stored.Filename != record.Filename || planReferenceTextSHA256(stored.Content) != record.ContentSHA256 {
 		return referencePublishResult{}, false, fmt.Sprintf("%s version %d holds other text", documentID, version), nil
 	}
 	return referencePublishResult{DocumentID: documentID, Version: version, SupersedesVersion: stored.SupersedesVersion}, true, "", nil
+}
+
+// planReferenceTextSHA256 is the digest of stored text that an intent records.
+func planReferenceTextSHA256(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
 }
 
 func printPlanReferenceDryRun(out io.Writer, entry planReferenceEntry, claim referenceClaim) error {
@@ -494,7 +550,12 @@ func publishPlanReference(ctx context.Context, api *planAPI, draft *PlanDraft, e
 		_, err := fmt.Fprintf(out, "recorded %s: %s version %d from an earlier push\n", item.ID, entry.Adopted.DocumentID, entry.Adopted.Version)
 		return err
 	}
+	text, err := item.normalized()
+	if err != nil {
+		return fmt.Errorf("plan push: %s: %w; nothing published", item.ID, err)
+	}
 	intent := record(PlanReferenceIntent, referencePublishResult{DocumentID: item.DocumentID})
+	intent.Name, intent.BaseVersion, intent.Filename, intent.ContentSHA256 = item.DocumentName, item.BaseVersion, item.Filename, planReferenceTextSHA256(text)
 	at := now().UTC()
 	intent.IntentAt = &at
 	draft.State.References[item.ID] = intent

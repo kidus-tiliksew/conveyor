@@ -234,6 +234,12 @@ func TestReferenceDocumentNamedClaimGuardCases(t *testing.T) {
 	if text, isError := f.call(token, "release_work_order", governanceCallArgs("release_work_order", governanceWorkspace, released, "session-released")); isError {
 		t.Fatalf("release: %s", text)
 	}
+	releasedOther := f.order("ref-guard-released-other", core.StageImplement)
+	f.claimRun(releasedOther, "ref-other", "session-released-other")
+	if text, isError := f.call(f.user("ref-other", core.WorkspaceRoleMaintainer), "release_work_order", governanceCallArgs("release_work_order", governanceWorkspace, releasedOther, "session-released-other")); isError {
+		t.Fatalf("release other: %s", text)
+	}
+	neverClaimed := f.order("ref-guard-never", core.StageImplement)
 	time.Sleep(20 * time.Millisecond)
 
 	for index, test := range []struct {
@@ -252,6 +258,9 @@ func TestReferenceDocumentNamedClaimGuardCases(t *testing.T) {
 		{name: "missing order", claim: map[string]any{"work_order_id": "gov-order-missing", "session_id": "session-live"}, wantErr: namedClaimUnverifiedCode},
 		{name: "expired claim", claim: map[string]any{"work_order_id": expired, "session_id": "session-expired"}},
 		{name: "released claim", claim: map[string]any{"work_order_id": released, "session_id": "session-released"}},
+		{name: "never claimed order", claim: map[string]any{"work_order_id": neverClaimed, "session_id": "session-invented"}, wantErr: namedClaimUnverifiedCode},
+		{name: "released claim under another session", claim: map[string]any{"work_order_id": released, "session_id": "session-invented"}, wantErr: namedClaimUnverifiedCode},
+		{name: "another owner's released claim", claim: map[string]any{"work_order_id": releasedOther, "session_id": "session-released-other"}, wantErr: namedClaimUnverifiedCode},
 	} {
 		before := f.referenceState()
 		args := putReferenceArgs(map[string]any{"name": fmt.Sprintf("Guard %d", index)}, "# Guard")
@@ -270,6 +279,35 @@ func TestReferenceDocumentNamedClaimGuardCases(t *testing.T) {
 		}
 		if after := f.referenceState(); fmt.Sprint(after) != fmt.Sprint(before) {
 			t.Fatalf("%s: refusal changed reference documents", test.name)
+		}
+	}
+
+	// The REST create route gives the same answer for every pair that a form
+	// can carry.
+	for index, test := range []struct {
+		name       string
+		fields     [][2]string
+		wantStatus int
+		wantCode   string
+	}{
+		{"live own claim", [][2]string{{"work_order_id", live}, {"session_id", "session-live"}}, http.StatusForbidden, namedClaimLiveCode},
+		{"forged session", [][2]string{{"work_order_id", live}, {"session_id", "session-forged"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"another owner's claim", [][2]string{{"work_order_id", foreign}, {"session_id", "session-foreign"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"missing order", [][2]string{{"work_order_id", "gov-order-missing"}, {"session_id", "session-live"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"never claimed order", [][2]string{{"work_order_id", neverClaimed}, {"session_id", "session-invented"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"released claim under another session", [][2]string{{"work_order_id", released}, {"session_id", "session-invented"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"another owner's released claim", [][2]string{{"work_order_id", releasedOther}, {"session_id", "session-released-other"}}, http.StatusForbidden, namedClaimUnverifiedCode},
+		{"expired claim", [][2]string{{"work_order_id", expired}, {"session_id", "session-expired"}}, http.StatusCreated, ""},
+		{"released claim", [][2]string{{"work_order_id", released}, {"session_id", "session-released"}}, http.StatusCreated, ""},
+	} {
+		before := f.referenceState()
+		response := httptest.NewRecorder()
+		f.handler.ServeHTTP(response, referenceFormRequest(t, "/v1/reference-documents", token, append([][2]string{{"name", fmt.Sprintf("REST guard %d", index)}}, test.fields...), "guide.md", []byte("# Guard")))
+		if response.Code != test.wantStatus || response.Header().Get(refusalErrorCodeHeader) != test.wantCode {
+			t.Fatalf("REST %s: status=%d code=%q body=%s", test.name, response.Code, response.Header().Get(refusalErrorCodeHeader), response.Body)
+		}
+		if test.wantStatus != http.StatusCreated && fmt.Sprint(f.referenceState()) != fmt.Sprint(before) {
+			t.Fatalf("REST %s: refusal changed reference documents", test.name)
 		}
 	}
 
