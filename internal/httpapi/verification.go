@@ -238,6 +238,11 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 	args["workspace_id"] = ws
 	result, err := s.callVerificationMCP(r, name, args)
 	if err != nil {
+		var failure *workOrderTokenStoreFailure
+		if errors.As(err, &failure) {
+			writeStoreFailure(w, r, failure.err)
+			return
+		}
 		var refusal *store.VerificationRefusal
 		if errors.As(err, &refusal) {
 			// component-verification-service: a correctable refusal follows scope

@@ -1729,7 +1729,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, store.ExecutionDeadlineRefusal(store.OpClaim, order, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id))
 		}
 	}
-	if err := checkClaimWorkOrderTokenTx(ctx, tx, workspace(ctx), order, claim, now); err != nil {
+	if err := checkClaimWorkOrderTokenTx(ctx, tx, workspace(ctx), order, claim); err != nil {
 		return core.WorkOrder{}, err
 	}
 	lease := claim.Lease

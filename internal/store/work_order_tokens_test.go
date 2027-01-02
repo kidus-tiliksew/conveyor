@@ -66,6 +66,7 @@ func TestPlanWorkOrderTokenIssue(t *testing.T) {
 		err     error
 	}{
 		{"queued default", core.WorkOrder{State: core.WorkOrderQueued}, "usr_a", 0, "", now.Add(DefaultWorkOrderTokenTTL), nil},
+		{"stored stale reads as queued", core.WorkOrder{State: core.WorkOrderStale}, "usr_a", 0, "", now.Add(DefaultWorkOrderTokenTTL), nil},
 		{"queued shortest", core.WorkOrder{State: core.WorkOrderQueued}, "usr_a", time.Second, "", now.Add(time.Second), nil},
 		{"own claim cut at the deadline", claimed, "usr_a", time.Hour, "attempt-1", deadline, nil},
 		{"another person's claim", claimed, "usr_b", 0, "", time.Time{}, ErrWorkOrderTokenIneligible},

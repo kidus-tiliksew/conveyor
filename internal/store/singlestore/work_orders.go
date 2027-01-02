@@ -1789,7 +1789,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				return nil
 			}
 		}
-		if err = checkClaimWorkOrderTokenTx(ctx, tx, documentWorkspace(ctx), o, claim, now); err != nil {
+		if err = checkClaimWorkOrderTokenTx(ctx, tx, documentWorkspace(ctx), o, claim); err != nil {
 			return err
 		}
 		duration := claim.Lease

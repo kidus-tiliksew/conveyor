@@ -134,7 +134,7 @@ func (s *Store) RevokeWorkOrderToken(ctx context.Context, workOrderID, tokenID s
 // checkClaimWorkOrderTokenTx runs in the claim's transaction after the order
 // row is locked. A claim that a token authenticates needs that token still
 // unbound and usable, and the token row is locked until the claim commits.
-func checkClaimWorkOrderTokenTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder, claim core.WorkOrderClaim, now time.Time) error {
+func checkClaimWorkOrderTokenTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder, claim core.WorkOrderClaim) error {
 	if claim.WorkOrderTokenID == "" {
 		return nil
 	}
@@ -146,7 +146,9 @@ func checkClaimWorkOrderTokenTx(ctx context.Context, tx pgx.Tx, workspaceID stri
 	if err != nil {
 		return err
 	}
-	if token.AttemptID != "" || !store.WorkOrderTokenUsable(token, now) {
+	// The clock is read after the row lock, so a token that expired while
+	// the claim waited is refused.
+	if token.AttemptID != "" || !store.WorkOrderTokenUsable(token, time.Now()) {
 		return store.ErrWorkOrderTokenBindingLost
 	}
 	return nil

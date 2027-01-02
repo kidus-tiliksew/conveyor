@@ -113,6 +113,13 @@ var (
 // query, so a token beside another credential is never missed.
 var workOrderTokenShape = regexp.MustCompile(`cwo_[A-Za-z0-9_-]{16,}`)
 
+// workOrderTokenStoreFailure carries a store failure of the admission's own
+// reads, so each route answers it as a store failure and never as a refusal.
+type workOrderTokenStoreFailure struct{ err error }
+
+func (e *workOrderTokenStoreFailure) Error() string { return e.err.Error() }
+func (e *workOrderTokenStoreFailure) Unwrap() error { return e.err }
+
 type workOrderTokenScopeKey struct{}
 type workOrderTokenAdmittedKey struct{}
 
@@ -134,7 +141,7 @@ func workOrderTokenPresented(r *http.Request) bool {
 			return true
 		}
 	}
-	if workOrderTokenShape.MatchString(r.URL.RawQuery) {
+	if workOrderTokenShape.MatchString(r.URL.RawQuery) || workOrderTokenShape.MatchString(r.URL.Path) || workOrderTokenShape.MatchString(r.URL.EscapedPath()) {
 		return true
 	}
 	decoded, err := url.QueryUnescape(r.URL.RawQuery)
@@ -161,7 +168,7 @@ func presentedWorkOrderToken(r *http.Request) (string, bool) {
 			return "", false
 		}
 	}
-	if workOrderTokenShape.MatchString(r.URL.RawQuery) {
+	if workOrderTokenShape.MatchString(r.URL.RawQuery) || workOrderTokenShape.MatchString(r.URL.Path) || workOrderTokenShape.MatchString(r.URL.EscapedPath()) {
 		return "", false
 	}
 	if decoded, err := url.QueryUnescape(r.URL.RawQuery); err != nil || workOrderTokenShape.MatchString(decoded) {
@@ -343,7 +350,7 @@ func (s *Server) admitWorkOrderTokenCall(ctx context.Context, name string, args 
 		if errors.Is(err, errWorkOrderTokenEnded) {
 			return ctx, errWorkOrderTokenEnded
 		}
-		return ctx, err
+		return ctx, &workOrderTokenStoreFailure{err: err}
 	}
 	if value, supplied := args["task_id"]; supplied {
 		if taskID, ok := value.(string); !ok || taskID != order.TaskID {

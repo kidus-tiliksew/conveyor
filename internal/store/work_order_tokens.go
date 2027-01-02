@@ -151,6 +151,9 @@ func PlanWorkOrderTokenIssue(order core.WorkOrder, issuerUserID string, ttl time
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	// A stored stale order reads and claims as queued, so it takes a token
+	// as a queued order does.
+	order = NormalizeLegacyStaleWorkOrder(order, now)
 	switch {
 	case order.State == core.WorkOrderQueued && order.AttemptID == "":
 	case order.State == core.WorkOrderClaimed && order.CompanionID == "" && order.ClaimantID == core.TaskRunClaimantID(issuerUserID) &&

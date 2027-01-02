@@ -299,14 +299,24 @@ func workOrderTokenReleaseAndReclaim(t *testing.T, c *workOrderTokenCase) {
 func workOrderTokenRevoke(t *testing.T, c *workOrderTokenCase) {
 	order := c.queued(t)
 	issued := c.issue(t, order.ID, c.owner.ID, 0)
+	live := c.issue(t, order.ID, c.owner.ID, 0)
 	requireOK(t, c.st.RevokeWorkOrderToken(c.ctx, order.ID, issued.Token.ID))
 	c.requireRefused(t, "a revoked token", issued.Secret)
 	requireOK(t, c.st.RevokeWorkOrderToken(c.ctx, order.ID, issued.Token.ID))
 	c.requireRefused(t, "a token revoked twice", issued.Secret)
+	if got := c.resolve(t, live.Secret); got != live.Token {
+		t.Fatalf("a revocation changed another token: %+v", got)
+	}
 	if c.x.ReopenVerification != nil {
+		// The live token tells kept revocations from lost rows.
 		reopened := c.x.ReopenVerification(t)
 		if _, err := reopened.ResolveWorkOrderToken(c.x.Context, issued.Secret); !errors.Is(err, core.ErrInvalidCredential) {
 			t.Fatalf("a reopened store answered %v for a revoked token", err)
+		}
+		got, err := reopened.ResolveWorkOrderToken(c.x.Context, live.Secret)
+		requireOK(t, err)
+		if got != live.Token {
+			t.Fatalf("a reopened store read the live token as %+v, want %+v", got, live.Token)
 		}
 	}
 }

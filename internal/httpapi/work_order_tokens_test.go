@@ -142,6 +142,12 @@ func TestWorkOrderTokenIssueAndRevoke(t *testing.T) {
 			t.Fatalf("event %s holds a token: %s", event.Kind, event.Payload)
 		}
 	}
+	// A token sent in a query or a path is refused and never logged.
+	for _, leaked := range []string{"/v1/tasks?token=" + secret, "/v1/tasks/" + secret} {
+		if got := h.do(executor, http.MethodGet, leaked, ""); got.Code != http.StatusUnauthorized {
+			t.Errorf("GET with a token in the URL status=%d", got.Code)
+		}
+	}
 	if strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), defaulted["token"].(string)) {
 		t.Fatal("a log line holds a token secret")
 	}

@@ -45,6 +45,12 @@ func (s *Store) IssueWorkOrderToken(ctx context.Context, issue store.WorkOrderTo
 	}
 	var issued store.IssuedWorkOrderToken
 	err = s.orderTx(ctx, issue.WorkOrderID, func(tx *sql.Tx, order core.WorkOrder) error {
+		// The account status claim orders this issue with a deactivation, so
+		// a deactivation that commits first is seen here, and one that
+		// commits later revokes this token.
+		if err := awaitAccountStatus(ctx, tx, issue.IssuerUserID); err != nil {
+			return err
+		}
 		var status string
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM users WHERE id=?`, issue.IssuerUserID).Scan(&status); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -125,7 +131,7 @@ func (s *Store) RevokeWorkOrderToken(ctx context.Context, workOrderID, tokenID s
 // order's task lock. A claim that a token authenticates needs that token
 // still unbound and usable, and the token row stays locked until the claim
 // commits.
-func checkClaimWorkOrderTokenTx(ctx context.Context, tx *sql.Tx, workspaceID string, order core.WorkOrder, claim core.WorkOrderClaim, now time.Time) error {
+func checkClaimWorkOrderTokenTx(ctx context.Context, tx *sql.Tx, workspaceID string, order core.WorkOrder, claim core.WorkOrderClaim) error {
 	if claim.WorkOrderTokenID == "" {
 		return nil
 	}
@@ -137,7 +143,9 @@ func checkClaimWorkOrderTokenTx(ctx context.Context, tx *sql.Tx, workspaceID str
 	if err != nil {
 		return translateBackendConflict(err)
 	}
-	if token.AttemptID != "" || !store.WorkOrderTokenUsable(token, now) {
+	// The clock is read after the row lock, so a token that expired while
+	// the claim waited is refused.
+	if token.AttemptID != "" || !store.WorkOrderTokenUsable(token, time.Now()) {
 		return store.ErrWorkOrderTokenBindingLost
 	}
 	return nil
