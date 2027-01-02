@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 )
 
 // TaskEditedEvent is the audit event of one task edit. It names the actor,
@@ -92,6 +93,13 @@ type EditTaskRequest struct {
 	// the request, and the edit uses it only when the repository changes and
 	// the request names no base branch. It is not part of the replay identity.
 	RepoBaseBranch string `json:"-"`
+
+	// AuditRedactor removes secrets from the audit copy of every text the
+	// edit records: the request ID, the reason, and each value before and
+	// after. The server builds it from the stored secrets. The retry identity
+	// and the task row keep the real values. Nil uses the built-in patterns
+	// and the registered secrets only.
+	AuditRedactor *redact.Redactor `json:"-"`
 }
 
 // TaskFieldChange is one changed field's value before and after an edit.
@@ -460,18 +468,59 @@ func TaskEditContextEvents(taskID string, events []core.Event, change TaskContex
 }
 
 // TaskEditedAuditEvent is the one audit event of an edit: the actor, the
-// reason, the request ID, and each changed field before and after.
+// reason, the request ID, and each changed field before and after. Every text
+// passes the audit redactor before it is stored, because a read-time filter
+// cannot clean a record that already holds a secret.
 func TaskEditedAuditEvent(taskID string, request EditTaskRequest, plan TaskEditPlan, at time.Time, actor Actor) core.Event {
+	redactor := taskEditAuditRedactor(request)
+	requestID, _ := redactor.Redact(request.RequestID)
+	reason, _ := redactor.Redact(request.Reason)
 	return core.Event{TaskID: taskID, Kind: TaskEditedEvent, At: at, ActorID: actor.ID, ActorRole: actor.Role,
 		Payload: core.JSONPayload(map[string]any{
-			"request_id": request.RequestID,
-			"reason":     request.Reason,
+			"request_id": requestID,
+			"reason":     reason,
 			"fields":     plan.ChangedFields,
-			"changes":    plan.Changes,
+			"changes":    TaskEditAuditChanges(request, plan),
 		})}
 }
 
 // EditTaskPlanResult is the result an edit returns and records for replay.
+// Its changes are the audit copy, so the replay record holds no secret that
+// the audit event hides.
 func EditTaskPlanResult(request EditTaskRequest, task core.Task, plan TaskEditPlan) EditTaskResult {
-	return EditTaskResult{RequestID: request.RequestID, Task: task, Changes: plan.Changes}
+	return EditTaskResult{RequestID: request.RequestID, Task: task, Changes: TaskEditAuditChanges(request, plan)}
+}
+
+// TaskEditAuditChanges is the changes of a plan with every text redacted.
+// Digests and sizes pass unchanged.
+func TaskEditAuditChanges(request EditTaskRequest, plan TaskEditPlan) map[string]TaskFieldChange {
+	redactor := taskEditAuditRedactor(request)
+	changes := make(map[string]TaskFieldChange, len(plan.Changes))
+	for field, change := range plan.Changes {
+		changes[field] = TaskFieldChange{Old: redactAuditValue(redactor, change.Old), New: redactAuditValue(redactor, change.New)}
+	}
+	return changes
+}
+
+func taskEditAuditRedactor(request EditTaskRequest) *redact.Redactor {
+	if request.AuditRedactor != nil {
+		return request.AuditRedactor
+	}
+	return redact.New(nil)
+}
+
+func redactAuditValue(redactor *redact.Redactor, value any) any {
+	switch typed := value.(type) {
+	case string:
+		clean, _ := redactor.Redact(typed)
+		return clean
+	case []string:
+		clean := make([]string, len(typed))
+		for i, item := range typed {
+			clean[i], _ = redactor.Redact(item)
+		}
+		return clean
+	default:
+		return value
+	}
 }

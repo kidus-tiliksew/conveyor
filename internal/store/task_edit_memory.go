@@ -59,7 +59,11 @@ func (m *memory) EditTaskCommand(ctx context.Context, raw EditTaskRequest) (Edit
 			return err
 		}
 		if !plan.Changed() {
+			// An edit that changes no value still keeps its replay record, so a
+			// later retry under its request ID returns this answer and cannot
+			// undo a newer edit. It writes no event and notes no mutation.
 			result = EditTaskPlanResult(request, task, plan)
+			m.setupChanges[request.RequestID] = memorySetupChange{Workspace: workspace, Identity: identity, Edit: &result}
 			return nil
 		}
 		versions, err := m.validateTaskContextLocked(workspace, plan.Context.Add)

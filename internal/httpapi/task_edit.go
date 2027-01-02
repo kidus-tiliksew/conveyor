@@ -130,11 +130,15 @@ func (s *Server) editTaskRecord(ctx context.Context, taskID string, input taskEd
 		}
 		request.Title = &title
 	}
-	reason, _, err := redact.Text(ctx, s.redactionSecrets(), request.Reason)
+	// The same stored-secret redactor cleans the reason and the audit copy
+	// of every other text the edit records, such as the request ID and the
+	// branch names. The retry identity and the task row keep the real values.
+	redactor, err := redact.WithSecrets(ctx, s.redactionSecrets(), nil)
 	if err != nil {
-		return taskEditResponse{}, intakeStoreFailure("task edit reason redaction is unavailable", err)
+		return taskEditResponse{}, intakeStoreFailure("task edit redaction is unavailable", err)
 	}
-	request.Reason = reason
+	request.Reason, _ = redactor.Redact(request.Reason)
+	request.AuditRedactor = redactor
 	result, err := s.Store.EditTaskCommand(ctx, request)
 	if err != nil {
 		return taskEditResponse{}, err
@@ -267,5 +271,12 @@ func (s *Server) callMCPEditTask(ctx context.Context, args map[string]any) (any,
 			return nil, fmt.Errorf("%s: %s", code, err.Error())
 		}
 	}
-	return result, nil
+	// The answer holds the stored task, whose description is kept as its
+	// author wrote it, so the tool hides secrets in the answer as the REST
+	// route does. The stored row does not change.
+	redactor, err := s.requestRedactor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return redactedJSON(result, redactor)
 }

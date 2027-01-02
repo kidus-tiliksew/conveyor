@@ -160,6 +160,33 @@ func runTaskEditConformance(t *testing.T, factory Factory) {
 		current, err := st.GetTask(ctx, taskID)
 		requireOK(t, err)
 		requireUnchanged(t, st, ctx, current, len(eventsBefore))
+
+		// The unchanged edit keeps its replay record. After a newer edit, a
+		// retry under its request ID returns its first answer and leaves the
+		// newer value in place, and other input under that ID is refused.
+		_, committed, err = edit(ctx, st, store.EditTaskRequest{TaskID: taskID, RequestID: "newer-" + taskID, Reason: "Newer title.", Title: text("Newer title")})
+		requireOK(t, err)
+		if !committed {
+			t.Fatal("the newer edit noted no mutation")
+		}
+		retried, committed, err := edit(ctx, st, store.EditTaskRequest{TaskID: taskID, RequestID: "same-" + taskID, Reason: "No change.", Title: text("Edited title")})
+		requireOK(t, err)
+		if committed || len(retried.Changes) != 0 || retried.Task.Title != "Edited title" {
+			t.Fatalf("retry of the unchanged edit = %+v committed=%v, want its first answer", retried, committed)
+		}
+		newer, err := st.GetTask(ctx, taskID)
+		requireOK(t, err)
+		if newer.Title != "Newer title" {
+			t.Fatalf("a retry of the unchanged edit moved the title to %q", newer.Title)
+		}
+		if _, committed, err := edit(ctx, st, store.EditTaskRequest{TaskID: taskID, RequestID: "same-" + taskID, Reason: "No change.", Title: text("Other title")}); !errors.Is(err, store.ErrSetupChangeConflict) || committed {
+			t.Fatalf("other input under the unchanged edit's request ID err = %v committed=%v, want a setup change conflict", err, committed)
+		}
+		final, err := st.GetTask(ctx, taskID)
+		requireOK(t, err)
+		if final.Title != "Newer title" {
+			t.Fatalf("a refused retry moved the title to %q", final.Title)
+		}
 	})
 
 	t.Run("repository move checks the open branch and defaults the base", func(t *testing.T) {

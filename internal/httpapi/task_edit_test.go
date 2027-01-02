@@ -143,6 +143,28 @@ func TestEditTaskHTTP(t *testing.T) {
 		})
 	}
 
+	// A secret in the request ID or a branch name never reaches the stored
+	// audit event, and the task row keeps the real branch.
+	secretBase := "release/" + taskEditSecret
+	rec = f.patch(t, task.ID, `{"request_id":"retry-`+taskEditSecret+`","reason":"Move the base.","base_branch":"`+secretBase+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("base edit status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), taskEditSecret) {
+		t.Fatalf("the answer holds the secret: %s", rec.Body.String())
+	}
+	moved, err := f.st.GetTask(f.ctx, task.ID)
+	if err != nil || moved.BaseBranch != secretBase {
+		t.Fatalf("stored base branch = %q err=%v", moved.BaseBranch, err)
+	}
+	events, err = f.st.ListEvents(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := events[len(events)-1]; last.Kind != store.TaskEditedEvent || strings.Contains(string(last.Payload), taskEditSecret) {
+		t.Fatalf("stored audit event = %s %s", last.Kind, last.Payload)
+	}
+
 	missing := f.patch(t, "edit-missing", `{"request_id":"r","reason":"x","title":"x"}`)
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("missing task status=%d body=%s", missing.Code, missing.Body.String())
@@ -197,10 +219,28 @@ func TestMCPEditTask(t *testing.T) {
 		return f.server.callMCPTool(request, "edit_task", merged)
 	}
 
-	result, err := call(map[string]any{"request_id": "mcp-1", "reason": "Typo.", "title": "Fixed title", "base_branch": "release"})
-	got, ok := result.(taskEditResponse)
-	if err != nil || !ok || got.Task.Title != "Fixed title" || got.Task.BaseBranch != "release" {
-		t.Fatalf("edit result=%+v err=%v", result, err)
+	// The stored description holds a secret. A title-only edit and its retry
+	// answer without it, and the stored description keeps it.
+	secretBody := "Deploy with " + taskEditSecret
+	if _, err := f.st.EditTaskCommand(f.ctx, store.EditTaskRequest{TaskID: task.ID, RequestID: "seed-body", Reason: "Seed.", Body: &secretBody}); err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range []string{"first", "retry"} {
+		result, err := call(map[string]any{"request_id": "mcp-1", "reason": "Typo.", "title": "Fixed title", "base_branch": "release"})
+		raw, ok := result.(json.RawMessage)
+		if err != nil || !ok {
+			t.Fatalf("%s: edit result=%T %v err=%v", attempt, result, result, err)
+		}
+		if strings.Contains(string(raw), taskEditSecret) {
+			t.Fatalf("%s: the tool answer holds the secret: %s", attempt, raw)
+		}
+		var got taskEditResponse
+		if err := json.Unmarshal(raw, &got); err != nil || got.Task.Title != "Fixed title" || got.Task.BaseBranch != "release" {
+			t.Fatalf("%s: edit result=%s err=%v", attempt, raw, err)
+		}
+	}
+	if stored, err := f.st.GetTask(f.ctx, task.ID); err != nil || stored.Body != secretBody {
+		t.Fatalf("the stored description changed: %q err=%v", stored.Body, err)
 	}
 	for name, tc := range map[string]struct {
 		args map[string]any

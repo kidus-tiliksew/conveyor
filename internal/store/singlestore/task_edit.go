@@ -77,8 +77,12 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 				return err
 			}
 			if !plan.Changed() {
+				// An edit that changes no value still keeps its replay record, so
+				// a later retry under its request ID returns this answer and
+				// cannot undo a newer edit. It writes no event and notes no
+				// mutation.
 				result = store.EditTaskPlanResult(request, task, plan)
-				return nil
+				return insertTaskEditReplay(ctx, tx, ws, request, task.ID, identity, result, actor)
 			}
 			versions, err := validateTaskContextTx(ctx, tx, ws, plan.Context.Add)
 			if err != nil {
@@ -115,8 +119,7 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 				return err
 			}
 			result = store.EditTaskPlanResult(request, updated, plan)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO task_setup_changes(workspace_id,request_id,task_id,request_json,result_json,actor_id,created_at) VALUES(?,?,?,?,?,?,?)`,
-				ws, request.RequestID, task.ID, identity, core.JSONPayload(result), actor.ID, now); err != nil {
+			if err := insertTaskEditReplay(ctx, tx, ws, request, task.ID, identity, result, actor); err != nil {
 				return err
 			}
 			changed = true
@@ -130,4 +133,12 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 		store.NoteMutationCommitted(ctx)
 	}
 	return result, nil
+}
+
+// insertTaskEditReplay records the identity and the answer of one edit, so a
+// retry under its request ID returns that answer.
+func insertTaskEditReplay(ctx context.Context, tx *sql.Tx, ws string, request store.EditTaskRequest, taskID string, identity []byte, result store.EditTaskResult, actor store.Actor) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO task_setup_changes(workspace_id,request_id,task_id,request_json,result_json,actor_id,created_at) VALUES(?,?,?,?,?,?,?)`,
+		ws, request.RequestID, taskID, identity, core.JSONPayload(result), actor.ID, time.Now().UTC())
+	return err
 }

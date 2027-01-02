@@ -88,8 +88,12 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 				return err
 			}
 			if !plan.Changed() {
+				// An edit that changes no value still keeps its replay record, so
+				// a later retry under its request ID returns this answer and
+				// cannot undo a newer edit. It writes no event and notes no
+				// mutation.
 				result = store.EditTaskPlanResult(request, task, plan)
-				return nil
+				return insertTaskEditReplay(ctx, tx, workspaceID, request, task.ID, identityJSON, result, actor)
 			}
 			versions, err := validateTaskContextTx(ctx, tx, workspaceID, plan.Context.Add)
 			if err != nil {
@@ -125,12 +129,7 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 				return err
 			}
 			result = store.EditTaskPlanResult(request, taskFromDB(updated), plan)
-			resultJSON, err := json.Marshal(result)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO task_setup_changes (workspace_id,request_id,task_id,request_json,result_json,actor_id,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-				workspaceID, request.RequestID, task.ID, identityJSON, resultJSON, actor.ID, now); err != nil {
+			if err := insertTaskEditReplay(ctx, tx, workspaceID, request, task.ID, identityJSON, result, actor); err != nil {
 				return err
 			}
 			changed = true
@@ -144,4 +143,16 @@ func (s *Store) EditTaskCommand(ctx context.Context, raw store.EditTaskRequest) 
 		store.NoteMutationCommitted(ctx)
 	}
 	return result, nil
+}
+
+// insertTaskEditReplay records the identity and the answer of one edit, so a
+// retry under its request ID returns that answer.
+func insertTaskEditReplay(ctx context.Context, tx pgx.Tx, workspaceID string, request store.EditTaskRequest, taskID string, identityJSON []byte, result store.EditTaskResult, actor store.Actor) error {
+	resultJSON, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO task_setup_changes (workspace_id,request_id,task_id,request_json,result_json,actor_id,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		workspaceID, request.RequestID, taskID, identityJSON, resultJSON, actor.ID, time.Now().UTC())
+	return err
 }

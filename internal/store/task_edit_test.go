@@ -3,7 +3,9 @@ package store
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -155,5 +157,30 @@ func TestPlanTaskEditFieldRules(t *testing.T) {
 	var reference *TaskContextReferenceError
 	if _, err := PlanTaskEdit(task, EditTaskRequest{RemoveRequirementIDs: []string{"req-z"}}, facts); !errors.As(err, &reference) {
 		t.Fatalf("removing an absent link err = %v", err)
+	}
+}
+
+func TestTaskEditAuditCopyIsRedacted(t *testing.T) {
+	const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	base := "release/" + secret
+	task := core.Task{ID: "task-1", Title: "Old", Repo: "conveyor", BaseBranch: "main-" + secret, Branch: "conveyor/task-task-1", State: core.TaskQueued}
+	request := EditTaskRequest{TaskID: "task-1", RequestID: "retry-" + secret, Reason: "Because " + secret, BaseBranch: &base}
+	plan, err := PlanTaskEdit(task, request, TaskEditFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Task.BaseBranch != base {
+		t.Fatalf("the task row lost the real base branch: %q", plan.Task.BaseBranch)
+	}
+	event := TaskEditedAuditEvent(task.ID, request, plan, time.Now(), Actor{ID: "user:one", Role: core.ActorUser})
+	if strings.Contains(string(event.Payload), secret) {
+		t.Fatalf("audit payload holds the secret: %s", event.Payload)
+	}
+	result := EditTaskPlanResult(request, plan.Task, plan)
+	if result.RequestID != request.RequestID || result.Task.BaseBranch != base {
+		t.Fatalf("result lost the real retry key or branch: %+v", result)
+	}
+	if encoded := string(core.JSONPayload(result.Changes)); strings.Contains(encoded, secret) {
+		t.Fatalf("recorded changes hold the secret: %s", encoded)
 	}
 }
