@@ -129,11 +129,17 @@ Working discipline:
 - Commit all work with clear, conventional messages. Never commit knowingly
   broken work: if you cannot complete the task, stop, leave the worktree in
   its best consistent state, and state plainly what is blocked and why.
-- When the repository has automated pull-request reviewers, such as CodeRabbit
-  or a repository review bot, wait for their findings on the exact head before
-  `submit_for_review`: push the head and open its pull request so they run,
-  address or answer each finding, and note each outcome in the pull request
-  body. `conveyor submit` then reuses the open pull request.
+- If the repository uses review bots such as CodeRabbit, push the head.
+  Open its pull request so the bots run.
+  Wait for each bot to finish on that head before `submit_for_review`.
+  If a bot reports a rate limit on that head, record it in the pull request body.
+  Name the bot and the head SHA. Link to the bot's notice.
+  Skip the wait only for that bot. Never wait out its rate-limit cooldown.
+  Wait for every other bot, even after CI passes.
+  Address or answer every finding, including any the rate-limited bot posted.
+  Note each outcome in the pull request body.
+  After these steps, submit once all required CI checks pass on that head.
+  `conveyor submit` then reuses the open pull request.
   After committing, run `conveyor submit <task-id>` from the task worktree.
   It pushes the exact commit, opens or reuses the PR with the executing machine's
   credential, and submits `head_sha` for validation. If the PR is already open,
