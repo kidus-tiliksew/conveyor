@@ -3043,13 +3043,13 @@ func (m *memory) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 }
 
 func (m *memory) updateWorkOrderCommandLocked(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) error {
-	return m.updateWorkOrderSubmissionLocked(ctx, lease, order, SubmissionReviewSeats{}, nil, commands...)
+	return m.updateWorkOrderSubmissionLocked(ctx, lease, order, SubmissionReviewSeats{}, nil, "", commands...)
 }
 
 // updateWorkOrderSubmissionLocked is the work-order update; only
 // SubmitImplementationCommand passes review seats (feature-review-seat-minimum
 // RS-4), and every other caller passes none.
-func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, commands ...core.WorkOrderCommand) error {
+func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, notes string, commands ...core.WorkOrderCommand) error {
 	current, ok := m.workOrders[order.ID]
 	if !ok {
 		return fmt.Errorf("work order %s: %w", order.ID, ErrNotFound)
@@ -3133,7 +3133,7 @@ func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease task
 		order.UpdatedAt = current.UpdatedAt
 	}
 	m.workOrders[order.ID] = order
-	m.appendEventLocked(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: SubmissionWorkOrderEventPayload(order, seats, governance)})
+	m.appendEventLocked(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: SubmissionWorkOrderEventPayload(order, seats, governance, notes)})
 	if current.State != core.WorkOrderCompleted && order.State == core.WorkOrderCompleted {
 		m.retireWorkOrderSiblingsLocked(ctx, order, "stage completed", order.UpdatedAt, false)
 	}

@@ -190,3 +190,80 @@ func TestRefusalNextStepVerificationOperationActors(t *testing.T) {
 		t.Fatalf("retry authorization = %v %+v", err, refusal)
 	}
 }
+
+// TestSubmissionNotesNormalization checks the one rule that MCP, REST, the
+// command line, and every store apply to submission notes: surrounding
+// whitespace is trimmed, blank notes are none, the byte limit is inclusive,
+// and long, malformed, or control-character notes are typed input refusals
+// that leave the change unchanged.
+func TestSubmissionNotesNormalization(t *testing.T) {
+	accepted := []struct{ in, want string }{
+		{"", ""},
+		{" \n\t\r ", ""},
+		{"  keep\n\tinner\r\nlines  ", "keep\n\tinner\r\nlines"},
+		{strings.Repeat("a", MaxSubmissionNotesBytes), strings.Repeat("a", MaxSubmissionNotesBytes)},
+		{" " + strings.Repeat("é", MaxSubmissionNotesBytes/2) + "\n", strings.Repeat("é", MaxSubmissionNotesBytes/2)},
+	}
+	for _, tc := range accepted {
+		got, err := NormalizeSubmissionNotes(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeSubmissionNotes(%.20q) = %.20q, %v; want %.20q", tc.in, got, err, tc.want)
+		}
+	}
+	refused := []struct{ name, in, code, step string }{
+		{"over limit", strings.Repeat("a", MaxSubmissionNotesBytes+1), "submission_notes_too_long", "Shorten submission_notes to at most 32768 bytes."},
+		{"multibyte over limit", strings.Repeat("é", MaxSubmissionNotesBytes/2) + "x", "submission_notes_too_long", "Shorten submission_notes to at most 32768 bytes."},
+		{"invalid utf-8", "bad \xff byte", "submission_notes_invalid", "Send submission_notes as plain UTF-8 text."},
+		{"nul", "a\x00b", "submission_notes_invalid", "Remove control characters from submission_notes."},
+		{"escape", "a\x1bb", "submission_notes_invalid", "Remove control characters from submission_notes."},
+		{"c1 control", "a\u0085b", "submission_notes_invalid", "Remove control characters from submission_notes."},
+	}
+	for _, tc := range refused {
+		_, err := NormalizeSubmissionNotes(tc.in)
+		checkRefusalCase(t, refusalCase{name: tc.name, code: tc.code, actor: core.RefusalThisAgent, step: tc.step, unchanged: core.RefusalUnchangedChange, err: err})
+	}
+}
+
+// TestLatestSubmissionNotes checks which recorded submission a reviewer's
+// notes come from: the first submitted event of each implement order is its
+// submission, the latest submission at the head wins, later events of a
+// submitted order never replace its notes, and notes never cross heads.
+func TestLatestSubmissionNotes(t *testing.T) {
+	event := func(id string, stage core.Stage, state core.WorkOrderState, head, notes string) core.Event {
+		payload := map[string]any{"id": id, "stage": stage, "state": state, "head_sha": head}
+		if notes != "" {
+			payload["submission_notes"] = notes
+		}
+		raw, _ := json.Marshal(payload)
+		return core.Event{Kind: "work_order.updated", Payload: raw}
+	}
+	events := []core.Event{
+		event("impl-1", core.StageImplement, core.WorkOrderClaimed, "", ""),
+		event("impl-1", core.StageImplement, core.WorkOrderSubmitted, "head-a", "first notes"),
+		// A usage report after submission rewrites the submitted order
+		// without notes. It is not a submission.
+		event("impl-1", core.StageImplement, core.WorkOrderSubmitted, "head-a", ""),
+		{Kind: "job.updated", Payload: json.RawMessage(`{"id":"impl-1","stage":"implement","state":"submitted","head_sha":"head-a","submission_notes":"not a work order event"}`)},
+		event("review-1", core.StageReview, core.WorkOrderSubmitted, "head-a", "review order"),
+		event("impl-2", core.StageImplement, core.WorkOrderSubmitted, "head-b", "second notes"),
+	}
+	cases := []struct{ head, want string }{
+		{"head-a", "first notes"},
+		{"head-b", "second notes"},
+		{"", "second notes"},
+		{"head-c", ""},
+	}
+	for _, tc := range cases {
+		if got := LatestSubmissionNotes(events, tc.head); got != tc.want {
+			t.Fatalf("LatestSubmissionNotes(%q) = %q, want %q", tc.head, got, tc.want)
+		}
+	}
+	// A later submission at the same head without notes delivers none.
+	events = append(events, event("impl-3", core.StageImplement, core.WorkOrderSubmitted, "head-a", ""))
+	if got := LatestSubmissionNotes(events, "head-a"); got != "" {
+		t.Fatalf("resubmitted head without notes delivered %q", got)
+	}
+	if got := LatestSubmissionNotes(nil, "head-a"); got != "" {
+		t.Fatalf("no events delivered %q", got)
+	}
+}

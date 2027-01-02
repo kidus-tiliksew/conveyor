@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -400,6 +401,89 @@ func TestSubmitTaskReviewSeatsRequest(t *testing.T) {
 	for _, body := range bodies[1:] {
 		if string(body["review_seats"]) != "4" {
 			t.Fatalf("declared body=%s", core.JSONPayload(body))
+		}
+	}
+	// Without notes the body has no submission_notes field. With notes the
+	// field carries them beside the same head.
+	for i, body := range bodies {
+		if _, present := body["submission_notes"]; present {
+			t.Fatalf("body %d without notes sent submission_notes: %s", i, core.JSONPayload(body))
+		}
+	}
+	notes := "Done criteria:\n1. The command sends notes."
+	if _, err = c.submitTaskWithOptions(t.Context(), "one", "order", "session", taskdir, nil, false, nil, nil, notes); err != nil {
+		t.Fatal(err)
+	}
+	var sent string
+	if len(bodies) != 4 || json.Unmarshal(bodies[3]["submission_notes"], &sent) != nil || sent != notes || string(bodies[3]["head_sha"]) != `"`+head+`"` {
+		t.Fatalf("notes body=%s", core.JSONPayload(bodies[len(bodies)-1]))
+	}
+	before := requests
+	if _, err = c.submitTaskWithOptions(t.Context(), "one", "order", "session", taskdir, nil, true, nil, nil, notes); err == nil || !strings.Contains(err.Error(), "--governance-preview cannot be combined with --notes") || requests != before {
+		t.Fatalf("preview with notes err=%v requests=%d→%d", err, before, requests)
+	}
+}
+
+// TestSubmitNotesFlags proves --notes and --notes-file read, trim, and check
+// submission notes by the server's rule, and that every refusal comes before
+// any client, credential, template, push, or pull-request effect.
+func TestSubmitNotesFlags(t *testing.T) {
+	directory := t.TempDir()
+	file := filepath.Join(directory, "notes.md")
+	if err := os.WriteFile(file, []byte("\n# Handoff\n\n- Done criteria mapped.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	long := filepath.Join(directory, "long.md")
+	if err := os.WriteFile(long, []byte(strings.Repeat("n", store.MaxSubmissionNotesBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name              string
+		notesSet          bool
+		notes, file, want string
+		preview           bool
+		wantErr           string
+	}{
+		{name: "none"},
+		{name: "flag", notesSet: true, notes: "  Inline notes.  ", want: "Inline notes."},
+		{name: "empty flag", notesSet: true, notes: "   "},
+		{name: "file", file: file, want: "# Handoff\n\n- Done criteria mapped."},
+		{name: "both", notesSet: true, notes: "a", file: file, wantErr: "--notes and --notes-file cannot be combined"},
+		{name: "preview", notesSet: true, notes: "a", preview: true, wantErr: "--governance-preview cannot be combined with --notes"},
+		{name: "missing file", file: filepath.Join(directory, "absent.md"), wantErr: "read submission notes"},
+		{name: "long file", file: long, wantErr: "submission_notes is 32769 bytes; the limit is 32768 bytes"},
+		{name: "control", notesSet: true, notes: "nul \x00", wantErr: "control characters"},
+	} {
+		got, err := submitNotesFromFlags(test.notesSet, test.notes, test.file, test.preview)
+		if test.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("%s: err=%v, want %q", test.name, err, test.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != test.want {
+			t.Fatalf("%s: notes=%q err=%v, want %q", test.name, got, err, test.want)
+		}
+	}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"one", "--notes", "a", "--notes-file", file}, "--notes and --notes-file cannot be combined"},
+		{[]string{"one", "--governance-preview", "--notes", "a"}, "--governance-preview cannot be combined with --notes"},
+		{[]string{"one", "--notes-file", filepath.Join(directory, "absent.md")}, "read submission notes"},
+		{[]string{"one", "--notes-file", long}, "the limit is 32768 bytes"},
+	} {
+		// No server is reachable here: a refusal that reached a client,
+		// credential, or network step would fail differently.
+		t.Setenv("CONVEYOR_WORK_ORDER_ID", "order")
+		t.Setenv("CONVEYOR_SESSION_ID", "session")
+		cmd := submitCmd()
+		cmd.SetArgs(test.args)
+		cmd.SetOut(new(strings.Builder))
+		cmd.SetErr(new(strings.Builder))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("%v err=%v, want %q", test.args, err, test.want)
 		}
 	}
 }

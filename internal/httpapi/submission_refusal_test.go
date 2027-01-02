@@ -554,6 +554,9 @@ func TestRefusalNextStepMCPArguments(t *testing.T) {
 	_, findingsID := findingDispositionsArg(map[string]any{"finding_dispositions": []any{map[string]any{"status": "fixed"}}})
 	_, governanceShape := governanceDispositionsArg(map[string]any{"governance_dispositions": "attach"})
 	_, seats := reviewSeatsArg(map[string]any{"review_seats": json.Number("0")})
+	_, _, notesType := submissionNotesArg(map[string]any{"submission_notes": []any{"not", "text"}})
+	_, _, notesLong := submissionNotesArg(map[string]any{"submission_notes": strings.Repeat("n", store.MaxSubmissionNotesBytes+1)})
+	_, _, notesInvalid := submissionNotesArg(map[string]any{"submission_notes": "bell \a"})
 	for _, tc := range []struct {
 		code, message string
 		err           error
@@ -565,6 +568,9 @@ func TestRefusalNextStepMCPArguments(t *testing.T) {
 		{"disposition_id", "finding_dispositions[0]: finding_id is required", findingsID},
 		{"governance_shape", "governance_dispositions is invalid", governanceShape},
 		{"submission_seats", fmt.Sprintf("review_seats must be an integer from 1 to %d", maxReviewSeats), seats},
+		{"submission_notes_type", "submission_notes must be a string", notesType},
+		{"submission_notes_too_long", fmt.Sprintf("submission_notes is %d bytes; the limit is %d bytes", store.MaxSubmissionNotesBytes+1, store.MaxSubmissionNotesBytes), notesLong},
+		{"submission_notes_invalid", "submission_notes must not contain control characters other than tab and line breaks", notesInvalid},
 	} {
 		refusal, ok := refusalFromError(tc.err)
 		if !ok || refusal.body.Error != tc.code || tc.err.Error() != tc.message || refusal.body.NextStep == nil || refusal.body.NextStep.Actor != core.RefusalThisAgent ||

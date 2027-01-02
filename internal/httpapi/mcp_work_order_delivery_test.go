@@ -1732,3 +1732,98 @@ func TestCitedReviewDiffRefusal(t *testing.T) {
 		})
 	}
 }
+
+// submittedNotes returns the submission_notes recorded on the order's
+// submitted work_order.updated event, and whether the key is present.
+func submittedNotes(t *testing.T, h *implementerEvidenceHarness, order evidenceOrder) (string, bool) {
+	t.Helper()
+	events, err := h.st.ListCompactEvents(h.ctx, order.task)
+	requireOKHTTP(t, err)
+	for _, event := range events {
+		var payload map[string]json.RawMessage
+		if event.Kind != "work_order.updated" || json.Unmarshal(event.Payload, &payload) != nil || string(payload["id"]) != strconv.Quote(order.id) || string(payload["state"]) != `"submitted"` {
+			continue
+		}
+		raw, present := payload["submission_notes"]
+		var notes string
+		if present && json.Unmarshal(raw, &notes) != nil {
+			t.Fatalf("submission_notes=%s", raw)
+		}
+		return notes, present
+	}
+	t.Fatalf("order %s has no submitted event", order.id)
+	return "", false
+}
+
+// MCP submit_for_review and the REST submit route accept optional
+// submission_notes, store them with the submission, and write the old event
+// shape when the notes are omitted. A non-string value, oversized notes, and
+// notes with governance_preview are refused before any write.
+func TestSubmitForReviewSubmissionNotesTransports(t *testing.T) {
+	h := newImplementerEvidenceHarness(t)
+	args := func(order evidenceOrder, extra map[string]any) map[string]any {
+		values := map[string]any{"workspace_id": "demo", "work_order_id": order.id, "session_id": order.session, "head_sha": evidenceHead}
+		for key, value := range extra {
+			values[key] = value
+		}
+		return values
+	}
+	rest := func(order evidenceOrder, extra map[string]any) (int, string) {
+		t.Helper()
+		request := map[string]any{"session_id": order.session, "head_sha": evidenceHead}
+		for key, value := range extra {
+			request[key] = value
+		}
+		body, err := json.Marshal(request)
+		requireOKHTTP(t, err)
+		call := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+order.id+"/submit-for-review", bytes.NewReader(body))
+		call.Header.Set("Authorization", "Bearer "+evidenceOwner)
+		call.Header.Set("X-Workspace-ID", "demo")
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, call)
+		return response.Code, response.Body.String()
+	}
+
+	refused := h.implement(t)
+	for name, extra := range map[string]map[string]any{
+		"preview_notes":             {"governance_preview": true, "submission_notes": "Notes for the preview."},
+		"submission_notes_type":     {"submission_notes": map[string]any{"text": "notes"}},
+		"submission_notes_too_long": {"submission_notes": strings.Repeat("n", store.MaxSubmissionNotesBytes+1)},
+	} {
+		text, isError := mcpToolCall(t, h.handler, evidenceOwner, "submit_for_review", args(refused, extra))
+		if !isError || !strings.Contains(text, name) {
+			t.Fatalf("MCP %s: isError=%t text=%s", name, isError, text)
+		}
+		if code, body := rest(refused, extra); code < 400 || code >= 500 || !strings.Contains(body, name) {
+			t.Fatalf("REST %s: status=%d body=%s", name, code, body)
+		}
+	}
+	if stored, err := h.st.GetWorkOrder(h.ctx, refused.id); err != nil || stored.State != core.WorkOrderClaimed {
+		t.Fatalf("refused notes left order %s err=%v", stored.State, err)
+	}
+
+	notes := "Done criteria:\n1. MCP stores notes.\n2. REST stores notes."
+	viaMCP := h.implement(t)
+	if text, isError := mcpToolCall(t, h.handler, evidenceOwner, "submit_for_review", args(viaMCP, map[string]any{"submission_notes": "  " + notes + "\n"})); isError {
+		t.Fatalf("MCP submission: %s", text)
+	}
+	if got, present := submittedNotes(t, h, viaMCP); !present || got != notes {
+		t.Fatalf("MCP notes=%q present=%t", got, present)
+	}
+	viaREST := h.implement(t)
+	if code, body := rest(viaREST, map[string]any{"submission_notes": notes}); code != http.StatusOK {
+		t.Fatalf("REST submission: status=%d body=%s", code, body)
+	}
+	if got, present := submittedNotes(t, h, viaREST); !present || got != notes {
+		t.Fatalf("REST notes=%q present=%t", got, present)
+	}
+	for name, extra := range map[string]map[string]any{"omitted": nil, "null": {"submission_notes": nil}} {
+		order := h.implement(t)
+		if code, body := rest(order, extra); code != http.StatusOK {
+			t.Fatalf("REST %s: status=%d body=%s", name, code, body)
+		}
+		if got, present := submittedNotes(t, h, order); present {
+			t.Fatalf("REST %s recorded notes %q", name, got)
+		}
+	}
+}
