@@ -346,6 +346,19 @@ or a repository review bot, wait for their findings on the exact head before
    runs before submission.
 4. Then run `conveyor submit <task-id>`. It reuses the open pull request.
 
+Wait for review-bot findings only while the required CI checks run. Never
+sleep to wait out a review bot's rate-limit cooldown. A cooldown can last an
+hour or more. When a review bot reports a rate limit on the head:
+
+1. Record the rate limit in the pull request body. Name the bot and the head
+   SHA, and link the bot's notice.
+2. Address or answer each finding that a bot posted before CI finished.
+3. Run `conveyor submit <task-id>` once the required CI checks pass on that
+   head.
+
+A reviewer accepts a recorded rate limit in place of the bot's review. A
+missing bot review is never a reason to request changes.
+
 Never push to the task branch after submission outside a successor order. The
 submitted head is the head under review. Later changes arrive through a
 successor order, such as a changes-requested or merge-conflict order.

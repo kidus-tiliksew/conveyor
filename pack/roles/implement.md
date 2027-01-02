@@ -133,7 +133,13 @@ Working discipline:
   or a repository review bot, wait for their findings on the exact head before
   `submit_for_review`: push the head and open its pull request so they run,
   address or answer each finding, and note each outcome in the pull request
-  body. `conveyor submit` then reuses the open pull request.
+  body. Wait for those findings only while the required CI checks run. Never
+  sleep to wait out a review bot's rate-limit cooldown. When a review bot
+  reports a rate limit on the head, record the rate limit in the pull request
+  body: name the bot and the head SHA, and link the bot's notice. Then submit
+  once the required CI checks pass. Still address or answer each finding that
+  a bot posted before CI finished. `conveyor submit` then reuses the open pull
+  request.
   After committing, run `conveyor submit <task-id>` from the task worktree.
   It pushes the exact commit, opens or reuses the PR with the executing machine's
   credential, and submits `head_sha` for validation. If the PR is already open,

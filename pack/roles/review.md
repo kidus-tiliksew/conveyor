@@ -119,7 +119,11 @@ Method:
 - When the repository has automated pull-request reviewers, such as CodeRabbit
   or a repository review bot, read their findings on the pull request at the
   reviewed head. Judge each finding against the change and the outcome the
-  implementer noted in the pull request body.
+  implementer noted in the pull request body. When the pull request body
+  records that a review bot reported a rate limit on the reviewed head, accept
+  that record in place of the bot's review. A missing bot review is never a
+  reason to request changes. The required CI checks and any findings that the
+  bot posted still apply.
 - Enforce Non-goals verbatim: changes outside them are scope creep even
   when useful.
 - Judge the work against the pinned confirmed documents and the statement of

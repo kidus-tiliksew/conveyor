@@ -3212,9 +3212,9 @@ func TestExecutionPlaybooksShipOutOfBandGateRules(t *testing.T) {
 }
 
 // The execution loop maps evidence a reviewer elsewhere can read, answers
-// repository review bots, merges the base as a merge commit, releases a seat
-// that cannot finish, and checks out verification orders
-// (component-cli-onboarding; DEC-10; DEC-11).
+// repository review bots without sleeping through a rate-limit cooldown,
+// merges the base as a merge commit, releases a seat that cannot finish, and
+// checks out verification orders (component-cli-onboarding; DEC-10; DEC-11).
 func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -3229,6 +3229,11 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 			"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference. An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
 			"When the repository runs automated pull-request reviewers",
 			"Address or answer each finding, and record each outcome in the pull request body",
+			"Wait for review-bot findings only while the required CI checks run. Never sleep to wait out a review bot's rate-limit cooldown.",
+			"Record the rate limit in the pull request body. Name the bot and the head SHA, and link the bot's notice.",
+			"Address or answer each finding that a bot posted before CI finished.",
+			"Run `conveyor submit <task-id>` once the required CI checks pass on that head.",
+			"A reviewer accepts a recorded rate limit in place of the bot's review. A missing bot review is never a reason to request changes.",
 			"Never push to the task branch after submission outside a successor order",
 			"merge `origin/<base>` into the task branch as a merge commit",
 			"A merge-conflict order directs the same merge",
@@ -3269,6 +3274,19 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 				}
 			}
 		}
+	}
+	// The source playbook and the embedded playbook carry the same review-bot
+	// rule, so a reader of either copy stops waiting at a rate limit.
+	source, err := os.ReadFile(filepath.Join("..", "..", "docs", "playbooks", "conveyor-work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedded, err := os.ReadFile(filepath.Join("skills_assets", "conveyor-work", "conveyor-work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(source) != string(embedded) {
+		t.Error("docs/playbooks/conveyor-work.md and the embedded conveyor-work.md differ")
 	}
 }
 
