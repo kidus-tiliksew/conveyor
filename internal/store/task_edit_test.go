@@ -15,18 +15,22 @@ func TestPrepareEditTaskRequestRefusesBadInput(t *testing.T) {
 		edit func(*EditTaskRequest)
 		code string
 	}{
-		"no field":                {func(*EditTaskRequest) {}, TaskEditInvalid},
-		"blank request id":        {func(r *EditTaskRequest) { r.RequestID, r.Title = " ", text("x") }, TaskEditInvalid},
-		"blank reason":            {func(r *EditTaskRequest) { r.Reason, r.Title = " ", text("x") }, TaskEditInvalid},
-		"blank title":             {func(r *EditTaskRequest) { r.Title = text(" ") }, TaskEditInvalid},
-		"two-line title":          {func(r *EditTaskRequest) { r.Title = text("a\nb") }, TaskEditInvalid},
-		"blank body":              {func(r *EditTaskRequest) { r.Body = text("\n\t") }, TaskEditInvalid},
-		"blank repo":              {func(r *EditTaskRequest) { r.Repo = text(" ") }, TaskEditInvalid},
-		"illegal base":            {func(r *EditTaskRequest) { r.BaseBranch = text("bad..base") }, TaskEditInvalidBaseBranch},
-		"list with additions":     {func(r *EditTaskRequest) { r.RequirementIDs, r.AddRequirementIDs = &[]string{"req-a"}, []string{"req-b"} }, TaskEditInvalid},
+		"no field":         {func(*EditTaskRequest) {}, TaskEditInvalid},
+		"blank request id": {func(r *EditTaskRequest) { r.RequestID, r.Title = " ", text("x") }, TaskEditInvalid},
+		"blank reason":     {func(r *EditTaskRequest) { r.Reason, r.Title = " ", text("x") }, TaskEditInvalid},
+		"blank title":      {func(r *EditTaskRequest) { r.Title = text(" ") }, TaskEditInvalid},
+		"two-line title":   {func(r *EditTaskRequest) { r.Title = text("a\nb") }, TaskEditInvalid},
+		"blank body":       {func(r *EditTaskRequest) { r.Body = text("\n\t") }, TaskEditInvalid},
+		"blank repo":       {func(r *EditTaskRequest) { r.Repo = text(" ") }, TaskEditInvalid},
+		"illegal base":     {func(r *EditTaskRequest) { r.BaseBranch = text("bad..base") }, TaskEditInvalidBaseBranch},
+		"list with additions": {func(r *EditTaskRequest) {
+			r.RequirementIDs, r.AddRequirementIDs = &[]string{"req-a"}, []string{"req-b"}
+		}, TaskEditInvalid},
 		"design list and removal": {func(r *EditTaskRequest) { r.SystemDesignIDs, r.RemoveSystemDesignIDs = &[]string{}, []string{"d"} }, TaskEditInvalid},
-		"added and removed":       {func(r *EditTaskRequest) { r.AddRequirementIDs, r.RemoveRequirementIDs = []string{"req-a"}, []string{"req-a"} }, TaskEditInvalid},
-		"empty link ID":           {func(r *EditTaskRequest) { r.AddRequirementIDs = []string{" "} }, TaskEditInvalid},
+		"added and removed": {func(r *EditTaskRequest) {
+			r.AddRequirementIDs, r.RemoveRequirementIDs = []string{"req-a"}, []string{"req-a"}
+		}, TaskEditInvalid},
+		"empty link ID": {func(r *EditTaskRequest) { r.AddRequirementIDs = []string{" "} }, TaskEditInvalid},
 	} {
 		t.Run(name, func(t *testing.T) {
 			request := base
@@ -58,18 +62,21 @@ func TestPlanTaskEditRefusesOnceWorkStarted(t *testing.T) {
 		pr     bool
 		code   string
 	}{
-		"queued implement order":      {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued}}},
-		"claimed plan order":          {orders: []core.WorkOrder{{ID: "o", Stage: core.StageSpec, State: core.WorkOrderClaimed}}},
-		"claimed implement order":     {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderClaimed}}, code: TaskEditWorkStarted},
-		"released implement order":    {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, LastAttemptID: "a"}}, code: TaskEditWorkStarted},
-		"submitted implement order":   {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderSubmitted}}, code: TaskEditWorkStarted},
-		"completed verify order":      {orders: []core.WorkOrder{{ID: "o", Stage: core.StageVerify, State: core.WorkOrderCompleted}}, code: TaskEditWorkStarted},
-		"claimed review order":        {orders: []core.WorkOrder{{ID: "o", Stage: core.StageReview, State: core.WorkOrderClaimed}}, code: TaskEditWorkStarted},
-		"expired unpersisted claim":   {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, ClaimExpiryUnpersisted: true}}, code: TaskEditWorkStarted},
-		"recorded pull request":       {pr: true, code: TaskEditPullRequestRecorded},
-		"merged task":                 {task: func(t core.Task) core.Task { t.State = core.TaskMerged; return t }, code: TaskEditTerminal},
-		"closed task":                 {task: func(t core.Task) core.Task { t.State = core.TaskClosed; return t }, code: TaskEditTerminal},
-		"task at the plan gate":       {task: func(t core.Task) core.Task { t.State, t.GateKind = core.TaskAwaiting, core.GateKindPlanApproval; return t }},
+		"queued implement order":    {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued}}},
+		"claimed plan order":        {orders: []core.WorkOrder{{ID: "o", Stage: core.StageSpec, State: core.WorkOrderClaimed}}},
+		"claimed implement order":   {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderClaimed}}, code: TaskEditWorkStarted},
+		"released implement order":  {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, LastAttemptID: "a"}}, code: TaskEditWorkStarted},
+		"submitted implement order": {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderSubmitted}}, code: TaskEditWorkStarted},
+		"completed verify order":    {orders: []core.WorkOrder{{ID: "o", Stage: core.StageVerify, State: core.WorkOrderCompleted}}, code: TaskEditWorkStarted},
+		"claimed review order":      {orders: []core.WorkOrder{{ID: "o", Stage: core.StageReview, State: core.WorkOrderClaimed}}, code: TaskEditWorkStarted},
+		"expired unpersisted claim": {orders: []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, ClaimExpiryUnpersisted: true}}, code: TaskEditWorkStarted},
+		"recorded pull request":     {pr: true, code: TaskEditPullRequestRecorded},
+		"merged task":               {task: func(t core.Task) core.Task { t.State = core.TaskMerged; return t }, code: TaskEditTerminal},
+		"closed task":               {task: func(t core.Task) core.Task { t.State = core.TaskClosed; return t }, code: TaskEditTerminal},
+		"task at the plan gate": {task: func(t core.Task) core.Task {
+			t.State, t.GateKind = core.TaskAwaiting, core.GateKindPlanApproval
+			return t
+		}},
 		"parked task before the work": {task: func(t core.Task) core.Task { t.State = core.TaskParked; return t }},
 	} {
 		t.Run(name, func(t *testing.T) {
