@@ -347,15 +347,15 @@ func TestCalculateRequirements(t *testing.T) {
 		calculated Requirements
 		enforced   bool
 	}{
-		{"absent policy keeps floors", RequirementInput{Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{1, 0}, Requirements{1, 0}, false},
-		{"off keeps floors", RequirementInput{Policy: off, Tier: TierHigh, PathHumanApprovals: 4, Floors: Floors{SeatMinimum: 1, MergeGate: true}}, Requirements{1, 1}, Requirements{1, 1}, false},
-		{"record calculates but does not enforce", RequirementInput{Policy: record, Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{1, 0}, Requirements{3, 2}, false},
-		{"enforce low", RequirementInput{Policy: enforce, Tier: TierLow, Floors: Floors{SeatMinimum: 1}}, Requirements{1, 0}, Requirements{1, 0}, true},
-		{"enforce high", RequirementInput{Policy: enforce, Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{3, 2}, Requirements{3, 2}, true},
-		{"seat floor above tier", RequirementInput{Policy: enforce, Tier: TierMedium, Floors: Floors{SeatMinimum: 4}}, Requirements{4, 1}, Requirements{4, 1}, true},
-		{"merge gate gives one approval at low", RequirementInput{Policy: enforce, Tier: TierLow, Floors: Floors{SeatMinimum: 1, MergeGate: true}}, Requirements{1, 1}, Requirements{1, 1}, true},
-		{"path approvals above tier", RequirementInput{Policy: enforce, Tier: TierMedium, PathHumanApprovals: 3, Floors: Floors{SeatMinimum: 1}}, Requirements{2, 3}, Requirements{2, 3}, true},
-		{"unknown tier counts as high", RequirementInput{Policy: enforce, Tier: "", Floors: Floors{SeatMinimum: 1}}, Requirements{3, 2}, Requirements{3, 2}, true},
+		{"absent policy keeps floors", RequirementInput{Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 1, HumanApprovals: 0}, Requirements{AgentReviews: 1, HumanApprovals: 0}, false},
+		{"off keeps floors", RequirementInput{Policy: off, Tier: TierHigh, PathHumanApprovals: 4, Floors: Floors{SeatMinimum: 1, MergeGate: true}}, Requirements{AgentReviews: 1, HumanApprovals: 1}, Requirements{AgentReviews: 1, HumanApprovals: 1}, false},
+		{"record calculates but does not enforce", RequirementInput{Policy: record, Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 1, HumanApprovals: 0}, Requirements{AgentReviews: 3, HumanApprovals: 2}, false},
+		{"enforce low", RequirementInput{Policy: enforce, Tier: TierLow, Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 1, HumanApprovals: 0}, Requirements{AgentReviews: 1, HumanApprovals: 0}, true},
+		{"enforce high", RequirementInput{Policy: enforce, Tier: TierHigh, Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 3, HumanApprovals: 2}, Requirements{AgentReviews: 3, HumanApprovals: 2}, true},
+		{"seat floor above tier", RequirementInput{Policy: enforce, Tier: TierMedium, Floors: Floors{SeatMinimum: 4}}, Requirements{AgentReviews: 4, HumanApprovals: 1}, Requirements{AgentReviews: 4, HumanApprovals: 1}, true},
+		{"merge gate gives one approval at low", RequirementInput{Policy: enforce, Tier: TierLow, Floors: Floors{SeatMinimum: 1, MergeGate: true}}, Requirements{AgentReviews: 1, HumanApprovals: 1}, Requirements{AgentReviews: 1, HumanApprovals: 1}, true},
+		{"path approvals above tier", RequirementInput{Policy: enforce, Tier: TierMedium, PathHumanApprovals: 3, Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 2, HumanApprovals: 3}, Requirements{AgentReviews: 2, HumanApprovals: 3}, true},
+		{"unknown tier counts as high", RequirementInput{Policy: enforce, Tier: "", Floors: Floors{SeatMinimum: 1}}, Requirements{AgentReviews: 3, HumanApprovals: 2}, Requirements{AgentReviews: 3, HumanApprovals: 2}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := CalculateRequirements(tc.in)

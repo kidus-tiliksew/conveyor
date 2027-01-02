@@ -24,13 +24,23 @@ import (
 // context; otherwise the seat pages both text parts with
 // read_review_material. The comparison and text are read by the review
 // order's reader, never from a later head.
+//
+// RepositoryGuidance is the repository's risk guidance at the subject's base
+// commit, labeled as operator policy, for both subject kinds. HeadFacts holds
+// a head's line count, changed requirements and decisions, and matching
+// approved kits, and is nil for a plan.
 type RiskContract struct {
-	Subject      core.RiskOrderSubject  `json:"subject"`
-	Plan         *core.SpecVersion      `json:"plan,omitempty"`
-	ChangedPaths []string               `json:"changed_paths"`
-	MatchedRules []riskpolicy.RuleMatch `json:"matched_rules"`
-	Mode         riskpolicy.Mode        `json:"mode"`
-	Tiers        riskpolicy.Table       `json:"tiers"`
+	Subject            core.RiskOrderSubject  `json:"subject"`
+	Plan               *core.SpecVersion      `json:"plan,omitempty"`
+	ChangedPaths       []string               `json:"changed_paths"`
+	MatchedRules       []riskpolicy.RuleMatch `json:"matched_rules"`
+	Mode               riskpolicy.Mode        `json:"mode"`
+	Tiers              riskpolicy.Table       `json:"tiers"`
+	RepositoryGuidance RepositoryGuidance     `json:"repository_guidance"`
+	HeadFacts          *HeadRiskFacts         `json:"head_facts,omitempty"`
+	// stored is the order as the store keeps it, which withRiskEvidence
+	// reads. It stays out of the delivered contract.
+	stored core.RiskOrder
 }
 
 // ErrRiskOrderSubjectUnavailable refuses a risk order contract whose subject
@@ -62,7 +72,7 @@ func (s *Service) riskSubject(ctx context.Context, task core.Task, order core.Wo
 	if risk == nil {
 		return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: risk order %s has no stored subject", ErrRiskOrderSubjectUnavailable, order.ID)
 	}
-	contract := &RiskContract{Subject: risk.Subject, ChangedPaths: risk.ChangedPaths, MatchedRules: risk.MatchedRules, Mode: policy.Mode, Tiers: policy.Tiers}
+	contract := &RiskContract{Subject: risk.Subject, ChangedPaths: risk.ChangedPaths, MatchedRules: risk.MatchedRules, Mode: policy.Mode, Tiers: policy.Tiers, stored: *risk}
 	if contract.ChangedPaths == nil {
 		contract.ChangedPaths = []string{}
 	}
@@ -112,6 +122,14 @@ func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder
 		return nil, reviewMaterial{}, materialErr
 	}
 	return contract, material, nil
+}
+
+// withRiskEvidence adds the repository guidance and, for a head, the head
+// facts to a contract. Only contract delivery calls it: a page of review
+// material needs the subject alone, so paging never reads the declaration,
+// the comparison, or the kit manifests again.
+func (s *Service) withRiskEvidence(ctx context.Context, task core.Task, contract *RiskContract) {
+	contract.RepositoryGuidance, contract.HeadFacts = s.riskEvidence(ctx, task, contract.stored, contract.Plan)
 }
 
 // SubmitRiskRating completes a risk order with a tier and a one-line reason

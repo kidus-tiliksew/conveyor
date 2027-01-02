@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,9 +91,17 @@ type Dispatcher struct {
 	// ReviewDiff resolves the pushed task branch's diff against its base for
 	// the in-process review fallback, which has no checkout of its own
 	// (component-work-orders). Injectable for tests.
-	ReviewDiff                   func(context.Context, *config.Config, core.Task) (string, error)
-	ReviewChangedPaths           func(context.Context, *config.Config, core.Task) ([]string, error)
-	ReviewComparisonChangedPaths func(context.Context, *config.Config, core.Task, string, string) ([]string, error)
+	ReviewDiff         func(context.Context, *config.Config, core.Task) (string, error)
+	ReviewChangedPaths func(context.Context, *config.Config, core.Task) ([]string, error)
+	// ReviewChangedFiles reads the changed files, with old names and line
+	// counts, of the comparison ReviewChangedPaths reads. Path risk reads it
+	// to see both names of a rename and to count lines. Nil means no reader.
+	// Read it through ChangedFilesReader, which pairs it with the path reader.
+	ReviewChangedFiles func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error)
+	// defaultChangedPaths identifies the path reader that New installs, so a
+	// caller that replaces it alone does not pair it with GitHub's file list.
+	defaultChangedPaths, defaultChangedFiles uintptr
+	ReviewComparisonChangedPaths             func(context.Context, *config.Config, core.Task, string, string) ([]string, error)
 	// PublicURL is the deployment's public dashboard origin. Review comments
 	// link to the task page under it, and go without that link when it is
 	// empty or unusable.
@@ -225,6 +234,23 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		}
 		return ReviewBranchChangedPaths(forgeCtx, cfg, task)
 	}
+	d.ReviewChangedFiles = func(ctx context.Context, cfg *config.Config, task core.Task) ([]riskpolicy.FileLines, error) {
+		repo, ok := cfg.Repo(task.Repo)
+		if !ok {
+			return nil, fmt.Errorf("repository %q is not configured", task.Repo)
+		}
+		// A comparison this operation already fetched needs no new credential.
+		if files, found, err := github.CachedChangedFiles(ctx, repo.GitHub, task.BaseBranch, task.ReviewedHeadSHA); found {
+			return files, err
+		}
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo.GitHub)
+		if err != nil {
+			return nil, err
+		}
+		return ReviewBranchChangedFiles(forgeCtx, cfg, task)
+	}
+	d.defaultChangedPaths = reflect.ValueOf(d.ReviewChangedPaths).Pointer()
+	d.defaultChangedFiles = reflect.ValueOf(d.ReviewChangedFiles).Pointer()
 	d.ReviewDiff = func(ctx context.Context, cfg *config.Config, task core.Task) (string, error) {
 		repo, ok := cfg.Repo(task.Repo)
 		if !ok {
@@ -337,6 +363,22 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		return github.PullRequestFiles(forgeCtx, repo, number)
 	}
 	return d
+}
+
+// ChangedFilesReader returns the changed-file reader that describes the same
+// comparison as the path reader in use. The file reader New installs reads
+// GitHub, so it pairs only with the path reader New installs. A caller that
+// sets its own path reader and no file reader gets nil: its paths may come
+// from elsewhere, and GitHub's list could contradict them.
+func (d *Dispatcher) ChangedFilesReader() func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error) {
+	if d.ReviewChangedFiles == nil {
+		return nil
+	}
+	if d.defaultChangedPaths != 0 && (d.ReviewChangedPaths == nil || reflect.ValueOf(d.ReviewChangedPaths).Pointer() != d.defaultChangedPaths) &&
+		reflect.ValueOf(d.ReviewChangedFiles).Pointer() == d.defaultChangedFiles {
+		return nil
+	}
+	return d.ReviewChangedFiles
 }
 
 func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...string) (context.Context, error) {

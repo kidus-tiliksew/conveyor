@@ -38,6 +38,10 @@ type PathInput struct {
 	ChangedPathsComplete bool
 	// ChangedPathsReason describes why the list is incomplete.
 	ChangedPathsReason string
+	// Files is the comparison's changed files with their line counts, or nil
+	// when the caller has no reader for them. Path rules also match every old
+	// name it lists, and line thresholds count its lines.
+	Files *FileInput
 }
 
 // RuleSource names where a matched rule comes from.
@@ -66,6 +70,12 @@ type PathMinimum struct {
 	HumanApprovals int         `json:"human_approvals"`
 	Matches        []RuleMatch `json:"matches"`
 	Reasons        []string    `json:"reasons,omitempty"`
+	// NonGeneratedLines is the comparison's line count outside the declared
+	// generated paths, or nil when the files were not read in full.
+	NonGeneratedLines *int `json:"non_generated_lines,omitempty"`
+	// SizeThreshold is the declared line threshold that set the size floor,
+	// or nil when no threshold was exceeded.
+	SizeThreshold *LineThreshold `json:"size_threshold,omitempty"`
 }
 
 // PathMinimums calculates a head's path minimums. Built-in minimums always
@@ -74,9 +84,20 @@ type PathMinimum struct {
 // with a recorded reason; it never refuses anything (AC-3.5, AC-5.4;
 // component-risk-review invariant 7). The result is deterministic over its
 // inputs (invariant 3).
+//
+// Path rules match every changed path, old rename names included, before any
+// line is excluded, so a generated-path pattern never removes a path rule. A
+// file list that cannot be read in full gives high, because old names are
+// then unknown. A declaration with line thresholds whose counts cannot be
+// read gives high, never a zero count. A file whose count alone is missing
+// keeps its names.
 func PathMinimums(in PathInput) PathMinimum {
 	result := PathMinimum{Tier: TierLow, Matches: []RuleMatch{}}
-	paths := normalizedPaths(in.ChangedPaths)
+	names := in.ChangedPaths
+	if in.Files != nil {
+		names = append(append([]string{}, in.ChangedPaths...), ChangedNames(in.Files.Files)...)
+	}
+	paths := normalizedPaths(names)
 	apply := func(source RuleSource, rules []Rule) {
 		for index, rule := range rules {
 			matched := matchRule(rule, paths)
@@ -96,6 +117,7 @@ func PathMinimums(in PathInput) PathMinimum {
 		}
 	}
 	apply(RuleBuiltin, BuiltinRules())
+	var declared *Declaration
 	switch in.Declaration.State {
 	case DeclarationAbsent:
 	case DeclarationPresent:
@@ -103,6 +125,7 @@ func PathMinimums(in PathInput) PathMinimum {
 		if err != nil {
 			result.fallback(fmt.Sprintf("declaration is malformed: %v", err))
 		} else {
+			declared = declaration
 			apply(RuleDeclared, declaration.Rules)
 		}
 	case DeclarationMalformed:
@@ -115,7 +138,50 @@ func PathMinimums(in PathInput) PathMinimum {
 	if !in.ChangedPathsComplete {
 		result.fallback(describe("changed paths could not be read in full", in.ChangedPathsReason))
 	}
+	// Without the file list a renamed file's old name is unknown, so a
+	// protected file moved away could go unseen. That is incomplete path
+	// evidence, whatever the declaration states.
+	if in.Files != nil && !in.Files.Complete {
+		result.fallback(describe("changed file names could not be read in full", in.Files.Reason))
+	}
+	result.applySize(declared, in.Files)
 	return result
+}
+
+// applySize counts the non-generated lines when the files were read in full,
+// and raises the tier to the floor of the largest threshold exceeded. Only a
+// declaration with thresholds needs the count, so only then does a missing
+// count fall back to high.
+func (p *PathMinimum) applySize(declared *Declaration, files *FileInput) {
+	var thresholds []LineThreshold
+	var generated Globs
+	if declared != nil {
+		thresholds = declared.LineThresholds
+		// The declaration was validated, so every glob compiles.
+		generated, _ = CompileGlobs(declared.GeneratedPaths)
+	}
+	if files == nil {
+		if len(thresholds) > 0 {
+			p.fallback("line counts could not be read in full: no changed-file reader is configured")
+		}
+		return
+	}
+	if !files.Complete {
+		// The missing file list already gave high above.
+		return
+	}
+	lines, err := CountNonGeneratedLines(files.Files, generated)
+	if err != nil {
+		if len(thresholds) > 0 {
+			p.fallback(describe("line counts could not be read in full", err.Error()))
+		}
+		return
+	}
+	p.NonGeneratedLines = &lines
+	if tier, threshold := SizeFloor(thresholds, lines); threshold != nil {
+		p.Tier = MaxTier(p.Tier, tier)
+		p.SizeThreshold = threshold
+	}
 }
 
 func (p *PathMinimum) fallback(reason string) {

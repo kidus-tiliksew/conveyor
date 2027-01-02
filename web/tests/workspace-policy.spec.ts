@@ -587,9 +587,14 @@ test('turning the risk policy on saves the chosen mode and every edited tier val
   await expect(mode.getByRole('radio', { name: 'Off' })).toBeChecked()
   await expect(table).toHaveCount(0)
   await mode.getByRole('radio', { name: 'Enforce' }).check()
-  await expect(table.getByRole('columnheader')).toHaveText(['Tier', 'Reviewers', 'Approvals'])
+  await expect(table.getByRole('columnheader')).toHaveText(['Tier', 'Reviewers', 'Approvals', 'Verification'])
   await expect(table.getByRole('rowheader')).toHaveText(['Low', 'Medium', 'High'])
   await expect(notYet).toHaveCount(0)
+  // A tier's verification scope starts unset, and Not set removes it again.
+  await expect(page.getByLabel('Low verification scope')).toHaveValue('')
+  await page.getByLabel('Low verification scope').selectOption('standard')
+  await page.getByLabel('Low verification scope').selectOption('')
+  await page.getByLabel('High verification scope').selectOption('full')
   await page.getByLabel('Medium agent reviews').fill('2')
   await page.getByLabel('High human approvals').fill('3')
   await mode.getByRole('radio', { name: 'Record' }).check()
@@ -603,10 +608,13 @@ test('turning the risk policy on saves the chosen mode and every edited tier val
       tiers: {
         low: { agent_reviews: 1, human_approvals: 0 },
         medium: { agent_reviews: 2, human_approvals: 1 },
-        high: { agent_reviews: 2, human_approvals: 3 },
+        high: { agent_reviews: 2, human_approvals: 3, verification_scope: 'full' },
       },
     },
   })
+  const saved = submitted()?.document as { risk_policy: { tiers: Record<string, object> } }
+  expect(saved.risk_policy.tiers.low).not.toHaveProperty('verification_scope')
+  expect(saved.risk_policy.tiers.medium).not.toHaveProperty('verification_scope')
 })
 
 // component-web-dashboard v61 invariant 33; req-delivery-and-forge AC-8.1: the
@@ -1206,5 +1214,30 @@ test('workspace General tab screenshots', async ({ page }) => {
     await card.scrollIntoViewIfNeeded()
     await page.evaluate(() => document.fonts.ready)
     await card.screenshot({ path: `${shots}/workspace-repositories-${width}.png` })
+  }
+})
+
+// The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to capture the
+// Risk review card with a verification scope column at 375 and 1280 px. CI
+// leaves it unset, so the test skips.
+test('visual check: risk review card with verification scopes', async ({ page }) => {
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!shots, 'CONVEYOR_SCREENSHOT_DIR is not set')
+  await mockAPIs(page)
+  for (const width of [375, 1280]) {
+    // The viewport holds the whole Policy tab, so the save bar sits below the
+    // card instead of over it.
+    await page.setViewportSize({ width, height: width === 375 ? 3600 : 2000 })
+    await page.goto('/w/demo/workspace')
+    await openPolicyTab(page)
+    await page.getByRole('radiogroup', { name: 'Risk mode' }).getByRole('radio', { name: 'Enforce' }).check()
+    await page.getByLabel('Low verification scope').selectOption('narrow')
+    await page.getByLabel('High verification scope').selectOption('full')
+    const card = page
+      .getByRole('heading', { name: 'Risk review', exact: true })
+      .locator('xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " rounded-lg ")][1]')
+    await card.scrollIntoViewIfNeeded()
+    await page.evaluate(() => document.fonts.ready)
+    await card.screenshot({ path: `${shots}/risk-review-scopes-${width}.png` })
   }
 })

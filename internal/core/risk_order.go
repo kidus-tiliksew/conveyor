@@ -69,7 +69,86 @@ type RiskOrder struct {
 	Subject      RiskOrderSubject       `json:"subject"`
 	ChangedPaths []string               `json:"changed_paths"`
 	MatchedRules []riskpolicy.RuleMatch `json:"matched_rules"`
-	CreatedAt    time.Time              `json:"created_at"`
+	// Evidence holds the facts a head's submission or refresh recorded with
+	// the order. It is nil for a plan subject and for an order created before
+	// these facts were recorded.
+	Evidence  *RiskOrderEvidence `json:"evidence,omitempty"`
+	CreatedAt time.Time          `json:"created_at"`
+}
+
+// RiskOrderEvidence is what a head's submission or refresh recorded for its
+// risk order. Each fact that can change later is copied here when the order is
+// created, so a later read of the order shows what that submission brought.
+//
+//   - SelectionPins and Criteria are the governing requirement and design
+//     versions and the acceptance criteria that verification would select
+//     kits with.
+//   - ChangedRequirements are the requirement version changes since the
+//     previous head risk order.
+//   - ChangedDecisions are the decisions that the submission recorded.
+//   - Unavailable names each fact that could not be recorded. Its list is
+//     then nil, which never means that nothing changed.
+type RiskOrderEvidence struct {
+	SelectionPins       []RiskEvidencePin        `json:"selection_pins"`
+	Criteria            []RiskEvidencePin        `json:"criteria"`
+	ChangedRequirements []RiskChangedRequirement `json:"changed_requirements"`
+	ChangedDecisions    []RiskChangedDecision    `json:"changed_decisions"`
+	Unavailable         []RiskFactDiagnostic     `json:"unavailable,omitempty"`
+}
+
+// RiskEvidencePin is one governing document version, or one acceptance
+// criterion of a requirement version, in a kit selection.
+type RiskEvidencePin struct {
+	Kind                  string `json:"kind"`
+	DocumentID            string `json:"document_id"`
+	Version               int    `json:"version"`
+	AcceptanceCriterionID string `json:"acceptance_criterion_id,omitempty"`
+}
+
+// The changes of a requirement that a head's risk order records.
+const (
+	RiskRequirementAdded          = "added"
+	RiskRequirementRemoved        = "removed"
+	RiskRequirementVersionChanged = "version_changed"
+)
+
+// RiskChangedRequirement is one requirement whose served version changed
+// since the previous head risk order: added, removed, or moved to another
+// version.
+type RiskChangedRequirement struct {
+	ID          string `json:"id"`
+	Change      string `json:"change"`
+	FromVersion int    `json:"from_version,omitempty"`
+	ToVersion   int    `json:"to_version,omitempty"`
+}
+
+// RiskChangedDecision is one decision that the submission recorded. The store
+// numbers a decision inside the submission, so the record names what was
+// decided rather than its number.
+type RiskChangedDecision struct {
+	Kind      string `json:"kind,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Statement string `json:"statement,omitempty"`
+}
+
+// RiskFactDiagnostic says why one risk fact could not be read or recorded.
+type RiskFactDiagnostic struct {
+	Fact    string `json:"fact"`
+	Message string `json:"message"`
+}
+
+// Clone returns a deep copy of the evidence, or nil for nil.
+func (e *RiskOrderEvidence) Clone() *RiskOrderEvidence {
+	if e == nil {
+		return nil
+	}
+	return &RiskOrderEvidence{
+		SelectionPins:       slices.Clone(e.SelectionPins),
+		Criteria:            slices.Clone(e.Criteria),
+		ChangedRequirements: slices.Clone(e.ChangedRequirements),
+		ChangedDecisions:    slices.Clone(e.ChangedDecisions),
+		Unavailable:         slices.Clone(e.Unavailable),
+	}
 }
 
 // Open reports whether the order is still queued or claimed, or waits in a
@@ -90,6 +169,7 @@ func (o RiskOrder) Clone() RiskOrder {
 		rules[i] = rule
 	}
 	o.MatchedRules = rules
+	o.Evidence = o.Evidence.Clone()
 	return o
 }
 

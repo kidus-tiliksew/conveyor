@@ -54,6 +54,13 @@ type Service struct {
 	// (req-crates AC-7.3; DEC-155(7)).
 	EnsureBranch           func(ctx context.Context, repo, branch, fromBase string) (bool, error)
 	SubmissionChangedPaths func(context.Context, *config.Config, core.Task) ([]string, error)
+	// SubmissionChangedFiles reads the changed files, with old names and line
+	// counts, of the comparison SubmissionChangedPaths reads. Nil uses the
+	// dispatcher's reader, and then GitHub.
+	SubmissionChangedFiles func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error)
+	// DiscoverVerificationKits reads the kit manifest at one commit for a
+	// risk order's matching approved kits; nil uses the workspace GitHub App.
+	DiscoverVerificationKits func(ctx context.Context, slug, revision string) github.VerificationDiscovery
 	// SubmissionAncestry reads GitHub's comparison of a judged head with a
 	// submitted head; nil uses the workspace GitHub App
 	// (feature-delta-review-rounds DR-3).
@@ -1202,7 +1209,8 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		if riskContract, riskReview, err = s.riskMaterialForOrder(ctx, order, task); err != nil {
 			return Context{}, err
 		}
-		role += pack.RiskOrderContract(riskContract.Subject, riskContract.Mode, riskContract.Tiers, len(riskContract.MatchedRules))
+		s.withRiskEvidence(ctx, task, riskContract)
+		role += pack.RiskOrderContract(riskContract.Subject, riskContract.Mode, riskContract.Tiers, len(riskContract.MatchedRules), riskContract.RepositoryGuidance.Availability)
 	}
 	if order.Stage == core.StageVerify {
 		role += "\n\n# Submitted revision\n\n" + order.HeadSHA + "\n\n# Verification obligations\n\nThe verification service supplies the obligations for this revision. This placeholder grants no completed result.\n"

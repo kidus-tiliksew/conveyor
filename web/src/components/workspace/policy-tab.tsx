@@ -9,12 +9,13 @@ import type {
   RiskMode,
   RiskTier,
   RiskTierTable,
+  VerificationScope,
   WorkspaceConfigDocument,
   WorkspaceRefreshReview,
 } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card'
-import { Input } from '../ui/input'
+import { Input, Select } from '../ui/input'
 import { Switch } from '../ui/switch'
 
 type FieldError = { field: string; message: string }
@@ -196,6 +197,15 @@ const riskTiers: Array<{ value: RiskTier; label: string }> = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+]
+
+// A tier's verification scope choices. Not set states no scope, so the tier
+// keeps whatever a lower tier or a branch rule asks for.
+const verificationScopes: Array<{ value: VerificationScope | ''; label: string }> = [
+  { value: '', label: 'Not set' },
+  { value: 'narrow', label: 'Narrow' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'full', label: 'Full' },
 ]
 
 // The table a policy turned on without a stated table uses.
@@ -528,6 +538,12 @@ function RiskPolicyCard({
       risk_policy: { mode, tiers: { ...tiers, [tier]: { ...tiers[tier], [key]: Number(value) } } },
     })
   }
+  // Not set removes the key, so a saved table keeps the tier's scope unset.
+  const setScope = (tier: RiskTier, value: string) => {
+    const { verification_scope: _unset, ...row } = tiers[tier]
+    const next = value === '' ? row : { ...row, verification_scope: value as VerificationScope }
+    setDraft({ ...draft, risk_policy: { mode, tiers: { ...tiers, [tier]: next } } })
+  }
   const hasBody = mode !== 'off' || errors.length > 0 || warnings.length > 0
   return (
     <Card>
@@ -553,11 +569,14 @@ function RiskPolicyCard({
                   <th scope="col" className="pb-2 text-left font-normal">
                     <span className="sr-only">Tier</span>
                   </th>
-                  <th scope="col" className="w-24 pb-2 text-right font-normal">
+                  <th scope="col" className="w-24 pb-2 text-right font-normal max-sm:w-16">
                     Reviewers
                   </th>
-                  <th scope="col" className="w-24 pb-2 text-right font-normal">
+                  <th scope="col" className="w-24 pb-2 text-right font-normal max-sm:w-16">
                     Approvals
+                  </th>
+                  <th scope="col" className="w-28 pb-2 pl-2 text-right font-normal max-sm:w-24">
+                    Verification
                   </th>
                 </tr>
               </thead>
@@ -573,7 +592,7 @@ function RiskPolicyCard({
                         type="number"
                         min={1}
                         step={1}
-                        className={numberClass}
+                        className={cn(numberClass, 'max-sm:w-16')}
                         value={tiers[tier.value].agent_reviews}
                         onChange={(event) => setCount(tier.value, 'agent_reviews', event.target.value)}
                       />
@@ -584,10 +603,24 @@ function RiskPolicyCard({
                         type="number"
                         min={0}
                         step={1}
-                        className={numberClass}
+                        className={cn(numberClass, 'max-sm:w-16')}
                         value={tiers[tier.value].human_approvals}
                         onChange={(event) => setCount(tier.value, 'human_approvals', event.target.value)}
                       />
+                    </td>
+                    <td className="py-2 pl-2 text-right">
+                      <Select
+                        aria-label={`${tier.label} verification scope`}
+                        className="w-28 max-sm:w-24"
+                        value={tiers[tier.value].verification_scope ?? ''}
+                        onChange={(event) => setScope(tier.value, event.target.value)}
+                      >
+                        {verificationScopes.map((scope) => (
+                          <option key={scope.value} value={scope.value}>
+                            {scope.label}
+                          </option>
+                        ))}
+                      </Select>
                     </td>
                   </tr>
                 ))}

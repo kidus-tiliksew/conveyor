@@ -33,6 +33,9 @@ type HeadRiskOrderRequest struct {
 	Subject      core.RiskOrderSubject
 	ChangedPaths []string
 	MatchedRules []riskpolicy.RuleMatch
+	// Evidence is what the submission or refresh recorded for the head's
+	// risk order.
+	Evidence     *core.RiskOrderEvidence
 	QueueTimeout time.Duration
 	Now          time.Time
 	// ReviewCarried is true for a head that a proven clean rebase rebinds
@@ -55,7 +58,7 @@ func (r HeadRiskOrderRequest) Validate() error {
 
 func (r HeadRiskOrderRequest) createRequest() RiskOrderCreateRequest {
 	return RiskOrderCreateRequest{TaskID: r.TaskID, Subject: r.Subject, ChangedPaths: slices.Clone(r.ChangedPaths),
-		MatchedRules: cloneRuleMatches(r.MatchedRules), QueueTimeout: r.QueueTimeout, Now: r.Now}
+		MatchedRules: cloneRuleMatches(r.MatchedRules), Evidence: r.Evidence.Clone(), QueueTimeout: r.QueueTimeout, Now: r.Now}
 }
 
 // HeadRiskOrderPlan is what one head handoff writes for risk: the open risk

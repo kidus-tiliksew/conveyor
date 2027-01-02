@@ -146,6 +146,9 @@ func claimSubmission(headSHA string) claimMode {
 }
 
 func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, opts SubmissionOptions) (map[string]any, error) {
+	// The design check and the path rating read the same comparison, so the
+	// submission fetches it from GitHub once.
+	ctx = github.WithCompareCache(ctx)
 	reviewSeats := opts.ReviewSeats
 	dispositions := opts.Dispositions
 	order, replay, err := s.admitSubmission(ctx, id, session, headSHA)
@@ -550,11 +553,14 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	// A risk read that fails gives high and never refuses the submission
 	// (req-risk-based-review AC-5.1, AC-5.4; component-submission-merge
 	// invariant 67).
+	changedFiles := s.submissionChangedFileResolver()
 	if err = s.recordSubmissionPathRisk(ctx, task, repo.GitHub, target.Base.SHA, headSHA, func(context.Context) ([]string, error) {
 		if pathsRead {
 			return paths, nil
 		}
 		return changedPaths(forgeCtx, cfg, comparisonTask)
+	}, func(context.Context) ([]riskpolicy.FileLines, error) {
+		return changedFiles(forgeCtx, cfg, comparisonTask)
 	}); err != nil {
 		return nil, err
 	}
@@ -577,6 +583,15 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if pathsRead {
 		if headRisk, err = dispatch.HeadRiskOrderRequest(ctx, s.Store, cfg, task, headSHA, target.Base.SHA, paths); err != nil {
 			return nil, err
+		}
+		// The order keeps what this submission brings, so a later read shows
+		// this submission's facts and not the task's later state.
+		if headRisk != nil {
+			var submitted []core.Decision
+			if decisions != nil {
+				submitted = decisions.Decisions
+			}
+			headRisk.Evidence = dispatch.HeadRiskOrderEvidence(ctx, s.Store, cfg, task, submitted)
 		}
 	}
 	governanceResult := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
@@ -644,7 +659,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		return nil, err
 	}
 	if isPolishOrder {
-		polishInScope, polishFallbackReason := s.evaluateAdvisoryPolishScope(ctx, task, order, repo.GitHub, headSHA, polishRoundAdvisory, polishCitedSet, findingDispositions)
+		polishInScope, polishFallbackReason := s.evaluateAdvisoryPolishScope(ctx, task, order, repo.GitHub, target.Base.SHA, headSHA, polishRoundAdvisory, polishCitedSet, findingDispositions)
 		if decisions != nil {
 			polishInScope, polishFallbackReason = false, "decisions_recorded"
 		}
@@ -787,6 +802,37 @@ func (s *Service) submissionChangedPathResolver() func(context.Context, *config.
 		changedPaths = dispatch.ReviewBranchChangedPaths
 	}
 	return changedPaths
+}
+
+// submissionChangedFileResolver returns the changed-file reader of the
+// comparison that submissionChangedPathResolver reads.
+//
+// A comparison that the operation already fetched answers first, so the
+// files cost no second request. A service given only a changed-path reader
+// has no live file reader, because its paths may come from another source.
+func (s *Service) submissionChangedFileResolver() func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error) {
+	if s.SubmissionChangedFiles != nil {
+		return s.SubmissionChangedFiles
+	}
+	var live func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error)
+	switch {
+	case s.SubmissionChangedPaths != nil:
+	case s.Dispatcher != nil:
+		live = s.Dispatcher.ChangedFilesReader()
+	default:
+		live = dispatch.ReviewBranchChangedFiles
+	}
+	return func(ctx context.Context, cfg *config.Config, task core.Task) ([]riskpolicy.FileLines, error) {
+		if repo, ok := cfg.Repo(task.Repo); ok && repo.GitHub != "" {
+			if files, found, err := github.CachedChangedFiles(ctx, repo.GitHub, task.BaseBranch, task.ReviewedHeadSHA); found {
+				return files, err
+			}
+		}
+		if live == nil {
+			return nil, dispatch.ErrNoChangedFileReader
+		}
+		return live(ctx, cfg, task)
+	}
 }
 
 func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, cfg *config.Config, task core.Task, repo config.Repo, headSHA, baseSHA, step string) (submissionGovernanceRead, error) {
@@ -1187,13 +1233,13 @@ func (s *Service) discoverRiskDeclaration(ctx context.Context, slug, revision st
 // the operation refresh also uses. A task whose frozen risk mode is off makes
 // no risk read, and a head already rated reads nothing again
 // (req-risk-based-review AC-1.1, AC-5.1, AC-5.4).
-func (s *Service) recordSubmissionPathRisk(ctx context.Context, task core.Task, slug, baseSHA, headSHA string, changedPaths func(context.Context) ([]string, error)) error {
+func (s *Service) recordSubmissionPathRisk(ctx context.Context, task core.Task, slug, baseSHA, headSHA string, changedPaths func(context.Context) ([]string, error), changedFiles func(context.Context) ([]riskpolicy.FileLines, error)) error {
 	if !task.SetupContract.Risk.Enabled() {
 		return nil
 	}
 	_, _, err := dispatch.RecordHeadPathRisk(ctx, s.Store, dispatch.HeadPathRiskInput{
 		Task: task, Repository: slug, BaseSHA: baseSHA, HeadSHA: headSHA,
-		Declaration: s.discoverRiskDeclaration, ChangedPaths: changedPaths,
+		Declaration: s.discoverRiskDeclaration, ChangedPaths: changedPaths, ChangedFiles: changedFiles,
 	})
 	return err
 }
@@ -1584,7 +1630,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 	// (req-risk-based-review AC-5.1, AC-5.4; component-risk-review invariant 7).
 	if err := s.recordSubmissionPathRisk(ctx, task, repo.GitHub, "", head, func(context.Context) ([]string, error) {
 		return nil, fmt.Errorf("the pull request base commit is unknown")
-	}); err != nil {
+	}, nil); err != nil {
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}

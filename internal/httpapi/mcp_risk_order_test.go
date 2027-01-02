@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -767,5 +768,51 @@ func TestReadReviewMaterialPagesTheHeadRiskSubject(t *testing.T) {
 	f.claim(t, f.planOrder, "plan-rater", "rater-model")
 	if text, isError := mcpToolCall(t, f.handler, "operator-token", "read_review_material", map[string]any{"workspace_id": "alpha", "work_order_id": f.planOrder, "session_id": "plan-rater", "part": "diff"}); !isError {
 		t.Fatalf("plan risk order served a page: %s", text)
+	}
+}
+
+// Paging a head risk order's review material reads the subject alone. Only
+// the contract delivery reads the declaration, the comparison's files, and
+// the kit manifests.
+func TestRiskOrderMaterialPagesReadNoEvidence(t *testing.T) {
+	f := newRiskOrderFixture(t)
+	var mu sync.Mutex
+	reads := map[string]int{}
+	count := func(name string) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads[name]++
+	}
+	f.service.DiscoverRiskDeclaration = func(context.Context, string, string) riskpolicy.DeclarationInput {
+		count("declaration")
+		return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}
+	}
+	f.service.SubmissionChangedFiles = func(context.Context, *config.Config, core.Task) ([]riskpolicy.FileLines, error) {
+		count("files")
+		return []riskpolicy.FileLines{}, nil
+	}
+	f.service.DiscoverVerificationKits = func(_ context.Context, _, revision string) github.VerificationDiscovery {
+		count("kits")
+		return github.VerificationDiscovery{Revision: revision, State: "no_manifest"}
+	}
+	f.claim(t, f.headOrder, "page-rater", "rater-model")
+	view := f.contract(t, f.headOrder, "page-rater")
+	if view.RiskOrder == nil {
+		t.Fatal("head contract has no risk_order")
+	}
+	mu.Lock()
+	delivered := reads["declaration"] + reads["files"]
+	reads = map[string]int{}
+	mu.Unlock()
+	if delivered == 0 {
+		t.Fatal("the contract read no evidence")
+	}
+	for page := 0; page < 3; page++ {
+		mcpToolText(t, f.handler, "operator-token", "read_review_material", map[string]any{"workspace_id": "alpha", "work_order_id": f.headOrder, "session_id": "page-rater", "part": "diff", "byte_offset": 0})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reads) != 0 {
+		t.Fatalf("material pages read evidence sources %v", reads)
 	}
 }

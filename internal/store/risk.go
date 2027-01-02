@@ -328,5 +328,6 @@ func ProjectTaskRisk(task core.Task, ratings []core.RiskRating, seatMinimum int)
 	inEffect, calculated := result.Effective, result.Calculated
 	projection.RequiredAgentReviews, projection.RequiredHumanApprovals = inEffect.AgentReviews, inEffect.HumanApprovals
 	projection.CalculatedAgentReviews, projection.CalculatedHumanApprovals = calculated.AgentReviews, calculated.HumanApprovals
+	projection.RequiredVerificationScope, projection.CalculatedVerificationScope = inEffect.VerificationScope, calculated.VerificationScope
 	return projection
 }

@@ -407,6 +407,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == riskOrderEvidenceMigrationVersion {
+			if err := s.addNullableColumns(ctx, riskOrderEvidenceColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == feedbackAutoFixMigrationVersion {
 			if err := s.migrateFeedbackAutoFix(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -671,6 +676,12 @@ func (s *Store) migrateFeedbackAutoFix(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `ALTER TABLE feedback_reports ADD KEY feedback_reports_auto_fix_idx (workspace_id, auto_fix_status, auto_fix_next_at)`)
 	return err
 }
+
+// riskOrderEvidenceMigrationVersion adds the column of migration
+// 0090_risk_order_evidence.sql.
+const riskOrderEvidenceMigrationVersion = 90
+
+var riskOrderEvidenceColumn = nullableColumn{"risk_orders", "evidence", "JSON NULL"}
 
 type nullableColumn struct{ table, name, definition string }
 

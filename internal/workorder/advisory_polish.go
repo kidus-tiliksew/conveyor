@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 )
 
 func parseHunkHeaderCounts(line string) (oldCount, newCount int, ok bool) {
@@ -97,30 +98,68 @@ func splitDiffGitHeader(rest string) (oldName, newName string, ok bool) {
 // readable false when a file section gives no path or a name that it cannot
 // read, because a file that nobody sees must not pass as in scope.
 func parseUnifiedDiffScope(diff string) (paths []string, totalLines int, binary, readable bool) {
+	paths, sections, binary, readable := parseUnifiedDiffSections(diff)
+	for _, section := range sections {
+		totalLines += *section.Additions + *section.Deletions
+	}
+	return paths, totalLines, binary, readable
+}
+
+// parseUnifiedDiffSections reads a unified diff like parseUnifiedDiffScope
+// and also returns each file section's line counts. A section's removed lines
+// belong to its old name and its added lines to its new name, so a caller can
+// leave out generated files on either side of a rename.
+func parseUnifiedDiffSections(diff string) (paths []string, sections []riskpolicy.FileLines, binary, readable bool) {
 	seen := make(map[string]struct{})
 	readable = true
 	inSection, sectionHasPath := false, false
-	addPath := func(name, prefix string) {
+	var oldName, newName string
+	added, removed, sectionBinary := 0, 0, false
+	addPath := func(name, prefix string) (string, bool) {
 		cleaned, ok := diffSidePath(name, prefix)
 		if !ok {
 			readable = false
-			return
+			return "", false
 		}
 		seen[cleaned] = struct{}{}
 		sectionHasPath = true
+		return cleaned, true
+	}
+	setOld := func(name, prefix string) {
+		if cleaned, ok := addPath(name, prefix); ok {
+			oldName = cleaned
+		}
+	}
+	setNew := func(name, prefix string) {
+		if cleaned, ok := addPath(name, prefix); ok {
+			newName = cleaned
+		}
 	}
 	// Git ends the name on a --- or +++ line with a tab when the name has a
 	// space. A tab inside a name is always escaped, so this one is never part of
 	// the name. The bare /dev/null marks a side with no file.
-	addSide := func(name, prefix string) {
-		if name = strings.TrimSuffix(name, "\t"); name != "/dev/null" {
-			addPath(name, prefix)
-		}
+	sideName := func(name string) (string, bool) {
+		name = strings.TrimSuffix(name, "\t")
+		return name, name != "/dev/null"
 	}
 	endSection := func() {
-		if inSection && !sectionHasPath {
-			readable = false
+		if !inSection {
+			return
 		}
+		if !sectionHasPath {
+			readable = false
+			return
+		}
+		file := riskpolicy.FileLines{Path: newName, PreviousPath: oldName, Binary: sectionBinary}
+		if file.Path == "" {
+			file.Path, file.PreviousPath = oldName, ""
+		}
+		if file.PreviousPath == file.Path {
+			file.PreviousPath = ""
+		}
+		additions, deletions := added, removed
+		file.Additions, file.Deletions = &additions, &deletions
+		sections = append(sections, file)
 	}
 	oldRemaining, newRemaining := 0, 0
 	for _, line := range strings.Split(diff, "\n") {
@@ -129,34 +168,43 @@ func parseUnifiedDiffScope(diff string) (paths []string, totalLines int, binary,
 		case strings.HasPrefix(line, "diff --git "):
 			endSection()
 			inSection, sectionHasPath = true, false
+			oldName, newName, added, removed, sectionBinary = "", "", 0, 0, false
 			oldRemaining, newRemaining = 0, 0
-			if oldName, newName, ok := splitDiffGitHeader(strings.TrimPrefix(line, "diff --git ")); ok {
-				addPath(oldName, "a/")
-				addPath(newName, "b/")
+			if headerOld, headerNew, ok := splitDiffGitHeader(strings.TrimPrefix(line, "diff --git ")); ok {
+				setOld(headerOld, "a/")
+				setNew(headerNew, "b/")
 			}
 		case !inHunk && strings.HasPrefix(line, "+++ "):
-			addSide(strings.TrimPrefix(line, "+++ "), "b/")
+			if name, ok := sideName(strings.TrimPrefix(line, "+++ ")); ok {
+				setNew(name, "b/")
+			} else {
+				newName = ""
+			}
 		case !inHunk && strings.HasPrefix(line, "--- "):
-			addSide(strings.TrimPrefix(line, "--- "), "a/")
+			if name, ok := sideName(strings.TrimPrefix(line, "--- ")); ok {
+				setOld(name, "a/")
+			} else {
+				oldName = ""
+			}
 		case !inHunk && strings.HasPrefix(line, "rename from "):
-			addPath(strings.TrimPrefix(line, "rename from "), "")
+			setOld(strings.TrimPrefix(line, "rename from "), "")
 		case !inHunk && strings.HasPrefix(line, "rename to "):
-			addPath(strings.TrimPrefix(line, "rename to "), "")
+			setNew(strings.TrimPrefix(line, "rename to "), "")
 		case !inHunk && strings.HasPrefix(line, "@@ "):
 			if oldCount, newCount, ok := parseHunkHeaderCounts(line); ok {
 				oldRemaining, newRemaining = oldCount, newCount
 			}
 		case !inHunk && (strings.HasPrefix(line, "GIT binary patch") || strings.HasPrefix(line, "Binary files ")):
-			binary = true
+			binary, sectionBinary = true, true
 		case inHunk && strings.HasPrefix(line, `\ No newline at end of file`):
 			// Hunk metadata line; does not consume old/new line counts.
 		case inHunk && strings.HasPrefix(line, "+"):
-			totalLines++
+			added++
 			if newRemaining > 0 {
 				newRemaining--
 			}
 		case inHunk && strings.HasPrefix(line, "-"):
-			totalLines++
+			removed++
 			if oldRemaining > 0 {
 				oldRemaining--
 			}
@@ -175,10 +223,10 @@ func parseUnifiedDiffScope(diff string) (paths []string, totalLines int, binary,
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	return paths, totalLines, binary, readable
+	return paths, sections, binary, readable
 }
 
-func (s *Service) evaluateAdvisoryPolishScope(ctx context.Context, task core.Task, order core.WorkOrder, githubRepo, headSHA string, roundAdvisory []core.FindingLedgerEntry, citedSet map[string]struct{}, dispositions []core.FindingDisposition) (bool, string) {
+func (s *Service) evaluateAdvisoryPolishScope(ctx context.Context, task core.Task, order core.WorkOrder, githubRepo, baseSHA, headSHA string, roundAdvisory []core.FindingLedgerEntry, citedSet map[string]struct{}, dispositions []core.FindingDisposition) (bool, string) {
 	if !task.SetupContract.AdvisoryPolishSkipReview {
 		return false, "advisory_polish_disabled"
 	}
@@ -215,7 +263,7 @@ func (s *Service) evaluateAdvisoryPolishScope(ctx context.Context, task core.Tas
 	if diffErr != nil {
 		return false, "diff_unreadable"
 	}
-	paths, totalLines, binary, readable := parseUnifiedDiffScope(diff)
+	paths, sections, binary, readable := parseUnifiedDiffSections(diff)
 	if !readable {
 		return false, "diff_unreadable"
 	}
@@ -227,10 +275,40 @@ func (s *Service) evaluateAdvisoryPolishScope(ctx context.Context, task core.Tas
 			return false, "out_of_scope_path"
 		}
 	}
+	// Only the line total leaves out generated files. Every path, generated
+	// or not, still needs a cited finding above.
+	totalLines, countErr := riskpolicy.CountNonGeneratedLines(sections, s.polishGeneratedPaths(ctx, githubRepo, baseSHA))
+	if countErr != nil {
+		return false, "diff_unreadable"
+	}
 	if totalLines > task.SetupContract.AdvisoryPolishLineCap() {
 		return false, "diff_cap_exceeded"
 	}
 	return true, ""
+}
+
+// polishGeneratedPaths reads the generated paths that the risk declaration
+// declares at the task's base commit, never at the replacement head, so a
+// change cannot exempt its own lines. It reads them whatever the risk mode
+// is. A declaration that is missing, unreadable, or malformed excludes
+// nothing, so uncertain evidence never widens the exemption.
+func (s *Service) polishGeneratedPaths(ctx context.Context, githubRepo, baseSHA string) riskpolicy.Globs {
+	if githubRepo == "" || strings.TrimSpace(baseSHA) == "" {
+		return riskpolicy.Globs{}
+	}
+	input := s.discoverRiskDeclaration(ctx, githubRepo, baseSHA)
+	if input.State != riskpolicy.DeclarationPresent {
+		return riskpolicy.Globs{}
+	}
+	declaration, err := riskpolicy.ParseDeclaration(input.Bytes)
+	if err != nil {
+		return riskpolicy.Globs{}
+	}
+	globs, err := riskpolicy.CompileGlobs(declaration.GeneratedPaths)
+	if err != nil {
+		return riskpolicy.Globs{}
+	}
+	return globs
 }
 
 func (s *Service) submissionPolishFastClosed(ctx context.Context, order core.WorkOrder) (bool, error) {

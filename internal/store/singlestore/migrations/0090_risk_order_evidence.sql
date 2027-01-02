@@ -1,0 +1,11 @@
+-- What a head's submission or refresh recorded with its risk order: the kit
+-- selection pins, the requirement version changes since the previous head
+-- risk order, and the decisions that the submission recorded.
+-- risk_orders.evidence is JSON in a nullable column. NULL means a plan
+-- subject, or an order stored before this file, and a reader states those
+-- facts as not recorded.
+--
+-- SingleStore DDL commits implicitly and has no ADD COLUMN IF NOT EXISTS, so
+-- migrate.go adds the column behind an information_schema check. An
+-- interrupted startup runs it again.
+SELECT 1;

@@ -1155,3 +1155,66 @@ func TestAdvisoryPolishDisabledBeforeFastClose(t *testing.T) {
 		}
 	})
 }
+
+// The polish line cap leaves out files that the risk declaration at the task
+// base marks generated. Every path still needs a cited finding, and a
+// declaration that is missing or malformed leaves nothing out.
+func TestAdvisoryPolishCapSkipsGeneratedLines(t *testing.T) {
+	section := func(name string, added int) []string {
+		lines := []string{"diff --git a/" + name + " b/" + name, "--- a/" + name, "+++ b/" + name, fmt.Sprintf("@@ -1,0 +1,%d @@", added)}
+		for i := 0; i < added; i++ {
+			lines = append(lines, "+line")
+		}
+		return lines
+	}
+	renamed := []string{"diff --git a/gen/old.go b/src/new.go", "similarity index 10%", "rename from gen/old.go", "rename to src/new.go", "--- a/gen/old.go", "+++ b/src/new.go", "@@ -1,40 +1,2 @@"}
+	for i := 0; i < 40; i++ {
+		renamed = append(renamed, "-old")
+	}
+	renamed = append(renamed, "+new", "+new")
+	diff := strings.Join(append(section("gen/api.go", 80), section("internal/foo.go", 5)...), "\n") + "\n"
+	const declared = "schema_version: 1\nrules: []\ngenerated_paths: [gen/**]\n"
+	for _, tc := range []struct {
+		name        string
+		diff        string
+		declaration riskpolicy.DeclarationInput
+		cited       []string
+		inScope     bool
+		reason      string
+	}{
+		{"generated lines do not count", diff, riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte(declared)}, []string{"gen/api.go", "internal/foo.go"}, true, ""},
+		{"generated path still needs a citation", diff, riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte(declared)}, []string{"internal/foo.go"}, false, "out_of_scope_path"},
+		{"rename out of a generated path counts only its new lines", strings.Join(renamed, "\n") + "\n", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte(declared)}, []string{"gen/old.go", "src/new.go"}, true, ""},
+		{"absent declaration excludes nothing", diff, riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, []string{"gen/api.go", "internal/foo.go"}, false, "diff_cap_exceeded"},
+		{"malformed declaration excludes nothing", diff, riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte("schema_version: 2\n")}, []string{"gen/api.go", "internal/foo.go"}, false, "diff_cap_exceeded"},
+		{"unreadable declaration excludes nothing", diff, riskpolicy.DeclarationInput{State: riskpolicy.DeclarationUnavailable}, []string{"gen/api.go", "internal/foo.go"}, false, "diff_cap_exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPolishFixture(t, config.PolicyContract{
+				MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+				StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h"},
+				AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
+			})
+			f.diffText = tc.diff
+			var readAt []string
+			f.service.DiscoverRiskDeclaration = func(_ context.Context, _, revision string) riskpolicy.DeclarationInput {
+				readAt = append(readAt, revision)
+				return tc.declaration
+			}
+			scope := map[string]struct{}{}
+			for _, name := range tc.cited {
+				scope[name] = struct{}{}
+			}
+			taskBase, replacement := strings.Repeat("c", 40), strings.Repeat("d", 40)
+			inScope, reason := f.service.evaluateAdvisoryPolishScope(f.ctx, f.task, core.WorkOrder{BaselineSHA: strings.Repeat("b", 40)}, "acme/app", taskBase, replacement, nil, scope, nil)
+			if inScope != tc.inScope || reason != tc.reason {
+				t.Fatalf("scope=%v reason=%q, want %v %q", inScope, reason, tc.inScope, tc.reason)
+			}
+			for _, revision := range readAt {
+				if revision != taskBase {
+					t.Fatalf("declaration read at %s, want only the task base %s", revision, taskBase)
+				}
+			}
+		})
+	}
+}

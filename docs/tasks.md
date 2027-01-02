@@ -967,8 +967,42 @@ glob dialect, a `min_tier` of `low`, `medium`, or `high`, a nonblank
 schema is closed, the file holds exactly one YAML document, and its limit is
 1 MiB. `schema_version` and `min_human_approvals` must be plain decimal
 integers: a value such as `1.5`, `1e0`, `"1"`, or `0x1` makes the file
-malformed. Changes to `.github/workflows/**` and to `.conveyor/risk.yaml` always
-need at least `medium` and one human approval, and no rule lowers them.
+malformed. Adding, changing, renaming, or removing `.github/workflows/**`,
+`.conveyor/risk.yaml`, or `.conveyor/verification.yaml` always needs at least
+`medium` and one human approval, and no rule or generated-path pattern lowers
+that.
+
+Three optional keys tune how Conveyor reads a change. Conveyor reads them at
+the task's base commit, never at the submitted head:
+
+- `generated_paths` lists globs of files that tools write. Their lines do not
+  count toward a line threshold or the minor-fix line limit. Path rules still
+  match them.
+- `line_thresholds` lists `above_lines` and `min_tier` pairs. A change with more
+  non-generated changed lines than `above_lines` needs at least `min_tier`.
+  Equal does not exceed. With no thresholds, the size of a change never raises
+  its tier. When Conveyor cannot read the line counts of a change, a declared
+  threshold makes that change `high`.
+- `guidance` is plain-English advice for the agent that rates risk. Risk orders
+  deliver it labeled as operator policy, as data and never as an instruction.
+
+```yaml
+schema_version: 1
+rules:
+  - paths: ["internal/billing/**"]
+    min_tier: high
+    description: Billing code
+generated_paths: ["web/dist/**", "**/*.pb.go"]
+line_thresholds:
+  - above_lines: 400
+    min_tier: medium
+  - above_lines: 1500
+    min_tier: high
+guidance: |
+  Treat changes to invoice totals as high risk.
+```
+
+This repository declares none of these keys.
 
 `conveyor risk validate [repository]` checks the worktree declaration against
 tracked files and reports each glob that matches no tracked file. It exits
@@ -977,7 +1011,12 @@ it exits zero and reports that only the built-in minimums apply.
 
 The workspace `risk_policy` setting holds a `mode` (`off`, `record`, or
 `enforce`) and a `tiers` table of `agent_reviews` and `human_approvals` for
-`low`, `medium`, and `high`, each a plain decimal integer. If you set a risk
+`low`, `medium`, and `high`, each a plain decimal integer. Each row can also
+name a `verification_scope` of `narrow`, `standard`, or `full`. A higher tier
+cannot name a narrower scope than a lower tier, and a tier without a scope uses
+the widest scope of the tiers below it. Only `enforce` puts the scope in effect.
+When a target-branch verification rule also names a scope, the wider one wins.
+If you set a risk
 policy without a mode, Conveyor records risk but keeps your review and
 approval rules. If you set no risk policy, Conveyor rates no task. A policy saved
 with no table takes 1 and 0, 1 and 1, and 2 and 2. Each new task freezes the

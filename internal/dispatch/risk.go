@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
+
+// ErrNoChangedFileReader reports that a caller has no reader of changed
+// files, as a test that supplies only changed paths does. It differs from a
+// failed read, which is incomplete path evidence.
+var ErrNoChangedFileReader = errors.New("no changed-file reader is configured")
 
 // HeadPathRiskInput is what RecordHeadPathRisk needs to rate one submitted
 // head. Declaration and ChangedPaths are read only when the task's frozen
@@ -27,6 +33,10 @@ type HeadPathRiskInput struct {
 	HeadSHA      string
 	Declaration  func(ctx context.Context, slug, revision string) riskpolicy.DeclarationInput
 	ChangedPaths func(ctx context.Context) ([]string, error)
+	// ChangedFiles reads the same comparison's files with their old names and
+	// line counts. Nil means no reader, so old rename names go unseen and a
+	// declared line threshold falls back to high.
+	ChangedFiles func(ctx context.Context) ([]riskpolicy.FileLines, error)
 }
 
 // RecordHeadPathRisk records a head's path minimums once, before the head's
@@ -75,6 +85,20 @@ func RecordHeadPathRisk(ctx context.Context, st store.Store, in HeadPathRiskInpu
 	} else {
 		pathInput.ChangedPaths = paths
 	}
+	if in.ChangedFiles != nil {
+		files, fileErr := in.ChangedFiles(ctx)
+		if err := ctx.Err(); err != nil {
+			return core.RiskRating{}, false, err
+		}
+		switch {
+		case errors.Is(fileErr, ErrNoChangedFileReader):
+			// A caller with only a path reader rates as before file lists.
+		case fileErr != nil:
+			pathInput.Files = &riskpolicy.FileInput{Reason: riskReasonText(fileErr.Error())}
+		default:
+			pathInput.Files = &riskpolicy.FileInput{Files: files, Complete: true}
+		}
+	}
 	minimum := riskpolicy.PathMinimums(pathInput)
 	rating := core.RiskRating{
 		TaskID: in.Task.ID, Key: key, Source: core.RiskSourcePathRule, Tier: minimum.Tier,
@@ -102,10 +126,23 @@ func pathRiskReason(minimum riskpolicy.PathMinimum) string {
 		}
 		parts = append(parts, "matched path rules: "+strings.Join(names, ", "))
 	}
+	if minimum.SizeThreshold != nil && minimum.NonGeneratedLines != nil {
+		parts = append(parts, fmt.Sprintf("%d non-generated changed lines exceed the %d-line threshold (%s)", *minimum.NonGeneratedLines, minimum.SizeThreshold.AboveLines, minimum.SizeThreshold.MinTier))
+	}
 	if len(parts) == 0 {
 		return "no sensitive path rule matched the changed paths"
 	}
 	return riskReasonText(strings.Join(parts, "; "))
+}
+
+// ReviewBranchChangedFiles reads the changed files, with old names and line
+// counts, of the same comparison ReviewBranchChangedPaths reads.
+func ReviewBranchChangedFiles(ctx context.Context, cfg *config.Config, task core.Task) ([]riskpolicy.FileLines, error) {
+	repo, ok := cfg.Repo(task.Repo)
+	if !ok {
+		return nil, fmt.Errorf("repository %q is not configured", task.Repo)
+	}
+	return github.CompareChangedFiles(ctx, repo.GitHub, task.BaseBranch, task.ReviewedHeadSHA)
 }
 
 // riskReasonText makes recorded text one line of bounded length.
@@ -138,6 +175,9 @@ func (d *Dispatcher) recordRefreshPathRisk(ctx context.Context, cfg *config.Conf
 		return refreshPathRead{}, nil
 	}
 	repo, _ := cfg.Repo(task.Repo)
+	// The rating reads the head's paths and then its files from one
+	// comparison.
+	ctx = github.WithCompareCache(ctx)
 	var rated refreshPathRead
 	_, _, err := RecordHeadPathRisk(ctx, d.Store, HeadPathRiskInput{
 		Task: task, Repository: repo.GitHub, BaseSHA: observed.BaseSHA, HeadSHA: observed.HeadSHA,
@@ -149,8 +189,28 @@ func (d *Dispatcher) recordRefreshPathRisk(ctx context.Context, cfg *config.Conf
 			}
 			return paths, err
 		},
+		ChangedFiles: d.refreshChangedFiles(cfg, task, observed),
 	})
 	return rated, err
+}
+
+// refreshChangedFiles returns the reader of a refresh head's changed files
+// against the observed base commit, or nil when the dispatcher has none.
+func (d *Dispatcher) refreshChangedFiles(cfg *config.Config, task core.Task, observed github.PullRequest) func(context.Context) ([]riskpolicy.FileLines, error) {
+	read := d.ChangedFilesReader()
+	if read == nil {
+		return nil
+	}
+	return func(ctx context.Context) ([]riskpolicy.FileLines, error) {
+		if observed.BaseSHA == "" {
+			return nil, fmt.Errorf("the pull request base commit is unknown")
+		}
+		comparison := task
+		comparison.ReviewedHeadSHA, comparison.BaseBranch = observed.HeadSHA, observed.BaseSHA
+		files, err := read(ctx, cfg, comparison)
+		startupPRRunFrom(ctx).noteLimit(err)
+		return files, err
+	}
 }
 
 // refreshChangedPaths reads a refresh head's complete changed paths against

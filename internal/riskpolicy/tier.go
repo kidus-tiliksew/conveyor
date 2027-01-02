@@ -8,10 +8,12 @@ type Floors struct {
 }
 
 // Requirements counts the agent reviews and distinct human approvals a task
-// needs.
+// needs, and names the verification scope its tier asks for. An empty scope
+// means the tier asks for none.
 type Requirements struct {
-	AgentReviews   int `json:"agent_reviews"`
-	HumanApprovals int `json:"human_approvals"`
+	AgentReviews      int               `json:"agent_reviews"`
+	HumanApprovals    int               `json:"human_approvals"`
+	VerificationScope VerificationScope `json:"verification_scope,omitempty"`
 }
 
 // RequirementInput holds the inputs of a task's requirements: its frozen risk
@@ -55,8 +57,9 @@ func CalculateRequirements(in RequirementInput) RequirementResult {
 		row = in.Policy.Tiers.High
 	}
 	result.Calculated = Requirements{
-		AgentReviews:   max(floor.AgentReviews, row.AgentReviews),
-		HumanApprovals: max(floor.HumanApprovals, row.HumanApprovals, in.PathHumanApprovals),
+		AgentReviews:      max(floor.AgentReviews, row.AgentReviews),
+		HumanApprovals:    max(floor.HumanApprovals, row.HumanApprovals, in.PathHumanApprovals),
+		VerificationScope: in.Policy.Tiers.ScopeFor(in.Tier),
 	}
 	if in.Policy.Enforcing() {
 		result.Effective = result.Calculated

@@ -89,6 +89,12 @@ func TestRiskValidateCommand(t *testing.T) {
 		{"hex schema version", "schema_version: 0x1\nrules: []\n", []riskValidateDiagnostic{{declaration, "riskpolicy.DecimalInt"}}},
 		{"fractional approvals", strings.Replace(valid, "min_human_approvals: 1", "min_human_approvals: 1.5", 1), []riskValidateDiagnostic{{declaration, "cannot unmarshal !!float into int"}}},
 		{"hex approvals", strings.Replace(valid, "min_human_approvals: 1", "min_human_approvals: 0x1", 1), []riskValidateDiagnostic{{declaration, "riskpolicy.DecimalInt"}}},
+		{"size fields", valid + "generated_paths: ['docs/*.md']\nline_thresholds:\n  - {above_lines: 400, min_tier: medium}\nguidance: Keep schema changes small.\n", nil},
+		{"unmatched generated glob", valid + "generated_paths: [dist/**]\n", []riskValidateDiagnostic{{"generated_paths[0]", "dist/**"}}},
+		{"threshold tier", valid + "line_thresholds:\n  - {above_lines: 1, min_tier: urgent}\n", []riskValidateDiagnostic{{declaration, "line_thresholds[0].min_tier"}}},
+		{"fractional threshold", valid + "line_thresholds:\n  - {above_lines: 1.5, min_tier: low}\n", []riskValidateDiagnostic{{declaration, "cannot unmarshal !!float into int"}}},
+		{"threshold closed schema", valid + "line_thresholds:\n  - {above_lines: 1, min_tier: low, files: 3}\n", []riskValidateDiagnostic{{declaration, "files"}}},
+		{"blank guidance", valid + "guidance: ' '\n", []riskValidateDiagnostic{{declaration, "guidance must not be blank"}}},
 		{"oversize", valid + "# " + strings.Repeat("x", riskpolicy.MaxDeclarationBytes) + "\n", []riskValidateDiagnostic{{declaration, "exceeds"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

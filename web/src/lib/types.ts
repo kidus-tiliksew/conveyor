@@ -1615,9 +1615,13 @@ export interface TaskPolicyContract {
 
 export type RiskMode = 'off' | 'record' | 'enforce'
 export type RiskTier = 'low' | 'medium' | 'high'
+// How much of a change verification covers. Scopes order narrow, standard,
+// full. An absent scope states none, so the server orders and combines them.
+export type VerificationScope = 'narrow' | 'standard' | 'full'
 export interface RiskTierRequirement {
   agent_reviews: number
   human_approvals: number
+  verification_scope?: VerificationScope
 }
 export type RiskTierTable = Record<RiskTier, RiskTierRequirement>
 export interface RiskPolicy {
@@ -1699,6 +1703,10 @@ export interface TaskRisk {
   required_human_approvals: number
   calculated_agent_reviews: number
   calculated_human_approvals: number
+  // The tier's verification scope: required only under enforce, calculated
+  // in every rating mode. Absent when the tier table states no scope.
+  required_verification_scope?: VerificationScope
+  calculated_verification_scope?: VerificationScope
   recorded_approvals: number
   author_approval_needed: boolean
   // The approval state of an enforcing task's reviewed head

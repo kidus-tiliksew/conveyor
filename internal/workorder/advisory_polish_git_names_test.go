@@ -71,7 +71,7 @@ func polishScopeVerdict(t *testing.T, diff string, cited ...string) (bool, strin
 		scope[name] = struct{}{}
 	}
 	return f.service.evaluateAdvisoryPolishScope(f.ctx, f.task, core.WorkOrder{BaselineSHA: strings.Repeat("b", 40)},
-		"acme/app", strings.Repeat("d", 40), nil, scope, nil)
+		"acme/app", strings.Repeat("a", 40), strings.Repeat("d", 40), nil, scope, nil)
 }
 
 func TestAdvisoryPolishScopeReadsNamesFromRealGit(t *testing.T) {
