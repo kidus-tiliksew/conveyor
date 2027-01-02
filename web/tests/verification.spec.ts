@@ -668,11 +668,10 @@ test('verification entry, folds and history at 390px', async ({ page }) => {
   await expectVerificationEntry(page, 390)
 })
 
-// With CONVEYOR_VISUAL_CHECK_DIR set, saves the task sheet's verification runs
-// at a phone width and a desktop width: the current run open, and the earlier
-// runs folded and then one of them opened.
-test('task sheet verification runs, visual check', async ({ page }) => {
-  test.skip(!process.env.CONVEYOR_VISUAL_CHECK_DIR, 'visual check only')
+// The task sheet shows the current run open and the earlier runs folded, and
+// a person opens one. Each state is pictured at a phone width and a desktop
+// width, and every run attaches the pictures to its report.
+test('task sheet folds earlier verification runs and opens one on request', async ({ page }) => {
   await fixture(page)
   await page.goto('/w/demo/tasks/verification-fixture')
   const sheet = page.getByRole('dialog', { name: 'Task detail' })
