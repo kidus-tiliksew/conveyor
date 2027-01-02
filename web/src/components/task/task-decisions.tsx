@@ -22,14 +22,16 @@ export function decisionSummary(decision: Decision) {
  */
 export function TaskDecisions({ taskId }: { taskId: string }) {
   const { workspace } = useWorkspaceSelection()
+  // The server selects the task's decisions, so opening a task reads only
+  // those rows and never pages through the whole workspace list.
   const { data, isError, isFetching, refetch } = useQuery({
-    queryKey: decisionsQueryKey(workspace),
-    queryFn: ({ signal }) => fetchDecisions(workspace, signal),
+    queryKey: decisionsQueryKey(workspace, taskId),
+    queryFn: ({ signal }) => fetchDecisions(workspace, signal, { originTaskId: taskId }),
     enabled: Boolean(workspace),
     // The change stream reads the list again, so stepping through tasks does not.
     staleTime: 60_000,
   })
-  const decisions = sortDecisions((data ?? []).filter((decision) => decision.origin_task_id === taskId))
+  const decisions = sortDecisions(data ?? [])
   // Most tasks record no decision, and then there is nothing to show. A failed
   // read must not look like that.
   if (decisions.length === 0 && !isError) return null

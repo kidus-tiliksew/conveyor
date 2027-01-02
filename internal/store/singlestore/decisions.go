@@ -417,13 +417,18 @@ func (s *Store) ListDecisionCitationPage(ctx context.Context, page store.PageQue
 
 // ListDecisionPage reads one page of ListDecisions, then the supersession
 // records of that page's decisions in one statement. The unpaged read loads no
-// supersession record.
-func (s *Store) ListDecisionPage(ctx context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+// supersession record. An origin task filter narrows the count and the page
+// alike, so the total stays exact.
+func (s *Store) ListDecisionPage(ctx context.Context, page store.PageQuery, filter store.DecisionPageFilter) ([]core.Decision, int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionPage")
+	where, args := ` WHERE workspace_id=?`, []any{documentWorkspace(ctx)}
+	if filter.OriginTaskID != "" {
+		where, args = where+` AND origin_task_id=?`, append(args, filter.OriginTaskID)
+	}
 	decisions, total, err := readDocumentWindow(ctx, s, page, documentWindow{
 		selection: decisionSelect, table: `decisions`,
-		where: ` WHERE workspace_id=?`, order: `CAST(SUBSTRING(id,5) AS SIGNED),id`,
-		args: []any{documentWorkspace(ctx)},
+		where: where, order: `CAST(SUBSTRING(id,5) AS SIGNED),id`,
+		args: args,
 	}, func(rows *documentResultSet) (core.Decision, error) { return scanDecision(rows, "") })
 	if err != nil {
 		return nil, 0, err

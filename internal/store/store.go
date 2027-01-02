@@ -630,8 +630,9 @@ type DocumentStore interface {
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	ListDecisions(ctx context.Context) ([]core.Decision, error)
 	// ListDecisionPage also loads the supersession records of the page's
-	// decisions, on every backend.
-	ListDecisionPage(ctx context.Context, page PageQuery) ([]core.Decision, int, error)
+	// decisions, on every backend. The filter narrows both the page and its
+	// total; the zero filter selects every decision of the workspace.
+	ListDecisionPage(ctx context.Context, page PageQuery, filter DecisionPageFilter) ([]core.Decision, int, error)
 	// ListDecisionCitations derives every pair of a workspace decision and a
 	// live requirement or System Design document whose current confirmed
 	// version names it as a whole token, in bounded batches and ordered as
