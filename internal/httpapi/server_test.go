@@ -3343,11 +3343,8 @@ func TestActivityConditionalCursorCompatibility(t *testing.T) {
 
 func TestActivityConditionalInvalidation(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		// noEvent marks a change that appends no event, so only the row
-		// fingerprint can invalidate the tag.
-		noEvent bool
-		change  func(*activityConditionalFixture)
+		name   string
+		change func(*activityConditionalFixture)
 	}{
 		{name: "new event", change: func(f *activityConditionalFixture) {
 			if err := f.base.AppendEvent(f.ctx, core.Event{TaskID: "inv-a", Kind: "task.updated", At: f.now.Add(-time.Second)}); err != nil {
@@ -3394,20 +3391,24 @@ func TestActivityConditionalInvalidation(t *testing.T) {
 			}
 			f.counted.eventMask = &before
 		}},
-		{name: "proposal created", noEvent: true, change: func(f *activityConditionalFixture) {
+		{name: "proposal created", change: func(f *activityConditionalFixture) {
+			before := activityValidation(f.t, f)
 			if _, err := f.base.ProposeRequirementVersion(f.ctx, core.RequirementVersion{RequirementID: "req-inv", Content: "# v2", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Second."}}}); err != nil {
 				f.t.Fatal(err)
 			}
+			f.counted.eventMask = &before
 		}},
-		{name: "proposal confirmed", noEvent: true, change: func(f *activityConditionalFixture) {
+		{name: "proposal confirmed", change: func(f *activityConditionalFixture) {
 			version, err := f.base.ProposeRequirementVersion(f.ctx, core.RequirementVersion{RequirementID: "req-inv", Content: "# v2", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Second."}}})
 			if err != nil {
 				f.t.Fatal(err)
 			}
 			f.etag = f.read("/v1/activity", "").Header().Get("ETag")
+			before := activityValidation(f.t, f)
 			if _, _, err := f.base.ConfirmRequirementVersion(f.ctx, "req-inv", version.Version); err != nil {
 				f.t.Fatal(err)
 			}
+			f.counted.eventMask = &before
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -3423,11 +3424,7 @@ func TestActivityConditionalInvalidation(t *testing.T) {
 			if unchanged := f.read("/v1/activity?since="+cursor, f.etag); unchanged.Code != http.StatusNotModified {
 				t.Fatalf("unchanged status=%d", unchanged.Code)
 			}
-			eventsBefore := activityEventCount(t, f)
 			test.change(f)
-			if test.noEvent && activityEventCount(t, f) != eventsBefore {
-				t.Fatalf("change appended events: %d -> %d", eventsBefore, activityEventCount(t, f))
-			}
 			changed := f.read("/v1/activity?since="+cursor, f.etag)
 			fresh := changed.Header().Get("ETag")
 			if changed.Code != http.StatusOK || fresh == "" || fresh == f.etag {
@@ -3450,12 +3447,6 @@ func activityValidation(t *testing.T, f *activityConditionalFixture) store.Activ
 		t.Fatal(err)
 	}
 	return validation
-}
-
-// activityEventCount counts the fixture workspace's events.
-func activityEventCount(t *testing.T, f *activityConditionalFixture) int64 {
-	t.Helper()
-	return activityValidation(t, f).EventCount
 }
 
 // activityCapabilityChange proves that a role change, which changes the
