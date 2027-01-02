@@ -27,6 +27,30 @@ type taskIntakePlan struct {
 	Plan        *string
 	PlanBase    string
 	ApprovePlan bool
+	// PausePlan keeps the filed plan waiting for approval.
+	PausePlan bool
+	// ReviewSeats is the optional minimum review seat count of the plan.
+	ReviewSeats *int
+}
+
+// planChoice holds the flags that decide how a supplied plan starts and its
+// minimum review seat count.
+type planChoice struct {
+	Approve     bool
+	Pause       bool
+	ReviewSeats int
+}
+
+// reviewSeatsFlag checks --review-seats and returns it, or nil when the flag
+// is absent.
+func reviewSeatsFlag(flags interface{ Changed(string) bool }, seats int) (*int, error) {
+	if !flags.Changed("review-seats") {
+		return nil, nil
+	}
+	if seats < 1 {
+		return nil, fmt.Errorf("--review-seats must be a whole number of at least 1")
+	}
+	return &seats, nil
 }
 
 // cliPlanState maps the CLI spelling needed or not-required to the wire
@@ -63,14 +87,20 @@ func readPlanFile(path string, stdin io.Reader) (string, error) {
 // resolveTaskIntakePlan applies the client-side refusals of
 // component-runtime invariant 40 before any request: --plan-base or
 // --approve-plan without --plan-file, and --plan-state with it.
-func resolveTaskIntakePlan(flags interface{ Changed(string) bool }, planState, planFile, planBase string, approvePlan bool, stdin io.Reader) (taskIntakePlan, error) {
+func resolveTaskIntakePlan(flags interface{ Changed(string) bool }, planState, planFile, planBase string, choice planChoice, stdin io.Reader) (taskIntakePlan, error) {
 	var intake taskIntakePlan
 	hasPlanFile := flags.Changed("plan-file")
-	if !hasPlanFile && flags.Changed("plan-base") {
-		return intake, fmt.Errorf("--plan-base requires --plan-file")
+	for _, name := range []string{"plan-base", "approve-plan", "pause-plan", "review-seats"} {
+		if !hasPlanFile && flags.Changed(name) {
+			return intake, fmt.Errorf("--%s requires --plan-file", name)
+		}
 	}
-	if !hasPlanFile && flags.Changed("approve-plan") {
-		return intake, fmt.Errorf("--approve-plan requires --plan-file")
+	if choice.Approve && choice.Pause {
+		return intake, fmt.Errorf("--approve-plan cannot be combined with --pause-plan")
+	}
+	seats, err := reviewSeatsFlag(flags, choice.ReviewSeats)
+	if err != nil {
+		return intake, err
 	}
 	if hasPlanFile && flags.Changed("plan-state") {
 		return intake, fmt.Errorf("--plan-state cannot be combined with --plan-file; a filed plan sets the plan state")
@@ -89,7 +119,9 @@ func resolveTaskIntakePlan(flags interface{ Changed(string) bool }, planState, p
 		}
 		intake.Plan = &plan
 		intake.PlanBase = strings.TrimSpace(planBase)
-		intake.ApprovePlan = approvePlan
+		intake.ApprovePlan = choice.Approve
+		intake.PausePlan = choice.Pause
+		intake.ReviewSeats = seats
 	}
 	return intake, nil
 }
@@ -107,6 +139,12 @@ func (p taskIntakePlan) apply(payload map[string]any) {
 	}
 	if p.ApprovePlan {
 		payload["plan_approved"] = true
+	}
+	if p.PausePlan {
+		payload["pause_plan"] = true
+	}
+	if p.ReviewSeats != nil {
+		payload["plan_review_seats"] = *p.ReviewSeats
 	}
 }
 
@@ -172,19 +210,28 @@ func runTaskSetPlanState(c *client, w io.Writer, taskID, value, reason, requestI
 
 func taskAttachPlanCmd() *cobra.Command {
 	var reason, planFile, planBase string
+	var pausePlan bool
+	var reviewSeats int
 	cmd := &cobra.Command{
-		Use:   "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>]",
-		Short: "Attach an execution plan to a task for approval",
-		Long: "Records the plan as the task's next plan version and sets its plan state to plan awaiting approval. " +
+		Use:   "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>] [--pause-plan] [--review-seats <n>]",
+		Short: "Attach or replace a task's execution plan",
+		Long: "Records the plan as the task's next plan version in one step. You need permission to decide gates. " +
+			"The plan starts ready in planning completed and the task goes on to implementation, in every decision mode. " +
+			"Use --pause-plan to keep the plan waiting for approval at the plan approval gate instead. " +
 			"It also records your reason, which is required. " +
-			"Approval comes only through the plan approval gate. The server refuses the act unless the task's plan state is " +
-			"needed or not-required and no implementation work order of the task is claimed.",
+			"--review-seats sets a minimum number of reviewers for the plan. It never lowers the reviews the task's risk tier requires. " +
+			"The server refuses the act for a closed or merged task, once implement, verify, or review work of the task has been claimed, " +
+			"and from a work-order session.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("plan-file") {
 				return fmt.Errorf("--plan-file is required")
 			}
 			if err := requirePlanActReason(reason); err != nil {
+				return err
+			}
+			seats, err := reviewSeatsFlag(cmd.Flags(), reviewSeats)
+			if err != nil {
 				return err
 			}
 			plan, err := readPlanFile(planFile, cmd.InOrStdin())
@@ -195,23 +242,39 @@ func taskAttachPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runTaskAttachPlan(newClient(), cmd.OutOrStdout(), args[0], plan, planBase, reason, requestID)
+			return runTaskAttachPlan(newClient(), cmd.OutOrStdout(), args[0], taskAttachPlanInput{
+				Plan: plan, PlanBase: planBase, Reason: reason, RequestID: requestID, Pause: pausePlan, ReviewSeats: seats})
 		},
 	}
 	cmd.Flags().StringVar(&planFile, "plan-file", "", "file holding the execution plan, or - for standard input (required)")
 	cmd.Flags().StringVar(&planBase, "plan-base", "", "full commit ID the plan was read against")
 	cmd.Flags().StringVarP(&reason, "reason", "r", "", "reason recorded with the act (required)")
+	cmd.Flags().BoolVar(&pausePlan, "pause-plan", false, "keep the plan waiting for approval instead of starting it ready")
+	cmd.Flags().IntVar(&reviewSeats, "review-seats", 0, "minimum number of reviewers for the plan")
 	return cmd
 }
 
-func runTaskAttachPlan(c *client, w io.Writer, taskID, plan, planBase, reason, requestID string) error {
+// taskAttachPlanInput is one attach-plan request.
+type taskAttachPlanInput struct {
+	Plan, PlanBase, Reason, RequestID string
+	Pause                             bool
+	ReviewSeats                       *int
+}
+
+func runTaskAttachPlan(c *client, w io.Writer, taskID string, input taskAttachPlanInput) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task ID is required")
 	}
-	payload := map[string]any{"plan": plan, "reason": reason, "request_id": requestID}
-	if base := strings.TrimSpace(planBase); base != "" {
+	payload := map[string]any{"plan": input.Plan, "reason": input.Reason, "request_id": input.RequestID}
+	if base := strings.TrimSpace(input.PlanBase); base != "" {
 		payload["base_commit"] = base
+	}
+	if input.Pause {
+		payload["pause_plan"] = true
+	}
+	if input.ReviewSeats != nil {
+		payload["review_seats"] = *input.ReviewSeats
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -220,11 +283,14 @@ func runTaskAttachPlan(c *client, w io.Writer, taskID, plan, planBase, reason, r
 	var result struct {
 		RequestID   string `json:"request_id"`
 		PlanVersion int    `json:"plan_version"`
+		Task        struct {
+			PlanState core.PlanState `json:"plan_state"`
+		} `json:"task"`
 	}
 	if err = c.do(http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/plan", body, &result); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(w, "attached plan version %d to task %s for approval (request %s)\n", result.PlanVersion, taskID, result.RequestID)
+	_, err = fmt.Fprintf(w, "attached plan version %d to task %s; plan state is %s (request %s)\n", result.PlanVersion, taskID, result.Task.PlanState, result.RequestID)
 	return err
 }
 

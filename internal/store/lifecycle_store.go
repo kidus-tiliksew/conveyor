@@ -883,8 +883,8 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 			return core.Task{}, err
 		}
 	}
-	if planMove != nil || command.PlanVersion != nil {
-		if err := m.applyPlanRiskMoveLocked(ctx, task, fromPlanState, command.PlanState.Cause, command.PlanVersion != nil, time.Now().UTC()); err != nil {
+	if recorded := CommandRecordsPlan(command); planMove != nil || recorded {
+		if err := m.applyPlanRiskMoveLocked(ctx, task, fromPlanState, command.PlanState.Cause, recorded, time.Now().UTC()); err != nil {
 			return core.Task{}, err
 		}
 	}

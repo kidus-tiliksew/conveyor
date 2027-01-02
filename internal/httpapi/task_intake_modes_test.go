@@ -167,7 +167,11 @@ func runModeIntakeChoices(t *testing.T, h *modeIntake, mode string) {
 		{"L2", `,"level":"L2"`, false, false, core.PlanNeeded, true},
 		{"L3", `,"level":"L3"`, false, false, core.PlanNeeded, true},
 		{"level with its merge changed", `,"level":"L2","merge_approval":false`, false, false, core.PlanNeeded, false},
-		{"filed plan waits", filed, false, false, core.PlanAwaitingApproval, false},
+		{"filed plan starts ready", filed, false, false, core.PlanCompleted, false},
+		{"filed plan starts ready with plan approval on", filed, true, false, core.PlanCompleted, false},
+		{"filed plan paused", filed + `,"pause_plan":true`, false, false, core.PlanAwaitingApproval, false},
+		{"filed plan paused with plan approval on", filed + `,"pause_plan":true`, true, false, core.PlanAwaitingApproval, false},
+		{"filed plan left unapproved", filed + `,"plan_approved":false`, false, false, core.PlanAwaitingApproval, false},
 		{"filed plan approved by its filer", filed + `,"plan_approved":true`, false, false, core.PlanCompleted, false},
 	} {
 		planOn, mergeOn, otherPlan, otherMerge := modeChoices(&h.cfg.Execution, mode)

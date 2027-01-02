@@ -746,7 +746,7 @@ func RunHeadRiskOrderConformance(t *testing.T, x Fixture) {
 		// its plan order still open is repaired.
 		planAtReview := fileTask(t, &enforce, core.TaskQueued, core.StageTriage)
 		_, err := taskops.ExecuteSetupChange(ctx, st, planAtReview.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: planAtReview.ID, RequestID: "reconcile-plan-review-" + planAtReview.ID, Reason: "operator plan", Plan: planRiskPlan("", "")})
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: planAtReview.ID, RequestID: "reconcile-plan-review-" + planAtReview.ID, Reason: "operator plan", Plan: planRiskPlan("", "")})
 		})
 		requireOK(t, err)
 		var planAtReviewOrder core.RiskOrder
@@ -865,7 +865,7 @@ func RunHeadRiskOrderConformance(t *testing.T, x Fixture) {
 		// risk order. The order holds the plan approval, not the dispatch.
 		triage := planning(t, core.TaskQueued, core.StageTriage)
 		_, err = taskops.ExecuteSetupChange(ctx, st, triage.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: triage.ID, RequestID: "reconcile-attach-" + triage.ID, Reason: "operator plan", Plan: planRiskPlan("", "")})
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: triage.ID, RequestID: "reconcile-attach-" + triage.ID, Reason: "operator plan", Plan: planRiskPlan("", "")})
 		})
 		requireOK(t, err)
 		triageOrder := planOrder(t, triage.ID)

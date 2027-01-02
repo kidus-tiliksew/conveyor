@@ -30,8 +30,7 @@ func (f *sessionIntakeFixture) planVersion(t *testing.T, taskID string) core.Spe
 
 // TestIntakePlanReviewSeats proves each surface stores the count that
 // plan_review_seats or its alias states on plan version 1, stores none when
-// neither is stated, and leaves an MCP plan unapproved (req-task-plan-state
-// AC-2.4, AC-2.7).
+// neither is stated, and approves an operator's plan unless it is paused.
 func TestIntakePlanReviewSeats(t *testing.T) {
 	f := newSessionIntakeFixture(t)
 	f.setReviewSeats(2)
@@ -46,6 +45,7 @@ func TestIntakePlanReviewSeats(t *testing.T) {
 			"equal aliases":   {map[string]any{"plan_review_seats": 3, "review_seats": 3}, 3},
 			"at the minimum":  {map[string]any{"plan_review_seats": 2}, 2},
 			"approved at two": {map[string]any{"plan_review_seats": 2, "plan_approved": true}, 2},
+			"paused at three": {map[string]any{"plan_review_seats": 3, "pause_plan": true}, 3},
 		} {
 			fields := map[string]any{"plan": intakeTestPlan}
 			for key, value := range tc.fields {
@@ -62,7 +62,7 @@ func TestIntakePlanReviewSeats(t *testing.T) {
 			if got := plan.ReviewSeats; (tc.want == 0) != (got == nil) || (got != nil && *got != tc.want) {
 				t.Fatalf("%s %s: stored seats=%v, want %d", door.name, name, got, tc.want)
 			}
-			if plan.Approved != (fields["plan_approved"] == true) {
+			if plan.Approved != (fields["pause_plan"] != true) {
 				t.Fatalf("%s %s: approved=%t", door.name, name, plan.Approved)
 			}
 		}

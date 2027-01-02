@@ -57,7 +57,7 @@ func TestTriageProceedUsesThePlanStateCommittedDuringTriage(t *testing.T) {
 		{name: "attach on not_required enters the plan approval gate", initial: core.PlanNotRequired,
 			act: func(ctx context.Context, st store.Store, taskID string) error {
 				_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-					return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: taskID, RequestID: taskID + "-attach", Reason: "operator plan", Plan: routingPlan})
+					return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: taskID, RequestID: taskID + "-attach", Reason: "operator plan", Plan: routingPlan})
 				})
 				return err
 			},
@@ -65,7 +65,7 @@ func TestTriageProceedUsesThePlanStateCommittedDuringTriage(t *testing.T) {
 		{name: "attach on needed enters the plan approval gate", initial: core.PlanNeeded,
 			act: func(ctx context.Context, st store.Store, taskID string) error {
 				_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-					return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: taskID, RequestID: taskID + "-attach", Reason: "operator plan", Plan: routingPlan})
+					return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: taskID, RequestID: taskID + "-attach", Reason: "operator plan", Plan: routingPlan})
 				})
 				return err
 			},

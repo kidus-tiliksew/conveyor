@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -104,54 +105,104 @@ func TestPlanPlanStateChangeEffectsTable(t *testing.T) {
 	}
 }
 
-// TestPlanAttachPlanPredicate covers component-plan-state invariant 5's
-// predicate and effects, and checks plan_acts.attach matches it.
+// TestPlanAttachPlanPredicate covers the attach predicate and its effects for
+// a ready and a paused plan, and checks plan_acts.attach matches it. A task
+// whose implement, verify, or review work was ever claimed refuses both.
 func TestPlanAttachPlanPredicate(t *testing.T) {
+	released := planActOrder("impl-1", core.StageImplement, core.WorkOrderQueued)
+	released.LastAttemptID = "attempt-1"
 	cases := []struct {
 		name      string
 		task      core.Task
 		orders    []core.WorkOrder
 		refused   bool
-		command   core.TaskCommand
+		ready     core.TaskCommand
+		paused    core.TaskCommand
 		cancelled []string
 	}{
-		{"before triage", core.Task{State: core.TaskQueued, NextStage: core.StageTriage, PlanState: core.PlanNeeded}, nil, false, "", []string{}},
-		{"parked before triage", core.Task{State: core.TaskParked, NextStage: core.StageTriage, PlanState: core.PlanNotRequired}, nil, false, "", []string{}},
+		{"before triage", core.Task{State: core.TaskQueued, NextStage: core.StageTriage, PlanState: core.PlanNeeded}, nil, false, "", "", []string{}},
+		{"parked before triage", core.Task{State: core.TaskParked, NextStage: core.StageTriage, PlanState: core.PlanNotRequired}, nil, false, "", "", []string{}},
+		{"parked after triage", core.Task{State: core.TaskParked, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, false, "", "", []string{}},
 		{"plan order queued", core.Task{State: core.TaskQueued, NextStage: core.StageSpec, PlanState: core.PlanNeeded},
-			[]core.WorkOrder{planActOrder("spec-1", core.StageSpec, core.WorkOrderQueued)}, false, core.TaskGateSpec, []string{"spec-1"}},
+			[]core.WorkOrder{planActOrder("spec-1", core.StageSpec, core.WorkOrderQueued)}, false, core.TaskPlanReroute, core.TaskGateSpec, []string{"spec-1"}},
 		{"plan order claimed", core.Task{State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded},
-			[]core.WorkOrder{planActOrder("spec-1", core.StageSpec, core.WorkOrderClaimed)}, false, core.TaskGateSpec, []string{"spec-1"}},
+			[]core.WorkOrder{planActOrder("spec-1", core.StageSpec, core.WorkOrderClaimed)}, false, core.TaskPlanReroute, core.TaskGateSpec, []string{"spec-1"}},
 		{"implement order queued", core.Task{State: core.TaskRunning, NextStage: core.StageImplement, PlanState: core.PlanNotRequired},
-			[]core.WorkOrder{planActOrder("impl-1", core.StageImplement, core.WorkOrderQueued), planActOrder("impl-0", core.StageImplement, core.WorkOrderCompleted)}, false, core.TaskGateSpec, []string{"impl-1"}},
+			[]core.WorkOrder{planActOrder("impl-1", core.StageImplement, core.WorkOrderQueued), planActOrder("impl-0", core.StageImplement, core.WorkOrderCancelled)}, false, core.TaskPlanReroute, core.TaskGateSpec, []string{"impl-1"}},
+		{"awaiting approval", core.Task{State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, RecoveryStage: core.StageImplement, PlanState: core.PlanAwaitingApproval}, nil, false, core.TaskPlanReroute, "", []string{}},
+		{"completed", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted},
+			[]core.WorkOrder{planActOrder("impl-1", core.StageImplement, core.WorkOrderQueued)}, false, core.TaskPlanReroute, core.TaskGateSpec, []string{"impl-1"}},
 		{"implement order claimed", core.Task{State: core.TaskRunning, NextStage: core.StageImplement, PlanState: core.PlanNotRequired},
-			[]core.WorkOrder{planActOrder("impl-1", core.StageImplement, core.WorkOrderClaimed)}, true, "", nil},
-		{"awaiting approval", core.Task{State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, PlanState: core.PlanAwaitingApproval}, nil, true, "", nil},
-		{"completed", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted}, nil, true, "", nil},
-		{"review next", core.Task{State: core.TaskQueued, NextStage: core.StageReview, PlanState: core.PlanNotRequired}, nil, true, "", nil},
-		{"verify next", core.Task{State: core.TaskQueued, NextStage: core.StageVerify, PlanState: core.PlanNotRequired}, nil, true, "", nil},
-		{"terminal", core.Task{State: core.TaskClosed, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, true, "", nil},
-		{"parked after triage", core.Task{State: core.TaskParked, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, true, "", nil},
-		{"job failure gate", core.Task{State: core.TaskAwaiting, GateKind: core.GateKindJobFailure, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, true, "", nil},
+			[]core.WorkOrder{planActOrder("impl-1", core.StageImplement, core.WorkOrderClaimed)}, true, "", "", nil},
+		{"implement claim released", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted},
+			[]core.WorkOrder{released}, true, "", "", nil},
+		{"implement order completed", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted},
+			[]core.WorkOrder{planActOrder("impl-0", core.StageImplement, core.WorkOrderCompleted)}, true, "", "", nil},
+		{"verify order submitted", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted},
+			[]core.WorkOrder{planActOrder("verify-1", core.StageVerify, core.WorkOrderSubmitted)}, true, "", "", nil},
+		{"review order claimed", core.Task{State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanCompleted},
+			[]core.WorkOrder{planActOrder("review-1", core.StageReview, core.WorkOrderClaimed)}, true, "", "", nil},
+		{"review next", core.Task{State: core.TaskQueued, NextStage: core.StageReview, PlanState: core.PlanNotRequired}, nil, true, "", "", nil},
+		{"verify next", core.Task{State: core.TaskQueued, NextStage: core.StageVerify, PlanState: core.PlanNotRequired}, nil, true, "", "", nil},
+		{"closed", core.Task{State: core.TaskClosed, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, true, "", "", nil},
+		{"merged", core.Task{State: core.TaskMerged, PlanState: core.PlanCompleted}, nil, true, "", "", nil},
+		{"approved", core.Task{State: core.TaskApproved, PlanState: core.PlanCompleted}, nil, true, "", "", nil},
+		{"job failure gate", core.Task{State: core.TaskAwaiting, GateKind: core.GateKindJobFailure, NextStage: core.StageImplement, PlanState: core.PlanNotRequired}, nil, true, "", "", nil},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			test.task.ID = "t"
-			effects, err := PlanAttachPlan(test.task, test.orders)
-			if test.refused != (err != nil) || (err != nil && !errors.Is(err, ErrSetupChangeConflict)) {
-				t.Fatalf("err = %v, refused want %t", err, test.refused)
-			}
-			if !test.refused {
-				if effects.Command != test.command || !reflect.DeepEqual(effects.CancelWorkOrderIDs, test.cancelled) || effects.To != core.PlanAwaitingApproval || effects.Cause != core.PlanCausePlanAttached {
-					t.Fatalf("effects = %+v", effects)
+			for _, ready := range []bool{true, false} {
+				effects, err := PlanAttachPlan(test.task, test.orders, ready)
+				if test.refused != (err != nil) || (err != nil && !errors.Is(err, ErrSetupChangeConflict)) {
+					t.Fatalf("ready %t: err = %v, refused want %t", ready, err, test.refused)
 				}
-				if test.command == core.TaskGateSpec && effects.RecoveryStage != core.StageImplement {
+				if test.refused {
+					continue
+				}
+				command, to := test.paused, core.PlanAwaitingApproval
+				if ready {
+					command, to = test.ready, core.PlanCompleted
+				}
+				if effects.Command != command || !reflect.DeepEqual(effects.CancelWorkOrderIDs, test.cancelled) || effects.To != to ||
+					effects.Cause != core.PlanCausePlanAttached || !effects.Recorded {
+					t.Fatalf("ready %t: effects = %+v", ready, effects)
+				}
+				if command == core.TaskGateSpec && effects.RecoveryStage != core.StageImplement {
 					t.Fatalf("gate.spec recovery stage = %q", effects.RecoveryStage)
+				}
+				if command == core.TaskPlanReroute && effects.NextStage != core.StageImplement {
+					t.Fatalf("plan.reroute next stage = %q", effects.NextStage)
 				}
 			}
 			if acts := PlanActsFor(test.task, test.orders); acts.Attach != !test.refused {
 				t.Fatalf("plan_acts.attach = %t, want %t", acts.Attach, !test.refused)
 			}
 		})
+	}
+}
+
+// TestPlanRiskMoveForAttachedPlan covers the risk effects of an attached plan:
+// a paused replacement rates the new version even when the state stays, and a
+// ready replacement of a waiting version ends the replaced version's order
+// and asks for no rating.
+func TestPlanRiskMoveForAttachedPlan(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		from, to core.PlanState
+		recorded bool
+		want     PlanRiskMove
+	}{
+		{"paused replaces waiting", core.PlanAwaitingApproval, core.PlanAwaitingApproval, true, PlanRiskMove{Create: true, Cancel: PlanRiskReplacedReason}},
+		{"paused replaces completed", core.PlanCompleted, core.PlanAwaitingApproval, true, PlanRiskMove{Create: true, Cancel: PlanRiskReplacedReason}},
+		{"ready replaces waiting", core.PlanAwaitingApproval, core.PlanCompleted, true, PlanRiskMove{Cancel: PlanRiskReplacedReason}},
+		{"ready replaces completed", core.PlanCompleted, core.PlanCompleted, true, PlanRiskMove{}},
+		{"ready from needed", core.PlanNeeded, core.PlanCompleted, true, PlanRiskMove{}},
+		{"approval of the same version", core.PlanAwaitingApproval, core.PlanCompleted, false, PlanRiskMove{}},
+	} {
+		if got := PlanRiskMoveFor(test.from, test.to, core.PlanCausePlanAttached, test.recorded); got != test.want {
+			t.Fatalf("%s: move = %+v, want %+v", test.name, got, test.want)
+		}
 	}
 }
 
@@ -221,5 +272,44 @@ func TestPrepareTaskCommandGuardsPlanReroute(t *testing.T) {
 	}
 	if _, err := PrepareTaskCommand(reroute, core.TaskQueued, "", core.PlanNeeded); err != nil {
 		t.Fatalf("queued: %v", err)
+	}
+}
+
+// TestAttachedPlanSeatCountIsAFloor covers the seat count a plan attached as
+// ready carries: review uses the largest of the task's minimum, the count,
+// and the agent reviews the risk tier requires, so the count never lowers the
+// tier's reviews and can raise them.
+func TestAttachedPlanSeatCountIsAFloor(t *testing.T) {
+	seats := func(n int) *int { return &n }
+	for _, test := range []struct {
+		name    string
+		minimum int
+		planned *int
+		risk    int
+		want    int
+	}{
+		{"no count", 1, nil, 0, 1},
+		{"a count above the minimum", 1, seats(3), 0, 3},
+		{"a count below the minimum", 2, seats(1), 0, 2},
+		{"a tier above the count", 1, seats(2), 3, 3},
+		{"a count above the tier", 1, seats(4), 2, 4},
+		{"a count above every other minimum", 2, seats(5), 3, 5},
+	} {
+		if got := ReviewSeatFloor(test.minimum, test.planned, test.risk); got != test.want {
+			t.Fatalf("%s: floor = %d, want %d", test.name, got, test.want)
+		}
+	}
+	spec := AttachedPlanSpecVersion(AttachPlanRequest{TaskID: "t", Plan: "p", ReviewSeats: seats(3)}, 2, time.Now())
+	if spec.ReviewSeats == nil || *spec.ReviewSeats != 3 || !spec.Approved || spec.ApprovedAt.IsZero() {
+		t.Fatalf("ready version = %+v", spec)
+	}
+	paused := AttachedPlanSpecVersion(AttachPlanRequest{TaskID: "t", Plan: "p", Pause: true}, 2, time.Now())
+	if paused.ReviewSeats != nil || paused.Approved || !paused.ApprovedAt.IsZero() {
+		t.Fatalf("paused version = %+v", paused)
+	}
+	for _, count := range []int{0, -1} {
+		if _, err := PrepareAttachPlanRequest(AttachPlanRequest{TaskID: "t", RequestID: "r", Reason: "x", Plan: "p", ReviewSeats: seats(count)}); err == nil {
+			t.Fatalf("seat count %d accepted", count)
+		}
 	}
 }

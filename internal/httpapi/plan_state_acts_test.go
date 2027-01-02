@@ -355,7 +355,7 @@ func TestAttachPlanRoute(t *testing.T) {
 	seedPlanActsTask(t, st, "plan-claimed", planActsFixtureTask{state: core.TaskRunning, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement, claimed: true})
 	commit := "0123456789abcdef0123456789abcdef01234567"
 	body := func(fields map[string]any) string { return planActsJSON(t, fields) }
-	valid := map[string]any{"plan": httpPlan, "base_commit": commit, "reason": "operator plan", "request_id": "attach-1"}
+	valid := map[string]any{"plan": httpPlan, "base_commit": commit, "reason": "operator plan", "request_id": "attach-1", "pause_plan": true}
 	for _, tc := range []struct {
 		name, task, body string
 		status           int
@@ -367,7 +367,11 @@ func TestAttachPlanRoute(t *testing.T) {
 		{"short base commit", "plan-attach", body(map[string]any{"plan": httpPlan, "base_commit": "abc123", "reason": "x", "request_id": "a-4"}), http.StatusBadRequest},
 		{"blank request id", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": ""}), http.StatusBadRequest},
 		{"trailing json", "plan-attach", body(valid) + " {}", http.StatusBadRequest},
-		{"completed plan", "plan-completed", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-6"}), http.StatusConflict},
+		{"claim field in the body", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-5", "work_order_id": "o-1"}), http.StatusForbidden},
+		{"null pause", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-5b", "pause_plan": nil}), http.StatusBadRequest},
+		{"fractional seats", "plan-attach", `{"plan":` + planActsJSON(t, httpPlan) + `,"reason":"x","request_id":"a-5c","review_seats":2.5}`, http.StatusBadRequest},
+		{"zero seats", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-5d", "review_seats": 0}), http.StatusBadRequest},
+		{"claimed implement order", "plan-claimed", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-7"}), http.StatusConflict},
 		{"claimed implement order", "plan-claimed", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-7"}), http.StatusConflict},
 		{"unknown task", "plan-absent", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-8"}), http.StatusNotFound},
 	} {
@@ -379,9 +383,32 @@ func TestAttachPlanRoute(t *testing.T) {
 			t.Fatalf("%s: refusal does not name the section: %s", tc.name, response.Body)
 		}
 	}
+	// A client token ties the request to a work-order session, which never
+	// attaches a plan.
+	claimed := httptest.NewRequest(http.MethodPost, "/v1/tasks/plan-attach/plan", strings.NewReader(body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-9"})))
+	claimed.Header.Set("Authorization", "Bearer user-token")
+	claimed.Header.Set("X-Conveyor-Client-Token", "token")
+	claimedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(claimedResponse, claimed)
+	if claimedResponse.Code != http.StatusForbidden || !strings.Contains(claimedResponse.Body.String(), planActPersonRequired) {
+		t.Fatalf("attach with a client token: %d %s", claimedResponse.Code, claimedResponse.Body)
+	}
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	if _, ok, err := st.GetLatestSpecVersion(ctx, "plan-attach"); err != nil || ok {
 		t.Fatalf("a refused attach recorded a plan version: ok=%t err=%v", ok, err)
+	}
+	// A completed plan is replaced in one step and starts ready, with its
+	// review seat count on the new version.
+	var replaced store.AttachPlanResult
+	ready := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-completed/plan", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-6", "review_seats": 2}))
+	if ready.Code != http.StatusOK || json.Unmarshal(ready.Body.Bytes(), &replaced) != nil {
+		t.Fatalf("replace a completed plan: %d %s", ready.Code, ready.Body)
+	}
+	if replaced.Task.PlanState != core.PlanCompleted || replaced.Task.NextStage != core.StageImplement || replaced.Task.State == core.TaskAwaiting {
+		t.Fatalf("ready replacement result = %+v", replaced.Task)
+	}
+	if spec, ok, err := st.GetApprovedSpecVersion(ctx, "plan-completed"); err != nil || !ok || spec.Version != replaced.PlanVersion || spec.ReviewSeats == nil || *spec.ReviewSeats != 2 || spec.ApprovedAt.IsZero() {
+		t.Fatalf("delivered plan = %+v ok=%t err=%v", spec, ok, err)
 	}
 	var first store.AttachPlanResult
 	response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach/plan", body(valid))
@@ -409,7 +436,7 @@ func TestAttachPlanRoute(t *testing.T) {
 	// (component-plan-state invariants 2 and 5; req-readable-agent-text
 	// AC-2.4).
 	seedPlanActsTask(t, st, "plan-attach-earlier", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
-	earlier := store.AttachPlanRequest{TaskID: "plan-attach-earlier", RequestID: "attach-earlier", Reason: "operator plan", Plan: fiveSectionHTTPPlan}
+	earlier := store.AttachPlanRequest{Pause: true, TaskID: "plan-attach-earlier", RequestID: "attach-earlier", Reason: "operator plan", Plan: fiveSectionHTTPPlan}
 	personCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID("local-operator"), Role: core.ActorUser}), "demo")
 	if accepted, attachErr := server.attachPlan(personCtx, earlier); attachErr != nil || accepted.PlanVersion != 1 {
 		t.Fatalf("seed earlier attach = %+v err=%v", accepted, attachErr)

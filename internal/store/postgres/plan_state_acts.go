@@ -122,7 +122,7 @@ func (s *Store) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLea
 	if err != nil {
 		return store.AttachPlanResult{}, err
 	}
-	effects, err := store.PlanAttachPlan(task, orders)
+	effects, err := store.PlanAttachPlan(task, orders, !request.Pause)
 	if err != nil {
 		return store.AttachPlanResult{}, err
 	}
@@ -137,13 +137,24 @@ func (s *Store) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLea
 	}
 	spec := store.AttachedPlanSpecVersion(request, version, now)
 	if _, err = tx.Exec(ctx, `INSERT INTO task_specs (task_id,version,content,acceptance_count,acceptance,decomposition,approved,created_at,approved_at,agent,model,review_seats,origin,base_commit)
-VALUES ($1,$2,$3,$4,$5,$6,false,$7,NULL,'','',NULL,$8,$9)`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','',$10,$11,$12)`,
 		spec.TaskID, spec.Version, spec.Content, spec.AcceptanceCount, spec.Acceptance, spec.Decomposition,
-		timestamp(spec.CreatedAt), string(spec.Origin), spec.BaseCommit); err != nil {
+		spec.Approved, timestamp(spec.CreatedAt), nullableTimestamp(spec.ApprovedAt), spec.ReviewSeats, string(spec.Origin), spec.BaseCommit); err != nil {
 		return store.AttachPlanResult{}, err
 	}
 	if err = insertEvent(ctx, q, store.AttachedPlanVersionCreatedEvent(spec, request)); err != nil {
 		return store.AttachPlanResult{}, err
+	}
+	if spec.Approved {
+		intervention := store.AttachedPlanApproval(spec, request.Actor)
+		if _, err = q.InsertIntervention(ctx, interventionInsertParams(intervention)); err != nil {
+			return store.AttachPlanResult{}, err
+		}
+		for _, event := range store.AttachedPlanApprovalEvents(intervention, spec) {
+			if err = insertEvent(ctx, q, event); err != nil {
+				return store.AttachPlanResult{}, err
+			}
+		}
 	}
 	if task, err = s.applyPlanStateEffectsTx(ctx, tx, q, task, effects); err != nil {
 		return store.AttachPlanResult{}, err
@@ -189,17 +200,20 @@ func (s *Store) applyPlanStateEffectsTx(ctx context.Context, tx pgx.Tx, q *db.Qu
 		return updated, nil
 	}
 	move := effects.MoveEvent(task.ID)
-	if move == nil {
+	if move == nil && !effects.Recorded {
 		return task, nil
 	}
-	if err := setTaskPlanStateTx(ctx, tx, task.ID, effects.To); err != nil {
-		return core.Task{}, err
+	if move != nil {
+		if err := setTaskPlanStateTx(ctx, tx, task.ID, effects.To); err != nil {
+			return core.Task{}, err
+		}
+		task.PlanState = effects.To
+		if err := insertEvent(ctx, q, *move); err != nil {
+			return core.Task{}, err
+		}
 	}
-	task.PlanState = effects.To
-	if err := insertEvent(ctx, q, *move); err != nil {
-		return core.Task{}, err
-	}
-	return task, applyPlanRiskMoveTx(ctx, tx, q, task.ID, effects.From, effects.Cause, false, time.Now().UTC())
+	// A replacement that keeps the state still replaces the rated version.
+	return task, applyPlanRiskMoveTx(ctx, tx, q, task.ID, effects.From, effects.Cause, effects.Recorded, time.Now().UTC())
 }
 
 // cancelPlanActOrdersTx cancels the named orders as the terminal sweep does,

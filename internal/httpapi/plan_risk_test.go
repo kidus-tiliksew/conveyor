@@ -87,12 +87,19 @@ func TestIntakePlanRiskOrder(t *testing.T) {
 		}
 		for _, plan := range []struct{ name, text string }{{"no tier line", intakeTestPlan}, {"tier line", tieredIntakePlan}, {"malformed tier lines", malformedTierIntakePlan}} {
 			label := string(mode) + " " + plan.name
-			filed := f.postTaskJSON(t, token, intakeFields(map[string]any{"plan": plan.text}))
+			filed := f.postTaskJSON(t, token, intakeFields(map[string]any{"plan": plan.text, "pause_plan": true}))
 			if filed.status != http.StatusCreated || filed.task.PlanState != core.PlanAwaitingApproval {
 				t.Fatalf("%s (json): status=%d body=%s", label, filed.status, filed.body)
 			}
 			requireOrders(t, label+" (json)", filed.task.ID, pending)
-			multipart := f.postTaskMultipart(t, token, intakeFields(map[string]any{"plan": plan.text}), "")
+			// An operator's plan with no stated choice starts ready, as an
+			// approved one does, so it gets no risk order.
+			ready := f.postTaskJSON(t, token, intakeFields(map[string]any{"plan": plan.text}))
+			if ready.status != http.StatusCreated || ready.task.PlanState != core.PlanCompleted {
+				t.Fatalf("%s ready (json): status=%d body=%s", label, ready.status, ready.body)
+			}
+			requireOrders(t, label+" ready (json)", ready.task.ID, 0)
+			multipart := f.postTaskMultipart(t, token, intakeFields(map[string]any{"plan": plan.text, "plan_approved": false}), "")
 			if multipart.status != http.StatusCreated || multipart.task.PlanState != core.PlanAwaitingApproval {
 				t.Fatalf("%s (multipart): status=%d body=%s", label, multipart.status, multipart.body)
 			}
@@ -102,7 +109,7 @@ func TestIntakePlanRiskOrder(t *testing.T) {
 				t.Fatalf("%s approved: status=%d body=%s", label, approved.status, approved.body)
 			}
 			requireOrders(t, label+" approved", approved.task.ID, 0)
-			mcp := f.callMCP(t, token, "create_task", intakeArgs("mcp-plan-risk-"+string(mode)+"-"+strings.ReplaceAll(plan.name, " ", "-"), map[string]any{"plan": plan.text}))
+			mcp := f.callMCP(t, token, "create_task", intakeArgs("mcp-plan-risk-"+string(mode)+"-"+strings.ReplaceAll(plan.name, " ", "-"), map[string]any{"plan": plan.text, "pause_plan": true}))
 			if mcp.errText != "" || mcp.task.PlanState != core.PlanAwaitingApproval {
 				t.Fatalf("%s (mcp): err=%q task=%+v", label, mcp.errText, mcp.task)
 			}
@@ -148,7 +155,7 @@ func TestAttachPlanRiskOrder(t *testing.T) {
 	} {
 		seedRiskPlanTask(t, st, tc.task, tc.mode)
 		response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/"+tc.task+"/plan",
-			planActsJSON(t, map[string]any{"plan": tc.plan, "reason": "operator plan", "request_id": "attach-" + tc.task}))
+			planActsJSON(t, map[string]any{"plan": tc.plan, "reason": "operator plan", "request_id": "attach-" + tc.task, "pause_plan": true}))
 		if response.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", tc.task, response.Code, response.Body)
 		}

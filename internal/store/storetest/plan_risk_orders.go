@@ -124,7 +124,7 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 	attach := func(t *testing.T, taskID, requestID string) store.AttachPlanResult {
 		t.Helper()
 		result, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: taskID, RequestID: requestID, Reason: "operator plan", Plan: plan})
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: taskID, RequestID: requestID, Reason: "operator plan", Plan: plan})
 		})
 		requireOK(t, err)
 		return result
@@ -620,7 +620,7 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		})
 		requireOK(t, err)
 		_, err = taskops.ExecuteSetupChange(ctx, st, task.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true,
 				TaskID:    task.ID,
 				RequestID: core.NewTaskID(),
 				Reason:    "replacement plan",

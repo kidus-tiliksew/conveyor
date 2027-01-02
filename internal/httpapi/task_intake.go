@@ -153,7 +153,13 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		current, currentLoaded = loaded, true
 		return nil
 	}
-	if intakePlan != nil && intakePlan.Approved {
+	if intakePlan != nil && intakePlan.Intent == core.IntakePlanIntentApprove {
+		// A work-order session never approves a plan, whoever holds the
+		// credential.
+		if req.claimMarker != "" {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusForbidden, Code: planActPersonRequired,
+				Message: "A work-order session cannot approve a plan. Nothing changed. File the plan without plan_approved, or ask a person who may decide gates."}
+		}
 		if err := s.authorizeIntakePlanApproval(ctx); err != nil {
 			return taskCreateResult{}, err
 		}
@@ -180,6 +186,18 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	// (component-http-api, Task intake).
 	if req.Hold {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Code: taskHoldRetired, Message: taskHoldRetiredIntakeMessage}
+	}
+	// A plan filed with no stated choice starts ready for a person who may
+	// decide gates outside a work-order claim, in every decision mode, and
+	// waits for anyone else. It resolves after the lookup, so a retry
+	// compares the stated choice and never today's permission.
+	if intakePlan != nil && intakePlan.Intent == core.IntakePlanIntentDefault && req.claimMarker == "" {
+		allowed, err := s.mayDecideGates(ctx)
+		if err != nil {
+			return taskCreateResult{}, intakeStoreFailure("the filer's gate permission cannot be checked", err)
+		}
+		intakePlan.Approved = allowed
+		planRequest.PlanApproved = allowed
 	}
 	repos := s.Repos
 	workspace, _ := store.WorkspaceFromContext(ctx)
@@ -500,6 +518,9 @@ func resolvedIntakePolicy(req createTaskReq, plan store.PlanStateRequest, defaul
 type taskIntakeRecord struct {
 	PlanState   core.PlanState
 	PlanVersion *core.SpecVersion
+	// PlanIntent is the approval choice the filer stated with the plan,
+	// empty for a task filed before it was recorded.
+	PlanIntent core.IntakePlanIntent
 	// CrateID is the crate the creation request named, read from
 	// task.created, never from the task's current membership, so a later
 	// move does not change what a retry compares (component-crates
@@ -598,7 +619,7 @@ func (s *Server) taskContextsForRetry(ctx context.Context, taskID, requestedBase
 		// An older payload carries no plan state; its spec_approval is the
 		// intake decision the plan state replaces (component-task-lifecycle
 		// invariant 22).
-		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch, ExplicitTitle: created.ExplicitTitle,
+		record := taskIntakeRecord{PlanState: created.PlanState, PlanIntent: created.PlanIntent, CrateID: created.CrateID, BaseBranch: created.BaseBranch, ExplicitTitle: created.ExplicitTitle,
 			Branch: store.TaskIntakeBranch{Branch: created.IntakeBranch, Consolidation: created.Consolidation}}
 		if requestedBase != "" && record.BaseBranch == "" {
 			// Before task.created included the base, only a crate adoption

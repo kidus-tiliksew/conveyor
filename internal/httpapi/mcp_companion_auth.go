@@ -83,6 +83,7 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	"set_assignee":          mcpCompanionNever,
 	"attach_task_branch":    mcpCompanionNever,
 	"edit_task":             mcpCompanionNever,
+	"attach_task_plan":      mcpCompanionNever,
 	"list_work_orders":      mcpCompanionNever,
 
 	"claim_work_order":           mcpCompanionClaim,

@@ -150,6 +150,9 @@ type GateRefresh struct {
 type PlanStateMove struct {
 	To    core.PlanState
 	Cause core.PlanStateCause
+	// Recorded is true when the same act records a new plan version, so the
+	// plan risk effects treat it as a replacement even when the state stays.
+	Recorded bool
 }
 
 // WorkOrderMetadataCommand admits updates to progress/cost fields that do not

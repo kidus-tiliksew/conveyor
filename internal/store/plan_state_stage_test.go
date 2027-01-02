@@ -46,7 +46,7 @@ func planActAtomicStageTask(t *testing.T, ctx context.Context, st Backend, id st
 
 func planActAtomicAttach(ctx context.Context, st Backend, id, requestID string) (AttachPlanResult, error) {
 	return taskops.ExecuteSetupChange(ctx, st, id, func(lease taskops.TaskLease) (AttachPlanResult, error) {
-		return st.AttachTaskPlanCommand(ctx, lease, AttachPlanRequest{TaskID: id, RequestID: requestID, Reason: "operator plan", Plan: "a plan"})
+		return st.AttachTaskPlanCommand(ctx, lease, AttachPlanRequest{Pause: true, TaskID: id, RequestID: requestID, Reason: "operator plan", Plan: "a plan"})
 	})
 }
 
@@ -196,7 +196,7 @@ func TestPlanActAtomicStage(t *testing.T) {
 	// The copy leaves most of the store empty, so an accepted act installs the
 	// collections that it writes and no other.
 	t.Run("install", func(t *testing.T) {
-		written := []string{"events", "jobs", "lineage", "nextEventID", "riskOrders", "setupChanges", "specs", "taskActivity", "tasks", "workOrders"}
+		written := []string{"events", "interventions", "jobs", "lineage", "nextEventID", "riskOrders", "setupChanges", "specs", "taskActivity", "tasks", "workOrders"}
 		for name, act := range map[string]func(context.Context, Backend, string) error{
 			"attach": func(ctx context.Context, st Backend, id string) error {
 				_, err := planActAtomicAttach(ctx, st, id, "install")
