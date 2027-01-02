@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -466,10 +467,57 @@ func planDecisionEqual(decision core.Decision, body map[string]any) bool {
 		value, _ := body[name].(string)
 		return strings.TrimSpace(value)
 	}
+	if summary, scoped := body["summary"].(string); scoped && strings.TrimSpace(decision.Summary) != strings.TrimSpace(summary) {
+		return false
+	}
 	return strings.TrimSpace(decision.Statement) == field("statement") &&
 		strings.TrimSpace(decision.Context) == field("context") &&
 		strings.TrimSpace(decision.AlternativesRejected) == field("alternatives_rejected") &&
-		strings.TrimSpace(decision.Supersedes) == field("supersedes")
+		strings.TrimSpace(decision.Supersedes) == field("supersedes") &&
+		planDecisionLinksEqual(decision, body)
+}
+
+// planDecisionLinksEqual compares the links that push sent with the links the
+// factory holds. A request without links matches only a decision without
+// links, so a retry never adopts a decision whose scope differs in either
+// direction. The factory stores links normalized, so only order and repeats
+// are set aside here. The live record is not normalized as new input, because
+// the defaults of a live read would make an old decision look linked.
+func planDecisionLinksEqual(decision core.Decision, body map[string]any) bool {
+	sentIDs, _ := body["requirement_ids"].([]any)
+	var sent []string
+	for _, value := range sentIDs {
+		id, _ := value.(string)
+		sent = append(sent, id)
+	}
+	if !slices.Equal(planSortedSet(sent), planSortedSet(decision.RequirementIDs)) {
+		return false
+	}
+	sentScopes, _ := body["governs"].([]any)
+	sentPaths := map[string][]string{}
+	for _, value := range sentScopes {
+		scope, _ := value.(map[string]any)
+		repository, _ := scope["repository"].(string)
+		paths, _ := scope["paths"].([]any)
+		for _, path := range paths {
+			text, _ := path.(string)
+			sentPaths[repository] = append(sentPaths[repository], text)
+		}
+	}
+	heldPaths := map[string][]string{}
+	for _, scope := range decision.Governs {
+		heldPaths[scope.Repository] = append(heldPaths[scope.Repository], scope.Paths...)
+	}
+	return maps.EqualFunc(sentPaths, heldPaths, func(a, b []string) bool {
+		return slices.Equal(planSortedSet(a), planSortedSet(b))
+	})
+}
+
+// planSortedSet returns values sorted and without repeats, as a new slice.
+func planSortedSet(values []string) []string {
+	result := slices.Clone(values)
+	slices.Sort(result)
+	return slices.Compact(result)
 }
 
 // planIntakeKey is the task intake key `plan:<draft_id>:<item-id>:<digest>`

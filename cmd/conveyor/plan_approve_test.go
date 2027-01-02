@@ -464,3 +464,93 @@ func TestPlanStatusFields(t *testing.T) {
 		t.Fatalf("broken item: %v\n%s", err, out)
 	}
 }
+
+// A linked decision sends a derived summary and its normalized links, and its
+// digest covers them. An unlinked decision sends neither, so its request and
+// digest stay as they were.
+func TestPlanDecisionLinkRequestAndDigest(t *testing.T) {
+	root := newPlanFixture(t)
+	const statement = "Check drafts in the CLI, as req-demo REQ-1 requires."
+	write := func(name, links string) {
+		writePlanFile(t, root, "decisions/"+name+".yaml", planFixtureDecision+links)
+	}
+	write("linked", "requirement_ids: [req-demo, ' req-b ']\ngoverns:\n  - repository: conveyor\n    paths: [internal/**, cmd/*.go]\n  - repository: other\n    paths: [src/**]\n")
+	write("same", "requirement_ids: [req-b, req-demo, req-b]\ngoverns:\n  - repository: other\n    paths: [src/**]\n  - repository: conveyor\n    paths: [cmd/*.go]\n  - repository: ' conveyor'\n    paths: [internal/**, cmd/*.go]\n")
+	write("path", "requirement_ids: [req-demo, req-b]\ngoverns:\n  - repository: conveyor\n    paths: [internal/**, cmd/**]\n  - repository: other\n    paths: [src/**]\n")
+	write("repository", "requirement_ids: [req-demo, req-b]\ngoverns:\n  - repository: conveyor\n    paths: [internal/**, cmd/*.go, src/**]\n")
+	write("requirement", "requirement_ids: [req-demo, req-c]\ngoverns:\n  - repository: conveyor\n    paths: [internal/**, cmd/*.go]\n  - repository: other\n    paths: [src/**]\n")
+	write("requirement-only", "requirement_ids: [req-demo]\n")
+	write("broken", "governs:\n  - repository: conveyor\n    paths: [../x]\n")
+	draft := readPlanFixture(t, root)
+	build := func(id string) PlanItemRequest {
+		t.Helper()
+		request, err := BuildPlanItemRequest(draft.Item(id)[0])
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		return request
+	}
+	digest := func(id string) string {
+		t.Helper()
+		value, err := PlanItemDigest(draft.Item(id)[0])
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		return value
+	}
+
+	want := map[string]any{
+		"id": "draft:dec/linked", "statement": statement, "context": "req-demo AC-1.1 needs an offline check.",
+		"alternatives_rejected": "A server-side check was rejected.", "summary": statement,
+		"requirement_ids": []any{"req-b", "req-demo"},
+		"governs": []any{
+			map[string]any{"repository": "conveyor", "paths": []any{"cmd/*.go", "internal/**"}},
+			map[string]any{"repository": "other", "paths": []any{"src/**"}},
+		},
+	}
+	if got := build("draft:dec/linked").Body; !reflect.DeepEqual(got, want) {
+		t.Fatalf("linked body = %#v\nwant %#v", got, want)
+	}
+	if got := build("draft:dec/requirement-only").Body; got["governs"] != nil || !reflect.DeepEqual(got["requirement_ids"], []any{"req-demo"}) || got["summary"] != statement {
+		t.Fatalf("requirement-only body = %#v", got)
+	}
+	for _, name := range []string{"summary", "requirement_ids", "governs"} {
+		if _, sent := build("draft:dec/use-cli").Body[name]; sent {
+			t.Fatalf("an unlinked decision sends %s", name)
+		}
+	}
+
+	// Equal normalized links give one digest, and each real change gives
+	// another.
+	linked := digest("draft:dec/linked")
+	sameBody := build("draft:dec/same").Body
+	sameBody["id"] = "draft:dec/linked"
+	if !reflect.DeepEqual(sameBody, want) {
+		t.Fatalf("equivalent links normalize to %#v", sameBody)
+	}
+	same := draft.Item("draft:dec/same")[0]
+	same.ID = "draft:dec/linked"
+	if value, err := PlanItemDigest(same); err != nil || value != linked {
+		t.Fatalf("equivalent links digest %s, %v; want %s", value, err, linked)
+	}
+	for _, id := range []string{"draft:dec/path", "draft:dec/repository", "draft:dec/requirement"} {
+		changed := draft.Item(id)[0]
+		changed.ID = "draft:dec/linked"
+		if value, err := PlanItemDigest(changed); err != nil || value == linked {
+			t.Fatalf("%s digest %s, %v; want a digest other than %s", id, value, err, linked)
+		}
+	}
+	unlinked := draft.Item("draft:dec/use-cli")[0]
+	unlinked.ID = "draft:dec/linked"
+	if value, err := PlanItemDigest(unlinked); err != nil || value == linked {
+		t.Fatalf("removing the links kept digest %s, %v", value, err)
+	}
+
+	// Links the factory would refuse give no request and no digest.
+	if _, err := BuildPlanItemRequest(draft.Item("draft:dec/broken")[0]); err == nil || !strings.Contains(err.Error(), "must be repository-relative") {
+		t.Fatalf("broken links built a request: %v", err)
+	}
+	if _, err := PlanItemDigest(draft.Item("draft:dec/broken")[0]); err == nil {
+		t.Fatal("broken links have a digest")
+	}
+}

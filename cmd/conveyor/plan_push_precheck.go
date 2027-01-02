@@ -152,6 +152,11 @@ func (p *planPusher) checkEarlierLayers(ctx context.Context, rank int) error {
 				cited[id] = true
 			}
 		}
+		for _, id := range planDecisionLinkedRequirements(item) {
+			if _, ok := earlierByID[id]; ok {
+				cited[id] = true
+			}
+		}
 		if item.Kind == PlanKindDecision {
 			if supersedes, present, err := planSupersedes(item.Decision.Supersedes); err == nil && present {
 				if _, ok := earlierByID[supersedes]; ok {
@@ -189,6 +194,22 @@ func (p *planPusher) checkEarlierLayers(ctx context.Context, rank int) error {
 	return nil
 }
 
+// planDecisionLinkedRequirements returns the normalized requirement IDs that a
+// decision item links. A linked requirement must be confirmed before the
+// decision posts, as a cited one must, also when no prose names it. An item
+// whose links fail normalization returns none, because building its request
+// fails first.
+func planDecisionLinkedRequirements(item PlanItem) []string {
+	if item.Kind != PlanKindDecision || !item.Decision.linked() {
+		return nil
+	}
+	record, err := planDecisionRecord(item)
+	if err != nil {
+		return nil
+	}
+	return record.RequirementIDs
+}
+
 // checkCitations applies AC-3.2 to one item that will post: every
 // requirement, decision, and System Design document it cites outside the
 // requested layer is confirmed on the server. Draft items of earlier layers
@@ -208,8 +229,15 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 		return err
 	}
 	draftIDs := map[string]bool{}
+	// draftRequirements holds the draft's requirement items, which the
+	// earlier-layer check covers. Another draft item with a cited
+	// requirement's ID is no requirement, so the server must hold that ID.
+	draftRequirements := map[string]bool{}
 	for _, other := range p.draft.Items {
 		draftIDs[other.ID] = true
+		if other.Kind == PlanKindRequirement {
+			draftRequirements[other.ID] = true
+		}
 	}
 
 	var citedRequirements []string
@@ -219,9 +247,10 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 		}
 	}
 	citedRequirements = append(citedRequirements, item.Task.RequirementIDs...)
+	citedRequirements = append(citedRequirements, planDecisionLinkedRequirements(item)...)
 	citedRequirements = append(citedRequirements, planHeldTokens(text, planSortedKeys(requirements))...)
 	for _, id := range planUnique(citedRequirements) {
-		if draftIDs[id] {
+		if draftRequirements[id] {
 			continue
 		}
 		requirement, held := requirements[id]

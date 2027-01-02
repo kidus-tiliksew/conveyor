@@ -692,8 +692,17 @@ func (p *planPusher) post(ctx context.Context, entry *planPushEntry) (bool, erro
 		// not resolved as a citation.
 		request.Body = maps.Clone(request.Body)
 		delete(request.Body, "id")
+		// A linked decision's summary is a shortened copy of its statement.
+		// The cut can split a draft-local ID, so the summary is derived again
+		// from the statement after its IDs are replaced, never replaced in
+		// place. The approved body and digest keep the local summary.
+		delete(request.Body, "summary")
 	}
 	body, unresolved := p.sendBody(request)
+	if _, linked := entry.Request.Body["summary"]; linked && entry.Item.Kind == PlanKindDecision {
+		statement, _ := body["statement"].(string)
+		body["summary"] = core.DecisionSummary(statement)
+	}
 	if len(unresolved) > 0 && !p.opts.DryRun {
 		return false, fmt.Errorf("plan push: %s: cites %s, which has no server ID yet; nothing posted for this item", entry.Item.ID, strings.Join(unresolved, ", "))
 	}

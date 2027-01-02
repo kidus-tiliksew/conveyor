@@ -96,6 +96,17 @@ type PlanDecisionFields struct {
 	Context              string
 	AlternativesRejected string
 	Supersedes           *yaml.Node
+	// RequirementIDs and Governs are the links the item states, as written.
+	// Nil means the item does not state the field, so the decision keeps the
+	// request and digest it had before links. A stated empty list is not nil,
+	// and check refuses a stated field that links nothing.
+	RequirementIDs []string
+	Governs        []core.GovernedScope
+}
+
+// linked reports whether the item states either link field.
+func (f PlanDecisionFields) linked() bool {
+	return f.RequirementIDs != nil || f.Governs != nil
 }
 
 // PlanTaskFields holds a task item's front matter and its optional plan
@@ -257,6 +268,17 @@ type planDecisionFile struct {
 	Context              string    `yaml:"context"`
 	AlternativesRejected string    `yaml:"alternatives_rejected"`
 	Supersedes           yaml.Node `yaml:"supersedes"`
+	// The link fields are nodes so a stated null or a value of another shape
+	// is refused and never reads as an omitted field.
+	RequirementIDs yaml.Node `yaml:"requirement_ids"`
+	Governs        yaml.Node `yaml:"governs"`
+}
+
+// planDecisionScopeField is one governs entry of a decision item. It names
+// the repository as the decision API does, not as a design's fence does.
+type planDecisionScopeField struct {
+	Repository string   `yaml:"repository"`
+	Paths      []string `yaml:"paths"`
 }
 
 // ReadPlanDraft reads the LP-2 layout under dir. Item-level problems become
@@ -535,7 +557,112 @@ func parsePlanDecisionItem(item *PlanItem, data []byte) error {
 		node := fields.Supersedes
 		item.Decision.Supersedes = &node
 	}
+	var err error
+	if item.Decision.RequirementIDs, err = planDecisionRequirementIDs(fields.RequirementIDs); err != nil {
+		return fmt.Errorf("decision YAML: %w", err)
+	}
+	if item.Decision.Governs, err = planDecisionGoverns(fields.Governs); err != nil {
+		return fmt.Errorf("decision YAML: %w", err)
+	}
 	return nil
+}
+
+// planDecisionRequirementIDs reads a stated requirement_ids list as written.
+// The factory's own rules trim and check each ID later.
+func planDecisionRequirementIDs(node yaml.Node) ([]string, error) {
+	if node.Kind == 0 {
+		return nil, nil
+	}
+	if node.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("requirement_ids must be a list of requirement document IDs")
+	}
+	ids := make([]string, 0, len(node.Content))
+	for _, entry := range node.Content {
+		if entry.Kind != yaml.ScalarNode || entry.ShortTag() != "!!str" {
+			return nil, fmt.Errorf("each requirement_ids entry must be one requirement document ID")
+		}
+		ids = append(ids, entry.Value)
+	}
+	return ids, nil
+}
+
+// planDecisionGoverns reads a stated governs list as written. Each entry is a
+// mapping of repository and paths, and any other key is refused, because a
+// misspelled key would otherwise drop a link without a word.
+func planDecisionGoverns(node yaml.Node) ([]core.GovernedScope, error) {
+	if node.Kind == 0 {
+		return nil, nil
+	}
+	if node.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("governs must be a list of entries with repository and paths")
+	}
+	scopes := make([]core.GovernedScope, 0, len(node.Content))
+	for index, entry := range node.Content {
+		if entry.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("governs entry %d must be a mapping with repository and paths", index+1)
+		}
+		seen := map[string]bool{}
+		for key := 0; key+1 < len(entry.Content); key += 2 {
+			name := entry.Content[key].Value
+			if name != "repository" && name != "paths" {
+				return nil, fmt.Errorf("governs entry %d has unknown field %q; use repository and paths", index+1, name)
+			}
+			if seen[name] {
+				return nil, fmt.Errorf("governs entry %d states %s twice", index+1, name)
+			}
+			seen[name] = true
+			value := entry.Content[key+1]
+			switch {
+			case name == "repository" && (value.Kind != yaml.ScalarNode || value.ShortTag() != "!!str"):
+				return nil, fmt.Errorf("governs entry %d: repository must be one repository name", index+1)
+			case name == "paths" && value.Kind != yaml.SequenceNode:
+				return nil, fmt.Errorf("governs entry %d: paths must be a list of path globs", index+1)
+			case name == "paths" && slices.ContainsFunc(value.Content, func(path *yaml.Node) bool {
+				return path.Kind != yaml.ScalarNode || path.ShortTag() != "!!str"
+			}):
+				return nil, fmt.Errorf("governs entry %d: each path must be one path glob", index+1)
+			}
+		}
+		var field planDecisionScopeField
+		if err := entry.Decode(&field); err != nil {
+			return nil, fmt.Errorf("governs entry %d: %w", index+1, err)
+		}
+		scopes = append(scopes, core.GovernedScope{Repository: field.Repository, Paths: field.Paths})
+	}
+	return scopes, nil
+}
+
+// planDecisionRecord returns the decision that the factory would record for
+// a decision item. An item without link fields is the decision that drafts
+// have always sent: it has no summary, and the check validates its text. An
+// item with links goes through the factory's own normalization, so check,
+// digest, and push judge the links by the server's rules for requirement IDs
+// and path globs. The summary is derived from the statement, as the factory
+// does for a decision that has none, because the server refuses links
+// without one.
+func planDecisionRecord(item PlanItem) (core.Decision, error) {
+	decision := core.Decision{
+		Statement:            item.Decision.Statement,
+		Context:              item.Decision.Context,
+		AlternativesRejected: item.Decision.AlternativesRejected,
+		Origin:               core.DecisionOriginOperator,
+	}
+	if !item.Decision.linked() {
+		return decision, nil
+	}
+	decision.Summary = core.DecisionSummary(decision.Statement)
+	decision.RequirementIDs = slices.Clone(item.Decision.RequirementIDs)
+	decision.Governs = slices.Clone(item.Decision.Governs)
+	return core.NormalizeDecision(decision)
+}
+
+// planGovernsList renders normalized scopes as the decision API's JSON shape.
+func planGovernsList(scopes []core.GovernedScope) []any {
+	result := make([]any, 0, len(scopes))
+	for _, scope := range scopes {
+		result = append(result, map[string]any{"repository": scope.Repository, "paths": planStringList(scope.Paths)})
+	}
+	return result
 }
 
 func parsePlanTaskItem(item *PlanItem, data []byte) error {
@@ -737,6 +864,22 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 		}
 		if present {
 			body["supersedes"] = supersedes
+		}
+		// The summary and links travel only when the item states a link, so
+		// every other item keeps the request and digest it had before links.
+		// They travel normalized, so equal links give an equal digest.
+		if item.Decision.linked() {
+			record, err := planDecisionRecord(item)
+			if err != nil {
+				return PlanItemRequest{}, fmt.Errorf("%s: %w", item.ID, err)
+			}
+			body["summary"] = record.Summary
+			if len(record.RequirementIDs) > 0 {
+				body["requirement_ids"] = planStringList(record.RequirementIDs)
+			}
+			if len(record.Governs) > 0 {
+				body["governs"] = planGovernsList(record.Governs)
+			}
 		}
 		return PlanItemRequest{Method: "POST", Path: "/v1/decisions", Body: body}, nil
 	case PlanKindTask:
