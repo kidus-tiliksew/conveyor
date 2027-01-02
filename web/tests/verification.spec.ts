@@ -525,6 +525,18 @@ async function fixture(
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
 
+const verificationRoot = '/v1/tasks/verification-fixture/verification'
+const resultCollections = ['attempts', 'assertions', 'selections', 'publications', 'evidence']
+
+// How many times each of a run's five result collections was read, in the
+// order of resultCollections.
+function collectionReads(counts: Map<string, number>, contextId: string) {
+  return resultCollections.map(
+    (collection) => counts.get(`${verificationRoot}/contexts/${contextId}/${collection}`) ?? 0,
+  )
+}
+const unread = [0, 0, 0, 0, 0]
+
 // With CONVEYOR_VISUAL_CHECK_DIR set, saves one verify card at one width
 // outside the checkout once layout settles, and checks that the page does not
 // scroll sideways (AGENTS.md, UI changes). Without it, the case runs unchanged.
@@ -581,14 +593,27 @@ async function expectVerificationEntry(page: Page, width: number) {
   await expect(superseded.getByRole('region', { name: 'Preview links' })).toHaveCount(0)
   await expect(entry).not.toContainText('hunter2')
   if (width > 1000) await captureWidths(page, 'preview-links-verification', previews)
-  await expect(superseded.filter({ hasText: `at ${'b'.repeat(7)}` })).toBeVisible()
-  await expect(superseded.filter({ hasText: `at ${'c'.repeat(7)}` })).toBeVisible()
+  const historicalEntry = superseded.filter({ hasText: `at ${'b'.repeat(7)}` })
+  const oldestEntry = superseded.filter({ hasText: `at ${'c'.repeat(7)}` })
+  await expect(historicalEntry).toBeVisible()
+  await expect(oldestEntry).toBeVisible()
+  // An earlier run keeps its outcome in its header and reads none of its
+  // results until a person opens it. The current run has read all of its own.
+  const root = verificationRoot
+  const resultReads = (contextId: string) => collectionReads(counts, contextId)
+  await expect(historicalEntry).toContainText('Failed')
+  await expect(oldestEntry).toContainText('Failed')
+  await expect(superseded.getByText('Show results', { exact: true })).toHaveCount(2)
+  await expect.poll(() => resultReads('current').every((reads) => reads > 0)).toBe(true)
+  expect(resultReads('historical')).toEqual(unread)
+  expect(resultReads('oldest')).toEqual(unread)
+  if (width > 1000)
+    for (const shot of [375, 1366]) await captureVerifyCard(page, historicalEntry, 'superseded-folded', shot)
   // Retained screenshots are the first thing shown; the strip reads the
   // bounded evidence list and each capture on its own.
   const strip = entry.getByRole('list', { name: 'Retained screenshots' })
   await expect(strip.getByRole('img')).toHaveCount(1)
   await expect(strip.getByRole('img')).toHaveAttribute('alt', /Integrations page/)
-  const root = '/v1/tasks/verification-fixture/verification'
   expect(counts.get(`${root}/contexts/current/evidence/cap-1/artifacts/shot-1`)).toBeTruthy()
   expect(counts.get(`${root}/contexts/current/evidence/e1`)).toBeUndefined()
   expect(counts.get(`${root}/contexts/current/evidence/assert-required`)).toBeUndefined()
@@ -629,6 +654,20 @@ async function expectVerificationEntry(page: Page, width: number) {
   await entry.getByRole('button', { name: 'Open artifact (text/plain)', exact: true }).last().click()
   await expect(entry.getByLabel('Artifact content')).toContainText('Retained artifact content')
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  // Opening an earlier run reads its results and shows them. A link to a run
+  // opens that run by itself.
+  await historicalEntry.getByText('Show results', { exact: true }).click()
+  await expect(historicalEntry).toContainText('Verification failed')
+  await expect.poll(() => resultReads('historical').every((reads) => reads > 0)).toBe(true)
+  expect(resultReads('oldest')).toEqual(unread)
+  if (width > 1000)
+    for (const shot of [375, 1366]) await captureVerifyCard(page, historicalEntry, 'superseded-open', shot)
+  await page.evaluate(() => {
+    window.location.hash = 'verification-oldest'
+  })
+  await expect(oldestEntry).toContainText('Verification failed')
+  await expect.poll(() => resultReads('oldest').every((reads) => reads > 0)).toBe(true)
+  await expect(oldestEntry.getByText('Hide results', { exact: true })).toBeVisible()
 }
 
 test('verification entry, folds and history at 1366px', async ({ page }) => {
@@ -637,6 +676,28 @@ test('verification entry, folds and history at 1366px', async ({ page }) => {
 
 test('verification entry, folds and history at 390px', async ({ page }) => {
   await expectVerificationEntry(page, 390)
+})
+
+// The task sheet shows the current run open and the earlier runs folded, and
+// a person opens one. Each state is pictured at a phone width and a desktop
+// width, and every run attaches the pictures to its report.
+test('task sheet folds earlier verification runs and opens one on request', async ({ page }) => {
+  await fixture(page)
+  await page.goto('/w/demo/tasks/verification-fixture')
+  const sheet = page.getByRole('dialog', { name: 'Task detail' })
+  const runs = sheet
+    .getByRole('list')
+    .filter({ has: entries(page) })
+    .first()
+  await expect(entries(page).filter({ hasText: 'Verification passed' })).toBeVisible()
+  await expect(sheet.getByText('Show results', { exact: true })).toHaveCount(2)
+  await captureWidths(page, 'sheet-verification-runs-folded', runs, 1600)
+  await entries(page)
+    .filter({ hasText: `at ${'b'.repeat(7)}` })
+    .getByText('Show results', { exact: true })
+    .click()
+  await expect(entries(page).filter({ hasText: 'Verification failed' })).toHaveCount(1)
+  await captureWidths(page, 'sheet-verification-runs-open', runs, 1600)
 })
 
 // req-task-lifecycle-and-queue REQ-8, AC-8.2; component-task-lifecycle
@@ -964,7 +1025,7 @@ test('the merge gate keeps a failed verification read apart from a missing verif
       const retried = answerGate()
       let failing = true
       let failures = 0
-      await fixture(page, {
+      const { counts } = await fixture(page, {
         review: true,
         verification: async (route, url) => {
           if (!url.pathname.endsWith('/verification')) return false
@@ -1042,6 +1103,26 @@ test('the merge gate keeps a failed verification read apart from a missing verif
       }
       await expect(gate).toContainText(row.after)
       await expect(alert).toHaveCount(0)
+      if (row.current !== '') return
+      // No run covers the head under review, so the summary names no current
+      // run. Both earlier runs still keep their results folded and unread
+      // until a person opens each one.
+      const historicalRun = entries(page).filter({ hasText: `at ${'b'.repeat(7)}` })
+      await expect(older).toBeVisible()
+      for (const run of [historicalRun, older]) {
+        await expect(run).toContainText('superseded by a later revision')
+        await expect(run.getByText('Show results', { exact: true })).toBeVisible()
+      }
+      expect(collectionReads(counts, 'historical')).toEqual(unread)
+      expect(collectionReads(counts, 'oldest')).toEqual(unread)
+      await captureVerifyCard(page, historicalRun, 'no-current-folded', 1366)
+      await captureVerifyCard(page, historicalRun, 'no-current-folded', 375)
+      await historicalRun.getByText('Show results', { exact: true }).click()
+      await expect(historicalRun).toContainText('Verification failed')
+      await expect.poll(() => collectionReads(counts, 'historical').every((reads) => reads > 0)).toBe(true)
+      expect(collectionReads(counts, 'oldest')).toEqual(unread)
+      await older.getByText('Show results', { exact: true }).click()
+      await expect.poll(() => collectionReads(counts, 'oldest').every((reads) => reads > 0)).toBe(true)
     })
   }
 })

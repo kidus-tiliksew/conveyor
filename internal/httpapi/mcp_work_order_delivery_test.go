@@ -1732,3 +1732,188 @@ func TestCitedReviewDiffRefusal(t *testing.T) {
 		})
 	}
 }
+
+// submittedNotes returns the submission_notes recorded on the order's
+// submitted work_order.updated event, and whether the key is present.
+func submittedNotes(t *testing.T, h *implementerEvidenceHarness, order evidenceOrder) (string, bool) {
+	t.Helper()
+	events, err := h.st.ListCompactEvents(h.ctx, order.task)
+	requireOKHTTP(t, err)
+	for _, event := range events {
+		var payload map[string]json.RawMessage
+		if event.Kind != "work_order.updated" || json.Unmarshal(event.Payload, &payload) != nil || string(payload["id"]) != strconv.Quote(order.id) || string(payload["state"]) != `"submitted"` {
+			continue
+		}
+		raw, present := payload["submission_notes"]
+		var notes string
+		if present && json.Unmarshal(raw, &notes) != nil {
+			t.Fatalf("submission_notes=%s", raw)
+		}
+		return notes, present
+	}
+	t.Fatalf("order %s has no submitted event", order.id)
+	return "", false
+}
+
+// MCP submit_for_review and the REST submit route accept optional
+// submission_notes, store them with the submission, and write the old event
+// shape when the notes are omitted. A non-string value, oversized notes, and
+// notes with governance_preview are refused before any write.
+func TestSubmitForReviewSubmissionNotesTransports(t *testing.T) {
+	h := newImplementerEvidenceHarness(t)
+	args := func(order evidenceOrder, extra map[string]any) map[string]any {
+		values := map[string]any{"workspace_id": "demo", "work_order_id": order.id, "session_id": order.session, "head_sha": evidenceHead}
+		for key, value := range extra {
+			values[key] = value
+		}
+		return values
+	}
+	rest := func(order evidenceOrder, extra map[string]any) (int, string) {
+		t.Helper()
+		request := map[string]any{"session_id": order.session, "head_sha": evidenceHead}
+		for key, value := range extra {
+			request[key] = value
+		}
+		body, err := json.Marshal(request)
+		requireOKHTTP(t, err)
+		call := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+order.id+"/submit-for-review", bytes.NewReader(body))
+		call.Header.Set("Authorization", "Bearer "+evidenceOwner)
+		call.Header.Set("X-Workspace-ID", "demo")
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, call)
+		return response.Code, response.Body.String()
+	}
+
+	refused := h.implement(t)
+	for name, extra := range map[string]map[string]any{
+		"preview_notes":             {"governance_preview": true, "submission_notes": "Notes for the preview."},
+		"submission_notes_type":     {"submission_notes": map[string]any{"text": "notes"}},
+		"submission_notes_too_long": {"submission_notes": strings.Repeat("n", store.MaxSubmissionNotesBytes+1)},
+	} {
+		text, isError := mcpToolCall(t, h.handler, evidenceOwner, "submit_for_review", args(refused, extra))
+		if !isError || !strings.Contains(text, name) {
+			t.Fatalf("MCP %s: isError=%t text=%s", name, isError, text)
+		}
+		if code, body := rest(refused, extra); code < 400 || code >= 500 || !strings.Contains(body, name) {
+			t.Fatalf("REST %s: status=%d body=%s", name, code, body)
+		}
+	}
+	if stored, err := h.st.GetWorkOrder(h.ctx, refused.id); err != nil || stored.State != core.WorkOrderClaimed {
+		t.Fatalf("refused notes left order %s err=%v", stored.State, err)
+	}
+
+	notes := "Done criteria:\n1. MCP stores notes.\n2. REST stores notes."
+	viaMCP := h.implement(t)
+	if text, isError := mcpToolCall(t, h.handler, evidenceOwner, "submit_for_review", args(viaMCP, map[string]any{"submission_notes": "  " + notes + "\n"})); isError {
+		t.Fatalf("MCP submission: %s", text)
+	}
+	if got, present := submittedNotes(t, h, viaMCP); !present || got != notes {
+		t.Fatalf("MCP notes=%q present=%t", got, present)
+	}
+	viaREST := h.implement(t)
+	if code, body := rest(viaREST, map[string]any{"submission_notes": notes}); code != http.StatusOK {
+		t.Fatalf("REST submission: status=%d body=%s", code, body)
+	}
+	if got, present := submittedNotes(t, h, viaREST); !present || got != notes {
+		t.Fatalf("REST notes=%q present=%t", got, present)
+	}
+	for name, extra := range map[string]map[string]any{"omitted": nil, "null": {"submission_notes": nil}} {
+		order := h.implement(t)
+		if code, body := rest(order, extra); code != http.StatusOK {
+			t.Fatalf("REST %s: status=%d body=%s", name, code, body)
+		}
+		if got, present := submittedNotes(t, h, order); present {
+			t.Fatalf("REST %s recorded notes %q", name, got)
+		}
+	}
+}
+
+// rawNotesCall sends a submit_for_review body whose submission_notes literal
+// is written byte for byte, so invalid bytes reach the server unchanged.
+// It returns the HTTP status and body.
+func rawNotesCall(t *testing.T, h *implementerEvidenceHarness, order evidenceOrder, mcp bool, literal []byte) (int, string) {
+	t.Helper()
+	fields := fmt.Sprintf(`"session_id":%q,"head_sha":%q,"workspace_id":"demo","work_order_id":%q,"submission_notes":`, order.session, evidenceHead, order.id)
+	var body []byte
+	path := "/v1/work-orders/" + order.id + "/submit-for-review"
+	if mcp {
+		body = append([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"submit_for_review","arguments":{`+fields), literal...)
+		body = append(body, []byte(`}}}`)...)
+		path = "/mcp"
+	} else {
+		body = append([]byte(`{`+fields), literal...)
+		body = append(body, '}')
+	}
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+evidenceOwner)
+	request.Header.Set("X-Workspace-ID", "demo")
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	return response.Code, response.Body.String()
+}
+
+// Invalid UTF-8 bytes and unpaired surrogate escapes inside the JSON
+// submission_notes string decode to U+FFFD, so both transports check the raw
+// literal first. A refused call leaves the order claimed and writes no
+// event. A U+FFFD that the client sent, as text or as an escape, is stored
+// unchanged.
+func TestSubmitForReviewRefusesRawInvalidNotes(t *testing.T) {
+	h := newImplementerEvidenceHarness(t)
+	for _, mcp := range []bool{true, false} {
+		transport := map[bool]string{true: "MCP", false: "REST"}[mcp]
+		refused := h.implement(t)
+		before, err := h.st.ListEvents(h.ctx, refused.task)
+		requireOKHTTP(t, err)
+		for name, literal := range map[string][]byte{
+			"invalid byte":    []byte("\"bad \xff byte\""),
+			"truncated rune":  []byte("\"cut \xe2\x82 rune\""),
+			"lone high":       []byte(`"high \ud800 alone"`),
+			"lone low":        []byte(`"low \udc00 alone"`),
+			"reversed pair":   []byte(`"\udc00\ud800"`),
+			"high then ascii": []byte(`"\ud83dx"`),
+		} {
+			code, body := rawNotesCall(t, h, refused, mcp, literal)
+			if !strings.Contains(body, "submission_notes_invalid") || (!mcp && (code < 400 || code >= 500)) {
+				t.Fatalf("%s %s: status=%d body=%s", transport, name, code, body)
+			}
+		}
+		after, err := h.st.ListEvents(h.ctx, refused.task)
+		requireOKHTTP(t, err)
+		stored, err := h.st.GetWorkOrder(h.ctx, refused.id)
+		requireOKHTTP(t, err)
+		if len(after) != len(before) || stored.State != core.WorkOrderClaimed || stored.HeadSHA != "" {
+			t.Fatalf("%s refused notes wrote %d events, order %s at %q", transport, len(after)-len(before), stored.State, stored.HeadSHA)
+		}
+
+		accepted := h.implement(t)
+		want := "kept \ufffd and \ufffd and \U0001F600"
+		if code, body := rawNotesCall(t, h, accepted, mcp, []byte(`"kept �`+` and \ufffd and \ud83d\ude00"`)); (!mcp && code != http.StatusOK) || strings.Contains(body, "submission_notes_invalid") || strings.Contains(body, `"isError":true`) {
+			t.Fatalf("%s valid notes: status=%d body=%s", transport, code, body)
+		}
+		if got, present := submittedNotes(t, h, accepted); !present || got != want {
+			t.Fatalf("%s valid notes=%q present=%t, want %q", transport, got, present, want)
+		}
+	}
+}
+
+// TestHasUnpairedSurrogateEscape checks the escape scan on its own, with
+// escaped backslashes that look like escapes but are not.
+func TestHasUnpairedSurrogateEscape(t *testing.T) {
+	for literal, want := range map[string]bool{
+		`"plain"`:                false,
+		`"\ud83d\ude00"`:         false,
+		`"\ufffd"`:               false,
+		`"\\ud800"`:              false,
+		`"\\\ud800"`:             true,
+		`"\ud800"`:               true,
+		`"\udfff"`:               true,
+		`"\ud800\u0041"`:         true,
+		`"\ud800\\udc00"`:        true,
+		`"\n\t\"\/\u00e9\ud800"`: true,
+		`"ok\u00e9"`:             false,
+	} {
+		if got := hasUnpairedSurrogateEscape([]byte(literal)); got != want {
+			t.Fatalf("hasUnpairedSurrogateEscape(%s)=%t, want %t", literal, got, want)
+		}
+	}
+}

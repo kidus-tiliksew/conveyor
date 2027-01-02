@@ -2485,13 +2485,13 @@ func (s *Store) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 }
 
 func (s *Store) updateWorkOrderCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
-	return s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, store.SubmissionReviewSeats{}, nil, commands...)
+	return s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, store.SubmissionReviewSeats{}, nil, "", commands...)
 }
 
 // updateWorkOrderSubmissionTx is the work-order update; only
 // SubmitImplementationCommand passes review seats (feature-review-seat-minimum
 // RS-4), and every other caller passes none.
-func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, lease taskops.TaskLease, order core.WorkOrder, seats store.SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
+func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, lease taskops.TaskLease, order core.WorkOrder, seats store.SubmissionReviewSeats, governance *core.SubmissionGovernanceResult, notes string, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
 	err = func() error {
 		taskID, err := workOrderTaskIDTx(ctx, tx, workspace(ctx), order.ID)
 		if err != nil {
@@ -2635,7 +2635,7 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 			declared := *seats.Declared
 			order.DeclaredReviewSeats = &declared
 		}
-		if err = insertEvent(ctx, q, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: store.SubmissionWorkOrderEventPayload(order, seats, governance)}); err != nil {
+		if err = insertEvent(ctx, q, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: store.SubmissionWorkOrderEventPayload(order, seats, governance, notes)}); err != nil {
 			return err
 		}
 		if current.State != core.WorkOrderCompleted && order.State == core.WorkOrderCompleted {

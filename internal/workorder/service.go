@@ -128,6 +128,13 @@ type Context struct {
 	// DEC-157(4)).
 	PullRequestDescriptionTruncated bool   `json:"pull_request_description_truncated"`
 	PullRequestDescriptionSHA256    string `json:"pull_request_description_sha256"`
+	// SubmissionNotes is the implementer's review handoff text recorded with
+	// the accepted submission of the head that a review or head-risk order
+	// judges. It is the implementer's claim, not evidence or a verdict, and
+	// like the pull request description it stays outside the
+	// context-freshness snapshot. An order of another stage, or a head
+	// submitted without notes, has no submission_notes key.
+	SubmissionNotes string `json:"submission_notes,omitempty"`
 	// RiskOrder is a risk order's subject, plan version or head paths and
 	// rules, and frozen tier table (req-risk-based-review AC-12.5;
 	// component-work-orders invariant 64).
@@ -1431,6 +1438,9 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	}
 	result.Diff, result.ReviewComparison, result.PullRequestDescription = review.diff, review.comparison, review.description
 	result.ChangeSummary = review.summary
+	if head, ok := submissionNotesHead(order, task, review, riskContract); ok {
+		result.SubmissionNotes = store.LatestSubmissionNotes(events, head)
+	}
 	ledger, ledgerErr := s.Store.ListTaskFindings(ctx, task.ID)
 	if ledgerErr != nil {
 		return Context{}, fmt.Errorf("list task findings: %w", ledgerErr)
@@ -1455,6 +1465,29 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		result.FindingLedger = ledger
 	}
 	return result, nil
+}
+
+// submissionNotesHead names the head whose submission notes an order
+// receives. A review order takes the head its comparison reads, then its own
+// head, then the task's reviewed head. A head-risk order takes its subject's
+// head. A plan-risk order and every other stage receive no notes, because
+// the notes describe one submitted change.
+func submissionNotesHead(order core.WorkOrder, task core.Task, review reviewMaterial, risk *RiskContract) (string, bool) {
+	switch order.Stage {
+	case core.StageReview:
+		if review.comparison != nil && review.comparison.HeadSHA != "" {
+			return review.comparison.HeadSHA, true
+		}
+		if order.HeadSHA != "" {
+			return order.HeadSHA, true
+		}
+		return task.ReviewedHeadSHA, true
+	case core.StageRisk:
+		if risk != nil && risk.Subject.HeadSHA != "" {
+			return risk.Subject.HeadSHA, true
+		}
+	}
+	return "", false
 }
 
 // deliveredPlanRiskTier returns the highest tier recorded for exactly the
