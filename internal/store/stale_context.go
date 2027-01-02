@@ -73,6 +73,12 @@ func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
 	case "task.created":
 		effect.SyncDecisions = true
 		return effect, true
+	case TaskEditedEvent:
+		// An edit can change the text, the repository, or the declared paths
+		// without any attachment event, so the decision sources follow it.
+		// Kept pins keep the decision they accepted, so drift stays.
+		effect.SyncDecisions = true
+		return effect, true
 	case "spec.version_created":
 		var payload struct {
 			Version int             `json:"version"`

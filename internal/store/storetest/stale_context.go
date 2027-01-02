@@ -29,6 +29,77 @@ func runStaleContext(t *testing.T, x Fixture) {
 	t.Run("ExpiredDeliveryClaim", func(t *testing.T) { runStaleContextExpiredClaim(t, x) })
 	t.Run("ConcurrentClaims", func(t *testing.T) { runStaleContextConcurrentClaims(t, x) })
 	t.Run("AcknowledgedSources", func(t *testing.T) { runStaleContextAcknowledgedSources(t, x) })
+	t.Run("EditedSources", func(t *testing.T) { runStaleContextEditedSources(t, x) })
+}
+
+// runStaleContextEditedSources proves that a task edit moves the decision
+// sources: an added citation is saved, a removed one is dropped, a changed
+// repository or declared path drops a decision that only that scope selected,
+// and an edit that changes none of them keeps the drift the task shows.
+func runStaleContextEditedSources(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	text := func(value string) *string { return &value }
+	edit := func(taskID string, request store.EditTaskRequest) {
+		t.Helper()
+		request.TaskID, request.RequestID, request.Reason = taskID, "stale-edit-"+core.NewTaskID(), "Adjust the task before work starts."
+		_, err := st.EditTaskCommand(ctx, request)
+		requireOK(t, err)
+	}
+	newTask := func(body string) string {
+		t.Helper()
+		id := createTask(t, st, ctx, x.Workspace, core.TaskQueued, core.StageTriage)
+		if body != "" {
+			edit(id, store.EditTaskRequest{Body: text(body)})
+		}
+		return id
+	}
+	added := confirmedDecision(t, st, ctx, "Stale edit added citation.", "")
+	removed := confirmedDecision(t, st, ctx, "Stale edit removed citation.", "")
+	kept := confirmedDecision(t, st, ctx, "Stale edit kept citation.", "")
+	pathDecision, err := st.ProposeDecision(ctx, core.Decision{Statement: "Stale edit path scope.", Summary: "Stale edit path scope.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator,
+		Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/staleedit/**"}}}})
+	requireOK(t, err)
+	pathDecision, err = st.ConfirmDecision(ctx, pathDecision.ID)
+	requireOK(t, err)
+
+	// An added citation is saved, so replacing it marks the task.
+	citing := newTask("Start.")
+	edit(citing, store.EditTaskRequest{Body: text("Follow " + added.ID + ".")})
+	if got := decisionPinSources(t, x, citing)[added.ID]; !reflect.DeepEqual(got, []string{store.StaleSourceText}) {
+		t.Fatalf("added citation sources = %v", got)
+	}
+	addedSuccessor := confirmedDecision(t, st, ctx, "Stale edit replaces the added citation.", added.ID)
+	requireStaleChanges(t, x, "after replacing an added citation", citing, []core.StaleContextChange{{Kind: core.StaleContextDecision, ID: added.ID, SupersededBy: addedSuccessor.ID, Reason: core.StaleContextReasonSuperseded}})
+
+	// A removed citation is dropped, so replacing it marks nothing.
+	uncited := newTask("Follow " + removed.ID + ".")
+	edit(uncited, store.EditTaskRequest{Body: text("No citation.")})
+	if _, ok := decisionPinSources(t, x, uncited)[removed.ID]; ok {
+		t.Fatal("a removed citation is still saved")
+	}
+	confirmedDecision(t, st, ctx, "Stale edit replaces the removed citation.", removed.ID)
+	requireStaleChanges(t, x, "after replacing a removed citation", uncited, nil)
+
+	// A declared path selects the path decision. Changing the path or the
+	// repository drops it.
+	for _, change := range []store.EditTaskRequest{{Body: text("Touches nothing now.")}, {Repo: text("app"), RepoBaseBranch: "main"}} {
+		scoped := newTask("Touches `internal/staleedit/handler.go`.")
+		if got := decisionPinSources(t, x, scoped)[pathDecision.ID]; !reflect.DeepEqual(got, []string{store.StaleSourceScope}) {
+			t.Fatalf("path scope sources = %v", got)
+		}
+		edit(scoped, change)
+		if _, ok := decisionPinSources(t, x, scoped)[pathDecision.ID]; ok {
+			t.Fatalf("an edit %+v kept the path decision", change)
+		}
+	}
+
+	// An edit that keeps the citation keeps the drift.
+	drifted := newTask("Follow " + kept.ID + ".")
+	keptSuccessor := confirmedDecision(t, st, ctx, "Stale edit replaces the kept citation.", kept.ID)
+	want := []core.StaleContextChange{{Kind: core.StaleContextDecision, ID: kept.ID, SupersededBy: keptSuccessor.ID, Reason: core.StaleContextReasonSuperseded}}
+	requireStaleChanges(t, x, "before an unrelated edit", drifted, want)
+	edit(drifted, store.EditTaskRequest{Title: text("A new title"), Body: text("Follow " + kept.ID + " and keep going.")})
+	requireStaleChanges(t, x, "after an unrelated edit", drifted, want)
 }
 
 // runStaleContextAcknowledgedSources proves that accepting a new design
