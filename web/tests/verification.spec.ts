@@ -525,6 +525,18 @@ async function fixture(
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
 
+const verificationRoot = '/v1/tasks/verification-fixture/verification'
+const resultCollections = ['attempts', 'assertions', 'selections', 'publications', 'evidence']
+
+// How many times each of a run's five result collections was read, in the
+// order of resultCollections.
+function collectionReads(counts: Map<string, number>, contextId: string) {
+  return resultCollections.map(
+    (collection) => counts.get(`${verificationRoot}/contexts/${contextId}/${collection}`) ?? 0,
+  )
+}
+const unread = [0, 0, 0, 0, 0]
+
 // With CONVEYOR_VISUAL_CHECK_DIR set, saves one verify card at one width
 // outside the checkout once layout settles, and checks that the page does not
 // scroll sideways (AGENTS.md, UI changes). Without it, the case runs unchanged.
@@ -587,16 +599,14 @@ async function expectVerificationEntry(page: Page, width: number) {
   await expect(oldestEntry).toBeVisible()
   // An earlier run keeps its outcome in its header and reads none of its
   // results until a person opens it. The current run has read all of its own.
-  const root = '/v1/tasks/verification-fixture/verification'
-  const collections = ['attempts', 'assertions', 'selections', 'publications', 'evidence']
-  const resultReads = (contextId: string) =>
-    collections.map((collection) => counts.get(`${root}/contexts/${contextId}/${collection}`) ?? 0)
+  const root = verificationRoot
+  const resultReads = (contextId: string) => collectionReads(counts, contextId)
   await expect(historicalEntry).toContainText('Failed')
   await expect(oldestEntry).toContainText('Failed')
   await expect(superseded.getByText('Show results', { exact: true })).toHaveCount(2)
   await expect.poll(() => resultReads('current').every((reads) => reads > 0)).toBe(true)
-  expect(resultReads('historical')).toEqual([0, 0, 0, 0, 0])
-  expect(resultReads('oldest')).toEqual([0, 0, 0, 0, 0])
+  expect(resultReads('historical')).toEqual(unread)
+  expect(resultReads('oldest')).toEqual(unread)
   if (width > 1000)
     for (const shot of [375, 1366]) await captureVerifyCard(page, historicalEntry, 'superseded-folded', shot)
   // Retained screenshots are the first thing shown; the strip reads the
@@ -649,7 +659,7 @@ async function expectVerificationEntry(page: Page, width: number) {
   await historicalEntry.getByText('Show results', { exact: true }).click()
   await expect(historicalEntry).toContainText('Verification failed')
   await expect.poll(() => resultReads('historical').every((reads) => reads > 0)).toBe(true)
-  expect(resultReads('oldest')).toEqual([0, 0, 0, 0, 0])
+  expect(resultReads('oldest')).toEqual(unread)
   if (width > 1000)
     for (const shot of [375, 1366]) await captureVerifyCard(page, historicalEntry, 'superseded-open', shot)
   await page.evaluate(() => {
@@ -1015,7 +1025,7 @@ test('the merge gate keeps a failed verification read apart from a missing verif
       const retried = answerGate()
       let failing = true
       let failures = 0
-      await fixture(page, {
+      const { counts } = await fixture(page, {
         review: true,
         verification: async (route, url) => {
           if (!url.pathname.endsWith('/verification')) return false
@@ -1093,6 +1103,26 @@ test('the merge gate keeps a failed verification read apart from a missing verif
       }
       await expect(gate).toContainText(row.after)
       await expect(alert).toHaveCount(0)
+      if (row.current !== '') return
+      // No run covers the head under review, so the summary names no current
+      // run. Both earlier runs still keep their results folded and unread
+      // until a person opens each one.
+      const historicalRun = entries(page).filter({ hasText: `at ${'b'.repeat(7)}` })
+      await expect(older).toBeVisible()
+      for (const run of [historicalRun, older]) {
+        await expect(run).toContainText('superseded by a later revision')
+        await expect(run.getByText('Show results', { exact: true })).toBeVisible()
+      }
+      expect(collectionReads(counts, 'historical')).toEqual(unread)
+      expect(collectionReads(counts, 'oldest')).toEqual(unread)
+      await captureVerifyCard(page, historicalRun, 'no-current-folded', 1366)
+      await captureVerifyCard(page, historicalRun, 'no-current-folded', 375)
+      await historicalRun.getByText('Show results', { exact: true }).click()
+      await expect(historicalRun).toContainText('Verification failed')
+      await expect.poll(() => collectionReads(counts, 'historical').every((reads) => reads > 0)).toBe(true)
+      expect(collectionReads(counts, 'oldest')).toEqual(unread)
+      await older.getByText('Show results', { exact: true }).click()
+      await expect.poll(() => collectionReads(counts, 'oldest').every((reads) => reads > 0)).toBe(true)
     })
   }
 })

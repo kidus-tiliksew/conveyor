@@ -138,6 +138,16 @@ export function VerificationEntry({
     contexts.find((candidate) => order && candidate.metadata.work_order_id === order.id) ??
     (order ? undefined : contexts.find((candidate) => candidate.id === first?.current_context_id))
   const superseded = Boolean(context && first?.current_context_id && context.id !== first.current_context_id)
+  // While no run covers the head under review, the summary names no current
+  // run. A run of an earlier revision is still history then, so it folds and
+  // says so like a replaced run.
+  const earlierRevision = Boolean(
+    context &&
+      !first?.current_context_id &&
+      first?.head_sha &&
+      context.metadata.source_sha &&
+      context.metadata.source_sha !== first.head_sha,
+  )
   // An older run's context may sit on a later summary page: keep paging
   // until this entry finds its own or the pages run out. A failed page stops
   // the paging, which would otherwise cancel the retry at the merge gate.
@@ -150,11 +160,14 @@ export function VerificationEntry({
   const anchor = context ? `verification-${context.id}` : undefined
   // A run that waits on a person stays open even after a later run replaced
   // it, because its grounds ask for an act.
-  const folded = superseded && outcome !== 'needs_operator'
+  const folded = (superseded || earlierRevision) && outcome !== 'needs_operator'
   return (
     <li className="relative pl-7" id={anchor}>
       {dotSlot?.(verificationDot(outcome))}
-      <article aria-label="Verification" className={cn('rounded-lg bg-surface', superseded && 'opacity-80')}>
+      <article
+        aria-label="Verification"
+        className={cn('rounded-lg bg-surface', (superseded || earlierRevision) && 'opacity-80')}
+      >
         <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
           <span className="text-sm font-semibold text-foreground">Verify</span>
           <Badge variant={badge.variant}>{badge.label}</Badge>
@@ -163,7 +176,9 @@ export function VerificationEntry({
               at {short(context.metadata.source_sha)}
             </span>
           )}
-          {superseded && <span className="text-[11px] text-faint">superseded by a later revision</span>}
+          {(superseded || earlierRevision) && (
+            <span className="text-[11px] text-faint">superseded by a later revision</span>
+          )}
           <time className="ml-auto text-[11px] text-faint">{absoluteTime(job.started_at ?? context?.at ?? '')}</time>
         </div>
         {summary.isPending && (
