@@ -997,8 +997,10 @@ interview read, the claim route reads only current confirmed requirements and
 designs and active decisions. It refuses `include_archived`,
 `include_history`, `kind` `reference`, and a search that names a `version`.
 Any other version, and a `local_id` that leads to text that is not active
-authority, reads as missing. A later snapshot page whose item has left active
-authority answers `snapshot unavailable: restart read`. A System Design read
+authority, reads as missing. A later snapshot page answers `snapshot
+unavailable: restart read` when one of its items has left active authority, or
+when one of its documents has a new current version. The same rule applies to
+`interview_id` reads. A System Design read
 on the claim route records one consultation for that claim.
 
 A verification tool needs `work_order_id`, `session_id`, and `client_token`

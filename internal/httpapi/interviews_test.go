@@ -876,3 +876,47 @@ func TestActiveCorpusSnapshotPageRestartsAfterNewConfirmation(t *testing.T) {
 		}
 	}
 }
+
+// A local_id on the Companion claim route that leads to an archived
+// replacement reads as missing. It never asks for the archive opt-in, which
+// that route refuses. A person's read keeps asking for the opt-in.
+//
+// case: req-companion-connections REQ-6
+func TestCompanionClaimLocalIDHidesArchivedReplacement(t *testing.T) {
+	h := newMCPForumHarness(t)
+	body := func(fields map[string]any) string {
+		encoded, _ := json.Marshal(fields)
+		return string(encoded)
+	}
+	const requirements = "/v1/requirements"
+	create := func(id, content string, fields map[string]any) {
+		t.Helper()
+		request := map[string]any{"id": id, "title": "Area " + id, "content": content}
+		for key, value := range fields {
+			request[key] = value
+		}
+		h.want(http.StatusCreated, h.operator(), http.MethodPost, requirements+"?workspace_id=alpha", body(request))
+	}
+	confirm := func(id, version string) {
+		t.Helper()
+		h.want(http.StatusOK, h.operator(), http.MethodPost, requirements+"/"+id+"/versions/"+version+"/confirm?workspace_id=alpha", "")
+	}
+	create("req-area", metadataLegacyContent, nil)
+	confirm("req-area", "1")
+	create("req-part", metadataStoryContent, map[string]any{"format": "story", "parent_id": "req-area"})
+	confirm("req-part", "1")
+	h.want(http.StatusCreated, h.operator(), http.MethodPost, requirements+"/req-area/versions?workspace_id=alpha", body(map[string]any{"content": metadataStoryContent, "format": "story",
+		"legacy_replacements": []any{map[string]any{"source_id": "REQ-1", "target_requirement_id": "req-area"}, map[string]any{"source_id": "REQ-2", "target_requirement_id": "req-part"}, map[string]any{"source_id": "AC-2.1", "target_requirement_id": "req-part", "target_criterion_id": "AC-1.1"}}}))
+	confirm("req-area", "2")
+	_, worker, order := h.companionClaimReader("Worker", "worker-session")
+	lookup := map[string]any{"workspace_id": "alpha", "kind": "requirement", "document_id": "req-area", "local_id": "REQ-2", "work_order_id": order.ID, "session_id": "worker-session"}
+	if got := h.mcpOK(worker, "get_document", lookup); got["items"].([]any)[0].(map[string]any)["resolution"].(map[string]any)["target_requirement_id"] != "req-part" {
+		t.Fatalf("active replacement = %v", got)
+	}
+	h.want(http.StatusOK, h.operator(), http.MethodPost, requirements+"/req-part/archive?workspace_id=alpha", `{"reason":"Old"}`)
+	if text := h.mcpRefused(worker, "get_document", lookup, store.ErrNotFound.Error()); strings.Contains(text, "include_archived") || strings.Contains(text, "req-part") {
+		t.Fatalf("the claim route asked for the archive opt-in: %q", text)
+	}
+	person := map[string]any{"workspace_id": "alpha", "kind": "requirement", "document_id": "req-area", "local_id": "REQ-2"}
+	h.mcpRefused(h.tokens[core.WorkspaceRoleViewer], "get_document", person, "include_archived")
+}
