@@ -222,6 +222,12 @@ var mergeDefaultCases = []mergeDefaultCase{
 	{"{default_plan_state: not_required, merge_approval: false}", "{spec_approval: false, merge_approval: false}", true, false, false, true},
 	{"{default_plan_state: not_required, merge_approval: true}", "{spec_approval: false, merge_approval: true}", true, true, true, true},
 	{"{default_plan_state: needed, spec_approval: true, merge_approval: false}", "{spec_approval: true, merge_approval: false}", false, false, false, false},
+	// A choice for Auto or Product-only mode leaves the Ask merge default as
+	// the block without it yields, even in an otherwise empty block.
+	{"{auto_merge_approval: true}", "{}", true, false, false, true},
+	{"{auto_plan_approval: true, product_only_merge_approval: true}", "{}", true, false, false, true},
+	{"{merge_approval: false, auto_merge_approval: true}", "{merge_approval: false}", true, false, false, true},
+	{"{merge_approval: true, auto_plan_approval: true}", "{merge_approval: true}", true, true, true, true},
 }
 
 // TestMergeDefaultIsUnchangedByThePlanStateKey proves the merge gate's default
@@ -326,25 +332,43 @@ func TestMergeDefaultIsUnchangedByThePlanStateKey(t *testing.T) {
 	}
 }
 
-// The Product-only choices are apart from the ordinary defaults: stating one
-// changes neither of those, on any load path.
-func TestProductOnlyApprovalsLeaveOrdinaryDefaults(t *testing.T) {
-	for _, execution := range []ExecutionPolicy{
-		{}, {ProductOnlyPlanApproval: true}, {ProductOnlyMergeApproval: true}, {ProductOnlyPlanApproval: true, ProductOnlyMergeApproval: true},
-	} {
+// The Auto and Product-only choices are apart from Ask's defaults: stating
+// any mix of them changes neither of those, and each one is stored and read
+// back alone, with an absent key meaning off.
+func TestModeApprovalsLeaveAskDefaults(t *testing.T) {
+	keys := []string{"auto_plan_approval", "auto_merge_approval", "product_only_plan_approval", "product_only_merge_approval"}
+	for mask := 0; mask < 1<<len(keys); mask++ {
+		on := func(i int) bool { return mask&(1<<i) != 0 }
+		execution := ExecutionPolicy{AutoPlanApproval: on(0), AutoMergeApproval: on(1), ProductOnlyPlanApproval: on(2), ProductOnlyMergeApproval: on(3)}
 		if !execution.mergeDefaultApplies() {
-			t.Errorf("%+v turned the ordinary merge approval default off", execution)
+			t.Errorf("%+v turned Ask's merge approval default off", execution)
 		}
-		if err := NormalizeDefaultPlanState(&execution); err != nil || execution.DefaultPlanState != DefaultPlanStateNeeded {
-			t.Errorf("%+v: err %v", execution, err)
+		normalized := execution
+		if err := NormalizeDefaultPlanState(&normalized); err != nil || normalized.DefaultPlanState != DefaultPlanStateNeeded {
+			t.Errorf("%+v: default plan state %q, err %v", execution, normalized.DefaultPlanState, err)
 		}
-	}
-	data, err := yaml.Marshal(ExecutionPolicy{ProductOnlyMergeApproval: true})
-	if err != nil || !strings.Contains(string(data), "product_only_merge_approval: true") || strings.Contains(string(data), "product_only_plan_approval") {
-		t.Fatalf("stored %s, err %v", data, err)
-	}
-	var stored ExecutionPolicy
-	if err := yaml.Unmarshal(data, &stored); err != nil || !stored.ProductOnlyMergeApproval || stored.ProductOnlyPlanApproval {
-		t.Fatalf("read back %+v, err %v", stored, err)
+		yamlData, err := yaml.Marshal(execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonData, err := json.Marshal(execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, key := range keys {
+			if strings.Contains(string(yamlData), key+": true") != on(i) || strings.Contains(string(yamlData), key+": false") {
+				t.Errorf("%+v stored YAML %s", execution, yamlData)
+			}
+			if strings.Contains(string(jsonData), `"`+key+`":true`) != on(i) || strings.Contains(string(jsonData), `"`+key+`":false`) {
+				t.Errorf("%+v stored JSON %s", execution, jsonData)
+			}
+		}
+		var fromYAML, fromJSON ExecutionPolicy
+		if err := yaml.Unmarshal(yamlData, &fromYAML); err != nil || fromYAML != execution {
+			t.Errorf("read back %+v from YAML, want %+v, err %v", fromYAML, execution, err)
+		}
+		if err := json.Unmarshal(jsonData, &fromJSON); err != nil || fromJSON != execution {
+			t.Errorf("read back %+v from JSON, want %+v, err %v", fromJSON, execution, err)
+		}
 	}
 }
