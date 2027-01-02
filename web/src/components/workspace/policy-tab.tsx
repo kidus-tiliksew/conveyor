@@ -305,11 +305,11 @@ function ApprovalCard({
     enabled: Boolean(workspace),
   }).data?.effective_mode
   const execution = draft.execution
-  // Off omits the key, as the server serves it, so a reverted draft reads as unchanged.
-  const setModeApproval = (key: ModeApprovalKey, checked: boolean) => {
-    const { [key]: _previous, ...rest } = execution
-    update({ execution: checked ? { ...rest, [key]: true } : rest })
-  }
+  // Off leaves the key undefined, which JSON drops, so a save omits it as the
+  // server serves it. The key also keeps its place, so a saved switch turned
+  // off and on again reads as unchanged.
+  const setModeApproval = (key: ModeApprovalKey, checked: boolean) =>
+    update({ execution: { ...execution, [key]: checked ? true : undefined } })
   const modeCell = (key: ModeApprovalKey): [boolean, (checked: boolean) => void] => [
     execution[key] ?? false,
     (checked) => setModeApproval(key, checked),

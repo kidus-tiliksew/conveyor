@@ -239,25 +239,39 @@ test('each Auto and Product-only approval is off by default and saves apart from
   }
 })
 
-// A refused save of one mode's switch keeps the edit in the draft and sends
-// every other mode's value unchanged.
-test('a refused approval save keeps the draft and changes no other mode', async ({ page }) => {
-  const saved = await mockReviewScopeAPIs(page, document, {
+// A saved switch turned off and on again leaves nothing to save, with the key
+// where the server serves it. A refused save of one mode's switch keeps the
+// edit in the draft and sends every other mode's value unchanged.
+test('a saved approval turned off and on reads unchanged, and a refused save changes no other mode', async ({
+  page,
+}) => {
+  const { implement_concurrency, ...ask } = document.execution
+  // The server writes a set Auto key before the concurrency fields.
+  const served = { ...document, execution: { ...ask, auto_merge_approval: true, implement_concurrency } }
+  const saved = await mockReviewScopeAPIs(page, served, {
     field: 'execution.auto_plan_approval',
     message: 'execution.auto_plan_approval cannot be saved',
   })
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
+  const unsaved = page.getByText('Unsaved changes', { exact: true })
+  const merge = page.getByRole('switch', { name: 'Merge approval in Auto', exact: true })
+  await expect(merge).toBeChecked()
+  await merge.click()
+  await expect(unsaved).toBeVisible()
+  await merge.click()
+  await expect(unsaved).toHaveCount(0)
+
   const plan = page.getByRole('switch', { name: 'Plan approval in Auto', exact: true })
   await plan.click()
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect.poll(() => saved().length).toBe(1)
-  expect((saved()[0] as { execution: unknown }).execution).toEqual({ ...document.execution, auto_plan_approval: true })
-  await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible()
+  expect((saved()[0] as { execution: unknown }).execution).toEqual({ ...served.execution, auto_plan_approval: true })
+  await expect(unsaved).toBeVisible()
   await expect(plan).toBeChecked()
-  for (const name of ['Plan approval in Ask', 'Merge approval in Ask'])
+  for (const name of ['Plan approval in Ask', 'Merge approval in Ask', 'Merge approval in Auto'])
     await expect(page.getByRole('switch', { name, exact: true })).toBeChecked()
-  for (const name of ['Merge approval in Auto', 'Plan approval in Product-only', 'Merge approval in Product-only'])
+  for (const name of ['Plan approval in Product-only', 'Merge approval in Product-only'])
     await expect(page.getByRole('switch', { name, exact: true })).not.toBeChecked()
 })
 
