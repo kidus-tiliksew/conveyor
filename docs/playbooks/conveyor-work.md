@@ -335,16 +335,24 @@ Before `conveyor submit`, check the evidence for the head you will submit:
 
 ### Answer repository review bots
 
-When the repository runs automated pull-request reviewers, such as CodeRabbit
-or a repository review bot, wait for their findings on the exact head before
-`conveyor submit`:
+If the repository uses review bots such as CodeRabbit, follow these steps
+before `conveyor submit`:
 
-1. Push the head and open its pull request so the reviewers run.
-2. Wait for each reviewer to finish on that head.
-3. Address or answer each finding, and record each outcome in the pull
-   request body. A fix is a new commit, so it needs its own reviewer and CI
-   runs before submission.
-4. Then run `conveyor submit <task-id>`. It reuses the open pull request.
+1. Push the head. Open its pull request so the bots run.
+2. Wait for each bot to finish on that head, even if CI passes first.
+   If a bot reports a rate limit on that head, record it in the pull request body.
+   Name the bot and the head SHA. Link to the bot's notice.
+   Skip the wait only for that bot. Never wait out its rate-limit cooldown.
+   Wait for every other bot, even after CI passes.
+3. Address or answer every finding, including any the rate-limited bot posted.
+   Record each outcome in the pull request body.
+   A fix creates a new head. Repeat these steps for the new head.
+4. Run `conveyor submit <task-id>` once all required CI checks pass on that head.
+   It reuses the open pull request.
+
+A reviewer accepts a recorded rate limit only for the named bot on the reviewed
+head. The reviewer does not ask for changes just because that bot's review is
+absent. All posted findings and required CI checks still apply.
 
 Never push to the task branch after submission outside a successor order. The
 submitted head is the head under review. Later changes arrive through a
