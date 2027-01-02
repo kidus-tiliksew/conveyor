@@ -56,6 +56,9 @@ func (m *memory) SupersedeReferenceDocument(ctx context.Context, documentID stri
 	if !ok || !document.DeletedAt.IsZero() {
 		return version, fmt.Errorf("%w: reference document %s", ErrNotFound, documentID)
 	}
+	if err := CheckReferenceDocumentBase(documentID, version.SupersedesVersion, document.CurrentVersion); err != nil {
+		return version, err
+	}
 	now := time.Now().UTC()
 	version.Workspace, version.DocumentID = key.workspace, documentID
 	version.SupersedesVersion, version.Version = document.CurrentVersion, document.CurrentVersion+1
@@ -66,6 +69,16 @@ func (m *memory) SupersedeReferenceDocument(ctx context.Context, documentID stri
 	m.appendEventLocked(ctx, core.Event{Kind: "reference_document.superseded", Payload: core.JSONPayload(map[string]any{"workspace_id": key.workspace, "document_id": documentID, "version": version.Version, "supersedes_version": version.SupersedesVersion})})
 	m.recomputeDecisionSweepsForDocumentLocked(ctx, core.DecisionSweepTierReferenceDocument, documentID, version.Content)
 	return version, nil
+}
+
+// CheckReferenceDocumentBase compares a writer's expected predecessor with the
+// current version inside the store's locked write. A zero expectation keeps the
+// older append-to-current behavior for callers that name no predecessor.
+func CheckReferenceDocumentBase(documentID string, expected, current int) error {
+	if expected > 0 && expected != current {
+		return fmt.Errorf("%w: reference document %s is at version %d, not version %d", ErrReferenceDocumentVersionConflict, documentID, current, expected)
+	}
+	return nil
 }
 
 func (m *memory) ListReferenceDocuments(ctx context.Context, includeDeleted bool) ([]core.ReferenceDocument, error) {

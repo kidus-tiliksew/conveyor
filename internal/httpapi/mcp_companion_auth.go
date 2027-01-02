@@ -122,6 +122,8 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 
 	mcpProposeEnvironmentChange: mcpCompanionNever,
 	mcpListEnvironmentProposals: mcpCompanionNever,
+
+	mcpPutReferenceDocument: mcpCompanionNever,
 }
 
 // errMCPCompanionToolRefused is the one in-band answer for a tool outside

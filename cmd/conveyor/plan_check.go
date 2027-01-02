@@ -117,6 +117,7 @@ func CheckPlanDraft(ctx context.Context, draft *PlanDraft) ([]PlanDiagnostic, er
 	c.checkDecisionCycles()
 	c.checkRequirementParents()
 	c.checkShortDocKitPins(git)
+	c.diagnostics = append(c.diagnostics, checkPlanReferences(draft)...)
 	sort.SliceStable(c.diagnostics, func(i, j int) bool {
 		return c.order(c.diagnostics[i].ItemID) < c.order(c.diagnostics[j].ItemID)
 	})

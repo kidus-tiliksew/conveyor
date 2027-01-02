@@ -194,6 +194,9 @@ type PlanDraft struct {
 	Items       []PlanItem
 	State       PlanState
 	OrphanPlans []string
+	// References holds the references layer. It stays out of Items, so the
+	// four ordered layers, their citations, and their approvals never see it.
+	References []PlanReferenceItem
 	// Migration is set on a draft that plan migrate prepared.
 	Migration *planMigrationWave
 }
@@ -311,6 +314,12 @@ func ReadPlanDraft(ctx context.Context, dir string) (*PlanDraft, []PlanDiagnosti
 		draft.OrphanPlans = append(draft.OrphanPlans, orphans...)
 		diagnostics = append(diagnostics, layerDiagnostics...)
 	}
+	references, referenceDiagnostics, err := readPlanReferences(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	draft.References = references
+	diagnostics = append(diagnostics, referenceDiagnostics...)
 	seen := map[string]int{}
 	for _, item := range draft.Items {
 		seen[item.ID]++
