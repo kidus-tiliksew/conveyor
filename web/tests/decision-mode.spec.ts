@@ -449,14 +449,13 @@ test('a failed save keeps the confirmed mode, and a failed read offers another t
   await expect(line(page)).toContainText('Set here')
 })
 
-// The screenshots go to the Playwright report, which CI keeps as an artifact.
-// With CONVEYOR_VISUAL_CHECK_DIR set, the test also saves them there in the
-// dark theme for the visual check.
+// The screenshots go to the Playwright report, which CI keeps as an artifact,
+// in the light and the dark theme. With CONVEYOR_VISUAL_CHECK_DIR set, the
+// test also saves them there for the visual check.
 test('decision mode screenshots at 320, 375 and 1280 px', async ({ page }, testInfo) => {
-  test.setTimeout(120_000)
+  test.setTimeout(180_000)
   const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
   if (dir) mkdirSync(dir, { recursive: true })
-  const themes = dir ? (['light', 'dark'] as const) : (['light'] as const)
   let prefix = ''
   const attach = async (name: string) => {
     const file = `${prefix}${name}.png`
@@ -468,7 +467,7 @@ test('decision mode screenshots at 320, 375 and 1280 px', async ({ page }, testI
   // No part of the page is wider than the screen.
   const fits = async (width: number) =>
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
-  for (const theme of themes) {
+  for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: theme })
     for (const width of [320, 375, 1280]) {
       prefix = `${theme}-${width}-`
