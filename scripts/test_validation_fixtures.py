@@ -21,6 +21,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import quote
 
+import validate_compose_isolation as compose_isolation
 import validation_fixtures as fixtures
 import validation_resources as resources
 
@@ -751,6 +752,216 @@ class FixtureTests(unittest.TestCase):
         invocation.finish(detached=True)
         self.assertEqual(fixtures.database_identity(str(invocation.path), {}),
                          "25433\tconveyor-test-x\t" + "f" * 64)
+
+
+def dockerfile_instructions(text):
+    """Return (keyword, arguments) for each logical Dockerfile instruction.
+
+    Comment lines are dropped even inside a continuation, as the Docker parser
+    does, so a comment never counts as an instruction or hides one.
+    """
+    instructions, pending = [], []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith("\\"):
+            pending.append(line[:-1].strip())
+            continue
+        pending.append(line)
+        keyword, _, arguments = " ".join(pending).partition(" ")
+        instructions.append((keyword.upper(), arguments.strip()))
+        pending = []
+    if pending:
+        keyword, _, arguments = " ".join(pending).partition(" ")
+        instructions.append((keyword.upper(), arguments.strip()))
+    return instructions
+
+
+_DOCKER_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+_PINNED_IMAGE = re.compile(r"@sha256:[0-9a-f]{64}$")
+# A GitHub CLI binary, archive, or package file: gh, gh_2.60.0_linux_amd64.tar.gz, gh.deb.
+_GH_FILE = re.compile(r"^gh(?:_[0-9A-Za-z._-]+|\.(?:tar\.gz|tgz|zip|deb|rpm|apk))?$")
+_TOKEN_SPLIT = re.compile(r"[\s;&|()<>`'\"=,\[\]]+")
+
+
+def _dockerfile_tokens(arguments):
+    return [token for token in _TOKEN_SPLIT.split(arguments) if token]
+
+
+def _names_github_cli(token):
+    path = token.split("?", 1)[0].rstrip("/")
+    return bool(_GH_FILE.match(path.rsplit("/", 1)[-1]))
+
+
+def dockerfile_problems(text):
+    """List the reasons a Dockerfile breaks the image hardening rules."""
+    problems = []
+    global_args, stages, final_user, final_stage = {}, set(), None, None
+    seen_from = False
+    for keyword, arguments in dockerfile_instructions(text):
+        if keyword == "ARG" and not seen_from:
+            name, _, default = arguments.partition("=")
+            global_args[name.strip()] = default.strip().strip('"')
+        elif keyword == "FROM":
+            seen_from = True
+            words = [word for word in arguments.split() if not word.startswith("--")]
+            if not words:
+                problems.append("FROM names no image")
+                continue
+            reference, alias = words[0], None
+            if len(words) >= 3 and words[1].upper() == "AS":
+                alias = words[2].lower()
+
+            def resolve(match):
+                name = match.group(1) or match.group(3)
+                if name in global_args and global_args[name]:
+                    return global_args[name]
+                if match.group(2) is not None:
+                    return match.group(2)
+                problems.append(f"FROM {reference}: {name} has no default")
+                return ""
+
+            image = _DOCKER_VARIABLE.sub(resolve, reference)
+            if image and image.lower() not in stages and image != "scratch" and not _PINNED_IMAGE.search(image):
+                problems.append(f"FROM {reference} resolves to {image!r} without a sha256 digest")
+            if alias:
+                stages.add(alias)
+            final_stage, final_user = alias or image, None
+        elif keyword == "USER":
+            final_user = arguments.split()[0] if arguments else ""
+        if keyword in ("RUN", "COPY", "ADD"):
+            for token in _dockerfile_tokens(arguments):
+                if _names_github_cli(token):
+                    problems.append(f"{keyword} brings the GitHub CLI into the image through {token!r}")
+    if final_stage is None:
+        problems.append("Dockerfile has no FROM")
+    elif final_user is None:
+        problems.append("runtime stage sets no USER, so it runs as root")
+    elif final_user.split(":", 1)[0] in ("", "root", "0"):
+        problems.append(f"runtime stage runs as {final_user!r}")
+    return problems
+
+
+class DockerfileHardeningTests(unittest.TestCase):
+    """The release image uses pinned bases, runs unprivileged, and ships no GitHub CLI."""
+
+    def setUp(self):
+        self.text = (fixtures.ROOT / "Dockerfile").read_text()
+
+    def mutate(self, old, new):
+        self.assertIn(old, self.text)
+        return self.text.replace(old, new, 1)
+
+    def test_repository_dockerfile_is_hardened(self):
+        self.assertEqual(dockerfile_problems(self.text), [])
+        froms = [arguments for keyword, arguments in dockerfile_instructions(self.text) if keyword == "FROM"]
+        self.assertEqual(len(froms), 2, "positive control: both stages were parsed")
+        self.assertIn("--platform", froms[0])
+
+    def test_parser_ignores_comments_and_joins_continuations(self):
+        text = "FROM scratch\nRUN echo one \\\n# gh is mentioned only in a comment\n    two\nUSER 10001\n"
+        self.assertEqual(dockerfile_instructions(text), [("FROM", "scratch"), ("RUN", "echo one two"), ("USER", "10001")])
+        self.assertEqual(dockerfile_problems(text), [])
+
+    def test_unsafe_variants_are_rejected(self):
+        runtime = "debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171"
+        cases = [
+            ("unpinned runtime default", "ARG RUNTIME_IMAGE=" + runtime, "ARG RUNTIME_IMAGE=debian:bookworm-slim", "without a sha256 digest"),
+            ("truncated digest", "ARG RUNTIME_IMAGE=" + runtime, "ARG RUNTIME_IMAGE=" + runtime[:-1], "without a sha256 digest"),
+            ("unpinned platform build base", "FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build",
+             "FROM --platform=$BUILDPLATFORM golang:1.24.0-bookworm AS build", "without a sha256 digest"),
+            ("literal unpinned runtime", "FROM ${RUNTIME_IMAGE}", "FROM debian:bookworm-slim", "without a sha256 digest"),
+            ("undefined image variable", "FROM ${RUNTIME_IMAGE}", "FROM ${MISSING_IMAGE}", "has no default"),
+            ("missing USER", "USER 10001:10001\n", "", "sets no USER"),
+            ("USER overridden to root", "ENTRYPOINT [", "USER root\nENTRYPOINT [", "runs as 'root'"),
+            ("USER overridden to uid 0", "ENTRYPOINT [", "USER 0:0\nENTRYPOINT [", "runs as '0:0'"),
+            ("gh package", "ca-certificates git \\", "ca-certificates git gh \\", "GitHub CLI"),
+            ("pinned gh package", "ca-certificates git \\", "ca-certificates git gh=2.60.0 \\", "GitHub CLI"),
+            ("gh release download", "COPY --from=build /out/conveyor ",
+             "RUN curl -fsSL https://github.com/cli/cli/releases/download/v2.60.0/gh_2.60.0_linux_amd64.tar.gz | tar -xz\n"
+             "COPY --from=build /out/conveyor ", "GitHub CLI"),
+            ("copied gh binary", "COPY --from=build /out/conveyor ",
+             "COPY --from=build /usr/bin/gh /usr/local/bin/gh\nCOPY --from=build /out/conveyor ", "GitHub CLI"),
+            ("added gh archive", "COPY --from=build /out/conveyor ",
+             "ADD https://example.com/gh.tar.gz /opt/\nCOPY --from=build /out/conveyor ", "GitHub CLI"),
+        ]
+        for label, old, new, reason in cases:
+            with self.subTest(label):
+                problems = dockerfile_problems(self.mutate(old, new))
+                self.assertTrue(any(reason in problem for problem in problems), problems)
+
+    def test_safe_variants_are_accepted(self):
+        cases = [
+            ("GitHub URL label", "ARG VERSION=dev\nLABEL",
+             'ARG VERSION=dev\nLABEL org.opencontainers.image.source="https://github.com/kidus-tiliksew/conveyor"\nLABEL'),
+            ("internal stage reference", "FROM ${RUNTIME_IMAGE}", "FROM build AS tools\nRUN true\n\nFROM ${RUNTIME_IMAGE}"),
+            ("named non-root user", "USER 10001:10001", "USER conveyor"),
+            ("commented gh install", "ENTRYPOINT [", "# RUN apt-get install gh\nENTRYPOINT ["),
+        ]
+        for label, old, new in cases:
+            with self.subTest(label):
+                self.assertEqual(dockerfile_problems(self.mutate(old, new)), [])
+
+
+class ComposeLoopbackBindingTests(unittest.TestCase):
+    """Every published test database port binds a loopback address."""
+
+    INVOCATION = "20261001t000000z-aaaaaaaaaaaa"
+    PORT = "20001"
+
+    def config(self, ports):
+        project = "conveyor-test-" + self.INVOCATION
+        labels = {resources.LABEL_INVOCATION: self.INVOCATION}
+        return {
+            "name": project,
+            "services": {"postgres-test": {
+                "labels": labels,
+                "mem_limit": str(resources.parse_size(resources.DEFAULT_POSTGRES_MEMORY, "memory")),
+                "tmpfs": ["/var/lib/postgresql/data:size=" + resources.DEFAULT_POSTGRES_TMPFS],
+                "ports": ports,
+            }},
+            "networks": {"default": {"name": project + "_default", "labels": labels}},
+        }
+
+    def check(self, ports):
+        """Run the topology check and return (passed, message)."""
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                compose_isolation.check_test_topology(self.config(ports), "synthetic", self.INVOCATION, self.PORT,
+                                                      resources.DEFAULT_POSTGRES_MEMORY, resources.DEFAULT_POSTGRES_TMPFS)
+        except SystemExit:
+            return False, stderr.getvalue()
+        return True, stderr.getvalue()
+
+    def mapping(self, **fields):
+        entry = {"mode": "ingress", "target": 5432, "published": self.PORT, "protocol": "tcp"}
+        entry.update(fields)
+        return {key: value for key, value in entry.items() if value is not None}
+
+    def test_loopback_bindings_pass(self):
+        for host in ("127.0.0.1", "127.0.0.2", "::1", "[::1]"):
+            with self.subTest(host):
+                self.assertEqual(self.check([self.mapping(host_ip=host)]), (True, ""))
+
+    def test_unsafe_bindings_fail(self):
+        cases = [
+            ("wrong port", [self.mapping(host_ip="127.0.0.1", published="5433")], "was not rendered"),
+            ("absent host", [self.mapping()], "has no host address"),
+            ("empty host", [self.mapping(host_ip="")], "has no host address"),
+            ("malformed host", [self.mapping(host_ip="localhost")], "is not an IP address"),
+            ("IPv4 wildcard", [self.mapping(host_ip="0.0.0.0")], "not a loopback address"),
+            ("IPv6 wildcard", [self.mapping(host_ip="::")], "not a loopback address"),
+            ("external host", [self.mapping(host_ip="192.0.2.10")], "not a loopback address"),
+            ("extra unsafe mapping", [self.mapping(host_ip="127.0.0.1"), self.mapping(host_ip="0.0.0.0", published="20099")],
+             "published port '20099'"),
+        ]
+        for label, ports, reason in cases:
+            with self.subTest(label):
+                passed, message = self.check(ports)
+                self.assertFalse(passed, f"accepted {ports}")
+                self.assertIn(reason, message)
 
 
 if __name__ == "__main__":

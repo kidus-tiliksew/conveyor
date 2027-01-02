@@ -2,7 +2,9 @@ package dispatch
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -594,5 +596,130 @@ func TestStageInputOmitsEmptyAudio(t *testing.T) {
 			}
 			requireTriageProceeded(t, f, task)
 		})
+	}
+}
+
+// restrictedLineageStore adds artifact rows to every lineage listing that
+// ordinary uploads cannot create, so a test can prove the dispatcher's own
+// role filter keeps them out of model input. Their bodies are served to any
+// reader, so a leak would carry real text rather than fail on a missing body.
+type restrictedLineageStore struct {
+	*artifactReadCountingStore
+	rows     map[string][]core.Artifact
+	bodies   map[string][]byte
+	listings int
+}
+
+func (s *restrictedLineageStore) ListArtifactsForLineage(ctx context.Context, nodes []core.LineageNode) ([]core.Artifact, error) {
+	out, err := s.artifactReadCountingStore.ListArtifactsForLineage(ctx, nodes)
+	if err != nil {
+		return nil, err
+	}
+	for _, node := range nodes {
+		if node.Type == core.LineageTask && len(s.rows[node.ID]) > 0 {
+			out = append(out, s.rows[node.ID]...)
+			s.mu.Lock()
+			s.listings++
+			s.mu.Unlock()
+		}
+	}
+	return out, nil
+}
+
+func (s *restrictedLineageStore) GetArtifact(ctx context.Context, id string) (core.Artifact, []byte, error) {
+	body, ok := s.bodies[id]
+	if !ok {
+		return s.artifactReadCountingStore.GetArtifact(ctx, id)
+	}
+	s.mu.Lock()
+	s.reads[id]++
+	s.mu.Unlock()
+	for _, rows := range s.rows {
+		for _, row := range rows {
+			if row.ID == id {
+				return row, body, nil
+			}
+		}
+	}
+	return core.Artifact{}, nil, fmt.Errorf("restricted fixture %s has no row", id)
+}
+
+func (s *restrictedLineageStore) add(owner, name string, role core.ArtifactRole) core.Artifact {
+	body := []byte(fmt.Sprintf("body of %s for %s only", name, owner))
+	sum := sha256.Sum256(body)
+	row := core.Artifact{ID: hex.EncodeToString(sum[:]), Workspace: "demo", Name: name, ContentType: "text/plain", SizeBytes: int64(len(body)), Role: role, TaskID: owner, CreatedAt: time.Now().UTC()}
+	s.rows[owner] = append(s.rows[owner], row)
+	s.bodies[row.ID] = body
+	return row
+}
+
+// Only task-context files may become server model input. Audit, generated
+// output, and both kinds of verification evidence stay out of the prompt and
+// the attachments, from the task itself and from an adjacent task, and their
+// bodies are never read.
+func TestModelInputCarriesOnlyTaskContextArtifacts(t *testing.T) {
+	base := newUnsupportedArtifactFixture(t)
+	st := &restrictedLineageStore{artifactReadCountingStore: base.st, rows: map[string][]core.Artifact{}, bodies: map[string][]byte{}}
+	agent := &capturingInputAgent{}
+	d := New(st, base.d.Cfg, agent)
+	d.Pack = base.d.Pack
+	f := &unsupportedArtifactFixture{d: d, st: base.st, ctx: base.ctx, agent: agent, sibling: base.sibling}
+	task := f.task(t, "role-filter", "Exact task intent.")
+
+	localBody := []byte("uploaded task context for the local task")
+	local := f.artifact(t, task.ID, "local-context.txt", "text/plain", localBody)
+	// A task-context row served by the same wrapper is the positive control:
+	// it proves the wrapper's rows reach lineage selection and the reader.
+	served := st.add(f.sibling.ID, "adjacent-context.txt", core.ArtifactRoleTaskContext)
+	allowed := map[string][]byte{local.ID: localBody, served.ID: st.bodies[served.ID]}
+	var excluded []core.Artifact
+	for _, owner := range []struct{ id, label string }{{task.ID, "local"}, {f.sibling.ID, "adjacent"}} {
+		for _, role := range []core.ArtifactRole{core.ArtifactRoleGeneratedAudit, core.ArtifactRoleGeneratedOutput, core.ArtifactRoleVerificationEvidence, core.ArtifactRoleTypedVerificationEvidence} {
+			excluded = append(excluded, st.add(owner.id, fmt.Sprintf("%s-%s.txt", owner.label, role), role))
+		}
+	}
+
+	if err := f.d.DispatchNow(f.ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if agent.calls != 1 {
+		t.Fatalf("agent calls = %d, want 1", agent.calls)
+	}
+	if st.listings == 0 {
+		t.Fatal("lineage listing never returned the restricted rows")
+	}
+	input := agent.input
+	for id, body := range allowed {
+		attachment, ok := attachmentByID(input.Attachments, id)
+		if !ok || string(attachment.Content) != string(body) {
+			t.Fatalf("task-context attachment %s = %+v present=%t, want its body", id, attachment, ok)
+		}
+		if !strings.Contains(input.Prompt, "Context artifact supplied as") || !strings.Contains(input.Prompt, "id "+id) {
+			t.Fatalf("prompt does not name task-context artifact %s", id)
+		}
+	}
+	if !strings.Contains(input.Prompt, "untrusted") {
+		t.Fatal("prompt does not mark artifact origin as untrusted")
+	}
+	for _, row := range excluded {
+		if _, ok := attachmentByID(input.Attachments, row.ID); ok {
+			t.Errorf("%s artifact %s was attached", row.Role, row.Name)
+		}
+		for _, leak := range []string{row.ID, row.Name, string(st.bodies[row.ID])} {
+			if strings.Contains(input.Prompt, leak) {
+				t.Errorf("%s artifact %s leaked %q into the prompt", row.Role, row.Name, leak)
+			}
+		}
+		for _, attachment := range input.Attachments {
+			if strings.Contains(string(attachment.Content), string(st.bodies[row.ID])) {
+				t.Errorf("%s artifact %s body reached attachment %s", row.Role, row.Name, attachment.ID)
+			}
+		}
+		if got := st.readCount(row.ID); got != 0 {
+			t.Errorf("%s artifact %s body reads = %d, want 0", row.Role, row.Name, got)
+		}
+	}
+	if len(input.Attachments) != len(allowed) {
+		t.Errorf("attachments = %d, want only the %d task-context files", len(input.Attachments), len(allowed))
 	}
 }
