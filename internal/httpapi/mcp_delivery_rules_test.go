@@ -163,6 +163,9 @@ var fa2ddeReached = []struct {
 		GET /v1/workspaces/{workspace_id}/invitations
 		DELETE /v1/workspaces/{workspace_id}/invitations/{email}
 		POST /v1/workspaces/{workspace_id}/invitations/{email}/resend`},
+	{[]core.Capability{core.CapabilityClaimWork}, `
+		POST /v1/workspaces/{workspace_id}/work-orders/{id}/tokens
+		DELETE /v1/workspaces/{workspace_id}/work-orders/{id}/tokens/{token_id}`},
 	{[]core.Capability{core.CapabilitySetAssignee}, `
 		GET /v1/workspaces/{workspace_id}/companions/assignable`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityViewWorkspace}, `

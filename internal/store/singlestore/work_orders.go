@@ -1789,6 +1789,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				return nil
 			}
 		}
+		if err = checkClaimWorkOrderTokenTx(ctx, tx, documentWorkspace(ctx), o, claim, now); err != nil {
+			return err
+		}
 		duration := claim.Lease
 		if duration <= 0 {
 			duration = core.DefaultWorkOrderClaimLease
@@ -1866,6 +1869,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		}
 		o, err = getOrderRow(ctx, tx, id)
 		if err != nil {
+			return err
+		}
+		if err = bindClaimWorkOrderTokensTx(ctx, tx, documentWorkspace(ctx), o, claim, now); err != nil {
 			return err
 		}
 		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='running',model_tier=?,started_at=COALESCE(started_at,?),updated_at=? WHERE workspace_id=? AND id=?`, claim.Model, o.ExecutionStartedAt, o.ExecutionStartedAt, documentWorkspace(ctx), o.JobID); err != nil {

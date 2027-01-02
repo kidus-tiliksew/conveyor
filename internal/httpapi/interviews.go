@@ -363,6 +363,8 @@ type activeCorpusRoute struct {
 var (
 	activeCorpusInterview = activeCorpusRoute{subject: "an interview", search: "interview_id in a search"}
 	activeCorpusClaim     = activeCorpusRoute{subject: "a Companion claim read", search: "a Companion claim search"}
+	// activeCorpusWorkOrderToken is the read route of a work-order token.
+	activeCorpusWorkOrderToken = activeCorpusRoute{subject: "a work-order token read", search: "a work-order token search"}
 )
 
 // admitActiveCorpusRead holds a read to active requirements, designs and

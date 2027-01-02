@@ -196,6 +196,9 @@ var credentialPatternSources = []string{
 	// cv_cmp_<connection id>_<secret>, is covered too, because its connection
 	// can paste it into any text that it writes.
 	`cv_(?:pat|agent|session|signin|oac|oat|ort|env|reply|cmp)_[A-Za-z0-9_-]{16,}`,
+	// A work-order token, cwo_<base64url>, is handed to a worker sandbox that
+	// can paste it into any text it writes, so it matches the same way.
+	`cwo_[A-Za-z0-9_-]{16,}`,
 	// A bearer credential of any other shape. A 64-hex value stays allowed
 	// alone, because artifact IDs and content digests have that shape.
 	`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}`,

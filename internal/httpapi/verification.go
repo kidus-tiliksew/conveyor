@@ -81,6 +81,17 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	if connection, ok := mcpCompanionFromContext(r.Context()); ok {
 		return s.callCompanionVerificationMCP(r, connection, name, args)
 	}
+	// The REST route reaches this call without callMCPTool, so a work-order
+	// token is judged here too. The sessionless personal read never applies
+	// to a token, because admission requires the live attempt's session.
+	admitted, err := s.admitWorkOrderTokenCall(r.Context(), name, args)
+	if err != nil {
+		if errors.Is(err, errWorkOrderTokenScope) || errors.Is(err, errWorkOrderTokenToolRefused) || errors.Is(err, errWorkOrderTokenEnded) || errors.Is(err, errWorkspaceNotVisible) {
+			return nil, store.ErrVerificationAccess
+		}
+		return nil, err
+	}
+	r = r.WithContext(admitted)
 	if get("workspace_id") == "" {
 		return nil, store.ErrVerificationAccess
 	}

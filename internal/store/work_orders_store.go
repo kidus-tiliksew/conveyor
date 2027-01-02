@@ -2426,6 +2426,9 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, ExecutionDeadlineRefusal(OpClaim, order, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id))
 		}
 	}
+	if err := m.checkClaimWorkOrderTokenLocked(m.tasks[order.TaskID].Workspace, order, claim, now); err != nil {
+		return core.WorkOrder{}, err
+	}
 	lease := claim.Lease
 	if lease <= 0 {
 		lease = core.DefaultWorkOrderClaimLease
@@ -2468,6 +2471,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	}
 	order.Claimable = false
 	m.workOrders[id] = order
+	m.bindClaimWorkOrderTokensLocked(m.tasks[order.TaskID].Workspace, order, claim, now)
 	claimHash := ""
 	if claim.ClientToken != "" {
 		claimHash = tokenHash(claim.ClientToken)

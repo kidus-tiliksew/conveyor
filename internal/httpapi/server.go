@@ -281,8 +281,10 @@ type Server struct {
 	// CompanionStore and Companions serve the Companion routes and the
 	// Companion bearer path. Nil for a store that keeps no Companion
 	// connections; the routes then answer 404 (component-companions).
-	CompanionStore store.CompanionStore
-	Companions     *companions.Service
+	// WorkOrderTokens issues, resolves, and revokes work-order tokens.
+	WorkOrderTokens store.WorkOrderTokenStore
+	CompanionStore  store.CompanionStore
+	Companions      *companions.Service
 	// Forum serves the Workspace Forum routes. Nil for a store that keeps
 	// no Forum; the routes then answer 404 (component-forum).
 	Forum *forum.Service
@@ -336,6 +338,9 @@ func NewServer(s store.Store) *Server {
 	if oauth, ok := s.(store.OAuthStore); ok {
 		server.OAuth = oauth
 	}
+	if tokens, ok := s.(store.WorkOrderTokenStore); ok {
+		server.WorkOrderTokens = tokens
+	}
 	if companionStore, ok := s.(store.CompanionStore); ok {
 		server.CompanionStore = companionStore
 		server.Companions = &companions.Service{Store: companionStore, Members: server.Memberships}
@@ -377,7 +382,10 @@ func (s *Server) Handler() http.Handler {
 	// notificationRecoverer passes every other request to chi's Recoverer
 	// unchanged, and gives those two routes the same 500 recovery with a
 	// fixed panic line (component-http-api invariant 1).
-	r.Use(middleware.RequestID, notificationAccessLog(githubAppRequestLogger), refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.serverTiming, notificationRecoverer(middleware.Recoverer))
+	// A work-order token is refused on every route but /mcp and the
+	// claim-bound delivery routes in the same way, and a request that holds
+	// one beside any other credential is refused (work_order_scope.go).
+	r.Use(middleware.RequestID, notificationAccessLog(githubAppRequestLogger), refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.refuseWorkOrderTokenOutsideScope, s.serverTiming, notificationRecoverer(middleware.Recoverer))
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -474,6 +482,11 @@ func (s *Server) Handler() http.Handler {
 		r.With(oauthNoStore, s.requireOAuthEnabled, refuseAuthorizationHeader, s.requireSelfServiceCredential, requireDashboardSession).Post("/oauth/authorize", s.postOAuthAuthorization)
 		r.With(oauthNoStore, s.requireOAuthStore, refuseAuthorizationHeader, s.requireSelfServiceCredential, requireDashboardSession).Get("/oauth/grants", s.listOwnOAuthGrants)
 		r.With(oauthNoStore, s.requireOAuthStore, refuseAuthorizationHeader, s.requireSelfServiceCredential, requireDashboardSession).Delete("/oauth/grants/{grant_id}", s.revokeOwnOAuthGrant)
+		// A person who may claim work issues and revokes the short-lived
+		// token of one work order. No route reads a token back
+		// (work_order_tokens.go).
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireMutationCapability(core.CapabilityClaimWork)).Post("/workspaces/{workspace_id}/work-orders/{id}/tokens", s.issueWorkOrderToken)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireMutationCapability(core.CapabilityClaimWork)).Delete("/workspaces/{workspace_id}/work-orders/{id}/tokens/{token_id}", s.revokeWorkOrderToken)
 		r.With(s.requireWorkspaceCreation).Post("/workspaces", s.createWorkspace)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/workspaces/{workspace_id}", s.getWorkspaceRecord)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/workspaces/{workspace_id}/config", s.getWorkspaceConfig)
@@ -1153,6 +1166,15 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 		if !ok {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		// A work-order token goes only to its own verifier and reaches only
+		// its own order, with no fallback to a person's credential.
+		if core.IsWorkOrderToken(provided) {
+			authenticated, admitted := s.authenticateRESTWorkOrderToken(w, r, provided)
+			if admitted {
+				next.ServeHTTP(w, authenticated)
+			}
 			return
 		}
 		credential, verifyErr := s.verifyCredential(r.Context(), provided)

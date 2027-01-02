@@ -977,12 +977,17 @@ type memory struct {
 	// timelineReads counts ListEvents copies of a whole task timeline, which
 	// the compact and context reads also make, so a test can prove that a
 	// narrow read never copies one (component-work-orders invariant 24).
-	timelineReads               atomic.Int64
-	lineage                     *memoryLineage
-	interventions               map[string][]core.Intervention
-	transcripts                 map[string]core.Transcript
-	specs                       map[string][]core.SpecVersion
-	workOrders                  map[string]core.WorkOrder
+	timelineReads atomic.Int64
+	lineage       *memoryLineage
+	interventions map[string][]core.Intervention
+	transcripts   map[string]core.Transcript
+	specs         map[string][]core.SpecVersion
+	workOrders    map[string]core.WorkOrder
+	// workOrderTokens holds work-order tokens by the hex of their digest, and
+	// workOrderTokensByOrder lists each order's digests, so a claim or a
+	// revocation reads only its own order's tokens.
+	workOrderTokens             map[string]WorkOrderToken
+	workOrderTokensByOrder      map[memoryScopedKey][]string
 	taskFindings                map[string]map[string]core.FindingLedgerEntry
 	seatCoverage                map[memoryScopedKey]map[int]core.SeatApprovalCoverage
 	governanceSnapshots         map[string][]byte

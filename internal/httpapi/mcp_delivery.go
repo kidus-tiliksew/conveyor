@@ -162,13 +162,23 @@ func (s *Server) getSubmissionTemplate(w http.ResponseWriter, r *http.Request) {
 	// credential, no claim_work) answers the
 	// canonical 404 a nonexistent workspace gets, never 403
 	// (req-accounts-and-membership AC-4.2; DEC-19; component-http-api).
-	workspace, err := s.resolveMCPWorkspace(r.Context(), r.URL.Query().Get("workspace_id"))
+	requested := r.URL.Query().Get("workspace_id")
+	if scope, scoped := workOrderTokenScopeFromContext(r.Context()); scoped {
+		// A token names its workspace, so no default workspace is resolved.
+		requested = scope.Token.WorkspaceID
+	}
+	workspace, err := s.resolveMCPWorkspace(r.Context(), requested)
 	if err != nil {
 		writeWorkOrderToolError(w, r, err)
 		return
 	}
 	ctx := store.WithWorkspace(r.Context(), workspace)
 	session := r.URL.Query().Get("session_id")
+	// A work-order token reads only its own live attempt's template.
+	if _, err := s.admitWorkOrderTokenCall(ctx, workOrderTokenTemplateCall, map[string]any{"workspace_id": workspace, "work_order_id": chi.URLParam(r, "id"), "session_id": session}); err != nil {
+		writeWorkspaceNotFound(w)
+		return
+	}
 	if s.Workspaces != nil {
 		credential, ok := store.CredentialFromContext(ctx)
 		if !ok || s.Memberships == nil {

@@ -1176,6 +1176,11 @@ func (s *Store) setAccountStatus(ctx context.Context, email, status string) (sto
 				return fmt.Errorf("change account status: %w", err)
 			}
 		}
+		if status == store.AccountDeactivated {
+			if err := revokeIssuerWorkOrderTokensTx(ctx, tx, userID, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		var vacancies []store.AccountVacancy
 		if status == store.AccountDeactivated {
 			if vacancies, err = accountVacancies(ctx, tx, userID, callerID); err != nil {

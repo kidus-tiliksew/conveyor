@@ -299,6 +299,14 @@ func (s *Server) callMCPRead(r *http.Request, name string, args map[string]any) 
 			return nil, mcpInterviewError(err)
 		}
 	}
+	if _, tokenRead := workOrderTokenScopeFromContext(ctx); tokenRead {
+		// Admission checked the token's live attempt for this call. A token
+		// reads only active authority, as a Companion claim does.
+		if err := s.admitActiveCorpusRead(ctx, name, args, activeCorpusWorkOrderToken); err != nil {
+			return nil, mcpInterviewError(err)
+		}
+		ctx = withActiveCorpusScope(ctx)
+	}
 	if forCompanionClaim {
 		// Every call and every page checks the live claim again, before a
 		// search, a partial read, or a snapshot is found.

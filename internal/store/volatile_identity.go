@@ -1137,6 +1137,9 @@ func (m *volatileMemory) setAccountStatus(ctx context.Context, email, status str
 			return AccountStatusResult{}, err
 		}
 		m.users[user.ID] = user
+		if status == AccountDeactivated {
+			m.revokeIssuerWorkOrderTokensLocked(user.ID, time.Now().UTC())
+		}
 		kind, payload := AccountStatusEvent(status, user.ID, user.Email)
 		m.deploymentEventLocked(ctx, kind, payload)
 	}
