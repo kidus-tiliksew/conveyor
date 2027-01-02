@@ -1191,6 +1191,10 @@ test('distinguishes refusals, unanswered requests and unreadable success', async
     await expect(page.getByRole('dialog'), name).toHaveCount(0)
     await expect(page.locator('[data-unreadable-result]'), name).toHaveCount(0)
     expect(writes(), name).toBe(acts + 1)
+    // The change stream of Other fails on this fake server and reconnects on
+    // a timer. Leave Other before the fake server stops answering for it, so
+    // a late reconnect cannot reach the server as an unexpected request.
+    await openWorkspace(page)
     server.otherWorkspace = false
     server.foreign = []
   }

@@ -361,7 +361,23 @@ export async function serveNextActionsFromActivity(page: Page) {
   const latest = new Map<string, ActivityItem>()
   const pending = new Map<string, Set<Promise<unknown>>>()
   const taskOf = (url: string) => new URL(url).pathname.match(/^\/v1\/tasks\/([^/]+)\/activity$/)?.[1]
+  // A page load replaces the document, and the reload can cancel a read of
+  // the old document so that its response never settles. That read can never
+  // answer the new page, so a next-action read of the new page must not wait
+  // for it. A main-frame navigation request marks a page load, and the commit
+  // of that load drops every read still pending from the old document. A
+  // same-document navigation sends no navigation request and drops nothing.
+  let loading = false
+  page.on('framenavigated', (frame) => {
+    if (frame !== page.mainFrame() || !loading) return
+    loading = false
+    pending.clear()
+  })
   page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      loading = true
+      return
+    }
     const id = taskOf(request.url())
     if (!id) return
     const settle = request
