@@ -82,28 +82,28 @@ function FrozenPolicyValues({ item }: { item: ActivityItem }) {
       <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
         <div>
           <dt className="text-faint">Later review rounds</dt>
-          <dd className="font-mono font-medium text-ink">{laterRoundReview}</dd>
+          <dd className="font-mono font-medium text-foreground">{laterRoundReview}</dd>
         </div>
         <div>
           <dt className="text-faint">Refresh review</dt>
-          <dd className="font-mono font-medium text-ink">{refreshReview}</dd>
+          <dd className="font-mono font-medium text-foreground">{refreshReview}</dd>
         </div>
         <div>
           <dt className="text-faint">Fail-fast review</dt>
-          <dd className="font-mono font-medium text-ink">{failFast}</dd>
+          <dd className="font-mono font-medium text-foreground">{failFast}</dd>
         </div>
         <div>
           <dt className="text-faint">Max bounces</dt>
-          <dd className="font-mono font-medium text-ink">{maxBounces}</dd>
+          <dd className="font-mono font-medium text-foreground">{maxBounces}</dd>
         </div>
         <div>
           <dt className="text-faint">Polish skip review</dt>
-          <dd className="font-mono font-medium text-ink">{polishSkip}</dd>
+          <dd className="font-mono font-medium text-foreground">{polishSkip}</dd>
         </div>
         {seats && (
           <div className="col-span-2">
             <dt className="text-faint">Review seat floor</dt>
-            <dd className="font-medium text-ink">
+            <dd className="font-medium text-foreground">
               <span className="font-mono">
                 {floorCount} ({floorSource})
               </span>

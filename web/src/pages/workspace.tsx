@@ -16,13 +16,14 @@ import { DecisionModeSection } from '../components/settings/decision-mode'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
-import { Input, Select } from '../components/ui/input'
+import { Input } from '../components/ui/input'
 import { PageHeader } from '../components/ui/page-header'
 import { Switch } from '../components/ui/switch'
 import { Tabs, tabPanelProps } from '../components/ui/tabs'
 import { ArchiveWorkspace } from '../components/workspace/archive-workspace'
 import { Field } from '../components/workspace/field'
 import { MembersSection } from '../components/workspace/members-section'
+import { PolicyTab, servedDefaultPlanState } from '../components/workspace/policy-tab'
 import { VerificationKitProposals } from '../components/workspace/verification-kit-proposals'
 import { VerificationKits } from '../components/workspace/verification-kits'
 import { VerificationSettings } from '../components/workspace/verification-settings'
@@ -33,21 +34,9 @@ import {
   RepositoryInstallError,
   updateWorkspaceConfig,
 } from '../lib/api'
-import { planStateLabels } from '../lib/contracts'
 import { decisionModesQueryKey } from '../lib/query-keys'
 import { githubSlug } from '../lib/repository'
-import type {
-  ConfigWarning,
-  ExecutionPolicy,
-  LaterRoundReview,
-  RepositoryInstallTask,
-  RiskMode,
-  RiskTier,
-  RiskTierTable,
-  WorkspaceConfigDocument,
-  WorkspaceConfigRepo,
-  WorkspaceRefreshReview,
-} from '../lib/types'
+import type { ExecutionPolicy, RepositoryInstallTask, WorkspaceConfigDocument, WorkspaceConfigRepo } from '../lib/types'
 import { cn } from '../lib/utils'
 
 // The selected tab is page state, never part of the address, so every
@@ -356,14 +345,6 @@ export function WorkspacePage() {
             </Card>
           )}
 
-          {/* Every member reads the mode. It saves apart from the draft below,
-              and it needs another permission. */}
-          {workspace && (
-            <div className="mb-6">
-              <DecisionModeSection workspace={workspace} level="workspace" id={workspace} />
-            </div>
-          )}
-
           {draft && canManageWorkspace ? (
             <>
               {/* When the tabs exceed a phone width, the row scrolls inside itself. */}
@@ -421,6 +402,10 @@ export function WorkspacePage() {
                 )}
                 {tab === 'policy' && (
                   <PolicyTab
+                    workspace={workspace}
+                    // The mode saves by itself, apart from the draft, and it
+                    // needs its own permission.
+                    decisionMode={<DecisionModeSection workspace={workspace} level="workspace" id={workspace} />}
                     draft={draft}
                     setDraft={setDraft}
                     errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
@@ -514,6 +499,13 @@ export function WorkspacePage() {
                 refreshFailed={query.isRefetchError}
                 onRefresh={() => void query.refetch()}
               />
+              {/* Every member reads the mode here, below the summary. A member
+                  who can confirm decisions can also change it. */}
+              {workspace && (
+                <div className="mt-4">
+                  <DecisionModeSection workspace={workspace} level="workspace" id={workspace} />
+                </div>
+              )}
               {workspace && (
                 <div className="mt-4 space-y-4">
                   <VerificationKitProposals key={`proposals:${workspace}`} workspace={workspace} />
@@ -985,544 +977,13 @@ function RefreshFailed({ message, onRefresh }: { message: string; onRefresh: () 
   )
 }
 
-// The Policy tab binds execution.default_plan_state and never the retired
-// execution.spec_approval key (component-web-dashboard invariant 33;
-// req-task-plan-state AC-2.1, AC-3.5; DEC-125(7)).
-const defaultPlanStates = ['needed', 'not_required'] as const
-
-// The value the configuration read serves. A document that states neither key
-// takes the server's own default, Planning needed (component-runtime
-// invariant 39); the legacy alias is read only when the key is absent.
-function servedDefaultPlanState(execution: ExecutionPolicy): ExecutionPolicy['default_plan_state'] {
-  if (execution.default_plan_state) return execution.default_plan_state
-  const legacy = (execution as { spec_approval?: unknown }).spec_approval
-  return legacy === false ? 'not_required' : 'needed'
-}
-
-// A save writes default_plan_state and never spec_approval, whatever the read
-// carried.
+// A save writes default_plan_state and never the retired spec_approval key,
+// whatever the read carried.
 function withoutLegacyPlanKey(document: WorkspaceConfigDocument): WorkspaceConfigDocument {
   const { spec_approval: _legacy, ...execution } = document.execution as ExecutionPolicy & { spec_approval?: unknown }
   return { ...document, execution: { ...execution, default_plan_state: servedDefaultPlanState(document.execution) } }
 }
 
-const productOnlyApprovals = [
-  {
-    key: 'product_only_plan_approval',
-    label: 'Plan approval',
-    hint: 'An agent writes a plan, and a person approves it before the work starts',
-  },
-  {
-    key: 'product_only_merge_approval',
-    label: 'Merge approval',
-    hint: 'A person approves the reviewed change before it merges',
-  },
-] as const
-
-function PolicyTab({
-  draft,
-  setDraft,
-  errors,
-  warnings,
-  riskChanged,
-}: {
-  draft: WorkspaceConfigDocument
-  setDraft: (value: WorkspaceConfigDocument) => void
-  errors: Array<{ field: string; message: string }>
-  warnings: ConfigWarning[]
-  riskChanged: boolean
-}) {
-  const update = (change: Partial<WorkspaceConfigDocument>) => setDraft({ ...draft, ...change })
-  const updateStageTimeout = (stage: 'spec' | 'implement' | 'review', value: string) =>
-    update({ stage_timeouts: { ...draft.stage_timeouts, [stage]: value } })
-  const productOnlyId = useId()
-  const seatCount = draft.review.seats.length
-  const laterRoundReview: LaterRoundReview = draft.later_round_review ?? 'delta'
-  const refreshReview: WorkspaceRefreshReview = draft.refresh_review ?? 'delta'
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex-wrap">
-          <CardTitle>Pipeline policy</CardTitle>
-          <span className="text-xs text-faint">Defaults are frozen onto each task at intake.</span>
-        </CardHeader>
-        <CardContent className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-          <div className="space-y-3">
-            <div className="max-w-xs">
-              <Field
-                label="Default plan state"
-                hint="The plan state a new task takes when it is filed with neither a plan state nor a plan. Existing tasks keep theirs."
-              >
-                <Select
-                  aria-label="Default plan state"
-                  value={servedDefaultPlanState(draft.execution)}
-                  onChange={(event) =>
-                    update({
-                      execution: {
-                        ...draft.execution,
-                        default_plan_state: event.target.value as ExecutionPolicy['default_plan_state'],
-                      },
-                    })
-                  }
-                >
-                  {defaultPlanStates.map((state) => (
-                    <option key={state} value={state}>
-                      {planStateLabels[state]}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-              <p className="mt-1 text-xs text-faint">New tasks only. No existing task's plan state changes.</p>
-            </div>
-            <div className="flex items-center gap-3">
-              <Switch
-                aria-label="Merge approval"
-                checked={draft.execution.merge_approval}
-                onChange={(checked) => update({ execution: { ...draft.execution, merge_approval: checked } })}
-              />
-              <div>
-                <p className="text-sm font-medium">Pause before merge</p>
-                <p className="text-xs text-faint">Require operator approval before the reviewed change lands</p>
-              </div>
-            </div>
-            {/* biome-ignore lint/a11y/useSemanticElements: a fieldset resets the spacing that this column sets */}
-            <div role="group" aria-labelledby={productOnlyId} className="space-y-3 border-y border-border py-3">
-              <div>
-                <p id={productOnlyId} className="text-sm font-medium">
-                  Product-only mode
-                </p>
-                <p className="text-xs text-faint">
-                  New tasks in this decision mode skip both approvals above. Turn one on to keep it. The risk policy can
-                  still require people to approve a merge.
-                </p>
-              </div>
-              {productOnlyApprovals.map(({ key, label, hint }) => (
-                <div key={key} className="flex items-center gap-3">
-                  <Switch
-                    aria-label={`${label} in Product-only mode`}
-                    checked={draft.execution[key] ?? false}
-                    onChange={(checked) => {
-                      // Off omits the key, as the server serves it, so the draft reads as unchanged.
-                      const { [key]: _previous, ...execution } = draft.execution
-                      update({ execution: checked ? { ...execution, [key]: true } : execution })
-                    }}
-                  />
-                  <div>
-                    <p className="text-sm font-medium">{label}</p>
-                    <p className="text-xs text-faint">{hint}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center gap-3">
-              <Switch
-                aria-label="Fail-fast review"
-                checked={draft.review.fail_fast ?? false}
-                onChange={(checked) => update({ review: { ...draft.review, fail_fast: checked } })}
-              />
-              <div>
-                <p className="text-sm font-medium">Fail-fast review</p>
-                <p className="text-xs text-faint">
-                  End a review round on its first changes-requested verdict and cancel the seats still reviewing
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-3">
-              <Switch
-                aria-label="Distinct seat models"
-                checked={draft.review.distinct_models ?? false}
-                onChange={(checked) => {
-                  // Off omits the key, matching the fetched document, so the draft reads as unchanged.
-                  const { distinct_models: _off, ...review } = draft.review
-                  update({ review: checked ? { ...review, distinct_models: true } : review })
-                }}
-              />
-              <div>
-                <p className="text-sm font-medium">Distinct seat models</p>
-                <p className="text-xs text-faint">
-                  Refuse a review seat claim that repeats the name another seat of the round reports. Names are
-                  self-reported and never verified. New tasks only.
-                </p>
-              </div>
-            </div>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field
-              label="Review rounds before check-in"
-              hint="Unsupervised implement-review rounds before the task pauses for an operator."
-            >
-              <Input
-                type="number"
-                min={1}
-                value={draft.max_bounces}
-                onChange={(event) => update({ max_bounces: Number(event.target.value) })}
-              />
-            </Field>
-            <Field label="Review seats" hint="Independent verdicts required in each review round.">
-              <Input
-                aria-label="Review seats"
-                type="number"
-                min={1}
-                value={seatCount}
-                onChange={(event) => {
-                  const count = Math.max(1, Number(event.target.value) || 1)
-                  update({ review: { ...draft.review, seats: Array.from({ length: count }, () => ({})) } })
-                }}
-              />
-            </Field>
-            <ReviewScopeSetting
-              label="Later review rounds"
-              value={laterRoundReview}
-              options={laterRoundReviewOptions}
-              hints={laterRoundReviewHints}
-              errors={errors.filter((error) => error.field === 'later_round_review')}
-              onChange={(value) => update({ later_round_review: value })}
-            />
-            <ReviewScopeSetting
-              label="Refresh review"
-              value={refreshReview}
-              options={refreshReviewOptions}
-              hints={refreshReviewHints}
-              errors={errors.filter((error) => error.field === 'refresh_review')}
-              onChange={(value) => update({ refresh_review: value })}
-            />
-            <div className="space-y-2 border-t border-line pt-3">
-              <label className="flex items-center gap-2 text-xs font-medium text-ink">
-                <input
-                  type="checkbox"
-                  checked={draft.advisory_polish_skip_review ?? false}
-                  onChange={(event) => update({ advisory_polish_skip_review: event.target.checked })}
-                />
-                Skip re-review on advisory-only polish
-              </label>
-              <p className="text-xs text-faint">
-                When enabled, an approved round with only P3/P4 findings offers one bounded polish pass that can close
-                without a new review round.
-              </p>
-              <Field label="Advisory polish line cap">
-                <Input
-                  aria-label="Advisory polish line cap"
-                  type="number"
-                  min={1}
-                  value={draft.advisory_polish_max_lines ?? 200}
-                  onChange={(event) => {
-                    const parsed = Number.parseInt(event.target.value, 10)
-                    update({ advisory_polish_max_lines: Number.isFinite(parsed) ? parsed : 200 })
-                  }}
-                />
-              </Field>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader className="flex-wrap">
-          <CardTitle>Stage timeouts</CardTitle>
-          <span className="text-xs text-faint">Each value is a positive duration such as 30m or 4h.</span>
-        </CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-3">
-          <Field label="Plan">
-            <Input
-              aria-label="Plan stage timeout"
-              value={draft.stage_timeouts.spec}
-              onChange={(event) => updateStageTimeout('spec', event.target.value)}
-            />
-          </Field>
-          <Field label="Implementation">
-            <Input
-              aria-label="Implementation stage timeout"
-              value={draft.stage_timeouts.implement}
-              onChange={(event) => updateStageTimeout('implement', event.target.value)}
-            />
-          </Field>
-          <Field label="Review">
-            <Input
-              aria-label="Review stage timeout"
-              value={draft.stage_timeouts.review}
-              onChange={(event) => updateStageTimeout('review', event.target.value)}
-            />
-          </Field>
-        </CardContent>
-      </Card>
-
-      <ProgressReportCard
-        value={draft.execution.progress_report_interval ?? ''}
-        errors={errors.filter((error) => error.field === 'execution.progress_report_interval')}
-        onChange={(value) => update({ execution: { ...draft.execution, progress_report_interval: value } })}
-      />
-
-      <RiskPolicyCard
-        draft={draft}
-        setDraft={setDraft}
-        errors={errors.filter((error) => error.field.startsWith('risk_policy'))}
-        // A warning describes the saved policy, so an unsaved edit hides it
-        // until the next save answers again.
-        warnings={riskChanged ? [] : warnings.filter((warning) => warning.field === 'risk_policy')}
-      />
-    </div>
-  )
-}
-
-// The progress report interval is live workspace policy: the next work order
-// read states it, and no task freezes it. The field shows the value the
-// configuration read serves and sends the text as typed. The server judges
-// it, and a refusal shows here (component-web-dashboard invariant 33;
-// req-delegated-execution AC-6.4).
-function ProgressReportCard({
-  value,
-  errors,
-  onChange,
-}: {
-  value: string
-  errors: Array<{ field: string; message: string }>
-  onChange: (value: string) => void
-}) {
-  const hintId = useId()
-  return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <CardTitle>Progress reports</CardTitle>
-        <span className="text-xs text-faint">A change applies at the next work order read. No task freezes it.</span>
-      </CardHeader>
-      <CardContent className="grid gap-3 md:grid-cols-3">
-        <div>
-          <Field label="Progress report interval">
-            <Input
-              aria-label="Progress report interval"
-              aria-describedby={hintId}
-              aria-invalid={errors.length > 0 || undefined}
-              value={value}
-              onChange={(event) => onChange(event.target.value)}
-            />
-          </Field>
-          <p id={hintId} className="mt-1 text-xs text-faint">
-            A session that holds a claim reports progress at least this often. Use a duration from 1m to 60m. Use 0 to
-            turn the interval off.
-          </p>
-          {errors.map((error) => (
-            <p key={error.field + error.message} role="alert" className="mt-1 text-xs text-failure">
-              {error.message}
-            </p>
-          ))}
-        </div>
-      </CardContent>
-    </Card>
-  )
-}
-
-const laterRoundReviewOptions: Array<{ value: LaterRoundReview; label: string }> = [
-  { value: 'full', label: 'Whole change' },
-  { value: 'delta', label: 'Changes since the last complete round' },
-]
-
-const laterRoundReviewHints: Record<LaterRoundReview, string> = {
-  full: 'Post-bounce: a review round after changes are requested reviews the whole change. New tasks only.',
-  delta:
-    'Post-bounce: a review round after changes are requested reviews only the changes since the last complete round. New tasks only.',
-}
-
-const refreshReviewOptions: Array<{ value: WorkspaceRefreshReview; label: string }> = [
-  { value: 'delta', label: 'Changes since the approved commit' },
-  { value: 'full', label: 'Whole change' },
-]
-
-const refreshReviewHints: Record<WorkspaceRefreshReview, string> = {
-  delta:
-    'Post-approval head move: when the branch changes after approval, the refresh review covers only the changes since the approved commit. New tasks only.',
-  full: 'Post-approval head move: when the branch changes after approval, the refresh review covers the whole change. New tasks only.',
-}
-
-// One review scope setting: a select, the sentence that says what the chosen
-// value does, and the save refusals that name the member
-// (feature-delta-review-rounds DR-1).
-function ReviewScopeSetting<T extends string>({
-  label,
-  value,
-  options,
-  hints,
-  errors,
-  onChange,
-}: {
-  label: string
-  value: T
-  options: Array<{ value: T; label: string }>
-  hints: Record<T, string>
-  errors: Array<{ field: string; message: string }>
-  onChange: (value: T) => void
-}) {
-  const hintId = useId()
-  return (
-    <div className="sm:col-span-2">
-      <Field label={label}>
-        <Select
-          aria-label={label}
-          aria-describedby={hintId}
-          value={value}
-          onChange={(event) => onChange(event.target.value as T)}
-        >
-          {options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </Select>
-      </Field>
-      <p id={hintId} className="mt-1 text-xs text-faint">
-        {hints[value]}
-      </p>
-      {errors.map((error) => (
-        <p key={error.field + error.message} role="alert" className="mt-1 text-xs text-failure">
-          {error.message}
-        </p>
-      ))}
-    </div>
-  )
-}
-
-const riskModes: Array<{ value: RiskMode; label: string }> = [
-  { value: 'off', label: 'Off' },
-  { value: 'record', label: 'Record' },
-  { value: 'enforce', label: 'Enforce' },
-]
-
-const riskTiers: Array<{ value: RiskTier; label: string }> = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-]
-
-// The table a policy turned on without a stated table uses
-// (req-risk-based-review AC-1.3).
-const defaultRiskTiers: RiskTierTable = {
-  low: { agent_reviews: 1, human_approvals: 0 },
-  medium: { agent_reviews: 1, human_approvals: 1 },
-  high: { agent_reviews: 2, human_approvals: 2 },
-}
-
-const riskModeHints: Record<RiskMode, string> = {
-  off: 'No task gets a risk tier.',
-  record: 'Each new task gets a risk tier. Reviews, approvals, and merges do not change.',
-  enforce: 'Each new task gets a risk tier, and its tier sets the reviews and approvals it needs.',
-}
-
-// The workspace risk policy (req-risk-based-review REQ-1). A workspace with no
-// policy reads as Off, and the draft keeps the key absent until an operator
-// chooses a mode, so an unrelated save does not write it.
-function RiskPolicyCard({
-  draft,
-  setDraft,
-  errors,
-  warnings,
-}: {
-  draft: WorkspaceConfigDocument
-  setDraft: (value: WorkspaceConfigDocument) => void
-  errors: Array<{ field: string; message: string }>
-  warnings: ConfigWarning[]
-}) {
-  const policy = draft.risk_policy
-  const mode: RiskMode = policy?.mode ?? 'off'
-  const tiers = policy?.tiers ?? defaultRiskTiers
-  const setMode = (next: RiskMode) => {
-    if (!policy && next === 'off') return
-    setDraft({ ...draft, risk_policy: { mode: next, tiers: structuredClone(tiers) } })
-  }
-  const setCount = (tier: RiskTier, key: 'agent_reviews' | 'human_approvals', value: string) => {
-    setDraft({
-      ...draft,
-      risk_policy: { mode, tiers: { ...tiers, [tier]: { ...tiers[tier], [key]: Number(value) } } },
-    })
-  }
-  return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <CardTitle>Risk review</CardTitle>
-        <span className="text-xs text-faint">Frozen onto each task at intake. Existing tasks keep theirs.</span>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="max-w-xs">
-          <Field label="Risk mode">
-            <Select aria-label="Risk mode" value={mode} onChange={(event) => setMode(event.target.value as RiskMode)}>
-              {riskModes.map((entry) => (
-                <option key={entry.value} value={entry.value}>
-                  {entry.label}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <p className="mt-1 text-xs text-faint">{riskModeHints[mode]}</p>
-        </div>
-        {mode !== 'off' && (
-          <div className="space-y-2">
-            <p className="text-xs text-faint">
-              Each tier needs at least one agent review. No number can be lower than the same number in the tier below.
-            </p>
-            <table className="w-full max-w-lg text-sm" aria-label="Risk tier requirements">
-              <thead>
-                <tr className="text-left text-xs text-muted">
-                  <th scope="col" className="py-1 pr-3 font-medium">
-                    Tier
-                  </th>
-                  <th scope="col" className="py-1 pr-3 font-medium">
-                    Agent reviews
-                  </th>
-                  <th scope="col" className="py-1 font-medium">
-                    Human approvals
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {riskTiers.map((tier) => (
-                  <tr key={tier.value} className="border-t border-border">
-                    <th scope="row" className="py-2 pr-3 text-left font-medium">
-                      {tier.label}
-                    </th>
-                    <td className="py-2 pr-3">
-                      <Input
-                        aria-label={`${tier.label} agent reviews`}
-                        type="number"
-                        min={1}
-                        step={1}
-                        className="max-w-24"
-                        value={tiers[tier.value].agent_reviews}
-                        onChange={(event) => setCount(tier.value, 'agent_reviews', event.target.value)}
-                      />
-                    </td>
-                    <td className="py-2">
-                      <Input
-                        aria-label={`${tier.label} human approvals`}
-                        type="number"
-                        min={0}
-                        step={1}
-                        className="max-w-24"
-                        value={tiers[tier.value].human_approvals}
-                        onChange={(event) => setCount(tier.value, 'human_approvals', event.target.value)}
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {errors.map((error) => (
-          <p key={error.field + error.message} role="alert" className="text-xs text-failure">
-            {error.message}
-          </p>
-        ))}
-        {warnings.map((warning) => (
-          <p
-            key={warning.code}
-            role="status"
-            className="rounded-md border border-attention/30 bg-attention-soft p-2 text-xs text-attention"
-          >
-            {warning.message}
-          </p>
-        ))}
-      </CardContent>
-    </Card>
-  )
-}
 function ReadOnly({
   snapshot,
   configuration,
