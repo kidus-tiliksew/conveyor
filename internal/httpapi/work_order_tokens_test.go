@@ -222,6 +222,8 @@ func TestWorkOrderTokenScope(t *testing.T) {
 		{"add_task_dependency", map[string]any{"task_id": order.TaskID, "depends_on": other.TaskID}, "not available to a work-order token"},
 		{"refresh_work_order_context", own, "not available to a work-order token"},
 		{"set_assignee", map[string]any{"task_id": order.TaskID}, "not available to a work-order token"},
+		{"edit_task", map[string]any{"task_id": order.TaskID, "title": "x"}, "not available to a work-order token"},
+		{"put_reference_document", map[string]any{"title": "x", "content": "x"}, "not available to a work-order token"},
 		{"set_stage_preference", map[string]any{}, "not available to a work-order token"},
 		{"create_forum_thread", with(map[string]any{"subforum_id": "default-general", "title": "x", "body": "x"}), "not available to a work-order token"},
 		{"create_interview", map[string]any{}, "not available to a work-order token"},
