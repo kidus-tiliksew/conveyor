@@ -1133,3 +1133,173 @@ func TestDecisionScopeAndAdoptionHTTP(t *testing.T) {
 		t.Fatalf("the agent read names the session: %s", encoded)
 	}
 }
+
+// TestDecisionScopeChangeHTTP covers who can replace a decision's links, what
+// body the route accepts, what it answers, and that no agent tool reaches it.
+func TestDecisionScopeChangeHTTP(t *testing.T) {
+	server, ctx := newMCPReadFixture(t)
+	st := server.Store
+	membership := server.Memberships.(*membershipFixture)
+	membership.roles["reader"]["demo"], membership.roles["other"]["demo"] = core.WorkspaceRoleOperator, core.WorkspaceRoleViewer
+	for _, id := range []string{"req-scope-a", "req-scope-b"} {
+		requirement, version, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: "Scope " + id}, core.RequirementVersion{Content: "# Scope", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Scope."}}, Origin: core.RequirementOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confirmed := func(statement string) core.Decision {
+		t.Helper()
+		decision, err := st.ProposeDecision(ctx, core.Decision{Statement: statement, Context: "C.", AlternativesRejected: "A.", Origin: core.DecisionOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decision, err = st.ConfirmDecision(ctx, decision.ID); err != nil {
+			t.Fatal(err)
+		}
+		return decision
+	}
+	legacy, other := confirmed("Use one queue."), confirmed("Keep one store.")
+	pending, err := st.ProposeDecision(ctx, core.Decision{Statement: "Later.", Context: "C.", AlternativesRejected: "A.", Origin: core.DecisionOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Handler()
+	call := func(token, method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path+"?workspace_id=demo", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	scopePath := "/v1/decisions/" + legacy.ID + "/scope"
+	scopeEvents := func() int {
+		events, err := st.ListEvents(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, event := range events {
+			if event.Kind == store.DecisionScopeUpdatedEvent {
+				count++
+			}
+		}
+		return count
+	}
+	unchanged := func(label string) {
+		t.Helper()
+		if got, _ := st.GetDecision(ctx, legacy.ID); got.Linked() || scopeEvents() != 0 {
+			t.Fatalf("%s changed %+v", label, got)
+		}
+	}
+
+	// Archiving a design that cites an unlinked decision warns about it.
+	archive := func() []any {
+		t.Helper()
+		if got := call("reader", http.MethodPost, "/v1/system-designs/design-scope/archive", `{}`); got.Code != http.StatusOK {
+			t.Fatalf("archive status=%d body=%s", got.Code, got.Body)
+		} else {
+			var answer map[string]any
+			_ = json.Unmarshal(got.Body.Bytes(), &answer)
+			ids, _ := answer["unlinked_decision_ids"].([]any)
+			return ids
+		}
+		return nil
+	}
+	if _, _, err = st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-scope", Title: "Scope design", Category: "Architecture"}, core.SystemDesignVersion{
+		Content: "# Scope\n\nFollows " + legacy.ID + " and " + other.ID + ".\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, "design-scope", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ids := archive(); len(ids) != 2 {
+		t.Fatalf("archive warned about %v, want both decisions", ids)
+	}
+	if got := call("reader", http.MethodPost, "/v1/system-designs/design-scope/restore", ``); got.Code != http.StatusOK {
+		t.Fatalf("restore status=%d body=%s", got.Code, got.Body)
+	}
+
+	// The shared store tests refuse an unknown repository. This store has no
+	// workspace settings to check one against.
+	for name, body := range map[string]string{
+		"not JSON":               `links`,
+		"not an object":          `[]`,
+		"missing requirements":   `{"governs":[]}`,
+		"missing paths":          `{"requirement_ids":["req-scope-a"]}`,
+		"null requirements":      `{"requirement_ids":null,"governs":[]}`,
+		"null paths":             `{"requirement_ids":["req-scope-a"],"governs":null}`,
+		"unknown field":          `{"requirement_ids":["req-scope-a"],"governs":[],"statement":"New."}`,
+		"unknown nested field":   `{"requirement_ids":[],"governs":[{"repository":"conveyor","paths":["web/**"],"exclude":["web/x"]}]}`,
+		"trailing data":          `{"requirement_ids":["req-scope-a"],"governs":[]} {}`,
+		"empty scope":            `{"requirement_ids":[],"governs":[]}`,
+		"unknown requirement":    `{"requirement_ids":["req-elsewhere"],"governs":[]}`,
+		"escaping path":          `{"requirement_ids":[],"governs":[{"repository":"conveyor","paths":["../secrets"]}]}`,
+		"valid beside a bad one": `{"requirement_ids":["req-scope-a","req-elsewhere"],"governs":[{"repository":"conveyor","paths":["web/**"]}]}`,
+	} {
+		if got := call("reader", http.MethodPost, scopePath, body); got.Code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d body=%s", name, got.Code, got.Body)
+		}
+	}
+	unchanged("a refused body")
+	const body = `{"requirement_ids":["req-scope-b"," req-scope-a"],"governs":[{"repository":"conveyor","paths":["web/**","internal/queue/**"]}]}`
+	if got := call("other", http.MethodPost, scopePath, body); got.Code == http.StatusOK {
+		t.Fatalf("a viewer changed the links: %s", got.Body)
+	}
+	if got := call("denied", http.MethodPost, scopePath, body); got.Code == http.StatusOK {
+		t.Fatalf("a non-member changed the links: %s", got.Body)
+	}
+	// A person's token beside a work order's client token acts for the agent.
+	claimed := httptest.NewRequest(http.MethodPost, scopePath+"?workspace_id=demo", strings.NewReader(body))
+	claimed.Header.Set("Authorization", "Bearer reader")
+	claimed.Header.Set("X-Conveyor-Client-Token", "held")
+	refused := httptest.NewRecorder()
+	handler.ServeHTTP(refused, claimed)
+	if refused.Code != http.StatusForbidden || !strings.Contains(refused.Body.String(), "person_required") {
+		t.Fatalf("a claim-bearing request status=%d body=%s", refused.Code, refused.Body)
+	}
+	unchanged("a refused caller")
+	if got := call("reader", http.MethodPost, "/v1/decisions/DEC-404/scope", body); got.Code != http.StatusNotFound {
+		t.Fatalf("missing decision status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("reader", http.MethodPost, "/v1/decisions/"+pending.ID+"/scope", body); got.Code != http.StatusConflict {
+		t.Fatalf("pending decision status=%d body=%s", got.Code, got.Body)
+	}
+
+	want := core.DecisionLinks{RequirementIDs: []string{"req-scope-a", "req-scope-b"}, Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/queue/**", "web/**"}}}}
+	// A retry after a lost answer changes nothing more.
+	for range 2 {
+		var answer core.Decision
+		if got := call("reader", http.MethodPost, scopePath, body); got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &answer) != nil ||
+			answer.ID != legacy.ID || !answer.Links().Equal(want) || answer.Statement != legacy.Statement || !answer.IsActive() {
+			t.Fatalf("scope change status=%d body=%s", got.Code, got.Body)
+		}
+	}
+	if count := scopeEvents(); count != 1 {
+		t.Fatalf("%d link change events, want 1", count)
+	}
+	var read core.Decision
+	if got := call("reader", http.MethodGet, "/v1/decisions/"+legacy.ID, ""); got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &read) != nil || !read.Links().Equal(want) {
+		t.Fatalf("decision read status=%d body=%s", got.Code, got.Body)
+	}
+	// The linked decision leaves the warning, and the other one stays in it.
+	if ids := archive(); len(ids) != 1 || ids[0] != other.ID {
+		t.Fatalf("archive warned about %v, want only %s", ids, other.ID)
+	}
+
+	// No agent tool lists or runs the change.
+	wire := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	list := call("reader", http.MethodPost, "/mcp", wire)
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "decision_scope\"") || strings.Contains(list.Body.String(), "set_decision") {
+		t.Fatalf("tools/list status=%d mentions a link change tool", list.Code)
+	}
+	run := call("reader", http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_decision_scope","arguments":{"workspace_id":"demo","decision_id":"`+other.ID+`","requirement_ids":["req-scope-a"],"governs":[]}}}`)
+	if !strings.Contains(run.Body.String(), "unknown tool") {
+		t.Fatalf("an MCP call reached the change: %d %s", run.Code, run.Body)
+	}
+	if got, _ := st.GetDecision(ctx, other.ID); got.Linked() {
+		t.Fatalf("an MCP call linked %+v", got)
+	}
+}

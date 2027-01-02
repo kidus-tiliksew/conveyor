@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
@@ -494,7 +495,23 @@ func scanDecisionSupersessionSweep(row decisionSupersessionSweepScanner) (core.D
 }
 
 func (s *Store) listDecisionSupersessionSweeps(ctx context.Context, decisionID string) ([]core.DecisionSupersessionSweepEntry, error) {
-	rows, err := documentRows(ctx, s.db, decisionSupersessionSweepSelect+` WHERE workspace_id=? AND decision_id=? ORDER BY document_tier,document_id`, documentWorkspace(ctx), decisionID)
+	return decisionSupersessionSweepsFrom(ctx, s.db, decisionID)
+}
+
+// readDecisionTx reads the decision as GetDecision serves it, inside tx, so
+// the answer of a write is what that write saved.
+func readDecisionTx(ctx context.Context, tx *sql.Tx, id string) (core.Decision, error) {
+	item, err := scanDecision(documentRow(ctx, tx, decisionSelect+` WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id), id)
+	if err != nil {
+		return item, err
+	}
+	entries, err := decisionSupersessionSweepsFrom(ctx, tx, id)
+	item.Sweep = decisionSupersessionSweep(entries)
+	return item, err
+}
+
+func decisionSupersessionSweepsFrom(ctx context.Context, db s2log.Executor, decisionID string) ([]core.DecisionSupersessionSweepEntry, error) {
+	rows, err := documentRows(ctx, db, decisionSupersessionSweepSelect+` WHERE workspace_id=? AND decision_id=? ORDER BY document_tier,document_id`, documentWorkspace(ctx), decisionID)
 	if err != nil {
 		return nil, err
 	}

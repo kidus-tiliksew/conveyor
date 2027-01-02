@@ -1311,7 +1311,23 @@ func scanDecisionSupersessionSweep(row decisionSupersessionSweepScanner) (core.D
 }
 
 func (s *Store) listDecisionSupersessionSweeps(ctx context.Context, decisionID string) ([]core.DecisionSupersessionSweepEntry, error) {
-	rows, err := s.queries.ListDecisionSupersessionSweeps(ctx, db.ListDecisionSupersessionSweepsParams{WorkspaceID: workspace(ctx), DecisionID: decisionID})
+	return decisionSupersessionSweepsFrom(ctx, s.queries, decisionID)
+}
+
+// readDecisionTx reads the decision as GetDecision serves it, inside tx, so
+// the answer of a write is what that write saved.
+func readDecisionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id string) (core.Decision, error) {
+	item, err := scanDecision(tx.QueryRow(ctx, decisionSelect+` WHERE workspace_id=$1 AND id=$2`, workspace(ctx), id), id)
+	if err != nil {
+		return item, err
+	}
+	entries, err := decisionSupersessionSweepsFrom(ctx, q, id)
+	item.Sweep = decisionSupersessionSweep(entries)
+	return item, err
+}
+
+func decisionSupersessionSweepsFrom(ctx context.Context, q *db.Queries, decisionID string) ([]core.DecisionSupersessionSweepEntry, error) {
+	rows, err := q.ListDecisionSupersessionSweeps(ctx, db.ListDecisionSupersessionSweepsParams{WorkspaceID: workspace(ctx), DecisionID: decisionID})
 	if err != nil {
 		return nil, err
 	}

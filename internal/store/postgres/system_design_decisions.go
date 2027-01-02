@@ -74,6 +74,12 @@ func (r *decisionRows) SaveDecision(d core.Decision) error {
 	return err
 }
 
+func (r *decisionRows) SaveDecisionLinks(d core.Decision) error {
+	requirementIDs, governs := store.EncodeDecisionLinks(d)
+	_, err := r.tx.Exec(r.ctx, `UPDATE decisions SET requirement_ids=$3,governs=$4 WHERE workspace_id=$1 AND id=$2`, workspace(r.ctx), d.ID, requirementIDs, governs)
+	return err
+}
+
 func (r *decisionRows) AppendDecisionEvent(kind string, payload any) error {
 	return insertWorkspaceEvent(r.ctx, r.q, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 }
@@ -250,6 +256,43 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 		}
 		return store.AdoptDecision(ctx, rows, id)
 	})
+}
+
+// SetDecisionScope takes the replacement lock first, as an adoption does, so a
+// merge that replaces the decision and this change run one after the other.
+// The archive lock follows it, as it does for an initial decision.
+func (s *Store) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetDecisionScope")
+	links, err := store.PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err = store.CheckDecisionRepositories(ctx, s, core.Decision{Governs: links.Governs}); err != nil {
+		return core.Decision{}, err
+	}
+	// The answer is read inside the transaction. A read after the commit could
+	// show the links of another change that committed in between.
+	var saved core.Decision
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockDecisionReplacementTx(ctx, tx, id); err != nil {
+			return err
+		}
+		// An archive takes this lock before it changes a requirement, so the
+		// requirement check below cannot pass for one that is being archived.
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
+		decision, err := store.SetDecisionScope(ctx, &decisionRows{s: s, ctx: ctx, tx: tx, q: q}, id, links)
+		if err != nil {
+			return err
+		}
+		saved, err = readDecisionTx(ctx, tx, q, decision.ID)
+		return err
+	})
+	if err != nil {
+		return core.Decision{}, err
+	}
+	return saved, nil
 }
 
 // WithDecisionReplaceLocks nests session locks, which all sit on the one

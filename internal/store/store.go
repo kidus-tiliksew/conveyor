@@ -601,6 +601,11 @@ type DocumentStore interface {
 	// AdoptDecision records the calling person as the owner of a factory
 	// decision. It keeps the author and never changes the decision's effect.
 	AdoptDecision(ctx context.Context, id string) (core.Decision, error)
+	// SetDecisionScope replaces the requirements and code paths of a decision
+	// in effect for the calling person and records the old and new links. It
+	// changes no other field and opens no supersession record. A repeat with
+	// the same links returns the decision unchanged and records nothing.
+	SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error)
 	// RecordTaskDecision stores a pending factory decision under the live plan
 	// or implementation claim that the request names. It takes effect only when
 	// the task merges.

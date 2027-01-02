@@ -85,6 +85,13 @@ func (r *decisionRows) SaveDecision(d core.Decision) error {
 	return err
 }
 
+func (r *decisionRows) SaveDecisionLinks(d core.Decision) error {
+	requirementIDs, governs := store.EncodeDecisionLinks(d)
+	_, err := documentExec(r.ctx, r.tx, `UPDATE decisions SET requirement_ids=?,governs=? WHERE workspace_id=? AND id=?`,
+		string(requirementIDs), string(governs), documentWorkspace(r.ctx), d.ID)
+	return err
+}
+
 func (r *decisionRows) AppendDecisionEvent(kind string, payload any) error {
 	return insertWorkspaceEvent(r.ctx, r.tx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 }
@@ -306,6 +313,34 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.replacementTx(ctx, id, fn) }, func(rows *decisionRows) (core.Decision, error) {
 		return store.AdoptDecision(ctx, rows, id)
 	})
+}
+
+// SetDecisionScope runs under the same locks as an adoption, so a merge that
+// replaces the decision and this change run one after the other.
+func (s *Store) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetDecisionScope")
+	links, err := store.PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err = store.CheckDecisionRepositories(ctx, s, core.Decision{Governs: links.Governs}); err != nil {
+		return core.Decision{}, err
+	}
+	// The answer is read inside the transaction. A read after the commit could
+	// show the links of another change that committed in between.
+	var saved core.Decision
+	err = s.replacementTx(ctx, id, func(tx *sql.Tx) error {
+		decision, err := store.SetDecisionScope(ctx, &decisionRows{ctx: ctx, tx: tx}, id, links)
+		if err != nil {
+			return err
+		}
+		saved, err = readDecisionTx(ctx, tx, decision.ID)
+		return err
+	})
+	if err != nil {
+		return core.Decision{}, err
+	}
+	return saved, nil
 }
 
 // replacementTx runs fn in one transaction that holds the replacement lock of

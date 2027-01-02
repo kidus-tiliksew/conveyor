@@ -39,7 +39,7 @@ func TestDecisionScopeOnWorkOrderContract(t *testing.T) {
 	byRequirement := confirm("Governs the served requirement.", func(d *core.Decision) { d.RequirementIDs = []string{"req-delivery-fixture"} })
 	byPlan := confirm("Governs a planned file.", governs("conveyor", "internal/pack/**"))
 	confirm("Governs another repository.", governs("elsewhere", "**"))
-	confirm("Governs another path.", governs("conveyor", "cmd/**"))
+	otherPath := confirm("Governs another path.", governs("conveyor", "cmd/**"))
 	active := len(f.decision) + 4
 
 	order := f.order(t, core.StageImplement)
@@ -112,6 +112,28 @@ func TestDecisionScopeOnWorkOrderContract(t *testing.T) {
 	}
 	if scope := planned.Outbound().Task.Context.DecisionScope; scope == nil || !slices.ContainsFunc(scope.Matches, func(m core.DecisionScopeMatch) bool { return m.ID == byRequirement }) {
 		t.Fatalf("a plan order lists %+v", scope)
+	}
+
+	// A person's link change shows in the next read. One decision gains the
+	// planned file, and another loses the served requirement.
+	person := store.WithActor(f.ctx, store.Actor{ID: "user:linker", Role: core.ActorUser})
+	if _, err = f.store.SetDecisionScope(person, otherPath, core.DecisionLinks{Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/pack/*.go"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.SetDecisionScope(person, byRequirement, core.DecisionLinks{Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"web/**"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{byPlan, otherPath}
+	core.SortDecisionIDs(want)
+	var matched []string
+	for _, match := range read(order, session).Task.Context.DecisionScope.Matches {
+		matched = append(matched, match.ID)
+		if match.ID == otherPath && !slices.Equal(match.MatchingPaths, []string{"internal/pack/pack.go"}) {
+			t.Fatalf("relinked match=%+v", match)
+		}
+	}
+	if !slices.Equal(matched, want) {
+		t.Fatalf("matches after the link change=%v, want %v", matched, want)
 	}
 
 	response := httptest.NewRecorder()
