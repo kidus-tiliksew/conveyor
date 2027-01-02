@@ -237,6 +237,23 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
   AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
   AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL)
+  AND (NOT sqlc.arg(stale_only)::boolean OR (
+           t.state NOT IN ('merged', 'closed')
+           AND NOT EXISTS (SELECT 1 FROM task_stale_context m WHERE m.workspace_id = t.workspace_id AND m.task_id = t.id)
+           AND EXISTS (
+               SELECT 1 FROM task_stale_context_pins p
+               WHERE p.workspace_id = t.workspace_id AND p.task_id = t.id AND (
+                   (p.kind = 'requirement' AND NOT EXISTS (
+                       SELECT 1 FROM requirements r WHERE r.workspace_id = p.workspace_id AND r.id = p.subject_id
+                         AND COALESCE(r.current_version, 0) <= p.version AND (r.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'system_design' AND NOT EXISTS (
+                       SELECT 1 FROM system_designs d WHERE d.workspace_id = p.workspace_id AND d.id = p.subject_id
+                         AND COALESCE(d.current_version, 0) <= p.version AND (d.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'decision' AND EXISTS (
+                       SELECT 1 FROM decisions c WHERE c.workspace_id = p.workspace_id
+                         AND c.id = COALESCE(NULLIF(p.resolved_id, ''), p.subject_id)
+                         AND c.status = 'superseded' AND COALESCE(c.superseded_by, '') <> '')))
+           )))
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF(sqlc.arg(page_limit)::int, 0)
 OFFSET sqlc.arg(page_offset)::int;
@@ -300,6 +317,23 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
   AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
   AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL)
+  AND (NOT sqlc.arg(stale_only)::boolean OR (
+           t.state NOT IN ('merged', 'closed')
+           AND NOT EXISTS (SELECT 1 FROM task_stale_context m WHERE m.workspace_id = t.workspace_id AND m.task_id = t.id)
+           AND EXISTS (
+               SELECT 1 FROM task_stale_context_pins p
+               WHERE p.workspace_id = t.workspace_id AND p.task_id = t.id AND (
+                   (p.kind = 'requirement' AND NOT EXISTS (
+                       SELECT 1 FROM requirements r WHERE r.workspace_id = p.workspace_id AND r.id = p.subject_id
+                         AND COALESCE(r.current_version, 0) <= p.version AND (r.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'system_design' AND NOT EXISTS (
+                       SELECT 1 FROM system_designs d WHERE d.workspace_id = p.workspace_id AND d.id = p.subject_id
+                         AND COALESCE(d.current_version, 0) <= p.version AND (d.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'decision' AND EXISTS (
+                       SELECT 1 FROM decisions c WHERE c.workspace_id = p.workspace_id
+                         AND c.id = COALESCE(NULLIF(p.resolved_id, ''), p.subject_id)
+                         AND c.status = 'superseded' AND COALESCE(c.superseded_by, '') <> '')))
+           )))
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF(sqlc.arg(page_limit)::int, 0)
 OFFSET sqlc.arg(page_offset)::int;
@@ -354,7 +388,24 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
        ))
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
   AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
-  AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL);
+  AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL)
+  AND (NOT sqlc.arg(stale_only)::boolean OR (
+           t.state NOT IN ('merged', 'closed')
+           AND NOT EXISTS (SELECT 1 FROM task_stale_context m WHERE m.workspace_id = t.workspace_id AND m.task_id = t.id)
+           AND EXISTS (
+               SELECT 1 FROM task_stale_context_pins p
+               WHERE p.workspace_id = t.workspace_id AND p.task_id = t.id AND (
+                   (p.kind = 'requirement' AND NOT EXISTS (
+                       SELECT 1 FROM requirements r WHERE r.workspace_id = p.workspace_id AND r.id = p.subject_id
+                         AND COALESCE(r.current_version, 0) <= p.version AND (r.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'system_design' AND NOT EXISTS (
+                       SELECT 1 FROM system_designs d WHERE d.workspace_id = p.workspace_id AND d.id = p.subject_id
+                         AND COALESCE(d.current_version, 0) <= p.version AND (d.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'decision' AND EXISTS (
+                       SELECT 1 FROM decisions c WHERE c.workspace_id = p.workspace_id
+                         AND c.id = COALESCE(NULLIF(p.resolved_id, ''), p.subject_id)
+                         AND c.status = 'superseded' AND COALESCE(c.superseded_by, '') <> '')))
+           )));
 
 -- name: ListTaskOperationsEvents :many
 SELECT e.id, e.task_id, e.job_id, e.kind, e.actor_id, e.actor_role, e.payload_json, e.at, e.workspace_id

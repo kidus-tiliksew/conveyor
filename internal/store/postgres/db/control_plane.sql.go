@@ -1414,7 +1414,7 @@ func (q *Queries) ListJobs(ctx context.Context, arg ListJobsParams) ([]Job, erro
 	return items, nil
 }
 
-const countTaskOperationsTasks = `-- name: CountTaskOperationsTasks :one
+var countTaskOperationsTasks = `-- name: CountTaskOperationsTasks :one
 SELECT count(*)::bigint
 FROM tasks t
 WHERE t.workspace_id = $1
@@ -1465,6 +1465,7 @@ WHERE t.workspace_id = $1
   AND (cardinality($14::text[]) = 0 OR t.plan_state = ANY($14::text[]))
   AND ($15::text = '' OR t.crate_id = $15::text)
   AND (NOT $16::boolean OR t.crate_id IS NULL)
+` + staleTaskPredicate(17) + `
 `
 
 type CountTaskOperationsTasksParams struct {
@@ -1484,6 +1485,7 @@ type CountTaskOperationsTasksParams struct {
 	PlanStates         []string           `json:"plan_states"`
 	Crate              string             `json:"crate"`
 	NoCrate            bool               `json:"no_crate"`
+	StaleOnly          bool               `json:"stale_only"`
 }
 
 func (q *Queries) CountTaskOperationsTasks(ctx context.Context, arg CountTaskOperationsTasksParams) (int64, error) {
@@ -1504,6 +1506,7 @@ func (q *Queries) CountTaskOperationsTasks(ctx context.Context, arg CountTaskOpe
 		arg.PlanStates,
 		arg.Crate,
 		arg.NoCrate,
+		arg.StaleOnly,
 	)
 	var column_1 int64
 	err := row.Scan(&column_1)
@@ -1608,7 +1611,7 @@ func (q *Queries) ListTaskOperationsLatestPlans(ctx context.Context, arg ListTas
 	return items, nil
 }
 
-const listTaskOperationsTasks = `-- name: ListTaskOperationsTasks :many
+var listTaskOperationsTasks = `-- name: ListTaskOperationsTasks :many
 SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths,
        EXISTS (
            SELECT 1 FROM task_dependencies edge
@@ -1667,6 +1670,7 @@ WHERE t.workspace_id = $1
   AND (cardinality($16::text[]) = 0 OR t.plan_state = ANY($16::text[]))
   AND ($17::text = '' OR t.crate_id = $17::text)
   AND (NOT $18::boolean OR t.crate_id IS NULL)
+` + staleTaskPredicate(19) + `
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF($13::int, 0)
 OFFSET $12::int
@@ -1691,6 +1695,7 @@ type ListTaskOperationsTasksParams struct {
 	PlanStates         []string           `json:"plan_states"`
 	Crate              string             `json:"crate"`
 	NoCrate            bool               `json:"no_crate"`
+	StaleOnly          bool               `json:"stale_only"`
 }
 
 type ListTaskOperationsTasksRow struct {
@@ -1732,6 +1737,7 @@ func (q *Queries) listTaskOperationsTasksRows(ctx context.Context, query string,
 		arg.PlanStates,
 		arg.Crate,
 		arg.NoCrate,
+		arg.StaleOnly,
 	)
 	if err != nil {
 		return nil, err
@@ -2808,4 +2814,30 @@ func (q *Queries) UnresolvedVerificationOperations(ctx context.Context, workspac
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// staleTaskPredicate selects a task row t that is stale now: open, never
+// claimed for implementation, verification, or review, and holding a saved
+// version that the committed authority moved past. It is the SQL form of
+// core.CompareStaleContext, so the filter applies before paging and totals. A
+// decision pin needs one step here: it is changed when the decision it
+// accepted has a successor.
+func staleTaskPredicate(n int) string {
+	return fmt.Sprintf(`  AND (NOT $%d::boolean OR (
+           t.state NOT IN ('merged', 'closed')
+           AND NOT EXISTS (SELECT 1 FROM task_stale_context m WHERE m.workspace_id = t.workspace_id AND m.task_id = t.id)
+           AND EXISTS (
+               SELECT 1 FROM task_stale_context_pins p
+               WHERE p.workspace_id = t.workspace_id AND p.task_id = t.id AND (
+                   (p.kind = 'requirement' AND NOT EXISTS (
+                       SELECT 1 FROM requirements r WHERE r.workspace_id = p.workspace_id AND r.id = p.subject_id
+                         AND COALESCE(r.current_version, 0) <= p.version AND (r.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'system_design' AND NOT EXISTS (
+                       SELECT 1 FROM system_designs d WHERE d.workspace_id = p.workspace_id AND d.id = p.subject_id
+                         AND COALESCE(d.current_version, 0) <= p.version AND (d.archived_at IS NULL OR p.retired)))
+                   OR (p.kind = 'decision' AND EXISTS (
+                       SELECT 1 FROM decisions c WHERE c.workspace_id = p.workspace_id
+                         AND c.id = COALESCE(NULLIF(p.resolved_id, ''), p.subject_id)
+                         AND c.status = 'superseded' AND COALESCE(c.superseded_by, '') <> '')))
+           )))`, n)
 }

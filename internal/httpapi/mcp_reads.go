@@ -69,7 +69,7 @@ func mcpReadDefinitions() []mcpReadDefinition {
 	return []mcpReadDefinition{
 		{"list_workspaces", "List only your own workspace memberships. Supply a known workspace_id to authorize this bounded discovery read.", nil, nil},
 		{"list_repositories", "List repository names and base branches in the selected workspace; excludes local paths and configuration.", nil, nil},
-		{"list_tasks", "Find active or terminal tasks. An empty work-order list is not evidence that tasks do not exist. crate_id lists only the member tasks of that crate. A crate that is missing or in another workspace lists no task. no_crate=true lists only tasks that belong to no crate and cannot be combined with crate_id.", map[string]any{"state": enum("active", "terminal", "all"), "repository": str(), "query": str(), "crate_id": str(), "no_crate": boolean}, nil},
+		{"list_tasks", "Find active or terminal tasks. An empty work-order list is not evidence that tasks do not exist. crate_id lists only the member tasks of that crate. A crate that is missing or in another workspace lists no task. no_crate=true lists only tasks that belong to no crate and cannot be combined with crate_id. stale=true lists only open tasks whose saved document or decision versions changed before any implementation, verification, or review claim, and each such task carries stale_context. No agent tool clears stale context.", map[string]any{"state": enum("active", "terminal", "all"), "repository": str(), "query": str(), "crate_id": str(), "no_crate": boolean, "stale": boolean}, nil},
 		{"get_board", "Read one board page of open tasks. Continue at offset plus the number of items until reaching total; short pages can have more items. Each page is a separate read.", nil, nil},
 		{"get_task", "Read one task, including terminal tasks, without claiming or reconciling work. next_action carries the server-stated label, actor, kind, judgment, summary, deadline, and blockers; get_task_status returns the full statement. " + getTaskUsageDescription + " The complete single-item result retains no snapshot and has no next_offset; restart the read for a fresh observation instead of paging. " + getTaskLiveStatusDescription, map[string]any{"task_id": str()}, []string{"task_id"}},
 		// The description names every band in the server's order, so an agent
@@ -610,6 +610,10 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 		if f.NoCrate && f.Crate != "" {
 			return nil, fmt.Errorf("invalid_input: no_crate cannot be combined with crate_id")
 		}
+		if value, ok := a["stale"].(bool); ok {
+			f.Stale = value
+		}
+		listed := []core.Task{}
 		// Use the existing bounded task page service, never ListWorkOrders (which reconciles).
 		for offset := 0; offset < mcpReadMaxItems; offset += store.MaxTaskOperationsLimit {
 			page, e := s.Store.ListTaskPage(ctx, store.TaskOperationsQuery{TaskFilter: f, Limit: store.MaxTaskOperationsLimit, Offset: offset})
@@ -626,9 +630,20 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 					continue
 				}
 				result = append(result, taskRead(t, false))
+				listed = append(listed, t)
 			}
 			if offset+len(page.Tasks) >= page.Total {
 				break
+			}
+		}
+		// Each stale task carries its difference, read in one batch.
+		staleByTask, e := s.staleContextByTask(ctx, listed)
+		if e != nil {
+			return nil, e
+		}
+		for i, t := range listed {
+			if stale, ok := staleByTask[t.ID]; ok {
+				result[i].(map[string]any)["stale_context"] = stale
 			}
 		}
 	case "list_operator_inbox":
@@ -704,6 +719,16 @@ func (s *Server) mcpReadItems(ctx context.Context, name string, a map[string]any
 				return nil, e
 			}
 			read["usage"] = usage
+			stale, staleAtClaim, e := s.taskStaleContext(ctx, task.ID)
+			if e != nil {
+				return nil, e
+			}
+			if stale != nil {
+				read["stale_context"] = stale
+			}
+			if staleAtClaim != nil {
+				read["stale_context_at_claim"] = staleAtClaim
+			}
 			return []any{read}, nil
 		}
 		task.Context, e = store.TaskContextForTask(ctx, s.Store, task.ID)

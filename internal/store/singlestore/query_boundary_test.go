@@ -48,6 +48,7 @@ var startupOnlyFunctions = map[string]bool{
 	"verification_read_upgrade.go:migrateHistoricalVerificationSealing": true,
 	"verification_read_upgrade.go:migrateHistoricalVerificationReads":   true,
 	"verification_read_upgrade.go:addHistoricalRowstoreKey":             true,
+	"stale_context.go:migrateStaleContext":                              true,
 }
 
 // driverWrapperFiles implement the database/sql driver interfaces below every

@@ -18,11 +18,11 @@ import {
 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import {
+  companionLabel,
   dependencyRelationLabel,
   failedTriage,
-  pullRequestURL,
-  companionLabel,
   isCompanionAssignee,
+  pullRequestURL,
   restartPullRequestOutcome,
   taskCreator,
   taskRestartLinks,
@@ -57,6 +57,7 @@ import { AssigneeChip } from './assignee-chip'
 import { TaskPolicyButton } from './frozen-policy-card'
 import { RiskTierValue } from './risk-tier'
 import { SectionHeading } from './section-heading'
+import { StaleContextBadge, StaleContextNotice } from './stale-context-notice'
 import { TaskRestartControl, TaskRestartNotice } from './task-restart-dialog'
 import { useAssignableCompanions } from './use-assignable-companions'
 import { useCollapsibleContent } from './use-collapsible-content'
@@ -183,6 +184,7 @@ export function TaskIdentity({
           {unsatisfiableIDs.size > 0 && action?.kind !== 'dependency_unsatisfiable' && (
             <Badge variant="attention">Dependency needs attention</Badge>
           )}
+          <StaleContextBadge item={item} />
           {item.task.class && <span className="text-xs text-muted">{sentenceCase(item.task.class)}</span>}
         </div>
         {/* The caller's own subscription. Every member who can view the task
@@ -202,6 +204,7 @@ export function TaskIdentity({
         {canOperate && <TaskActions key={item.task.id} item={item} variant={variant} />}
       </div>
       <TaskRestartNotice taskId={item.task.id} />
+      <StaleContextNotice item={item} />
       {restartLinks.from && (
         <p className="my-2 text-sm text-muted">
           Restarted from{' '}

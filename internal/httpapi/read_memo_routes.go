@@ -25,7 +25,13 @@ func (s *Server) memoReadScope(ctx context.Context, kind string, query any) (con
 	}
 	credential, _ := store.CredentialFromContext(ctx)
 	workspace, _ := store.WorkspaceFromContext(ctx)
-	encoded, err := json.Marshal([]any{kind, workspace, credential, opts.Capabilities, cfg, query})
+	// A task row shows the workspace's stale-context policy, and a policy
+	// change writes no task event, so the policy partitions the memo.
+	stalePolicy, err := s.Store.GetStaleContextPolicy(ctx)
+	if err != nil {
+		return ctx, opts, "", err
+	}
+	encoded, err := json.Marshal([]any{kind, workspace, credential, opts.Capabilities, cfg, query, stalePolicy.Policy})
 	if err != nil {
 		return ctx, opts, "", err
 	}

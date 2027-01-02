@@ -427,6 +427,9 @@ func (s *Service) projectList(ctx context.Context, orders []core.WorkOrder, hist
 	if err = s.projectRiskSubjects(ctx, out); err != nil {
 		return nil, err
 	}
+	if err = ProjectStaleContext(ctx, s.Store, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -553,6 +556,11 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	if err = s.enforceClaim(ctx, order); err != nil {
 		return core.WorkOrder{}, err
 	}
+	// Under the block policy a stale task takes no first delivery claim, and
+	// the refusal comes before the branch is prepared.
+	if err = staleContextAdmission(ctx, s.Store, order); err != nil {
+		return core.WorkOrder{}, err
+	}
 	if err = s.ensureCrateBranchForClaim(ctx, cfg, task, order); err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -592,6 +600,12 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	claimed, err := taskops.New(s.Store).ClaimWorkOrder(ctx, order.TaskID, id, claim)
 	if err != nil {
 		return core.WorkOrder{}, s.refineClaimRefusal(ctx, cfg, task, order, err)
+	}
+	// The claim answer carries the difference this claim saw under the warn
+	// policy. A failed read leaves the claim as it is.
+	projected := []core.WorkOrder{claimed}
+	if ProjectStaleContext(ctx, s.Store, projected) == nil {
+		claimed = projected[0]
 	}
 	return claimed, nil
 }
@@ -1318,6 +1332,14 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	result := Context{Order: order, Task: task, AuthoritySource: authoritySource, RolePrompt: role, ServedRequirements: servedRequirements, GovernanceSnapshot: governance, PlanRevision: planRevision, Crate: crate,
 		FixReports: fixReports, FixReportsTruncated: fixReportsTruncated}
 	result.ProgressReportIntervalSeconds = config.ProgressReportIntervalSeconds(cfg)
+	// The order shows the task's current stale context, or the difference its
+	// first delivery claim saw, and the role prompt names it for the agent.
+	projected := []core.WorkOrder{result.Order}
+	if err := ProjectStaleContext(ctx, s.Store, projected); err != nil {
+		return Context{}, err
+	}
+	result.Order = projected[0]
+	result.RolePrompt += StaleContextRolePrompt(result.Order)
 	if order.Stage == core.StageReview {
 		evidence, evidenceErr := s.Store.GetDocumentationGateEvidence(ctx, task.ID, task.ReviewedHeadSHA)
 		if evidenceErr == nil {

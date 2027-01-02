@@ -37,6 +37,9 @@ type BoardItem struct {
 	// writes the row. No board order or next action reads it
 	// (component-crates invariant 1).
 	Crate *core.TaskCrate `json:"crate,omitempty"`
+	// Stale is true when the task's saved document or decision versions
+	// changed before any delivery claim. The board route sets it.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // MarshalJSON preserves the shared compact projection while omitting absent fields on the board.
