@@ -80,6 +80,9 @@ type memorySetupChange struct {
 	// invariant 5).
 	Identity json.RawMessage
 	Attach   *AttachPlanResult
+	// Edit holds a task edit replay record, which shares the same request-ID
+	// space.
+	Edit *EditTaskResult
 }
 
 func normalizeSetupChangeRequest(request SetupChangeRequest) SetupChangeRequest {
@@ -196,7 +199,7 @@ func (m *memory) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.Task
 	defer m.mu.Unlock()
 	workspace, _ := WorkspaceFromContext(ctx)
 	if prior, ok := m.setupChanges[request.RequestID]; ok {
-		if prior.Workspace != workspace || prior.Attach != nil || !SameSetupChange(prior.Request, request) {
+		if prior.Workspace != workspace || prior.Attach != nil || prior.Edit != nil || !SameSetupChange(prior.Request, request) {
 			return SetupChangeResult{}, fmt.Errorf("%w: request_id %s was already used for different inputs", ErrSetupChangeConflict, request.RequestID)
 		}
 		return prior.Result, nil
