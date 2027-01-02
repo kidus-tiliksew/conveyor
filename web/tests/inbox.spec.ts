@@ -1155,9 +1155,26 @@ class DismissalStage {
   async check(via: 'click' | 'c' = 'click') {
     const reads = this.harness.documentRequests.length
     const acts = this.sent()
-    if (via === 'c') await this.page.keyboard.press('c')
-    else await this.confirm.click()
-    await expect.poll(() => this.harness.documentRequests.length, 'Confirm reads the document').toBe(reads + 1)
+    // The answer to this read opens a dialog that reads the document again.
+    // The read stays held until it is counted, so those later reads cannot
+    // reach the count first on a slow runner. A caller that holds the read
+    // itself keeps its own hold.
+    const heldByCaller = this.harness.holdDocuments !== undefined
+    let release = () => {}
+    if (!heldByCaller)
+      this.harness.holdDocuments = new Promise<void>((resolve) => {
+        release = resolve
+      })
+    try {
+      if (via === 'c') await this.page.keyboard.press('c')
+      else await this.confirm.click()
+      await expect.poll(() => this.harness.documentRequests.length, 'Confirm reads the document').toBe(reads + 1)
+    } finally {
+      if (!heldByCaller) {
+        this.harness.holdDocuments = undefined
+        release()
+      }
+    }
     expect(this.sent().slice(0, acts.length)).toEqual(acts)
     const request = this.harness.documentRequests[reads]
     const url = new URL(request.url())
