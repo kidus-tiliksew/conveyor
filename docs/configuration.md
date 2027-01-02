@@ -220,9 +220,16 @@ planning locks. The size resolves in this order:
 3. `CONVEYOR_DATABASE_MAX_CONNS`.
 4. The default, 32.
 
-Each value must be an integer from 1 to 2147483647. The file value and a
-present variable are validated when the deployment file loads, even when a
-higher-precedence value wins; an empty variable counts as unset. An
+Each value must be an integer from 1 to 2147483647. SingleStore needs at
+least 4: a session lock holds one connection for its whole critical section
+while the statements inside it take another, and the deepest nested locks
+hold two while their statements need a third. `conveyord` refuses a smaller
+SingleStore size before it connects, with an error that names the setting and
+the minimum.
+
+The file value and a present variable are validated when the deployment file
+loads, even when a higher-precedence value wins; an empty variable counts as
+unset. An
 out-of-range file value and any invalid variable value are refused with an
 error that names the setting, never its value. A file value that is not an
 integer at all fails YAML decoding like any other typed key, and that parser
@@ -328,7 +335,7 @@ Server (read by `conveyord`):
 | Variable | Purpose |
 |---|---|
 | `CONVEYOR_DATABASE_URL` | PostgreSQL URL or SingleStore URL/DSN. Required unless `database.url` is set. |
-| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL or SingleStore pool size when `database.max_conns` is not set (default 32); on PostgreSQL an explicit `pool_max_conns` in the URL wins. See [Database pool size](#database-pool-size). |
+| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL or SingleStore pool size when `database.max_conns` is not set (default 32; SingleStore needs at least 4); on PostgreSQL an explicit `pool_max_conns` in the URL wins. See [Database pool size](#database-pool-size). |
 | `CONVEYOR_SINGLESTORE_COMPRESS` | Request SingleStore wire compression for `conveyord`. Defaults to `true`; set to `false` to disable it. `database.singlestore_compress` in the deployment file takes precedence. Direct `conveyor` CLI database connections do not read this setting; use `compress=false` in the SingleStore DSN or URL to opt them out. |
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |

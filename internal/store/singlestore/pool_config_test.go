@@ -18,7 +18,8 @@ func TestResolveOpenOptionsMaxConns(t *testing.T) {
 		{name: "override", options: []OpenOption{WithMaxConns(7)}, want: 7},
 		{name: "last option wins", options: []OpenOption{WithMaxConns(7), WithMaxConns(48)}, want: 48},
 		{name: "upper bound", options: []OpenOption{WithMaxConns(2147483647)}, want: 2147483647},
-		{name: "nil option ignored", options: []OpenOption{nil, WithMaxConns(3)}, want: 3},
+		{name: "backend minimum", options: []OpenOption{WithMaxConns(MinMaxConns)}, want: MinMaxConns},
+		{name: "nil option ignored", options: []OpenOption{nil, WithMaxConns(9)}, want: 9},
 		{name: "compression leaves size", options: []OpenOption{WithCompression(false)}, want: DefaultMaxConns},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -31,8 +32,8 @@ func TestResolveOpenOptionsMaxConns(t *testing.T) {
 			}
 		})
 	}
-	if DefaultMaxConns != 32 {
-		t.Fatalf("DefaultMaxConns = %d, want 32", DefaultMaxConns)
+	if DefaultMaxConns != 32 || MinMaxConns != 4 {
+		t.Fatalf("DefaultMaxConns = %d, MinMaxConns = %d, want 32 and 4", DefaultMaxConns, MinMaxConns)
 	}
 }
 
@@ -61,15 +62,17 @@ func TestResolveOpenOptionsCompression(t *testing.T) {
 }
 
 // An out-of-range size is refused before the connection string parses or any
-// dial starts, and the error carries nothing from the connection string.
+// dial starts, and the error carries nothing from the connection string. A
+// pool below the backend minimum is refused too: with one connection, startup
+// migration holds it for its lock and waits forever for another.
 func TestOpenRefusesOutOfRangeMaxConns(t *testing.T) {
-	for _, n := range []int{0, -1, -2147483648, 2147483648} {
+	for _, n := range []int{1, 2, MinMaxConns - 1, 0, -1, -2147483648, 2147483648} {
 		started := time.Now()
 		_, err := Open(t.Context(), "singlestore://fixture_user:pa55word@192.0.2.1:3306/conveyor", WithMaxConns(n))
 		if err == nil {
 			t.Fatalf("WithMaxConns(%d) opened a store", n)
 		}
-		if err.Error() != "configure SingleStore pool: maximum connections must be from 1 to 2147483647" {
+		if err.Error() != "configure SingleStore pool: maximum connections must be from 4 to 2147483647" {
 			t.Fatalf("WithMaxConns(%d) error = %v", n, err)
 		}
 		if strings.Contains(err.Error(), "pa55word") || strings.Contains(err.Error(), "fixture_user") {
@@ -136,11 +139,9 @@ func TestPoolStatsReportsWaitsWithoutStatements(t *testing.T) {
 	log := &fixtureLog{}
 	db := sql.OpenDB(fullConnector{driver: &fullDriver{log: log}})
 	t.Cleanup(func() { db.Close() })
-	resolved, err := resolveOpenOptions([]OpenOption{WithMaxConns(1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	configurePool(db, resolved)
+	// One connection makes the wait deterministic. Open refuses this size, so
+	// the test builds the resolved options directly.
+	configurePool(db, openOptions{maxConns: 1, maxConnsSet: true})
 	st := &Store{db: db}
 
 	if got := st.PoolStats(); got.MaxConns != 1 || got.AcquiredConns != 0 || got.IdleConns != 0 || got.EmptyAcquireCount != 0 || got.AcquireDuration != 0 {

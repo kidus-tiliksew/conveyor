@@ -16,6 +16,16 @@ import (
 // concurrent reads.
 const DefaultMaxConns = 32
 
+// MinMaxConns is the smallest pool this backend accepts. Session locks each
+// hold one connection for their whole critical section while the statements
+// inside it take another from the pool: startup migration holds one lock, and
+// the deepest nested paths, such as a planning run that finalizes its session
+// or a task lock that takes a branch lock, hold two while their statements
+// need a third. A smaller pool waits forever for a connection that its own
+// caller holds. The fourth connection lets other work proceed beside the
+// deepest path.
+const MinMaxConns = 4
+
 // minIdleConns keeps a small pool's idle set at the size it always had, so a
 // lower configured maximum still leaves warm connections for request bursts.
 const minIdleConns = 4
@@ -37,7 +47,7 @@ type openOptions struct {
 }
 
 // WithMaxConns sets the pool's maximum number of open connections. The value
-// must be from 1 to 2147483647.
+// must be from MinMaxConns to 2147483647.
 func WithMaxConns(n int) OpenOption {
 	return func(options *openOptions) {
 		options.maxConns = n
@@ -55,7 +65,7 @@ func WithCompression(enabled bool) OpenOption {
 
 // errMaxConnsRange names the setting and never its value, so a refusal
 // carries nothing from the caller's configuration.
-var errMaxConnsRange = errors.New("configure SingleStore pool: maximum connections must be from 1 to 2147483647")
+var errMaxConnsRange = errors.New("configure SingleStore pool: maximum connections must be from 4 to 2147483647")
 
 func resolveOpenOptions(options []OpenOption) (openOptions, error) {
 	resolved := openOptions{maxConns: DefaultMaxConns}
@@ -64,7 +74,7 @@ func resolveOpenOptions(options []OpenOption) (openOptions, error) {
 			option(&resolved)
 		}
 	}
-	if resolved.maxConnsSet && (resolved.maxConns < 1 || int64(resolved.maxConns) > math.MaxInt32) {
+	if resolved.maxConnsSet && (resolved.maxConns < MinMaxConns || int64(resolved.maxConns) > math.MaxInt32) {
 		return openOptions{}, errMaxConnsRange
 	}
 	return resolved, nil

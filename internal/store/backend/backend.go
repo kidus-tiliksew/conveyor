@@ -56,6 +56,11 @@ type Stats struct {
 
 var errMaxConnsRange = errors.New("database.max_conns must be an integer from 1 to 2147483647")
 
+// errSingleStoreMaxConnsRange refuses a SingleStore pool too small for its
+// session locks, which hold a connection while their statements need
+// another. It names the setting and the backend minimum, never the value.
+var errSingleStoreMaxConnsRange = fmt.Errorf("database.max_conns must be an integer from %d to 2147483647 on SingleStore", singlestore.MinMaxConns)
+
 // poolSize returns database.max_conns for either durable backend, or false
 // when the deployment names none and the backend's own default applies. The
 // range check runs before any connection string is read, and its refusal
@@ -112,6 +117,9 @@ func OpenWithStats(ctx context.Context, database config.Database, options ...Opt
 		size, sized, err := poolSize(database)
 		if err != nil {
 			return nil, Stats{}, err
+		}
+		if sized && size < singlestore.MinMaxConns {
+			return nil, Stats{}, errSingleStoreMaxConnsRange
 		}
 		var singleStoreOptions []singlestore.OpenOption
 		if sized {
