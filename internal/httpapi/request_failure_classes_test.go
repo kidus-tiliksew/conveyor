@@ -164,6 +164,7 @@ func failingOperationRoutes() []failureRoute {
 		// Owned routes whose failure answer was already generic now log the cause
 		// redacted, with the request ID.
 		{name: "attachTaskBranch", method: http.MethodPost, path: "/v1/tasks/failure-task/branch", body: `{"branch":"conveyor/other"}`, failing: []string{"AttachTaskBranch"}},
+		{name: "editTask", method: http.MethodPatch, path: "/v1/tasks/failure-task", body: `{"request_id":"r","reason":"x","title":"x"}`, failing: []string{"EditTaskCommand"}},
 		{name: "updateTaskContext", method: http.MethodPost, path: "/v1/tasks/failure-task/context", body: `{}`, failing: []string{"UpdateTaskContext"}},
 		{name: "confirmTaskContextProposal", method: http.MethodPost, path: "/v1/tasks/failure-task/context/proposals/requirement/req-x/confirm", failing: []string{"ConfirmTaskContextProposal"}},
 		// Item 3: error text at 5xx.
@@ -530,6 +531,7 @@ func TestTaskRoutesBoundBodies(t *testing.T) {
 		{name: "reportWorkOrderUsage", method: http.MethodPost, path: "/v1/work-orders/failure-order/usage", limit: usageRouteBodyLimit},
 		{name: "submitWorkOrderReview", method: http.MethodPost, path: "/v1/work-orders/failure-order/submit-for-review", limit: taskRouteBodyLimit},
 		{name: "attachTaskBranch", method: http.MethodPost, path: "/v1/tasks/failure-task/branch", limit: taskRouteBodyLimit},
+		{name: "editTask", method: http.MethodPatch, path: "/v1/tasks/failure-task", limit: taskCreateBodyLimit},
 		{name: "updateTaskContext", method: http.MethodPost, path: "/v1/tasks/failure-task/context", limit: taskRouteBodyLimit},
 		{name: "recordWorktreeCleanup", method: http.MethodPost, path: "/v1/tasks/failure-task/worktree-cleanup", limit: taskRouteBodyLimit},
 		{name: "changeTaskPolicy", method: http.MethodPost, path: "/v1/tasks/failure-task/policy", limit: 16384},

@@ -291,6 +291,7 @@ var fa2ddeReached = []struct {
 		POST /v1/tasks/{id}/close
 		POST /v1/tasks/{id}/restart
 		POST /v1/tasks/{id}/branch
+		PATCH /v1/tasks/{id}
 		POST /v1/tasks/{id}/merge
 		POST /v1/tasks/{id}/approvals
 		POST /v1/tasks/{id}/approvals/waive-author
