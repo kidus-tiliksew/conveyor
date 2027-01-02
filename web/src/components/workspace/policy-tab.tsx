@@ -291,8 +291,15 @@ export function PolicyTab({
 
 type Update = (change: Partial<WorkspaceConfigDocument>) => void
 
-// Plan and merge approval for new tasks, with one column for the modes that
-// keep the ordinary defaults and one for Product-only.
+// The optional keys that turn one approval on for Auto or Product-only mode.
+type ModeApprovalKey =
+  | 'auto_plan_approval'
+  | 'auto_merge_approval'
+  | 'product_only_plan_approval'
+  | 'product_only_merge_approval'
+
+// Plan and merge approval for new tasks, with one column for each decision
+// mode. Each switch edits only its own mode's key.
 function ApprovalCard({
   workspace,
   draft,
@@ -308,14 +315,19 @@ function ApprovalCard({
     enabled: Boolean(workspace),
   }).data?.effective_mode
   const execution = draft.execution
-  // Off omits a Product-only key, as the server serves it, so the draft reads as unchanged.
-  const setProductOnly = (key: 'product_only_plan_approval' | 'product_only_merge_approval', checked: boolean) => {
-    const { [key]: _previous, ...rest } = execution
-    update({ execution: checked ? { ...rest, [key]: true } : rest })
-  }
+  // Off leaves the key undefined, which JSON drops, so a save omits it as the
+  // server serves it. The key also keeps its place, so a saved switch turned
+  // off and on again reads as unchanged.
+  const setModeApproval = (key: ModeApprovalKey, checked: boolean) =>
+    update({ execution: { ...execution, [key]: checked ? true : undefined } })
+  const modeCell = (key: ModeApprovalKey): [boolean, (checked: boolean) => void] => [
+    execution[key] ?? false,
+    (checked) => setModeApproval(key, checked),
+  ]
   const columns = [
-    { label: 'Ask, Auto', name: 'Ask and Auto', active: mode === 'ask' || mode === 'auto' },
-    { label: 'Product-only', name: 'Product-only', active: mode === 'product_only' },
+    { label: 'Ask', active: mode === 'ask' },
+    { label: 'Auto', active: mode === 'auto' },
+    { label: 'Product-only', active: mode === 'product_only' },
   ]
   const rows: Array<{ label: string; detail?: string; cells: [boolean, (checked: boolean) => void][] }> = [
     {
@@ -325,10 +337,8 @@ function ApprovalCard({
           servedDefaultPlanState(execution) === 'needed',
           (checked) => update({ execution: { ...execution, default_plan_state: checked ? 'needed' : 'not_required' } }),
         ],
-        [
-          execution.product_only_plan_approval ?? false,
-          (checked) => setProductOnly('product_only_plan_approval', checked),
-        ],
+        modeCell('auto_plan_approval'),
+        modeCell('product_only_plan_approval'),
       ],
     },
     {
@@ -336,14 +346,13 @@ function ApprovalCard({
       detail: 'Risk review can also require it',
       cells: [
         [execution.merge_approval, (checked) => update({ execution: { ...execution, merge_approval: checked } })],
-        [
-          execution.product_only_merge_approval ?? false,
-          (checked) => setProductOnly('product_only_merge_approval', checked),
-        ],
+        modeCell('auto_merge_approval'),
+        modeCell('product_only_merge_approval'),
       ],
     },
   ]
-  const grid = 'grid grid-cols-[minmax(0,1fr)_4rem_5rem] items-center gap-x-2 sm:grid-cols-[minmax(0,1fr)_7rem_7rem]'
+  const grid =
+    'grid grid-cols-[minmax(0,1fr)_2.75rem_2.75rem_4.75rem] items-center gap-x-1.5 sm:grid-cols-[minmax(0,1fr)_6rem_6rem_6rem] sm:gap-x-2'
   return (
     <Card>
       {/* The column labels share the title's line and the switches' columns. */}
@@ -352,6 +361,7 @@ function ApprovalCard({
         {columns.map((column) => (
           <span
             key={column.label}
+            aria-current={column.active || undefined}
             className={cn('text-center text-xs', column.active ? 'font-medium text-foreground' : 'text-faint')}
           >
             {column.label}
@@ -367,7 +377,7 @@ function ApprovalCard({
             </div>
             {row.cells.map(([checked, onChange], index) => (
               <span key={columns[index].label} className="flex justify-center">
-                <Switch aria-label={`${row.label} in ${columns[index].name}`} checked={checked} onChange={onChange} />
+                <Switch aria-label={`${row.label} in ${columns[index].label}`} checked={checked} onChange={onChange} />
               </span>
             ))}
           </div>

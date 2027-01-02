@@ -424,3 +424,97 @@ func RunVerificationRead(t *testing.T, x Fixture) {
 		}
 	})
 }
+
+// RunVerificationSummary proves that the one-read summary returns exactly the
+// pages that separate page reads return, with the same access refusals, on
+// every backend.
+func RunVerificationSummary(t *testing.T, x Fixture) {
+	v := newVerificationFixture(t, x)
+	ctx, owner := bootstrapOwner(t, x)
+	a := store.VerificationAccess{TaskID: v.access.TaskID, UserID: owner.ID}
+	r := x.Backend.(store.VerificationReader)
+	e := v.envelope("summary-one", "summary-one", "observed")
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: e.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(e)}})
+	page := func(p store.VerificationPageRequest) store.VerificationReadPage {
+		t.Helper()
+		got, err := r.ReadVerificationPage(ctx, a, p)
+		requireOK(t, err)
+		return got
+	}
+	// expected is the summary as separate page reads assemble it.
+	expected := func(p store.VerificationSummaryRequest) store.VerificationSummary {
+		t.Helper()
+		want := store.VerificationSummary{Contexts: page(store.VerificationPageRequest{Kind: "contexts", Cursor: p.Cursor, Limit: p.Limit}), Overview: map[string]store.VerificationReadPage{}}
+		latest := want.Contexts
+		if p.Cursor != "" {
+			latest = page(store.VerificationPageRequest{Kind: "contexts", Limit: 1})
+		}
+		if len(latest.Items) > 0 {
+			var metadata map[string]string
+			requireOK(t, json.Unmarshal(latest.Items[0].Metadata, &metadata))
+			if metadata["source_sha"] == p.HeadSHA {
+				want.CurrentContextID = latest.Items[0].ID
+			}
+		}
+		if p.Cursor == "" && want.CurrentContextID != "" {
+			for _, kind := range []string{"selections", "obligations", "assertions", "operations", "publications"} {
+				want.Overview[kind] = page(store.VerificationPageRequest{Kind: kind, ContextID: want.CurrentContextID, Limit: 5})
+			}
+		}
+		return want
+	}
+	check := func(label string, p store.VerificationSummaryRequest) store.VerificationSummary {
+		t.Helper()
+		got, err := r.ReadVerificationSummary(ctx, a, p)
+		requireOK(t, err)
+		if want := expected(p); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: summary %s, separate pages %s", label, verificationBytes(got), verificationBytes(want))
+		}
+		return got
+	}
+	first := page(store.VerificationPageRequest{Kind: "contexts", Limit: 5})
+	if len(first.Items) != 1 || first.Items[0].ID != v.contextID {
+		t.Fatalf("contexts: %+v", first)
+	}
+	var metadata map[string]string
+	requireOK(t, json.Unmarshal(first.Items[0].Metadata, &metadata))
+	head := metadata["source_sha"]
+	current := check("current head", store.VerificationSummaryRequest{Limit: 5, HeadSHA: head})
+	if current.CurrentContextID != v.contextID || len(current.Overview) != 5 || len(current.Overview["obligations"].Items) == 0 {
+		t.Fatalf("current summary: %s", verificationBytes(current))
+	}
+	if stale := check("moved head", store.VerificationSummaryRequest{Limit: 5, HeadSHA: "moved-" + head}); stale.CurrentContextID != "" || len(stale.Overview) != 0 {
+		t.Fatalf("stale summary: %s", verificationBytes(stale))
+	}
+	// A second context makes a later contexts page, which names the current
+	// context from the newest one and reads no overview.
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "failed"}})
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "summary-second-context", Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins}})
+	newest := check("two contexts", store.VerificationSummaryRequest{Limit: 1, HeadSHA: head})
+	if newest.Contexts.NextCursor == "" {
+		t.Fatalf("two contexts without a next page: %s", verificationBytes(newest))
+	}
+	if later := check("later page", store.VerificationSummaryRequest{Cursor: newest.Contexts.NextCursor, Limit: 1, HeadSHA: head}); len(later.Overview) != 0 || len(later.Contexts.Items) != 1 || later.CurrentContextID != newest.CurrentContextID {
+		t.Fatalf("later page: %s", verificationBytes(later))
+	}
+	foreign := newVerificationFixture(t, x)
+	for _, refused := range []struct {
+		label string
+		ctx   context.Context
+		a     store.VerificationAccess
+		p     store.VerificationSummaryRequest
+		want  error
+	}{
+		{"foreign user", ctx, store.VerificationAccess{TaskID: a.TaskID, UserID: "foreign-user"}, store.VerificationSummaryRequest{Limit: 5, HeadSHA: head}, store.ErrVerificationAccess},
+		{"absent task", ctx, store.VerificationAccess{TaskID: "absent-task", UserID: owner.ID}, store.VerificationSummaryRequest{Limit: 5}, store.ErrVerificationAccess},
+		{"other workspace", store.WithWorkspace(ctx, "other-workspace"), a, store.VerificationSummaryRequest{Limit: 5, HeadSHA: head}, store.ErrVerificationAccess},
+		{"limit", ctx, a, store.VerificationSummaryRequest{Limit: store.VerificationPageLimit + 1}, store.ErrVerificationInvalid},
+		{"cursor", ctx, a, store.VerificationSummaryRequest{Cursor: "bad", Limit: 5}, store.ErrVerificationInvalid},
+		{"foreign cursor", ctx, store.VerificationAccess{TaskID: foreign.access.TaskID, UserID: owner.ID}, store.VerificationSummaryRequest{Cursor: newest.Contexts.NextCursor, Limit: 1}, store.ErrVerificationInvalid},
+	} {
+		got, err := r.ReadVerificationSummary(refused.ctx, refused.a, refused.p)
+		if !errors.Is(err, refused.want) || !reflect.DeepEqual(got, store.VerificationSummary{}) {
+			t.Fatalf("%s: %+v %v, want %v", refused.label, got, err, refused.want)
+		}
+	}
+}

@@ -594,6 +594,12 @@ func (f *storeFaults) ReadVerificationPage(ctx context.Context, a store.Verifica
 	})
 }
 
+func (f *storeFaults) ReadVerificationSummary(ctx context.Context, a store.VerificationAccess, b store.VerificationSummaryRequest) (store.VerificationSummary, error) {
+	return faulted(f, "ReadVerificationSummary", func() (store.VerificationSummary, error) {
+		return f.Backend.(store.VerificationReader).ReadVerificationSummary(ctx, a, b)
+	})
+}
+
 func (f *storeFaults) ReadVerificationDetail(ctx context.Context, a store.VerificationAccess, b string, c string) (store.VerificationEvidenceRecord, error) {
 	return faulted(f, "ReadVerificationDetail", func() (store.VerificationEvidenceRecord, error) {
 		return f.Backend.(store.VerificationReader).ReadVerificationDetail(ctx, a, b, c)
@@ -2698,7 +2704,7 @@ func TestStoreFailureDocumentRouteMatrix(t *testing.T) {
 		{name: "plan", method: get, path: "/v1/tasks/{task}/spec", prepare: corpusRecords, step: "GetLatestSpecVersion", ok: 200},
 		{name: "plan children", method: get, path: "/v1/tasks/{task}/spec", prepare: corpusRecords, step: "GetTask", ok: 200},
 		// Verification reads.
-		{name: "verification", method: get, path: corpusVerification, step: "ReadVerificationPage", ok: 200},
+		{name: "verification", method: get, path: corpusVerification, step: "ReadVerificationSummary", ok: 200},
 		{name: "verification task", method: get, path: corpusVerification, step: "GetTask", ok: 200},
 		// Task intake.
 		{name: "intake dependencies", method: post, path: "/v1/tasks", body: `{"body":"work","repo":"app","depends_on":["{task}"]}`, step: "ValidateTaskDependencies", ok: 201},
@@ -2836,7 +2842,7 @@ func TestDocumentRouteRefusalsKeepTheirAnswer(t *testing.T) {
 		{"drift requirement", post, "/v1/monitor/drift/{drift}/resolve", resolve("requirements_amended"), corpusRecords, "ResolveDrift", invalid, "monitor requirement_id is missing: drift {drift} cannot resolve as requirements_amended"},
 		{"lineage", get, "/v1/lineage/requirement/absent", "", nil, "LineageNodeExists", missing, "lineage node not found"},
 		{"plan", get, "/v1/tasks/{task}/spec", "", nil, "GetLatestSpecVersion", missing, "spec not found"},
-		{"verification", get, "/v1/tasks/absent/verification", "", nil, "ReadVerificationPage", missing, "verification access refused"},
+		{"verification", get, "/v1/tasks/absent/verification", "", nil, "GetTask", missing, "verification access refused"},
 		{"intake missing", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["absent"]}`, nil, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: dependency task absent not found"}`},
 		{"intake duplicate", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["{task}","{task}"]}`, nil, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: depends_on contains an empty or duplicate task id"}`},
 		{"intake closed", post, "/v1/tasks", `{"body":"work","repo":"app","depends_on":["{delivery}"]}`, corpusRecords, "ValidateTaskDependencies", bad, `{"error":"invalid_dependencies","message":"invalid depends_on: dependency task {delivery} is not open"}`},

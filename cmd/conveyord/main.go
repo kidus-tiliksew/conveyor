@@ -485,8 +485,8 @@ func main() {
 
 	if dbStats.Pool != nil || dbStats.Reads != nil {
 		// The wrapped close stops and joins the worker, then logs the final
-		// snapshot immediately before the store closes. SingleStore reports
-		// read statistics only (component-runtime).
+		// snapshot immediately before the store closes. Both durable backends
+		// report pool and read statistics (component-runtime).
 		ticker := time.NewTicker(poolStatsInterval)
 		poolLogger := startPoolStatsLogger(ctx, dbStats, ticker.C, ticker.Stop, log.Printf)
 		closeStore = sync.OnceFunc(poolLogger.closeWith(closeStore))

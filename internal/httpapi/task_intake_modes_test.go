@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -79,8 +80,11 @@ func TestIntakeDefaultsFollowTheDecisionMode(t *testing.T) {
 	}{
 		{name: "nothing set", plan: true, merge: true},
 		{name: "ask", workspace: `"ask"`, plan: true, merge: true},
-		{name: "auto", workspace: `"auto"`, plan: true, merge: true},
+		{name: "auto", workspace: `"auto"`},
 		{name: "product-only", workspace: `"product_only"`},
+		{name: "crate alone is auto", workspace: `"ask"`, crate: `"auto"`, fields: inCrate},
+		{name: "crate asks under auto", workspace: `"auto"`, crate: `"ask"`, fields: inCrate, plan: true, merge: true},
+		{name: "crate follows auto", workspace: `"auto"`, crate: `null`, fields: inCrate},
 		{name: "crate follows its workspace", workspace: `"product_only"`, crate: `null`, fields: inCrate},
 		{name: "crate asks", workspace: `"product_only"`, crate: `"ask"`, fields: inCrate, plan: true, merge: true},
 		{name: "crate alone is product-only", workspace: `"ask"`, crate: `"product_only"`, fields: inCrate},
@@ -114,10 +118,29 @@ func TestIntakeDefaultsFollowTheDecisionMode(t *testing.T) {
 	}
 }
 
-func TestProductOnlyIntakeChoices(t *testing.T) {
+// modeChoices points at the two choices of the mode under test and the two of
+// the other mode whose approvals start off, so a case can set the other mode
+// to the contrasting values.
+func modeChoices(execution *config.ExecutionPolicy, mode string) (plan, merge, otherPlan, otherMerge *bool) {
+	if mode == `"auto"` {
+		return &execution.AutoPlanApproval, &execution.AutoMergeApproval, &execution.ProductOnlyPlanApproval, &execution.ProductOnlyMergeApproval
+	}
+	return &execution.ProductOnlyPlanApproval, &execution.ProductOnlyMergeApproval, &execution.AutoPlanApproval, &execution.AutoMergeApproval
+}
+
+// Auto and Product-only each file with their own two choices, and a filer's
+// explicit choice wins over them. The other mode's choices are the opposite
+// of the case's, so a case that read the wrong mode fails.
+func TestModeIntakeChoices(t *testing.T) {
 	t.Parallel()
-	h := newModeIntake(t)
-	h.set(h.workspace, `"product_only"`)
+	for _, mode := range []string{`"auto"`, `"product_only"`} {
+		h := newModeIntake(t)
+		h.set(h.workspace, mode)
+		runModeIntakeChoices(t, h, mode)
+	}
+}
+
+func runModeIntakeChoices(t *testing.T, h *modeIntake, mode string) {
 	plan, err := json.Marshal(intakeTestPlan)
 	if err != nil {
 		t.Fatal(err)
@@ -147,25 +170,88 @@ func TestProductOnlyIntakeChoices(t *testing.T) {
 		{"filed plan waits", filed, false, false, core.PlanAwaitingApproval, false},
 		{"filed plan approved by its filer", filed + `,"plan_approved":true`, false, false, core.PlanCompleted, false},
 	} {
-		h.cfg.Execution.ProductOnlyPlanApproval, h.cfg.Execution.ProductOnlyMergeApproval = tc.planOn, tc.mergeOn
+		planOn, mergeOn, otherPlan, otherMerge := modeChoices(&h.cfg.Execution, mode)
+		*planOn, *mergeOn, *otherPlan, *otherMerge = tc.planOn, tc.mergeOn, !tc.planOn, !tc.mergeOn
+		// Ask's own defaults are the opposite too.
+		h.cfg.Execution.MergeApproval = !tc.mergeOn
+		h.cfg.Execution.DefaultPlanState = map[bool]string{true: "not_required", false: "needed"}[tc.planOn]
 		task := h.file(tc.fields)
-		h.expectTask(tc.name, task, tc.wantPlan, tc.wantMerge)
+		h.expectTask(mode+" "+tc.name, task, tc.wantPlan, tc.wantMerge)
 		// Leaving an approval out is never recorded as somebody's approval.
 		acts, err := h.st.ListInterventions(h.ctx, task.ID)
 		if err != nil || (len(acts) != 0) != (tc.wantPlan == core.PlanCompleted) {
-			t.Errorf("%s: recorded approvals %+v, err %v", tc.name, acts, err)
+			t.Errorf("%s %s: recorded approvals %+v, err %v", mode, tc.name, acts, err)
 		}
 	}
 
-	// Product-only gives nobody the right to approve a filed plan.
+	// Neither mode gives anybody the right to approve a filed plan.
 	if refused := h.do(h.tokens[core.WorkspaceRoleContributor], http.MethodPost, "/v1/tasks", `{"body":"x","repo":"app"`+filed+`,"plan_approved":true}`); refused.Code < 400 {
 		t.Errorf("a person without the right approved a plan: %d %s", refused.Code, refused.Body)
 	}
 
 	// Agents file through the same path.
+	planOn, mergeOn, _, _ := modeChoices(&h.cfg.Execution, mode)
+	*planOn, *mergeOn = false, true
 	call := h.do(h.manager(), http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_task","arguments":{"workspace_id":"alpha","body":"From an agent","repo":"app","idempotency_key":"agent"}}}`)
-	if body := call.Body.String(); !strings.Contains(body, `\"plan_state\":\"not_required\"`) || !strings.Contains(body, `\"merge_approval\":false`) {
-		t.Errorf("create_task: %s", body)
+	if body := call.Body.String(); !strings.Contains(body, `\"plan_state\":\"not_required\"`) || !strings.Contains(body, `\"merge_approval\":true`) {
+		t.Errorf("%s create_task: %s", mode, body)
+	}
+}
+
+// Each mode takes its own two choices, in all four pairs, while the other two
+// modes hold the opposite pair. The mode read serves what intake applies.
+func TestEachModeTakesOnlyItsOwnApprovals(t *testing.T) {
+	t.Parallel()
+	h := newModeIntake(t)
+	set := func(mode string, plan, merge bool) {
+		execution := &h.cfg.Execution
+		switch mode {
+		case `"ask"`:
+			execution.DefaultPlanState, execution.MergeApproval = map[bool]string{true: "needed", false: "not_required"}[plan], merge
+		default:
+			planOn, mergeOn, _, _ := modeChoices(execution, mode)
+			*planOn, *mergeOn = plan, merge
+		}
+	}
+	modes := []string{`"ask"`, `"auto"`, `"product_only"`}
+	for _, mode := range modes {
+		h.set(h.workspace, mode)
+		for _, pair := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+			for _, other := range modes {
+				set(other, !pair[0], !pair[1])
+			}
+			set(mode, pair[0], pair[1])
+			want := core.PlanNotRequired
+			if pair[0] {
+				want = core.PlanNeeded
+			}
+			step := fmt.Sprintf("%s plan %t merge %t", mode, pair[0], pair[1])
+			h.expectTask(step, h.file(""), want, pair[1])
+			var served decisionModeView
+			if err := json.Unmarshal(h.want(http.StatusOK, http.MethodGet, h.workspace, "").Body.Bytes(), &served); err != nil {
+				t.Fatal(err)
+			}
+			if served.TaskDefaults == nil || *served.TaskDefaults != (store.TaskApprovalDefaults{PlanState: want, MergeApproval: pair[1]}) {
+				t.Errorf("%s: the read serves %+v", step, served.TaskDefaults)
+			}
+		}
+	}
+
+	// A server without configuration asks in Ask alone.
+	for mode, want := range map[core.DecisionMode]store.TaskApprovalDefaults{
+		core.DecisionModeAsk:         {PlanState: core.PlanNeeded, MergeApproval: true},
+		core.DecisionModeAuto:        {PlanState: core.PlanNotRequired},
+		core.DecisionModeProductOnly: {PlanState: core.PlanNotRequired},
+	} {
+		if got := store.TaskApprovalDefaultsFor(nil, mode); got != want {
+			t.Errorf("%s without configuration: %+v, want %+v", mode, got, want)
+		}
+	}
+	// A document written before the Auto keys existed gives Auto both off,
+	// whatever Ask asks for.
+	legacy := &config.Config{Execution: config.ExecutionPolicy{DefaultPlanState: "needed", MergeApproval: true}}
+	if got := store.TaskApprovalDefaultsFor(legacy, core.DecisionModeAuto); got != (store.TaskApprovalDefaults{PlanState: core.PlanNotRequired}) {
+		t.Errorf("Auto under an older document: %+v", got)
 	}
 }
 
@@ -183,6 +269,19 @@ func TestIntakeDefaultsStayWithTheTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.expectTask("a mode and a crate set later", after, core.PlanNeeded, true)
+
+	// A task filed under Auto keeps its choices when Auto's settings change.
+	h.set(h.workspace, `"auto"`)
+	filed := h.file("")
+	h.cfg.Execution.AutoPlanApproval, h.cfg.Execution.AutoMergeApproval = true, true
+	later, err := h.st.GetTask(h.ctx, filed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.expectTask("auto settings turned on later", later, core.PlanNotRequired, false)
+	h.expectTask("a task filed after the change", h.file(""), core.PlanNeeded, true)
+	h.cfg.Execution.AutoPlanApproval, h.cfg.Execution.AutoMergeApproval = false, false
+	h.set(h.workspace, `"product_only"`)
 
 	// A keyed retry answers with the first task, whatever the mode is by then.
 	args := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_task","arguments":{"workspace_id":"alpha","body":"Once","repo":"app","idempotency_key":"once"}}}`
@@ -235,20 +334,27 @@ func TestIntakeRefusesAnUnreadableMode(t *testing.T) {
 	h.want(http.StatusCreated, http.MethodPost, "/v1/tasks", `{"body":"x","repo":"app","plan_state":"needed","merge_approval":true}`)
 }
 
-// A task that Product-only files without a merge approval still stops for each
-// person that an enforced risk policy requires. The approval tests of the
-// routes and the stores file their tasks the same way, with that gate off.
-func TestProductOnlyKeepsEnforcedRiskApprovals(t *testing.T) {
+// A task that Auto or Product-only files without a merge approval still stops
+// for each person that an enforced risk policy requires, and a recorded policy
+// adds no hold. The approval tests of the routes and the stores file their
+// tasks the same way, with that gate off.
+func TestModesWithoutApprovalsKeepEnforcedRiskApprovals(t *testing.T) {
 	t.Parallel()
-	h := newModeIntake(t)
-	h.set(h.workspace, `"product_only"`)
+	for _, decisionMode := range []string{`"auto"`, `"product_only"`} {
+		h := newModeIntake(t)
+		h.set(h.workspace, decisionMode)
+		runEnforcedRiskApprovals(t, h, decisionMode)
+	}
+}
+
+func runEnforcedRiskApprovals(t *testing.T, h *modeIntake, decisionMode string) {
 	for _, mode := range []riskpolicy.Mode{riskpolicy.ModeRecord, riskpolicy.ModeEnforce} {
 		policy := riskpolicy.Policy{Mode: mode, Tiers: riskpolicy.DefaultTable()}
 		h.cfg.RiskPolicy = riskpolicy.SettingsFor(policy)
 		task := h.file("")
-		h.expectTask(string(mode), task, core.PlanNotRequired, false)
+		h.expectTask(decisionMode+" "+string(mode), task, core.PlanNotRequired, false)
 		if task.SetupContract.Risk == nil || !reflect.DeepEqual(*task.SetupContract.Risk, policy) {
-			t.Fatalf("%s: the task froze %+v", mode, task.SetupContract.Risk)
+			t.Fatalf("%s %s: the task froze %+v", decisionMode, mode, task.SetupContract.Risk)
 		}
 		for _, tc := range []struct {
 			name    string
@@ -278,38 +384,72 @@ func TestProductOnlyKeepsEnforcedRiskApprovals(t *testing.T) {
 			}
 			people, hold, err := store.RiskAcceptanceHold(task, tc.ratings, reads)
 			if err != nil || people != want || hold != (want > 0) {
-				t.Errorf("%s %s: %d people and hold %t, want %d, err %v", mode, tc.name, people, hold, want, err)
+				t.Errorf("%s %s %s: %d people and hold %t, want %d, err %v", decisionMode, mode, tc.name, people, hold, want, err)
 			}
 		}
 	}
 }
 
-// The two Product-only choices are ordinary workspace settings: a manager
-// saves them, a read serves them, and nobody else can change them.
-func TestWorkspaceConfigKeepsProductOnlyApprovals(t *testing.T) {
+// The six mode choices are ordinary workspace settings: a manager saves them,
+// a read serves them, and nobody else can change them. Each save flips one
+// choice, and the other five keep their values.
+func TestWorkspaceConfigKeepsEachModeApprovals(t *testing.T) {
 	f := newRiskConfigFixture(t)
-	body := func(plan, merge bool) string {
+	type choices struct{ askPlan, askMerge, autoPlan, autoMerge, productPlan, productMerge bool }
+	read := func(execution config.ExecutionPolicy) choices {
+		return choices{
+			execution.DefaultPlanState != "not_required", execution.MergeApproval,
+			execution.AutoPlanApproval, execution.AutoMergeApproval,
+			execution.ProductOnlyPlanApproval, execution.ProductOnlyMergeApproval,
+		}
+	}
+	body := func(c choices) string {
 		document := f.backend.record.Document
-		document.Execution.ProductOnlyPlanApproval, document.Execution.ProductOnlyMergeApproval = plan, merge
+		execution := &document.Execution
+		execution.DefaultPlanState, execution.SpecApproval = map[bool]string{true: "needed", false: "not_required"}[c.askPlan], nil
+		execution.MergeApproval = c.askMerge
+		execution.AutoPlanApproval, execution.AutoMergeApproval = c.autoPlan, c.autoMerge
+		execution.ProductOnlyPlanApproval, execution.ProductOnlyMergeApproval = c.productPlan, c.productMerge
 		data, err := json.Marshal(map[string]any{"document": document})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(data)
 	}
+	served := func() choices {
+		return read(decodeRiskConfig(t, f.call(t, "viewer", http.MethodGet, "", "")).Document.Execution)
+	}
+	start := served()
+	all := choices{true, true, true, true, true, true}
 	for _, user := range []string{"viewer", "contributor", "maintainer"} {
-		if write := f.call(t, user, http.MethodPut, body(true, true), ""); write.Code != http.StatusNotFound || f.backend.updates != 0 {
+		if write := f.call(t, user, http.MethodPut, body(all), ""); write.Code != http.StatusNotFound || f.backend.updates != 0 || served() != start {
 			t.Fatalf("%s saved the choices: %d", user, write.Code)
 		}
 	}
-	for _, choice := range [][2]bool{{true, false}, {false, true}, {true, true}, {false, false}} {
-		if write := f.call(t, "operator", http.MethodPut, body(choice[0], choice[1]), ""); write.Code != http.StatusOK {
-			t.Fatalf("%v: %d %s", choice, write.Code, write.Body)
+	current := start
+	flips := []func(*choices){
+		func(c *choices) { c.askPlan = !c.askPlan }, func(c *choices) { c.askMerge = !c.askMerge },
+		func(c *choices) { c.autoPlan = !c.autoPlan }, func(c *choices) { c.autoMerge = !c.autoMerge },
+		func(c *choices) { c.productPlan = !c.productPlan }, func(c *choices) { c.productMerge = !c.productMerge },
+	}
+	// Two rounds turn each choice on and then off again.
+	for round := 0; round < 2; round++ {
+		for i, flip := range flips {
+			next := current
+			flip(&next)
+			if write := f.call(t, "operator", http.MethodPut, body(next), ""); write.Code != http.StatusOK {
+				t.Fatalf("round %d choice %d: %d %s", round, i, write.Code, write.Body)
+			}
+			if got := served(); got != next {
+				t.Errorf("round %d choice %d: the read serves %+v, want %+v", round, i, got, next)
+			}
+			current = next
 		}
-		served := decodeRiskConfig(t, f.call(t, "viewer", http.MethodGet, "", "")).Document.Execution
-		if served.ProductOnlyPlanApproval != choice[0] || served.ProductOnlyMergeApproval != choice[1] {
-			t.Errorf("%v: the read serves %+v", choice, served)
-		}
+	}
+	// A save against an older version changes nothing.
+	updates := f.backend.updates
+	if stale := f.call(t, "operator", http.MethodPut, body(all), "1"); stale.Code != http.StatusPreconditionFailed || f.backend.updates != updates || served() != current {
+		t.Fatalf("a stale save: %d, served %+v", stale.Code, served())
 	}
 }
 

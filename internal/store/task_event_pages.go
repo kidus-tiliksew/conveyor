@@ -224,7 +224,21 @@ func (m *memory) ReadTaskEventWindow(ctx context.Context, q TaskEventWindowQuery
 	if workspace, scoped := WorkspaceFromContext(ctx); !ok || scoped && task.Workspace != workspace {
 		return TaskEventWindow{}, ErrNotFound
 	}
-	ledger := m.events[q.TaskID]
+	return SelectTaskEventWindow(q, m.events[q.TaskID])
+}
+
+// SelectTaskEventWindow answers a window query from a task's complete ledger,
+// in any order, that the caller already holds. It captures the same boundary
+// that ReadTaskEventWindow captures from one consistent read view: the
+// highest event ID of the whole ledger and the count of matching events at
+// or below it. A caller that has just read every event of the task therefore
+// gets the page and the history cursor boundary without a second scan, and
+// later history reads validate that boundary exactly as they validate one the
+// backend captured.
+func SelectTaskEventWindow(q TaskEventWindowQuery, ledger []core.Event) (TaskEventWindow, error) {
+	if err := ValidateTaskEventWindowQuery(q); err != nil {
+		return TaskEventWindow{}, err
+	}
 	matches := func(e core.Event) bool { return q.MatchesKind(e.Kind) }
 	// first reports whether a sorts before b in selection order: ascending,
 	// or newest first for a descending window.

@@ -220,7 +220,8 @@ func typeText(expression ast.Expr) string {
 }
 
 // checkHandleUse allows the pool only as an argument to a package function,
-// whose executor parameter the guard also checks, or for Close. Anything else,
+// whose executor parameter the guard also checks, or for a called Close or
+// Stats, which send no statement and return no database error. Anything else,
 // including an alias, could run a statement the guard cannot see.
 func checkHandleUse(handle *ast.SelectorExpr, parent ast.Node, stack []ast.Node, imports map[string]bool, report func(token.Pos, string, ...any)) {
 	switch use := parent.(type) {
@@ -236,7 +237,7 @@ func checkHandleUse(handle *ast.SelectorExpr, parent ast.Node, stack []ast.Node,
 			}
 		}
 	case *ast.SelectorExpr:
-		if use.Sel.Name == "Close" && len(stack) >= 3 {
+		if (use.Sel.Name == "Close" || use.Sel.Name == "Stats") && len(stack) >= 3 {
 			if _, called := stack[len(stack)-3].(*ast.CallExpr); called {
 				return
 			}
@@ -385,6 +386,7 @@ func (s *Store) Quiet(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_ = s.db.Stats()
 	s.db.Close()
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, text)

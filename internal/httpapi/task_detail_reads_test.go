@@ -1447,7 +1447,7 @@ func legacyTaskActivity(s *Server, w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, taskDetailProjection{item})
 		return
 	}
-	pageEvents, eventPage, err := s.boundedTaskEventSection(r, id, events)
+	pageEvents, eventPage, err := legacyBoundedTaskEventSection(s, r, id, events)
 	if err != nil {
 		fail(err)
 		return
@@ -1463,6 +1463,68 @@ func legacyTaskActivity(s *Server, w http.ResponseWriter, r *http.Request) {
 	item.Events = nil
 	w.Header().Set("X-Conveyor-Detail-View", "bounded")
 	writeJSON(w, http.StatusOK, boundedTaskDetailProjection{reviewItem: item, events: pageEvents, eventPage: eventPage, summaries: summaries})
+}
+
+// legacyBoundedTaskEventSection is the bounded page as it stood before the
+// detail read built it from its own ledger copy: a second backend window read
+// over the stored events, with the complete ledger supplying only the omitted
+// payloads. The oracle keeps that read so the byte comparison proves the
+// in-memory page, its boundary, and its cursor match the backend's.
+func legacyBoundedTaskEventSection(s *Server, r *http.Request, taskID string, complete []core.Event) ([]json.RawMessage, taskEventPageView, error) {
+	ctx := r.Context()
+	read := store.TaskEventWindowQuery{
+		TaskID: taskID, Kinds: humanTimelineEventKinds, Descending: true, Limit: boundedDetailEventLimit,
+		MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: taskEventPayloadLimit,
+	}
+	window, err := s.Store.ReadTaskEventWindow(ctx, read)
+	if err != nil {
+		return nil, taskEventPageView{}, err
+	}
+	known := map[int64]json.RawMessage{}
+	for _, event := range complete {
+		if _, omitted := window.OmittedPayloadBytes[event.ID]; omitted {
+			known[event.ID] = event.Payload
+		}
+	}
+	rendered, err := s.renderTaskEventWindow(ctx, read, window, known)
+	if err != nil {
+		return nil, taskEventPageView{}, err
+	}
+	codec, err := s.historyCursorCodec()
+	if err != nil {
+		return nil, taskEventPageView{}, err
+	}
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	credential, _ := store.CredentialFromContext(ctx)
+	binding := taskHistoryBinding{workspace: workspace, taskID: taskID, credential: credential.ID}
+	expires := codec.now().Add(taskHistoryCursorTTL)
+	var events []json.RawMessage
+	var page taskEventPageView
+	build := func(n int) ([]byte, error) {
+		events = append([]json.RawMessage{}, rendered[len(rendered)-n:]...)
+		page = taskEventPageView{Limit: boundedDetailEventLimit, Returned: n, Kinds: taskHistoryHuman, HasOlder: window.More || n < len(rendered)}
+		if page.HasOlder && n > 0 {
+			oldest := window.Events[len(rendered)-n]
+			cursor, err := codec.issue(binding, taskHistoryHuman, window.Boundary, store.TaskEventPosition{At: oldest.At, ID: oldest.ID}, taskHistoryOlder, taskHistoryMaxLimit, expires)
+			if err != nil {
+				return nil, err
+			}
+			page.OlderCursor = cursor
+		}
+		eventsJSON, err := json.Marshal(events)
+		if err != nil {
+			return nil, err
+		}
+		pageJSON, err := json.Marshal(page)
+		if err != nil {
+			return nil, err
+		}
+		return append(eventsJSON, pageJSON...), nil
+	}
+	if _, err := fitTaskEventSection(rendered, true, build); err != nil {
+		return nil, taskEventPageView{}, err
+	}
+	return events, page, nil
 }
 
 // legacyCheckpointWorkOrderViews is the per-citation enrichment the batched
@@ -1770,36 +1832,36 @@ func detailPath(id string, bounded bool) string {
 
 // detailForbidden are the per-item and workspace-wide reads the detail no
 // longer issues.
-var detailForbidden = []string{"GetRequirement", "GetSystemDesign", "ListArtifacts", "ListTaskWorkOrdersSnapshot", "ReadVerificationReview"}
+var detailForbidden = []string{"GetRequirement", "GetSystemDesign", "ListArtifacts", "ListPendingProposals", "ListTaskWorkOrdersSnapshot", "ReadTaskEventWindow", "ReadVerificationReview"}
 
 // detailCallVectors are the exact per-method store-call vectors of each
 // branch through the real route, cold (no cached readiness) and warm. They
 // hold for every fixture size; route middleware calls are included.
 var detailCallVectors = map[string]map[string]int{
-	"running bounded=false cold":    {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"running bounded=false warm":    {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"running bounded=true cold":     {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"running bounded=true warm":     {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"checkpoint bounded=false cold": {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"checkpoint bounded=false warm": {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"checkpoint bounded=true cold":  {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"checkpoint bounded=true warm":  {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"plan bounded=false cold":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"plan bounded=false warm":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"plan bounded=true cold":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"plan bounded=true warm":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"gate bounded=false cold":       {"GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"gate bounded=false warm":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"gate bounded=true cold":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"gate bounded=true warm":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"approved bounded=false cold":   {"GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"approved bounded=false warm":   {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"approved bounded=true cold":    {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"approved bounded=true warm":    {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"merged bounded=false cold":     {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"merged bounded=false warm":     {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
-	"merged bounded=true cold":      {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
-	"merged bounded=true warm":      {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposals": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1, "ReadTaskEventWindow": 1},
+	"running bounded=false cold":    {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"running bounded=false warm":    {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"running bounded=true cold":     {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"running bounded=true warm":     {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"checkpoint bounded=false cold": {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 2, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"checkpoint bounded=false warm": {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 2, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"checkpoint bounded=true cold":  {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 2, "ListReviewRoundSeats": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"checkpoint bounded=true warm":  {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentHeads": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 2, "ListReviewRoundSeats": 1, "ListTaskContextDesignPins": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"plan bounded=false cold":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"plan bounded=false warm":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"plan bounded=true cold":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"plan bounded=true warm":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"gate bounded=false cold":       {"GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"gate bounded=false warm":       {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"gate bounded=true cold":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"gate bounded=true warm":        {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListLatestSpecVersionNumbers": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"approved bounded=false cold":   {"GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"approved bounded=false warm":   {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"approved bounded=true cold":    {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 2, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"approved bounded=true warm":    {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListNextActionHistory": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"merged bounded=false cold":     {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"merged bounded=false warm":     {"GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"merged bounded=true cold":      {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
+	"merged bounded=true warm":      {"GetApprovedSpecVersion": 1, "GetLatestSpecVersion": 1, "GetTask": 1, "ListActivityMarkersForTasks": 1, "ListArtifactsForLineage": 1, "ListDependencyBlockers": 1, "ListDocumentMetadata": 1, "ListEvents": 1, "ListInterventions": 1, "ListJobs": 1, "ListOpenDependents": 1, "ListPendingProposalsForDocuments": 1, "ListReviewRoundSeats": 1, "ListTaskContextProposals": 1, "ListTaskWorkOrderAuditPins": 1, "ListTaskWorkOrders": 1},
 }
 
 // measureDetailVectors reads every branch through the real route, complete
