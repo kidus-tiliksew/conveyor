@@ -1,11 +1,14 @@
 # Conveyor — agent notes
 
-The factory's confirmed document corpus is the design authority: Requirements,
-System Design documents, and DEC-n decisions served through the workspace API
-and UI. Authority changes only through propose-confirm revisions; decision
-supersession replaces the retired amendment process (DEC-265). Product overview
-and Roadmap reference documents are informative and never authority. Current
-and historical phase status lives in the "Roadmap" reference document.
+The factory's confirmed document corpus is the design authority: confirmed
+Requirements and active DEC-n decisions served through the workspace API and
+UI. System Designs in this workspace are retired. Rules that bind future work
+live in active decisions, product behavior lives in confirmed requirements, and
+implementation mechanics live in code with tests (DEC-336). Authority changes
+only through propose-confirm revisions; decision supersession replaces the
+retired amendment process (DEC-265). Product overview and Roadmap reference
+documents are informative and never authority. Current and historical phase
+status lives in the "Roadmap" reference document.
 
 ## Conventions
 
@@ -14,10 +17,12 @@ and historical phase status lives in the "Roadmap" reference document.
   the event log (`internal/eventlog`, driver `pglog`) through
   `internal/queue/logqueue`. Do not introduce another persistence or queue
   dependency.
-- The whole `internal/store/postgres/db/` package is maintained by hand
-  (`component-persistence`). `sqlc generate` cannot parse migration 035's
-  `{{task_states}}` template before rendering, so PostgreSQL integration tests
-  are the validation boundary for column and query changes.
+- The whole `internal/store/postgres/db/` package is maintained by hand, as
+  each backend's relational tables keep hand-maintained SQL bindings (DEC-267).
+  `sqlc generate` cannot parse migration 035's `{{task_states}}` template
+  before rendering, so PostgreSQL integration tests are the validation boundary
+  for column and query changes. Only the PostgreSQL and SingleStore CI jobs run
+  SQL, so schema and query changes need both green (DEC-319 rule 3).
 - `cmd/conveyor-shim` and the sandbox execution plane are retired and deleted.
   Do not reintroduce them without confirmed corpus authority.
 - Code comments give the reason for the code in plain English and hold no
@@ -35,7 +40,8 @@ and historical phase status lives in the "Roadmap" reference document.
   Playwright. Review evidence for these heavy gates — including the CI split of
   `make test` (`Go tests and web lint` and both `Playwright tests` shards) — is
   a green run of every `.github/workflows/ci.yml` job on the task pull request
-  at the exact reviewed head (DEC-200); its PostgreSQL service uses the CI-only
+  at the exact reviewed head (DEC-200), and repository test evidence follows
+  DEC-319; the CI PostgreSQL service uses the CI-only
   `make test-integration-ci` entrypoint. Do not run full local `make test` (or
   the full Playwright suite), `make validate`, `make test-integration`, or
   `make test-integration-singlestore-ci` to satisfy review; locally, run
@@ -55,7 +61,7 @@ and historical phase status lives in the "Roadmap" reference document.
 - Run local validation in this repository only through the Make targets
   above. Never run raw `docker compose down` commands here: validation
   resources are removed by ID after their labels and project are rechecked
-  (`component-validation-tooling`).
+  (DEC-320).
 - Local validation evidence (task scratch space, records for local-only
   acceptance gates such as `make test-validation-docker`, retained diagnostic
   runs, and validation resource recovery) follows
@@ -72,10 +78,10 @@ and historical phase status lives in the "Roadmap" reference document.
   not pass a screenshot as a retained `--reference` to
   `scripts/validation_evidence.py cleanup`, so the cleanup at the end of the
   claim removes it with the rest of the `tmp` child. Never commit screenshots.
-- Playwright specs under `web/tests/` are smoke specs
-  (`component-testing-strategy`). A spec file holds at most 20 tests that run
-  in CI. Its tests cover the primary render of a surface, the main act a
-  person takes there, and one failure or empty state. A test that skips
+- Playwright specs under `web/tests/` are smoke specs (DEC-319 rule 4). A
+  spec file holds at most 20 tests that run in CI. Its tests cover the primary
+  render of a surface, the main act a person takes there, and one failure or
+  empty state. A test that skips
   unless `CONVEYOR_SCREENSHOT_DIR`, `CONVEYOR_VISUAL_CHECK_DIR`, or
   `CONVEYOR_REPORT_SCREENSHOTS` is set does not count toward the 20. A table
   of values runs inside one test, never as one test per value. A review
@@ -94,8 +100,8 @@ and historical phase status lives in the "Roadmap" reference document.
   An operator closes that drift as `conflict_resolved` only when the change
   alters no confirmed intent and no documented mechanism. Otherwise the
   operator uses another audited outcome. The monitor never closes this drift
-  by itself. (`req-260811-228be6` AC-4.3; `component-monitor-drift`
-  invariants 4, 10, 31, and 32)
+  by itself. (Drift detection: `req-260811-228be6` REQ-4 and DEC-325.
+  Audited closure: DEC-198.)
 
 ## Worktrees and branches
 
@@ -108,7 +114,7 @@ reconciliation; omission is compatible only for a singleton workspace.
 
 ## Local planning & filing
 
-Planning documents (requirements, System Design, decisions, overviews) and task
+Planning documents (requirements, decisions, overviews) and task
 filing can be driven from an operator-side agent session, the headless twin of
 in-product planning. The canonical playbooks are
 [docs/playbooks/conveyor-planning.md](docs/playbooks/conveyor-planning.md) and
@@ -124,9 +130,10 @@ operator-only acts.
 These rules extend the filing playbook for this repository. Put the technical
 detail that they ask for in the execution plan, not in the task description:
 
-- Standing boundary: new edge kinds ship with projector + two-store
-  conformance + vocabulary lockstep + rebuild proof on day one. List it in the
-  plan when the task touches edge kinds.
+- Standing boundary: each new edge kind ships in one change with projector +
+  conformance across memory, PostgreSQL, and SingleStore + vocabulary
+  lockstep + rebuild proof (DEC-324 rule 3). List it in the plan when the task
+  touches edge kinds.
 - Source boundaries: for web-only work, state in the plan that regenerating
   `internal/httpapi/dashboard` is expected build output of the web change
   under DEC-238. Never impose a blanket "no changes under `internal/**`"
