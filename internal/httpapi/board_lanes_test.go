@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -165,6 +167,13 @@ func (s *boardLaneStore) ListActivityMarkersForTasks(ctx context.Context, ids []
 		return nil, err
 	}
 	return s.Store.ListActivityMarkersForTasks(ctx, ids)
+}
+
+func (s *boardLaneStore) CountOperatorAttention(ctx context.Context) (int, error) {
+	if err := s.record(boardLaneRead{name: "attention"}); err != nil {
+		return 0, err
+	}
+	return s.Store.CountOperatorAttention(ctx)
 }
 
 func (s *boardLaneStore) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
@@ -409,12 +418,17 @@ func boardLaneOne(t *testing.T, response *httptest.ResponseRecorder) boardLaneAn
 	return body
 }
 
-// boardLaneTagOf requires a 200 or 304 that carries a tag.
+// boardLaneTagOf requires a 200 or 304 that carries a tag of the form
+// "b2.<valid_until micros>.<64 hex>".
 func boardLaneTagOf(t *testing.T, response *httptest.ResponseRecorder) string {
 	t.Helper()
 	tag := response.Header().Get("ETag")
-	if !strings.HasPrefix(tag, `"`) || len(tag) != 66 {
+	fields := strings.Split(strings.Trim(tag, `"`), ".")
+	if !strings.HasPrefix(tag, `"`) || !strings.HasSuffix(tag, `"`) || len(fields) != 3 || fields[0] != "b2" || len(fields[2]) != 64 {
 		t.Fatalf("status %d carries tag %q", response.Code, tag)
+	}
+	if micros, err := strconv.ParseInt(fields[1], 10, 64); err != nil || micros <= 0 {
+		t.Fatalf("status %d carries tag %q with expiry %q", response.Code, tag, fields[1])
 	}
 	return tag
 }
@@ -550,6 +564,8 @@ func TestBoardLanes(t *testing.T) {
 	t.Run("Clock", testBoardLaneClock)
 	t.Run("Movement", testBoardLaneMovement)
 	t.Run("Failures", testBoardLaneFailures)
+	t.Run("Configuration", testBoardLaneConfiguration)
+	t.Run("Attention", testBoardLaneAttention)
 }
 
 // Each column has its own page and total, so 120 newer finished tasks leave
@@ -1349,9 +1365,9 @@ var (
 	boardLaneTraceDone = []string{"validation", "page", "inputs", "dependents", "crates", "validation"}
 )
 
-// A 200 and a 304 both take the same single pass: the first validation read,
-// the open selection before the finished one, the crate names of the final
-// rows, and the second validation read.
+// A 200 takes one pass: the first validation read, the open selection before
+// the finished one, the crate names of the final rows, and the second
+// validation read. A 304 reads the validation state alone and no task row.
 func testBoardLaneTraces(t *testing.T) {
 	f := newBoardLaneFixture(t)
 	for i, lane := range append([]string{"done"}, boardLaneOpenKeys...) {
@@ -1371,8 +1387,8 @@ func testBoardLaneTraces(t *testing.T) {
 		}
 		tag := boardLaneTagOf(t, cold)
 		warm := f.get(path, tag)
-		if trace := boardLaneTrace(f.st.reset()); warm.Code != http.StatusNotModified || warm.Body.Len() != 0 || !slices.Equal(trace, want) {
-			t.Fatalf("%s warm status=%d reads=%v, want 304 after %v", path, warm.Code, trace, want)
+		if trace := boardLaneTrace(f.st.reset()); warm.Code != http.StatusNotModified || warm.Body.Len() != 0 || warm.Header().Get("ETag") != tag || !slices.Equal(trace, []string{"validation"}) {
+			t.Fatalf("%s warm status=%d reads=%v, want 304 after the validation read alone", path, warm.Code, trace)
 		}
 	}
 }
@@ -1468,7 +1484,7 @@ func testBoardLaneChanges(t *testing.T) {
 		before, after string
 		change        func(f *boardLaneFixture, crateID string)
 		// uncounted marks a change the validation read does not count, so
-		// only the body can carry it into the tag.
+		// only the readiness state can carry it into the tag.
 		uncounted bool
 	}{
 		{"task", `"id":"change-approved"`, `"assignee":{"user_id":"usr_new"`, func(f *boardLaneFixture, _ string) {
@@ -1501,7 +1517,7 @@ func testBoardLaneChanges(t *testing.T) {
 			if _, err := f.st.UpdateCrate(f.context("alpha"), crateID, store.CratePatch{Name: ptr("After")}); err != nil {
 				f.t.Fatal(err)
 			}
-		}, true},
+		}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			paths := []string{"/v1/board/lanes", map[string]string{"task": "/v1/board/lanes/merge", "order": "/v1/board/lanes/implement", "readiness": "/v1/board/lanes/merge", "crate": "/v1/board/lanes/done"}[c.name]}
@@ -1635,11 +1651,11 @@ func testBoardLaneMovement(t *testing.T) {
 					f.add(boardLaneTask("done", fmt.Sprintf("new-%d", i)), 1+i)
 				}
 				const path = "/v1/board/lanes?limit=2"
-				_, tag := f.stable(path)
+				f.stable(path)
 				f.st.reset()
 				ran := 0
 				f.st.after["open"] = func() { ran++; f.command("move-1", core.TaskMergeConfirm) }
-				response := f.get(path, tag)
+				response := f.get(path, "")
 				validated := f.st.validated
 				trace := boardLaneTrace(f.st.reset())
 				if ran != 1 || len(validated) != 2 || validated[0] == validated[1] {
@@ -1667,10 +1683,10 @@ func testBoardLaneMovement(t *testing.T) {
 		f.add(boardLaneTask("implement", "steady"), 10)
 		f.add(core.Task{ID: "reopened", State: core.TaskClosed}, 20)
 		const path = "/v1/board/lanes"
-		_, tag := f.stable(path)
+		f.stable(path)
 		f.st.reset()
 		f.st.after["open"] = func() { f.st.hidden = "reopened"; f.classify("reopened") }
-		response := f.get(path, tag)
+		response := f.get(path, "")
 		if f.st.hidden != "reopened" {
 			t.Fatal("the reopening did not run")
 		}
@@ -1690,11 +1706,11 @@ func testBoardLaneMovement(t *testing.T) {
 			elsewhere := boardLaneTask("implement", "elsewhere")
 			elsewhere.Repo = "ui"
 			f.add(elsewhere, 5)
-			cold, tag := f.stable(path)
+			cold, _ := f.stable(path)
 			f.st.reset()
 			ran := 0
 			f.st.after["inputs"] = func() { ran++; f.classify("elsewhere") }
-			response := f.get(path, tag)
+			response := f.get(path, "")
 			validated := f.st.validated
 			if ran != 1 || len(validated) != 2 || validated[0] == validated[1] {
 				t.Fatalf("%s: the write ran %d times and %d validation reads saw it", path, ran, len(validated))
@@ -1736,13 +1752,23 @@ func testBoardLaneFailures(t *testing.T) {
 				}
 			}
 		}
+		// A matching tag reads the validation state alone, so its failure is
+		// the one that request can meet.
+		f.st.reset()
+		f.st.failures["validation"] = 1
+		tagged := f.get(path, tag)
+		fired := f.st.failed
+		if reads := boardLaneTrace(f.st.reset()); !slices.Equal(reads, []string{"validation"}) {
+			t.Fatalf("%s with a matching tag read %v", path, reads)
+		}
+		check("validation read with a matching tag", fired, tagged)
 		// Each read of the pass fails once, by its place in the pass.
 		calls := map[string]int{}
 		for i, name := range trace {
 			calls[name]++
 			f.st.reset()
 			f.st.failures[name] = calls[name]
-			response := f.get(path, tag)
+			response := f.get(path, "")
 			fired := f.st.failed
 			reads := boardLaneTrace(f.st.reset())
 			check(fmt.Sprintf("%s read %d", name, calls[name]), fired, response)
@@ -1753,7 +1779,7 @@ func testBoardLaneFailures(t *testing.T) {
 		f.members.inner.authorizeErrs = map[core.Capability]error{core.CapabilityConfirmDocuments: errBoardLane}
 		asked := len(f.members.inner.capabilityCalls)
 		response := f.get(path, tag)
-		fired := 0
+		fired = 0
 		for _, capability := range f.members.inner.capabilityCalls[asked:] {
 			if capability == core.CapabilityConfirmDocuments {
 				fired++
@@ -1764,5 +1790,105 @@ func testBoardLaneFailures(t *testing.T) {
 		if response := f.get(path, tag); response.Code != http.StatusNotModified {
 			t.Fatalf("%s after the failures status=%d, want 304", path, response.Code)
 		}
+	}
+}
+
+// The trusted authors of the configuration change a row with no table
+// write, so a configuration change ends every tag.
+func testBoardLaneConfiguration(t *testing.T) {
+	f := newBoardLaneFixture(t)
+	f.add(boardLaneTask("implement", "configured"), 10)
+	trusted := []string{"usr_before"}
+	f.server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		return &config.Config{Repos: []config.Repo{{Name: "api", TrustedAuthors: slices.Clone(trusted)}}}, nil
+	}
+	for _, path := range []string{"/v1/board/lanes", "/v1/board/lanes/implement", "/v1/board/lanes/done"} {
+		trusted = []string{"usr_before"}
+		cold, tag := f.stable(path)
+		trusted = []string{"usr_after"}
+		response := f.get(path, tag)
+		if response.Code != http.StatusOK || response.Body.String() != cold.Body.String() || boardLaneTagOf(t, response) == tag {
+			t.Fatalf("%s after a configuration change status=%d, want 200 with the same body and a new tag", path, response.Code)
+		}
+		f.stable(path)
+	}
+	f.server.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, errBoardLane }
+	if response := f.get("/v1/board/lanes", ""); response.Code != http.StatusInternalServerError {
+		t.Fatalf("a failed configuration read status=%d, want 500", response.Code)
+	}
+}
+
+// An unfiltered board read works out the workspace attention count from the
+// open rows it projected, and the badge then reads that count without a count
+// of its own. The count equals the store's own count. A filtered read, a read
+// of the finished lane alone, and a read that a notice crossed store nothing.
+func testBoardLaneAttention(t *testing.T) {
+	f := newBoardLaneFixture(t)
+	f.seed()
+	for i, task := range []core.Task{
+		{ID: "gate-merge", State: core.TaskAwaiting, GateKind: core.GateKindMergeApproval, MergeApproval: true, NextStage: core.StageMerge, ReviewedHeadSHA: "abc"},
+		{ID: "gate-plan", State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, NextStage: core.StageImplement},
+		{ID: "gate-parked", State: core.TaskParked, NextStage: core.StageImplement},
+	} {
+		f.add(task, 5+i)
+	}
+	want, err := f.base.CountOperatorAttention(f.context("alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want == 0 {
+		t.Fatal("the fixture holds no task that waits for a person's decision")
+	}
+	cached := func() (int, bool) {
+		f.server.attention.drain()
+		return f.server.attention.get("alpha")
+	}
+	clear := func() {
+		f.server.attention.mu.Lock()
+		f.server.attention.entries = nil
+		f.server.attention.mu.Unlock()
+	}
+	for _, c := range []struct {
+		path  string
+		seeds bool
+	}{
+		{"/v1/board/lanes", true},
+		{"/v1/board/lanes?limit=1", true},
+		{"/v1/board/lanes/implement", true},
+		{"/v1/board/lanes/done", false},
+		{"/v1/board/lanes?repository=api", false},
+		{"/v1/board/lanes?state=queued", false},
+		{"/v1/board/lanes?q=gate", false},
+	} {
+		clear()
+		if response := f.get(c.path, ""); response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", c.path, response.Code)
+		}
+		count, ok := cached()
+		if ok != c.seeds || (ok && count != want) {
+			t.Fatalf("%s stored count %d (stored=%v), want stored=%v with %d", c.path, count, ok, c.seeds, want)
+		}
+	}
+	clear()
+	f.get("/v1/board/lanes", "")
+	f.st.reset()
+	pending := f.get("/v1/pending-proposals", "")
+	var body pendingProposalsResponse
+	if pending.Code != http.StatusOK || json.Unmarshal(pending.Body.Bytes(), &body) != nil {
+		t.Fatalf("pending proposals status=%d body=%s", pending.Code, pending.Body)
+	}
+	if reads := boardLaneTrace(f.st.reset()); slices.Contains(reads, "attention") || body.Attention.TaskCount != want {
+		t.Fatalf("pending proposals read %v and counted %d tasks, want the stored %d and no count", reads, body.Attention.TaskCount, want)
+	}
+
+	// A change notice that lands while the board reads keeps its count out
+	// of the cache: it may have been read before the change.
+	clear()
+	f.st.after["open"] = func() {
+		f.server.Changes.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Task, TaskID: "gate-merge"})
+	}
+	f.get("/v1/board/lanes", "")
+	if count, ok := cached(); ok {
+		t.Fatalf("a board read crossed by a notice stored count %d", count)
 	}
 }

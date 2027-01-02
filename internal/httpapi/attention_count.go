@@ -6,6 +6,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -31,12 +32,33 @@ type attentionCountEntry struct {
 // notice costs at most attentionCountReuse, the notice channels hold one
 // notice and are drained non-blockingly on the read path
 // (component-persistence, Change notices; DEC-99(1)).
+//
+// Concurrent misses for one workspace share one count: the first caller
+// counts and the others wait for its answer. A notice for the workspace
+// advances its generation, so a count or a Board seed that began before the
+// notice is answered but never stored, and a later miss starts its own count.
 type attentionCountCache struct {
 	mu      sync.Mutex
 	entries map[string]attentionCountEntry
 	// clock replaces time.Now in tests; nil selects time.Now.
 	clock   func() time.Time
 	notices []*changes.Subscription
+	// generations count the notices of each workspace, and everyGeneration
+	// counts the notices that name no workspace. Their sum changes with
+	// every notice that can change the workspace's count.
+	generations     map[string]uint64
+	everyGeneration uint64
+	flights         map[string]*attentionCountFlight
+}
+
+// attentionCountFlight is one running count. done closes after count and err
+// are set.
+type attentionCountFlight struct {
+	done       chan struct{}
+	count      int
+	err        error
+	started    time.Time
+	generation uint64
 }
 
 // subscribe starts listening for the notices that can change a count: a
@@ -76,11 +98,84 @@ func (c *attentionCountCache) drain() {
 	defer c.mu.Unlock()
 	for _, notice := range delivered {
 		if notice.Workspace == "" {
-			c.entries = nil
-			return
+			c.entries, c.flights = nil, nil
+			c.everyGeneration++
+			continue
 		}
 		delete(c.entries, notice.Workspace)
+		delete(c.flights, notice.Workspace)
+		if c.generations == nil {
+			c.generations = map[string]uint64{}
+		}
+		c.generations[notice.Workspace]++
 	}
+}
+
+// generationLocked is the workspace's notice generation. The caller holds
+// the mutex.
+func (c *attentionCountCache) generationLocked(workspace string) uint64 {
+	return c.everyGeneration + c.generations[workspace]
+}
+
+// begin drains the delivered notices and returns the instant and generation
+// a count of the workspace starts from.
+func (c *attentionCountCache) begin(workspace string) (time.Time, uint64) {
+	c.drain()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now(), c.generationLocked(workspace)
+}
+
+// seed stores a count that another read worked out from the state at
+// started, when no notice for the workspace arrived since generation and no
+// newer count is stored.
+func (c *attentionCountCache) seed(workspace string, count int, started time.Time, generation uint64) {
+	c.drain()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generationLocked(workspace) != generation {
+		return
+	}
+	if entry, ok := c.entries[workspace]; ok && !entry.at.Before(started) {
+		return
+	}
+	c.storeLocked(workspace, count, started)
+}
+
+// join returns the workspace's running count, or starts one. leader is true
+// when the caller started it and must finish it.
+func (c *attentionCountCache) join(workspace string) (flight *attentionCountFlight, leader bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if flight := c.flights[workspace]; flight != nil {
+		return flight, false
+	}
+	flight = &attentionCountFlight{done: make(chan struct{}), started: c.now(), generation: c.generationLocked(workspace)}
+	if c.flights == nil {
+		c.flights = map[string]*attentionCountFlight{}
+	}
+	c.flights[workspace] = flight
+	return flight, true
+}
+
+// finish answers the flight's waiters and stores its count when it succeeded
+// and no notice for the workspace arrived while it ran.
+func (c *attentionCountCache) finish(workspace string, flight *attentionCountFlight, count int, err error) {
+	c.drain()
+	c.mu.Lock()
+	defer close(flight.done)
+	defer c.mu.Unlock()
+	flight.count, flight.err = count, err
+	if c.flights[workspace] == flight {
+		delete(c.flights, workspace)
+	}
+	if err != nil || c.generationLocked(workspace) != flight.generation {
+		return
+	}
+	if entry, ok := c.entries[workspace]; ok && !entry.at.Before(flight.started) {
+		return
+	}
+	c.storeLocked(workspace, count, flight.started)
 }
 
 func (c *attentionCountCache) now() time.Time {
@@ -102,9 +197,7 @@ func (c *attentionCountCache) get(workspace string) (int, bool) {
 	return entry.count, true
 }
 
-func (c *attentionCountCache) store(workspace string, count int, at time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *attentionCountCache) storeLocked(workspace string, count int, at time.Time) {
 	if c.entries == nil {
 		c.entries = map[string]attentionCountEntry{}
 	}
@@ -112,21 +205,34 @@ func (c *attentionCountCache) store(workspace string, count int, at time.Time) {
 }
 
 // attentionCount is the workspace's task attention count, served from the
-// cache when a recent count is fresh. A failed count is never cached.
+// cache when a recent count is fresh. Concurrent misses share one count. A
+// failed count is never cached.
 func (s *Server) attentionCount(ctx context.Context) (int, error) {
 	if s.attention == nil {
 		return s.Store.CountOperatorAttention(ctx)
 	}
 	workspace, _ := store.WorkspaceFromContext(ctx)
-	s.attention.drain()
-	if count, ok := s.attention.get(workspace); ok {
-		return count, nil
+	for {
+		s.attention.drain()
+		if count, ok := s.attention.get(workspace); ok {
+			return count, nil
+		}
+		flight, leader := s.attention.join(workspace)
+		if leader {
+			count, err := s.Store.CountOperatorAttention(ctx)
+			s.attention.finish(workspace, flight, count, err)
+			return count, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-flight.done:
+		}
+		// The leader's own request ended its count. This caller is still
+		// live, so it asks again.
+		if flight.err != nil && (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+			continue
+		}
+		return flight.count, flight.err
 	}
-	started := s.attention.now()
-	count, err := s.Store.CountOperatorAttention(ctx)
-	if err != nil {
-		return 0, err
-	}
-	s.attention.store(workspace, count, started)
-	return count, nil
 }

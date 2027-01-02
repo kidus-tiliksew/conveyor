@@ -89,3 +89,99 @@ func TestAttentionCountServedFromCache(t *testing.T) {
 		t.Fatalf("counts after the window = %d, want 3", counted.counted())
 	}
 }
+
+// blockingAttentionStore holds each attention count until release closes.
+type blockingAttentionStore struct {
+	countingAttentionStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingAttentionStore) CountOperatorAttention(ctx context.Context) (int, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return s.countingAttentionStore.CountOperatorAttention(ctx)
+}
+
+// TestAttentionCountSharesConcurrentMisses proves that concurrent misses of
+// one workspace wait for one count and all answer its result, and that a
+// notice that lands while the count runs keeps that count out of the cache.
+func TestAttentionCountSharesConcurrentMisses(t *testing.T) {
+	blocking := &blockingAttentionStore{countingAttentionStore: countingAttentionStore{Store: store.NewMemory()}, entered: make(chan struct{}, 8), release: make(chan struct{})}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	if err := blocking.Store.CreateTask(ctx, core.Task{ID: "attention-gate", Workspace: "demo", Repo: "conveyor", State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	want, err := blocking.Store.CountOperatorAttention(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(blocking)
+	server.Workspace = "demo"
+
+	const callers = 6
+	var wg sync.WaitGroup
+	results := make([]int, callers)
+	errs := make([]error, callers)
+	start := func(i int) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = server.attentionCount(ctx)
+		}()
+	}
+	start(0)
+	<-blocking.entered
+	for i := 1; i < callers; i++ {
+		start(i)
+	}
+	// The other callers find the running count and wait for it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		server.attention.mu.Lock()
+		running := server.attention.flights["demo"] != nil
+		server.attention.mu.Unlock()
+		if running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(blocking.release)
+	wg.Wait()
+	if blocking.counted() != 1 {
+		t.Fatalf("concurrent misses counted %d times, want 1", blocking.counted())
+	}
+	for i := range callers {
+		if errs[i] != nil || results[i] != want {
+			t.Fatalf("caller %d answered %d (%v), want %d", i, results[i], errs[i], want)
+		}
+	}
+
+	// A notice while the count runs: the count answers its caller and is not
+	// kept, so the next read counts again.
+	server.attention.mu.Lock()
+	server.attention.entries = nil
+	server.attention.mu.Unlock()
+	blocking.release = make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := server.attentionCount(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	<-blocking.entered
+	blocking.Changes().Publish(changes.Notice{Workspace: "demo", Kind: changes.Task, TaskID: "attention-gate"})
+	close(blocking.release)
+	<-done
+	if _, ok := server.attention.get("demo"); ok {
+		t.Fatal("a count crossed by a notice was kept")
+	}
+	if _, err := server.attentionCount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if blocking.counted() != 3 {
+		t.Fatalf("counts = %d, want 3", blocking.counted())
+	}
+}

@@ -98,6 +98,23 @@ func RunActivityValidationConformance(t *testing.T, x Fixture) {
 			t.Fatal(err)
 		}
 	})
+	// A Board row shows its crate's name, and the crates table is not in the
+	// signature, so the crate's own workspace events must move the count.
+	if crates, ok := st.(store.CrateStore); ok {
+		var crate store.Crate
+		expectChange("crate creation", func() {
+			var err error
+			if crate, err = crates.CreateCrate(ctx, store.CrateInput{Name: "Activity crate"}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		renamed := "Activity crate renamed"
+		expectChange("crate rename", func() {
+			if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{Name: &renamed}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 	claim := core.WorkOrderClaim{SessionID: "activity-session", ClientToken: "activity-secret", ClaimantID: "activity-worker", Lease: time.Hour}
 	expectChange("work-order transition", func() {
 		if _, err := For(st).ClaimWorkOrder(ctx, orderA, claim); err != nil {
