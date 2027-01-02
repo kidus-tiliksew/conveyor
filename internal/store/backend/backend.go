@@ -56,13 +56,27 @@ type Stats struct {
 
 var errMaxConnsRange = errors.New("database.max_conns must be an integer from 1 to 2147483647")
 
+// poolSize returns database.max_conns for either durable backend, or false
+// when the deployment names none and the backend's own default applies. The
+// range check runs before any connection string is read, and its refusal
+// names the setting, never its value.
+func poolSize(database config.Database) (int32, bool, error) {
+	if database.MaxConns == nil {
+		return 0, false, nil
+	}
+	if *database.MaxConns < 1 || *database.MaxConns > math.MaxInt32 {
+		return 0, false, errMaxConnsRange
+	}
+	return int32(*database.MaxConns), true, nil
+}
+
 // errDatabaseURLRequired refuses a blank connection string. PostgreSQL would
 // otherwise read it as the driver's defaults and dial a local socket.
 var errDatabaseURLRequired = errors.New("the database URL is empty; set CONVEYOR_DATABASE_URL")
 
 // OpenWithStats is Open plus the opened backend's statistics functions:
-// pool statistics for PostgreSQL, read statistics for both durable
-// backends, and compression for SingleStore. Each capability is a compiler-checked method value, not a
+// pool and read statistics for both durable backends, and compression for
+// SingleStore. Each capability is a compiler-checked method value, not a
 // discovered interface (component-runtime, Durable backend selection).
 //
 // This is the one path from a connection string to a durable store, for
@@ -78,12 +92,13 @@ func OpenWithStats(ctx context.Context, database config.Database, options ...Opt
 		if connection == "" {
 			return nil, Stats{}, errDatabaseURLRequired
 		}
+		size, sized, err := poolSize(database)
+		if err != nil {
+			return nil, Stats{}, err
+		}
 		var postgresOptions []postgres.OpenOption
-		if database.MaxConns != nil {
-			if *database.MaxConns < 1 || *database.MaxConns > math.MaxInt32 {
-				return nil, Stats{}, errMaxConnsRange
-			}
-			postgresOptions = append(postgresOptions, postgres.WithMaxConns(int32(*database.MaxConns)))
+		if sized {
+			postgresOptions = append(postgresOptions, postgres.WithMaxConns(size))
 		}
 		st, err := postgres.Open(ctx, connection, postgresOptions...)
 		if err != nil {
@@ -94,15 +109,22 @@ func OpenWithStats(ctx context.Context, database config.Database, options ...Opt
 		if connection == "" {
 			return nil, Stats{}, errDatabaseURLRequired
 		}
-		var compression []bool
-		if database.SingleStoreCompress != nil {
-			compression = append(compression, *database.SingleStoreCompress)
-		}
-		st, err := singlestore.Open(ctx, connection, compression...)
+		size, sized, err := poolSize(database)
 		if err != nil {
 			return nil, Stats{}, err
 		}
-		return st, Stats{Reads: st.ReadStats, Compression: st.Compression}, nil
+		var singleStoreOptions []singlestore.OpenOption
+		if sized {
+			singleStoreOptions = append(singleStoreOptions, singlestore.WithMaxConns(int(size)))
+		}
+		if database.SingleStoreCompress != nil {
+			singleStoreOptions = append(singleStoreOptions, singlestore.WithCompression(*database.SingleStoreCompress))
+		}
+		st, err := singlestore.Open(ctx, connection, singleStoreOptions...)
+		if err != nil {
+			return nil, Stats{}, err
+		}
+		return st, Stats{Pool: st.PoolStats, Reads: st.ReadStats, Compression: st.Compression}, nil
 	case "memory":
 		for _, option := range options {
 			if option == AllowVolatile {

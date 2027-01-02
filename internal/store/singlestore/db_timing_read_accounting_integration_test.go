@@ -22,7 +22,7 @@ const readAccountingFraming = 4096
 // the framing bound, then proves the store-boundary label through GetTask
 // (component-persistence, Metrics and database read accounting).
 func TestReadAccountingIntegration(t *testing.T) {
-	st := openOwnedStore(t, false)
+	st := openOwnedStore(t, WithCompression(false))
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "read-accounting")
 	st.ReadStats(0) // start from an empty interval
 

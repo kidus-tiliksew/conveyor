@@ -27,7 +27,7 @@ work_order_queue_timeout: 24h    # unclaimed orders go stale after this
 
 database:
   backend: postgres              # the URL comes from CONVEYOR_DATABASE_URL
-  # max_conns: 32                # PostgreSQL pool size; see Database selection
+  # max_conns: 32                # database pool size; see Database selection
   # singlestore_compress: true   # SingleStore wire compression; see Database selection
 
 execution_settings:              # optional; conveyor init writes none
@@ -206,16 +206,16 @@ The daemon logs its peer mode at startup: `runtime peers: off`,
 `runtime peers: PostgreSQL change notification`, or
 `runtime peers: one peer check every 30s for the whole daemon`.
 
-#### PostgreSQL pool size
+#### Database pool size
 
 `database.max_conns` sets the maximum number of connections in each
-`conveyord` process's PostgreSQL pool, and `CONVEYOR_DATABASE_MAX_CONNS` is
-its fallback. The pool serves API requests, the job queue, reconciliation,
-the monitor, and long-held side-effect and planning locks. The size resolves
-in this order:
+`conveyord` process's database pool, on PostgreSQL and on SingleStore, and
+`CONVEYOR_DATABASE_MAX_CONNS` is its fallback. The pool serves API requests,
+the job queue, reconciliation, the monitor, and long-held side-effect and
+planning locks. The size resolves in this order:
 
-1. An explicit `pool_max_conns` parameter in the connection string, for
-   example `postgres://...?pool_max_conns=40`.
+1. On PostgreSQL only, an explicit `pool_max_conns` parameter in the
+   connection string, for example `postgres://...?pool_max_conns=40`.
 2. `database.max_conns` in the deployment file.
 3. `CONVEYOR_DATABASE_MAX_CONNS`.
 4. The default, 32.
@@ -228,15 +228,19 @@ error that names the setting, never its value. A file value that is not an
 integer at all fails YAML decoding like any other typed key, and that parser
 error quotes the offending scalar. Thirty-two is a starting point, not a measured
 optimum: keep the total across every `conveyord` replica within your
-database's connection limit. The setting changes nothing for SingleStore,
-whose pool stays at 16 open and 4 idle connections.
+database's connection limit. A SingleStore pool keeps a quarter of its
+maximum open while idle, at least 4 and never more than the maximum, so the
+default keeps 8. It sets no minimum connection count and sends no keep-alive
+statement. A restart applies a new size.
 
 Startup logs the effective size read from the opened pool
 (`database pool max_conns=<n> (effective)`). Every 30 seconds, and once just
 before shutdown closes the store, the daemon logs a pool snapshot:
 `database pool stats (periodic|final): acquired_conns=… idle_conns=…
 max_conns=… empty_acquire_count=… acquire_duration_ms=…`. The last two are
-cumulative since startup.
+cumulative since startup. On SingleStore they count only the requests that
+waited because every allowed connection was open, and the time those requests
+waited. Reading the snapshot sends no statement to either database.
 
 Every `/v1` response from a store that measures it carries a
 `Server-Timing` header with that request's database time:
@@ -324,7 +328,7 @@ Server (read by `conveyord`):
 | Variable | Purpose |
 |---|---|
 | `CONVEYOR_DATABASE_URL` | PostgreSQL URL or SingleStore URL/DSN. Required unless `database.url` is set. |
-| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL pool size when `database.max_conns` is not set (default 32); an explicit `pool_max_conns` in the URL wins. See [PostgreSQL pool size](#postgresql-pool-size). |
+| `CONVEYOR_DATABASE_MAX_CONNS` | PostgreSQL or SingleStore pool size when `database.max_conns` is not set (default 32); on PostgreSQL an explicit `pool_max_conns` in the URL wins. See [Database pool size](#database-pool-size). |
 | `CONVEYOR_SINGLESTORE_COMPRESS` | Request SingleStore wire compression for `conveyord`. Defaults to `true`; set to `false` to disable it. `database.singlestore_compress` in the deployment file takes precedence. Direct `conveyor` CLI database connections do not read this setting; use `compress=false` in the SingleStore DSN or URL to opt them out. |
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |

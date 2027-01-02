@@ -92,15 +92,20 @@ func TestSingleStoreAdmission(t *testing.T) {
 
 func TestOpenWithStatsRefusesOutOfRangeMaxConns(t *testing.T) {
 	ctx := store.WithActor(t.Context(), store.SystemActor())
-	for _, value := range []int64{0, -1, 2147483648} {
-		maxConns := value
-		// The URL is unroutable: the refusal must come before any connection.
-		st, stats, err := backend.OpenWithStats(ctx, config.Database{Backend: "postgres", URL: "postgres://u:pa55word@192.0.2.1:5432/conveyor?connect_timeout=1", MaxConns: &maxConns})
-		if err == nil || st != nil || stats.Pool != nil || stats.Reads != nil {
-			t.Fatalf("MaxConns %d: backend %v pool stats %v read stats %v err %v", value, st, stats.Pool != nil, stats.Reads != nil, err)
-		}
-		if err.Error() != "database.max_conns must be an integer from 1 to 2147483647" {
-			t.Fatalf("MaxConns %d: error = %v", value, err)
+	// Each URL is unroutable: the refusal must come before any connection.
+	for backendName, url := range map[string]string{
+		"postgres":    "postgres://u:pa55word@192.0.2.1:5432/conveyor?connect_timeout=1",
+		"singlestore": "singlestore://u:pa55word@192.0.2.1:3306/conveyor",
+	} {
+		for _, value := range []int64{0, -1, 2147483648} {
+			maxConns := value
+			st, stats, err := backend.OpenWithStats(ctx, config.Database{Backend: backendName, URL: url, MaxConns: &maxConns})
+			if err == nil || st != nil || stats.Pool != nil || stats.Reads != nil || stats.Compression != nil {
+				t.Fatalf("%s MaxConns %d: backend %v pool stats %v read stats %v err %v", backendName, value, st, stats.Pool != nil, stats.Reads != nil, err)
+			}
+			if err.Error() != "database.max_conns must be an integer from 1 to 2147483647" || strings.Contains(err.Error(), "pa55word") {
+				t.Fatalf("%s MaxConns %d: error = %v", backendName, value, err)
+			}
 		}
 	}
 }
