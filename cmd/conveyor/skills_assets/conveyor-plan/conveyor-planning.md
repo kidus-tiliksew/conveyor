@@ -651,21 +651,34 @@ Examples:
 ### Finish the draft
 
 Check what Conveyor holds before you delete anything. A draft is the only
-copy of an item that did not land.
+copy of an item that did not land. Keep the draft until every check passes.
 
 1. Compare your list of items and settled choices with
    `conveyor plan status <draft-dir>` and with reads from the server. Read each
-   document with `get_document` or `get_decision`, and each task with
-   `get_task`, or use the matching `GET /v1/` route.
-2. For each item, match the ID, the version, the content, and the status. For
-   a task, also match its links, its dependencies, and its attached plan. Match
+   document with `get_document` or `get_decision`, or with the matching
+   `GET /v1/` route.
+2. For each item, match the ID, the version, the content, and the status. Match
    each reference document and artifact that the draft names.
-3. Tell a pending proposal apart from a confirmed version. A pending proposal
+3. For each task item, read each field from the source in this table:
+
+| What to match | Where to read it |
+| --- | --- |
+| ID, title, description, state, and plan state | `get_task`, or `GET /v1/tasks/{id}` |
+| Requirement links | `get_task_context`, or `context.requirements` in `GET /v1/tasks/{id}` |
+| Crate | `crate` in `GET /v1/tasks/{id}`, or `list_tasks` with `crate_id` |
+| Dependencies | `dependencies` in `GET /v1/tasks/{id}`. The field is left out when the task has none. |
+| Plan text | `content` in `GET /v1/tasks/{id}/spec`. The route answers 404 when the task has no plan. |
+
+`get_task` does not return the plan text, the requirement links, the
+dependencies, or the crate. Use the other reads in the table for them.
+
+4. Tell a pending proposal apart from a confirmed version. A pending proposal
    is not finished.
-4. When an item is missing, stale, blocked, or cannot be read, keep the draft.
-   Report each gap to the person. Fix the item and push again. Push finds the
-   items that it sent before and never makes a second copy.
-5. Do not use `conveyor plan drop` to clean up. It dismisses proposals.
+5. When an item is missing, stale, or blocked, keep the draft. Also keep it
+   when a read fails or you cannot check a field. Report each gap to the
+   person. Fix the item and push again. Push finds the items that it sent
+   before and never makes a second copy.
+6. Do not use `conveyor plan drop` to clean up. It dismisses proposals.
 
 When every requirement, decision, and design revision is confirmed and
 every task item is created, report the confirmed document versions and the

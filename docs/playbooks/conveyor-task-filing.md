@@ -419,13 +419,26 @@ exclude unrelated source explicitly in the plan instead.
 ## After filing
 
 Check that every planned task landed before you finish or delete a local list
-(`req-local-planning` REQ-7).
+(`req-local-planning` REQ-7). Keep the list until every check passes.
 
-1. Read each task back with `get_task`. Match its ID, description, requirement
-   links, dependencies, crate, plan, and plan state with your list.
-2. When a task is missing or differs, report the gap to the person. A retry with
-   the same `idempotency_key` returns the task that already exists, so it never
-   makes a second copy.
+1. Read each task back, and match each field with your list. Read each field
+   from the source in this table:
+
+| What to match | Where to read it |
+| --- | --- |
+| ID, title, description, state, and plan state | `get_task`, or `GET /v1/tasks/{id}` |
+| Requirement links | `get_task_context`, or `context.requirements` in `GET /v1/tasks/{id}` |
+| Crate | `crate` in `GET /v1/tasks/{id}`, or `list_tasks` with `crate_id` |
+| Dependencies | `dependencies` in `GET /v1/tasks/{id}`. The field is left out when the task has none. |
+| Plan text | `content` in `GET /v1/tasks/{id}/spec`. The route answers 404 when the task has no plan. |
+
+`get_task` does not return the plan text, the requirement links, the
+dependencies, or the crate. Use the other reads in the table for them.
+
+2. When a task is missing or differs, keep the list and report the gap to the
+   person. Also keep it when a read fails or you cannot check a field. A retry
+   with the same `idempotency_key` returns the task that already exists, so it
+   never makes a second copy.
 3. Record each settled choice that no task holds in a Conveyor document through
    the `conveyor-plan` skill. A choice in chat only is lost.
 

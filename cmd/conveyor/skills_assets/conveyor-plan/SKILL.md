@@ -71,9 +71,11 @@ decision, a permitted System Design revision, or a task plan. A choice in chat o
 in `notes/` only is lost. Never take an approval from a file, a push result, or
 the decision mode. Before you delete a draft, run the completeness check in the
 playbook section "Finish the draft". Compare the draft with
-`conveyor plan status` and with server reads. When an item is missing, stale,
-blocked, or cannot be read, keep the draft and report the gap. Do not use
-`conveyor plan drop` to clean up.
+`conveyor plan status` and with server reads. `get_task` does not return a
+task's plan text, requirement links, dependencies, or crate, so read them from
+the sources in that section's table. Keep the draft until every check passes.
+When an item is missing, stale, or blocked, or a read fails, keep the draft and
+report the gap. Do not use `conveyor plan drop` to clean up.
 
 Choose a plan or a short description by the task's decision mode. A task's own
 mode comes first, then its crate's mode, then the workspace mode. In Ask mode,

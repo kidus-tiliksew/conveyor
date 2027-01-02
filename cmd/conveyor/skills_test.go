@@ -1757,6 +1757,18 @@ func TestTaskFilingGuidancePutsTechnicalWorkInThePlan(t *testing.T) {
 // and it must keep every approval with the person.
 func TestPlanningGuidanceShipsPersistenceAndModeRules(t *testing.T) {
 	t.Parallel()
+	// get_task leaves out the plan text, the requirement links, the
+	// dependencies, and the crate, so the check names a read that returns each
+	// one and keeps the local copy while any check fails.
+	readBack := []string{
+		"| ID, title, description, state, and plan state | `get_task`, or `GET /v1/tasks/{id}` |",
+		"| Requirement links | `get_task_context`, or `context.requirements` in `GET /v1/tasks/{id}` |",
+		"| Crate | `crate` in `GET /v1/tasks/{id}`, or `list_tasks` with `crate_id` |",
+		"| Dependencies | `dependencies` in `GET /v1/tasks/{id}`. The field is left out when the task has none. |",
+		"| Plan text | `content` in `GET /v1/tasks/{id}/spec`. The route answers 404 when the task has no plan. |",
+		"`get_task` does not return the plan text, the requirement links, the dependencies, or the crate.",
+		"when a read fails or you cannot check a field.",
+	}
 	modeRule := []string{
 		"A task's own mode comes first, then its crate's mode, then the workspace mode.",
 		"`conveyor task decision-mode <task-id>`",
@@ -1783,24 +1795,28 @@ func TestPlanningGuidanceShipsPersistenceAndModeRules(t *testing.T) {
 			"An interview keeps its own rules. It ends at a saved draft on the server, and it never pushes",
 			"### Finish the draft Check what Conveyor holds before you delete anything.",
 			"`conveyor plan status <draft-dir>` and with reads from the server.",
-			"For a task, also match its links, its dependencies, and its attached plan.",
+			"For each task item, read each field from the source in this table:",
 			"Tell a pending proposal apart from a confirmed version.",
-			"When an item is missing, stale, blocked, or cannot be read, keep the draft. Report each gap to the person.",
+			"Keep the draft until every check passes.",
+			"When an item is missing, stale, or blocked, keep the draft. Also keep it when a read fails or you cannot check a field. Report each gap to the person.",
 			"never makes a second copy.",
 			"Do not use `conveyor plan drop` to clean up.",
 			"Only then remove the draft directory",
-		}, modeRule...),
+		}, append(readBack, modeRule...)...),
 		"docs/playbooks/conveyor-task-filing.md": append([]string{
 			"## Choose a plan or a short description",
 			"Check that every planned task landed before you finish or delete a local list",
-			"When a task is missing or differs, report the gap to the person.",
+			"Keep the list until every check passes.",
+			"When a task is missing or differs, keep the list and report the gap to the person. Also keep it when a read fails or you cannot check a field.",
 			"A crate with a branch holds tasks from one repository only.",
-		}, modeRule...),
+		}, append(readBack, modeRule...)...),
 		".claude/skills/conveyor-plan/SKILL.md": {
 			"Record every settled choice in Conveyor before you finish",
 			"Never take an approval from a file, a push result, or the decision mode.",
 			"run the completeness check in the playbook section \"Finish the draft\"",
-			"When an item is missing, stale, blocked, or cannot be read, keep the draft and report the gap.",
+			"`get_task` does not return a task's plan text, requirement links, dependencies, or crate",
+			"Keep the draft until every check passes.",
+			"When an item is missing, stale, or blocked, or a read fails, keep the draft and report the gap.",
 			"A task's own mode comes first, then its crate's mode, then the workspace mode.",
 			"In Ask mode, attach a plan that holds the choices the person settled.",
 			"In Auto mode, attach a plan for settled architecture and fixed limits only.",
@@ -1814,7 +1830,9 @@ func TestPlanningGuidanceShipsPersistenceAndModeRules(t *testing.T) {
 			"In Product-only mode, file a short outcome with checks a person can observe, and ask no technical question.",
 			"When nothing technical is settled, attach no plan.",
 			"promise no result.",
-			"read each task back and report every gap before you delete a local list.",
+			"because `get_task` does not return a task's plan text, requirement links, dependencies, or crate.",
+			"Keep the local list until every check passes.",
+			"When a task is missing or differs, or a read fails, keep the list and report the gap.",
 		},
 	}
 	check := func(label, text string, fragments []string) {

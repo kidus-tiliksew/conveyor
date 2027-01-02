@@ -49,8 +49,11 @@ plan for settled architecture and fixed limits only. In Product-only mode, file 
 short outcome with checks a person can observe, and ask no technical question.
 When nothing technical is settled, attach no plan. Read the plan state that the
 server returns after filing, and promise no result. After filing, read each task
-back and report every gap before you delete a local list. The playbook sections
-"Choose a plan or a short description" and "After filing" have the full rules.
+back from the sources in the "After filing" table, because `get_task` does not
+return a task's plan text, requirement links, dependencies, or crate. Keep the
+local list until every check passes. When a task is missing or differs, or a
+read fails, keep the list and report the gap. The playbook sections "Choose a
+plan or a short description" and "After filing" have the full rules.
 
 People who never saw the filing session read the description:
 attribute actions and observations to people by name, never personal host aliases,
