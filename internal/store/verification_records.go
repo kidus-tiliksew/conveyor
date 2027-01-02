@@ -123,11 +123,17 @@ func verificationDecode[T any](r VerificationRow) T {
 
 // VerifyVerificationClaim runs after the adapter locks both the task command
 // boundary and the work-order row. All foreign and stale scopes return the
-// same sentinel, without a record identity in the error (AC-7.2).
+// same sentinel, without a record identity in the error.
+//
+// The caller must match the stored attribution: a person never uses a
+// Companion connection's claim, a Companion connection uses only its own, and
+// a Companion connection's claim must still be claimed and leased. Only a
+// person keeps the read of a submitted or completed order, and with it the
+// replay of a retained checkpoint.
 func VerifyVerificationClaim(ctx context.Context, a VerificationAccess, task core.Task, o core.WorkOrder, write bool, now time.Time) error {
 	ws, ok := WorkspaceFromContext(ctx)
 	actor := ActorFromContext(ctx)
-	observing := !write && (o.State == core.WorkOrderCompleted || o.State == core.WorkOrderSubmitted)
+	observing := actor.Role != core.ActorCompanion && !write && (o.State == core.WorkOrderCompleted || o.State == core.WorkOrderSubmitted)
 	if !ok || actor.ID == "conveyor" || a.TaskID == "" || task.ID != a.TaskID || task.Workspace != ws || o.TaskID != a.TaskID || o.ID != a.WorkOrderID || o.AttemptID != a.WorkOrderAttemptID || a.Claim.SessionID == "" || a.Claim.SessionID != o.SessionID || a.Claim.WorkerID != o.WorkerID || a.Claim.ClaimantID != o.ClaimantID || a.ClientToken == "" || verificationHash([]byte(a.ClientToken)) != o.ClientTokenHash || (!observing && (o.State != core.WorkOrderClaimed || !o.LeaseExpiresAt.After(now) || (!o.ExecutionDeadline.IsZero() && !o.ExecutionDeadline.After(now)))) {
 		return ErrVerificationAccess
 	}
@@ -137,7 +143,11 @@ func VerifyVerificationClaim(ctx context.Context, a VerificationAccess, task cor
 	}
 	switch actor.Role {
 	case core.ActorUser:
-		if o.ClaimantID != core.TaskRunClaimantID(strings.TrimPrefix(actor.ID, "user:")) {
+		if o.ClaimantID != core.TaskRunClaimantID(strings.TrimPrefix(actor.ID, "user:")) || ClaimCallerRefusal(ctx, o) != nil {
+			return ErrVerificationAccess
+		}
+	case core.ActorCompanion:
+		if actor.CompanionID == "" || ClaimCallerRefusal(ctx, o) != nil {
 			return ErrVerificationAccess
 		}
 	case core.ActorSystem:

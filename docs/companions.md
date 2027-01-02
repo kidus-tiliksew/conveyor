@@ -60,6 +60,15 @@ or renews its lease:
 A claim by a person stores no Companion attribution, and the person's work
 order serializes as before.
 
+While a claim is live, the connection can read with it. It searches and reads
+active requirements, designs, and decisions with the claim's `work_order_id`
+and `session_id`. On a verify claim, it runs the verification tools with the
+claim's client token too. On a review claim, it reads its task's sealed
+verification evidence. Each call checks the connection, its owner, the stage,
+and the claim again. The [MCP reference](mcp.md#companion-connections) states
+the limits. The connection still confirms no document, sets no decision mode,
+decides no gate, and never uses another caller's claim.
+
 ## Request rules
 
 - Paths use `{id}` for the workspace and `{companionID}` for the connection.

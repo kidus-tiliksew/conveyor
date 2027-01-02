@@ -841,7 +841,9 @@ a start and a resume.
 `get_decision` take an optional `interview_id`. The read then needs the same
 permission as the interview, and it returns only active requirements, designs,
 and decisions. Anything pending, archived, or historical reads as missing. A
-Companion connection must send `interview_id`.
+Companion connection sends either `interview_id` or the `work_order_id` and
+`session_id` of its own live claim, as
+[Companion connections](#companion-connections) describes.
 
 ## Verification kit proposals
 
@@ -955,7 +957,9 @@ unknown bearer. A Companion acts as itself, never as its owner.
 
 A Companion's call goes to the connection's workspace. A different
 `workspace_id` answers `workspace_not_found`. An omitted `workspace_id` is
-accepted only where the tool's schema allows it.
+accepted only where the tool's schema allows it, and on the five document and
+decision reads and the verification tools, where it means the connection's
+own workspace.
 
 A Companion can call only the tools below, and only while its connection
 holds the capability:
@@ -964,7 +968,7 @@ holds the capability:
 |---|---|
 | `forum_participate` | `list_subforums`, `list_forum_threads`, `get_forum_thread`, `create_forum_thread`, `create_forum_comment` |
 | `run_interviews` | `create_interview`, `list_interviews`, `get_interview`, `save_interview`, and, with `interview_id`, `list_documents`, `get_document`, `search_documents`, `list_decisions`, `get_decision` |
-| `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `upload_implementer_evidence`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating` |
+| `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `upload_implementer_evidence`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating`; with `work_order_id` and `session_id`, `list_documents`, `get_document`, `search_documents`, `list_decisions`, `get_decision`; and the thirteen verification tools |
 
 Every other tool answers `not available to this Companion connection`. This
 check comes before the tool reads an argument. `request_changes` opens no
@@ -976,8 +980,36 @@ task must be unassigned or assigned to that connection: a task assigned to a
 person, the owner included, or to another connection is refused. Only that
 connection can use the claim.
 A person cannot use it, the owner included. A Companion cannot use a
-person's claim or another connection's claim. No verification tool admits a
-Companion. A Companion that claims a verify order can only release it.
+person's claim or another connection's claim.
+
+A document or decision read names exactly one route. With `interview_id`, it
+needs `run_interviews`. With the `work_order_id` and `session_id` of the
+connection's own live claim, it needs `claim_work`. A read that names both
+routes, or neither, or only one of the two claim fields, is refused, and no
+read falls back to the other route. On the claim route, every call and every
+page checks again that the connection holds `claim_work`, that the order
+is in its workspace, that the stored claim names this connection, its owner,
+and this session, that the claim is claimed with a lease and a deadline still
+ahead, and that `allowed_stages` still names the order's stage. A refusal
+answers `this call requires the work_order_id and session_id of this Companion
+connection's own live claim` and tells nothing about the order. Like an
+interview read, the claim route reads only current confirmed requirements and
+designs and active decisions. It refuses `include_archived`,
+`include_history`, `kind` `reference`, and a search that names a `version`.
+Any other version, and a `local_id` that leads to text that is not active
+authority, reads as missing. A later snapshot page whose item has left active
+authority answers `snapshot unavailable: restart read`. A System Design read
+on the claim route records one consultation for that claim.
+
+A verification tool needs `work_order_id`, `session_id`, and `client_token`
+of the connection's own live claim, `get_evidence_schemas` included.
+`get_verification_context`, `get_verification_publication`,
+`read_verification_evidence`, and `get_evidence_schemas` need a verify or
+review claim, and a review claim reads only its task's sealed evidence. Every
+other verification tool needs a verify claim. The claim must still be
+claimed: a submitted or completed claim reads nothing, and a Companion never
+replays a released checkpoint. Each act records the `companion` actor. A
+refusal answers `verification access refused`.
 
 The claim-bound `/v1/work-orders/*` routes still admit only a personal
 access token.

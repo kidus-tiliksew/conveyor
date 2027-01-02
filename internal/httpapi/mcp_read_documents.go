@@ -131,6 +131,11 @@ func (s *Server) mcpRequirementResolution(ctx context.Context, a, p map[string]a
 	if resolution.Archived && !readBool(a, "include_archived") {
 		return nil, fmt.Errorf("archived replacement requirement %s: explicit include_archived required", resolution.TargetRequirementID)
 	}
+	// An active-only read never follows a replacement to text that is not
+	// active authority, so it cannot reveal a retired or proposed criterion.
+	if activeCorpusScope(ctx, a) && !resolution.ActiveAuthority {
+		return nil, store.ErrNotFound
+	}
 	labelDocumentVersion(p, resolution.SourceVersion, explicit)
 	// The labels of the target are in the resolution. This read shows no text of
 	// the requirement that was asked, so it claims no authority for it.

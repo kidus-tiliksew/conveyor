@@ -242,7 +242,7 @@ func GovernanceEventReferences(snapshot GovernanceSnapshot) GovernanceReferences
 // ClaimDecisionReadNote tells an MCP session how to read a decision that a
 // list leaves out. The claim response and the instructions share the text, so
 // the two cannot give different advice.
-const ClaimDecisionReadNote = "Use list_decisions to find decisions. Use get_decision with an ID for the full record. Pass include_history: true for a superseded decision. A Companion connection cannot call either tool."
+const ClaimDecisionReadNote = "Use list_decisions to find decisions. Use get_decision with an ID for the full record. Pass include_history: true for a superseded decision. A Companion connection passes this order's work_order_id and session_id, and it reads only active decisions."
 
 // UnlistedDecisionNote is the note of a renewal, an acknowledgement, or a
 // refresh, which list no decision.

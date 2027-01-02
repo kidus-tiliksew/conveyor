@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -336,4 +337,69 @@ func TestMCPConcurrentReadsRecordOneConsultation(t *testing.T) {
 	}
 	wait.Wait()
 	f.wantConsultations("concurrent reads", consultationEvent{DocumentID: "design-concurrent", Version: 1, SessionID: session, WorkOrderID: orderID})
+}
+
+// A Companion connection's System Design read under its own live claim
+// records one consultation for that claim, through the same live check that
+// admitted the read. A read the check refuses records nothing.
+//
+// case: req-companion-connections REQ-6
+func TestMCPCompanionClaimReadRecordsConsultation(t *testing.T) {
+	h := newMCPForumHarness(t)
+	operatorCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	_, first, err := h.st.CreateSystemDesign(operatorCtx, core.SystemDesign{ID: "design-companion", Title: "design-companion", Category: "Component"}, core.SystemDesignVersion{Content: designBody("## One\nfirst text\n\n## Two\nmore text\n"), Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = h.st.ConfirmSystemDesignVersion(operatorCtx, "design-companion", first.Version); err != nil {
+		t.Fatal(err)
+	}
+	companionID, worker, order := h.companionClaimReader("Consulter", "consulter-session")
+	consulted := func() []consultationEvent {
+		t.Helper()
+		events, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := []consultationEvent{}
+		for _, event := range events {
+			if event.Kind != "system_design.consulted" {
+				continue
+			}
+			var record consultationEvent
+			if err := json.Unmarshal(event.Payload, &record); err != nil {
+				t.Fatal(err)
+			}
+			if event.ActorID != core.CompanionActor(companionID, h.users[core.WorkspaceRoleOperator], "").ID {
+				t.Fatalf("consultation recorded as %s", event.ActorID)
+			}
+			out = append(out, record)
+		}
+		return out
+	}
+	args := func(fields map[string]any) map[string]any {
+		out := map[string]any{"workspace_id": "alpha", "kind": "system_design", "document_id": "design-companion", "work_order_id": order.ID, "session_id": "consulter-session"}
+		for key, value := range fields {
+			out[key] = value
+		}
+		return out
+	}
+	// An outline carries no body text and records nothing.
+	h.mcpOK(worker, "get_document", args(map[string]any{"outline": true}))
+	if got := consulted(); len(got) != 0 {
+		t.Fatalf("outline recorded %+v", got)
+	}
+	h.mcpOK(worker, "get_document", args(map[string]any{"section_id": "s1"}))
+	h.mcpOK(worker, "get_document", args(nil))
+	want := []consultationEvent{{DocumentID: "design-companion", Version: first.Version, SessionID: "consulter-session", WorkOrderID: order.ID}}
+	if got := consulted(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("consultations = %+v, want %+v", got, want)
+	}
+	// A refused read records nothing.
+	h.mcpRefused(worker, "get_document", args(map[string]any{"session_id": "guess", "section_id": "s2"}), errMCPCompanionClaimRefused.Error())
+	h.mcpOK(worker, "release_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": "consulter-session", "reason": "The Companion finished reading and released the order."})
+	h.mcpRefused(worker, "get_document", args(map[string]any{"section_id": "s2"}), errMCPCompanionClaimRefused.Error())
+	if got := consulted(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("refused reads recorded %+v", got)
+	}
 }
