@@ -5,6 +5,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 import type { DecisionMode, DecisionModeLevel, DecisionModeSetting, TaskApprovalDefaults } from '../src/lib/api'
 import type { CrateDetail, Decision } from '../src/lib/types'
 import { withLine } from './crate-line-fixtures'
@@ -150,8 +151,14 @@ const confirmerCapabilities = [
   'view_workspace',
 ]
 
-async function mockServer(page: Page, role: 'viewer' | 'operator' | 'confirmer', initial: Partial<Choices> = {}) {
+type Role = 'viewer' | 'operator' | 'confirmer'
+
+async function mockServer(page: Page, role: Role, initial: Partial<Choices> = {}) {
   const state = {
+    // The caller's role can change, and the identity read can fail, when the
+    // page reads the identity again.
+    role,
+    failIdentity: false,
     choices: { workspace: null, crate: null, task: null, ...initial } as Choices,
     writes: [] as { path: string; body: unknown; proof: string | undefined }[],
     failReads: false,
@@ -201,12 +208,13 @@ async function mockServer(page: Page, role: 'viewer' | 'operator' | 'confirmer',
       return state.failDecisions
         ? route.fulfill({ status: 500, body: 'internal server error' })
         : route.fulfill({ json: state.decisions, headers: { 'X-Conveyor-Total': String(state.decisions.length) } })
+    if (path === '/v1/me' && state.failIdentity) return route.fulfill({ status: 500, body: 'internal server error' })
     if (path === '/v1/me')
       return route.fulfill({
         json: callerIdentity(
-          role === 'confirmer'
+          state.role === 'confirmer'
             ? { id: 'usr_confirmer', role: 'maintainer', capabilities: confirmerCapabilities }
-            : { id: `usr_${role}`, role },
+            : { id: `usr_${state.role}`, role: state.role },
           request,
         ),
       })
@@ -239,12 +247,23 @@ const section = (page: Page) => page.getByRole('region', { name: 'Decision mode'
 const line = (page: Page) => section(page).getByRole('button', { name: /^Decision mode/ })
 const factRows = (page: Page) => section(page).locator('dl > div')
 
+// Reads the caller's identity again, as a later page event would.
+async function refreshIdentity(page: Page) {
+  await page.evaluate(() =>
+    (window as unknown as { __conveyorQueryClient: QueryClient }).__conveyorQueryClient.invalidateQueries({
+      queryKey: ['caller-identity'],
+    }),
+  )
+}
+
 async function openPolicyTab(page: Page) {
   await page.getByRole('tab', { name: 'Policy' }).click()
   await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute('aria-selected', 'true')
 }
 
-test('each page shows the served mode and its source, and a viewer gets no control', async ({ page }) => {
+test('each page shows the served mode and its source, and a viewer or a lost permission gets no control', async ({
+  page,
+}) => {
   const state = await mockServer(page, 'viewer')
   await page.goto(pages.workspace)
   await expect(section(page)).toContainText('Ask')
@@ -289,6 +308,55 @@ test('each page shows the served mode and its source, and a viewer gets no contr
   ])
   await expect(section(page).getByRole('radio')).toHaveCount(0)
   await expect(section(page).getByRole('button')).toHaveCount(1)
+
+  // A person with an unsaved choice loses the permission, or its read fails.
+  // The card drops the choice and shows only the effective mode and its facts.
+  // The workspace case is a member who can confirm decisions but not manage the
+  // workspace, so the same card stays on the page.
+  state.choices = { workspace: 'auto', crate: null, task: null }
+  const cases: Array<{ level: 'workspace' | 'crate' | 'task'; role: Role; loss: 'failed read' | 'viewer' }> = [
+    { level: 'workspace', role: 'confirmer', loss: 'failed read' },
+    { level: 'workspace', role: 'confirmer', loss: 'viewer' },
+    { level: 'task', role: 'operator', loss: 'failed read' },
+    { level: 'task', role: 'operator', loss: 'viewer' },
+    { level: 'crate', role: 'operator', loss: 'failed read' },
+    { level: 'crate', role: 'operator', loss: 'viewer' },
+  ]
+  for (const { level, role, loss } of cases) {
+    const name = `${level}, ${loss}`
+    state.role = role
+    state.failIdentity = false
+    await page.goto(pages[level])
+    if (level !== 'workspace') await line(page).click()
+    await section(page).getByRole('radio', { name: 'Product-only' }).check()
+    await expect(section(page).getByRole('button', { name: 'Save mode' }), name).toBeVisible()
+    await expect(factRows(page).nth(1), name).toHaveText('ArchitectureConveyor decides')
+
+    if (loss === 'viewer') state.role = 'viewer'
+    else state.failIdentity = true
+    await refreshIdentity(page)
+    await expect(section(page).getByRole('radio'), name).toHaveCount(0)
+    await expect(section(page).getByRole('button', { name: 'Save mode' }), name).toHaveCount(0)
+    await expect(section(page).getByRole('button', { name: 'Cancel' }), name).toHaveCount(0)
+    await expect(section(page), name).not.toContainText('You must adopt or dismiss')
+    await expect(factRows(page), name).toHaveText([
+      'Routine engineeringConveyor decides',
+      'ArchitectureA person decides',
+      'Product, cost, data access, acts nobody can undoA person decides',
+    ])
+    await expect(section(page).locator('[data-effective-mode="auto"]'), name).toBeVisible()
+
+    // The permission comes back, and the dropped choice does not.
+    state.role = role
+    state.failIdentity = false
+    await refreshIdentity(page)
+    await expect(
+      section(page).getByRole('radio', { name: level === 'workspace' ? 'Auto' : 'Inherit' }),
+      name,
+    ).toBeChecked()
+    await expect(section(page).getByRole('button', { name: 'Save mode' }), name).toHaveCount(0)
+  }
+  expect(state.writes).toEqual([])
 })
 
 test('both task views show the decisions of the task in plain words and ask for nothing', async ({ page }) => {
@@ -349,10 +417,42 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   // The save is on its way, so nothing here can send it again.
   await expect(card.getByRole('button', { name: 'Saving' })).toBeDisabled()
   await expect(card.getByRole('radio', { name: 'Ask' })).toBeDisabled()
+  // Closing and reopening the line keeps the save and its choice.
+  await line(page).click()
+  await expect(card.getByRole('radio')).toHaveCount(0)
+  await line(page).click()
+  await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
+  await expect(card.getByRole('radio', { name: 'Ask' })).toBeDisabled()
+  await expect(card.getByRole('button', { name: 'Saving' })).toBeDisabled()
+  await expect(card.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  expect(state.writes).toHaveLength(1)
   release()
   await expect(line(page)).toContainText('Set here')
   await expect(card.getByRole('button', { name: 'Save mode' })).toHaveCount(0)
   await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
+  expect(state.writes).toHaveLength(1)
+
+  // A refusal that comes while the line is closed shows when it opens again.
+  state.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  state.failWrites = true
+  await card.getByRole('radio', { name: 'Product-only' }).check()
+  await card.getByRole('button', { name: 'Save mode' }).click()
+  await expect(card.getByRole('button', { name: 'Saving' })).toBeDisabled()
+  await line(page).click()
+  await expect(card.getByRole('radio')).toHaveCount(0)
+  release()
+  await expect.poll(() => state.writes.length).toBe(2)
+  await line(page).click()
+  await expect(card.getByRole('alert')).toContainText('Conveyor did not confirm the change.')
+  await expect(card.getByRole('radio', { name: 'Product-only' })).toBeChecked()
+  await expect(card.locator('[data-effective-mode="ask"]')).toContainText('Set here')
+  await card.getByRole('button', { name: 'Cancel' }).click()
+  await expect(card.getByRole('alert')).toHaveCount(0)
+  await expect(card.getByRole('radio', { name: 'Ask' })).toBeChecked()
+  state.failWrites = false
+  state.hold = undefined
 
   // The read does not say which mode the crate or workspace would give.
   await card.getByRole('radio', { name: 'Inherit' }).check()
@@ -365,6 +465,7 @@ test('a person who can confirm decisions sets a mode once and then returns to th
   const path = `/v1/tasks/${taskId}/decision-mode`
   expect(state.writes).toEqual([
     { path, body: { mode: 'ask' }, proof: '1' },
+    { path, body: { mode: 'product_only' }, proof: '1' },
     { path, body: { mode: null }, proof: '1' },
   ])
 })

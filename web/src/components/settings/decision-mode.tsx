@@ -1,6 +1,6 @@
 import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import {
   type DecisionMode,
   type DecisionModeLevel,
@@ -80,8 +80,10 @@ function ReadState({ read }: { read: Read }) {
 }
 
 // The choice a person is making and its save. Nothing saves before "Save mode",
-// and the save never goes through the workspace draft.
-function useModeChoice({ workspace, level, id }: Props, setting: DecisionModeSetting | undefined) {
+// and the save never goes through the workspace draft. Without the permission
+// to confirm decisions, or while its read fails, there is no choice at all: the
+// card shows only the effective mode, and an unsaved choice is dropped.
+function useModeChoice({ workspace, level, id }: Props, setting: DecisionModeSetting | undefined, canEdit: boolean) {
   const queryClient = useQueryClient()
   // undefined follows the saved choice, so another person's change shows here.
   const [choice, setChoice] = useState<DecisionMode | null | undefined>(undefined)
@@ -97,9 +99,16 @@ function useModeChoice({ workspace, level, id }: Props, setting: DecisionModeSet
       void queryClient.invalidateQueries({ queryKey: decisionModesQueryKey(workspace) })
     },
   })
+  const { isPending, reset } = save
+  useEffect(() => {
+    if (canEdit) return
+    setChoice(undefined)
+    // A save on its way still settles, and its reply still updates the read.
+    if (!isPending) reset()
+  }, [canEdit, isPending, reset])
   // A workspace that has no choice of its own runs as its effective mode, Ask.
   const saved = setting ? (setting.mode ?? (level === 'workspace' ? setting.effective_mode : null)) : undefined
-  const selected = choice === undefined ? saved : choice
+  const selected = choice === undefined || !canEdit ? saved : choice
   const changed = setting !== undefined && selected !== saved
   // With Inherit chosen on a level that has its own mode, the read does not
   // say which mode the parent gives.
@@ -122,11 +131,13 @@ function useModeChoice({ workspace, level, id }: Props, setting: DecisionModeSet
       setChoice(mode)
     },
     cancel: () => {
+      // A save on its way keeps its choice until its reply comes.
+      if (save.isPending) return
       save.reset()
       setChoice(undefined)
     },
     submit: () => {
-      if (changed && selected !== undefined && !save.isPending) save.mutate(selected)
+      if (canEdit && changed && selected !== undefined && !save.isPending) save.mutate(selected)
     },
   }
 }
@@ -190,7 +201,7 @@ function WorkspaceMode({ read, ...props }: Props & { read: Read }) {
   const titleId = useId()
   const canEdit = useWorkspaceCapability('confirm_documents')
   const setting = read.data
-  const choice = useModeChoice(props, setting)
+  const choice = useModeChoice(props, setting, canEdit)
   return (
     <Card>
       <section aria-labelledby={titleId} data-decision-mode={props.level}>
@@ -230,7 +241,7 @@ function ModeLine({ read, ...props }: Props & { read: Read }) {
   const [open, setOpen] = useState(false)
   const canEdit = useWorkspaceCapability('confirm_documents')
   const setting = read.data
-  const choice = useModeChoice(props, setting)
+  const choice = useModeChoice(props, setting, canEdit)
   const options: { value: DecisionMode | null; label: string }[] = [{ value: null, label: 'Inherit' }, ...modes]
   return (
     <Card>
@@ -241,7 +252,8 @@ function ModeLine({ read, ...props }: Props & { read: Read }) {
             aria-expanded={open}
             aria-controls={panelId}
             onClick={() => {
-              // Closing the line drops a choice that nobody saved.
+              // Closing the line drops a choice that nobody saved. A save on
+              // its way stays, so reopening shows it and then its reply.
               if (open) choice.cancel()
               setOpen(!open)
             }}
