@@ -565,6 +565,7 @@ func TestCompanionNeverConfirmsOrBuilds(t *testing.T) {
 		{http.MethodPost, "/v1/system-designs/component-x/versions/1/confirm", `{}`},
 		{http.MethodPost, "/v1/decisions/" + decision.ID + "/confirm", `{}`},
 		{http.MethodPost, "/v1/decisions/" + decision.ID + "/adopt", `{}`},
+		{http.MethodPost, "/v1/decisions/" + decision.ID + "/scope", `{"requirement_ids":[],"governs":[{"repository":"app","paths":["**"]}]}`},
 		{http.MethodPost, "/v1/planning-bundles/x/approve", `{}`},
 		{http.MethodPut, "/v1/workspaces/alpha/decision-mode", `{"mode":"auto"}`},
 		{http.MethodPut, "/v1/crates/" + crate.ID + "/decision-mode", `{"mode":"auto"}`},

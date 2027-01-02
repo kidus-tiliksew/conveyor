@@ -187,7 +187,8 @@ A System Design stays active until each of its rules has one of these outcomes
 
 An operator then archives the design. Some active decisions that the design
 cites can have no link to a requirement or a code path. Conveyor lists those
-decisions in a warning, so that you can link them. The warning does not block
+decisions in a warning, so that you can link them with
+`conveyor decision set-scope`, as [Decisions](#decisions) describes. The warning does not block
 the retirement (`req-task-authority-boundary` AC-6.1). The
 [planning playbook](playbooks/conveyor-planning.md#retire-a-system-design) gives
 the steps.
@@ -227,7 +228,7 @@ the alternatives rejected. All three fields are required, which is the point;
 a decision without recorded alternatives is just an opinion. Decisions are
 workspace-wide and citable even where no System Design governs.
 
-Decisions are never edited. A decision changes by supersession: propose a new
+The text of a decision is never edited. A decision changes by supersession: propose a new
 decision naming the confirmed one it supersedes, and when the new one is
 confirmed, one transaction marks the predecessor `superseded` and the
 successor `confirmed`. Two confirmed decisions can never supersede the same
@@ -244,6 +245,32 @@ decision also requires `target_state`, `transition_rules`, and `rollback_plan`,
 or text under a heading in its `context` for each one that is missing.
 A proposal without these fields stays valid as a standard decision, and one
 short line of its statement serves as its summary.
+
+A person who can confirm documents can replace what an active decision
+governs without replacing the decision. Send the whole new link set with
+`conveyor decision set-scope <id> --file <json-file>` or
+`POST /v1/decisions/{id}/scope`:
+
+```json
+{"requirement_ids": ["req-example"],
+ "governs": [{"repository": "app", "paths": ["src/**"]}]}
+```
+
+- Send both lists. An empty list clears that kind of link.
+- The decision must keep at least one requirement or code path.
+- The same checks as a proposal apply. Each requirement must be confirmed in
+  this workspace, each repository must belong to it, and each path must be a
+  repository-relative glob.
+- A pending, dismissed, or superseded decision keeps its links.
+- The statement, context, rejected alternatives, status, owner, and
+  replacement chain stay as they were. No supersession flag opens.
+- Conveyor records a `decision.scope_updated` event. It names the person and
+  holds the old links and the new links.
+- A repeat with the same links changes nothing and records nothing. After a
+  lost answer, run the same command again.
+- Only a person's sign-in or personal access token can make the change. A
+  Companion token, an environment key, an agent that holds a work order, and
+  every MCP tool are refused.
 
 Every decision shows who wrote it (`author_kind`) and who owns it now
 (`owner_kind`), each `human` or `factory`. A person who can confirm documents

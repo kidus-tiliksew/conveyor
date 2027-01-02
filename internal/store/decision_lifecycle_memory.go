@@ -77,6 +77,18 @@ func (r *memoryDecisionRows) SaveDecision(decision core.Decision) error {
 	return nil
 }
 
+func (r *memoryDecisionRows) SaveDecisionLinks(decision core.Decision) error {
+	key := memoryScopedKey{workspace: r.workspace, id: decision.ID}
+	stored, ok := r.m.decisions[key]
+	if !ok {
+		return fmt.Errorf("%w: decision %s", ErrNotFound, decision.ID)
+	}
+	links := decision.Links()
+	stored.RequirementIDs, stored.Governs = links.RequirementIDs, links.Governs
+	r.m.decisions[key] = stored
+	return nil
+}
+
 func (r *memoryDecisionRows) AppendDecisionEvent(kind string, payload any) error {
 	r.m.appendEventLocked(r.ctx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 	return nil
@@ -188,6 +200,21 @@ func (m *memory) AdoptDecision(ctx context.Context, id string) (core.Decision, e
 	})
 }
 
+func (m *memory) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
+	links, err := PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	// The replacement lock orders this change against a merge that replaces
+	// the decision, as it orders an adoption.
+	return m.underReplaceLock(ctx, id, func(ctx context.Context) (core.Decision, error) {
+		return SetDecisionScope(ctx, m.decisionRowsLocked(ctx), id, links)
+	})
+}
+
 func (m *memory) WithDecisionReplaceLocks(ctx context.Context, _ string, decisionIDs []string, fn func(context.Context) error) error {
 	return NestDecisionLocks(ctx, m.WithTaskSideEffectLock, DecisionMergeLockKeys(decisionIDs), fn)
 }
@@ -268,6 +295,20 @@ func (m *volatileMemory) ProposeDecision(ctx context.Context, decision core.Deci
 		return core.Decision{}, err
 	}
 	return m.memory.ProposeDecision(ctx, decision)
+}
+
+func (m *volatileMemory) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Decision{}, err
+	}
+	links, err := PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err := CheckDecisionRepositories(ctx, m, core.Decision{Governs: links.Governs}); err != nil {
+		return core.Decision{}, err
+	}
+	return m.memory.SetDecisionScope(ctx, id, links)
 }
 
 func (m *volatileMemory) RecordTaskDecision(ctx context.Context, request TaskDecisionRequest) (core.Decision, error) {

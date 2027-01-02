@@ -3,7 +3,7 @@ package store
 // workspaceNoticeEventKinds are the task-less workspace events whose commit
 // changes what a statement read serves without a task event: a requirement
 // version, System Design version, or decision proposed, confirmed, or
-// dismissed, a workspace role granted, changed, or revoked, including an
+// dismissed, a decision's links replaced, a workspace role granted, changed, or revoked, including an
 // invitation redeemed at sign-up, a crate created, renamed, closed, or
 // reopened, a workspace archived or restored, each reply link created or revoked, each feedback report
 // change, and each Forum audit event. Each raises one `workspace` notice for its
@@ -27,6 +27,7 @@ var workspaceNoticeEventKinds = map[string]bool{
 	"decision.confirmed":                    true,
 	"decision.dismissed":                    true,
 	DecisionAdoptedEvent:                    true,
+	DecisionScopeUpdatedEvent:               true,
 	DecisionActivatedEvent:                  true,
 	DecisionLapsedEvent:                     true,
 	"decision.archived":                     true,

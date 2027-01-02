@@ -55,6 +55,9 @@ func runDecisionLifecycle(t *testing.T, x Fixture) {
 		{"AdoptionWaitsForMerge", (*decisionWorld).adoptionWaitsForMerge},
 		{"ManyReplacements", (*decisionWorld).manyReplacements},
 		{"ChangingPolicy", (*decisionWorld).changingPolicy},
+		{"ScopeChange", (*decisionWorld).scopeChange},
+		{"RefusedScopeChange", (*decisionWorld).refusedScopeChange},
+		{"ScopeChangeRace", (*decisionWorld).scopeChangeRace},
 	} {
 		t.Run(run.name, func(t *testing.T) { run.run(w, t) })
 	}
@@ -741,6 +744,249 @@ func (w *decisionWorld) adoptionRace(t *testing.T) {
 			}
 		default:
 			t.Fatalf("adoption error=%v, merge error=%v", adoptErr, mergeErr)
+		}
+	}
+}
+
+// scopeEvents returns the link change events of one decision in order.
+func (w *decisionWorld) scopeEvents(t *testing.T, id string) []scopeEvent {
+	t.Helper()
+	events, err := w.x.WorkspaceEvents(w.ctx, "decision.")
+	requireOK(t, err)
+	var out []scopeEvent
+	for _, event := range events {
+		var payload scopeEvent
+		if event.Kind == store.DecisionScopeUpdatedEvent && json.Unmarshal(event.Payload, &payload) == nil && payload.ID == id {
+			payload.Actor = event.ActorID
+			out = append(out, payload)
+		}
+	}
+	return out
+}
+
+type scopeEvent struct {
+	ID        string             `json:"decision_id"`
+	UpdatedBy string             `json:"updated_by"`
+	Previous  core.DecisionLinks `json:"previous"`
+	Current   core.DecisionLinks `json:"current"`
+	Actor     string             `json:"-"`
+}
+
+// withoutLinks blanks the links and the fields a read derives, so two reads of
+// one decision compare on everything a link change must keep.
+func withoutLinks(d core.Decision) core.Decision {
+	d = d.Clone()
+	d.RequirementIDs, d.Governs = nil, nil
+	return d
+}
+
+func requireLinks(t *testing.T, label string, got core.Decision, want core.DecisionLinks) {
+	t.Helper()
+	if !got.Links().Equal(want) {
+		t.Fatalf("%s links=%+v, want %+v", label, got.Links(), want)
+	}
+}
+
+// scopeChange proves that a person can replace the links of any decision in
+// effect, whoever wrote it, and that nothing else about it changes.
+func (w *decisionWorld) scopeChange(t *testing.T) {
+	legacy, err := w.st.ProposeDecision(w.ctx, core.Decision{Statement: "Scope a legacy choice " + core.NewTaskID(), Context: "Old client.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	requireOK(t, err)
+	_, err = w.st.ConfirmDecision(w.ctx, legacy.ID)
+	requireOK(t, err)
+	factory := w.initialDecision(t, "Scope a factory choice "+core.NewTaskID())
+	adopted := w.initialDecision(t, "Scope an adopted choice "+core.NewTaskID())
+	_, err = w.st.AdoptDecision(w.person, adopted.ID)
+	requireOK(t, err)
+
+	both := core.DecisionLinks{RequirementIDs: []string{w.requirement}, Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/queue/**", "web/**"}}}}
+	pathsOnly := core.DecisionLinks{RequirementIDs: []string{}, Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"cmd/**"}}}}
+	requirementsOnly := core.DecisionLinks{RequirementIDs: []string{w.requirement}, Governs: []core.GovernedScope{}}
+	// The same set as both, as a careless caller writes it.
+	messy := core.DecisionLinks{RequirementIDs: []string{" " + w.requirement, w.requirement},
+		Governs: []core.GovernedScope{{Repository: " conveyor ", Paths: []string{"web/**"}}, {Repository: "conveyor", Paths: []string{"internal/queue/**", "web/**"}}}}
+
+	for _, id := range []string{legacy.ID, factory.ID, adopted.ID} {
+		before := w.read(t, id)
+		sweep := before.Sweep
+		steps := []struct {
+			name    string
+			links   core.DecisionLinks
+			want    core.DecisionLinks
+			changed bool
+		}{
+			{"link both", messy, both, true},
+			{"repeat", both, both, false},
+			{"equivalent repeat", messy, both, false},
+			{"clear requirements", pathsOnly, pathsOnly, true},
+			{"clear paths", requirementsOnly, requirementsOnly, true},
+		}
+		var want []scopeEvent
+		previous := before.Links()
+		for _, step := range steps {
+			got, err := w.st.SetDecisionScope(w.person, id, step.links)
+			requireOK(t, err)
+			requireLinks(t, id+" "+step.name+" answer", got, step.want)
+			requireLinks(t, id+" "+step.name+" read", w.read(t, id), step.want)
+			if step.changed {
+				want = append(want, scopeEvent{ID: id, UpdatedBy: "user:adopter", Previous: previous, Current: step.want, Actor: "user:adopter"})
+				previous = step.want
+			}
+		}
+		events := w.scopeEvents(t, id)
+		if len(events) != len(want) {
+			t.Fatalf("%s has %d link change events, want %d: %+v", id, len(events), len(want), events)
+		}
+		for i := range want {
+			if events[i].UpdatedBy != want[i].UpdatedBy || events[i].Actor != want[i].Actor ||
+				!events[i].Previous.Equal(want[i].Previous) || !events[i].Current.Equal(want[i].Current) ||
+				events[i].Previous.RequirementIDs == nil || events[i].Previous.Governs == nil {
+				t.Fatalf("%s event %d=%+v, want %+v", id, i, events[i], want[i])
+			}
+		}
+		after := w.read(t, id)
+		if !reflect.DeepEqual(withoutLinks(after), withoutLinks(before)) || !reflect.DeepEqual(after.Sweep, sweep) {
+			t.Fatalf("a link change touched other fields:\nbefore=%+v\nafter=%+v", before, after)
+		}
+		// Every list read serves the new links too.
+		all, err := w.st.ListDecisions(w.ctx)
+		requireOK(t, err)
+		listed := false
+		for _, decision := range all {
+			if decision.ID == id {
+				listed = true
+				requireLinks(t, id+" list", decision, requirementsOnly)
+			}
+		}
+		if !listed {
+			t.Fatalf("%s is missing from the list", id)
+		}
+	}
+	requireDecisionState(t, w.read(t, legacy.ID), core.DecisionConfirmed, core.DecisionActive, core.DecisionHuman, core.DecisionHuman)
+	requireDecisionState(t, w.read(t, factory.ID), core.DecisionConfirmed, core.DecisionActive, core.DecisionFactory, core.DecisionFactory)
+	if got := w.read(t, adopted.ID); got.OwnerKind != core.DecisionHuman || got.AdoptedBy != "user:adopter" {
+		t.Fatalf("a link change lost the adoption: %+v", got)
+	}
+	w.requireEvents(t, factory.ID, store.DecisionAdoptedEvent, 0)
+	w.requireEvents(t, adopted.ID, store.DecisionAdoptedEvent, 1)
+}
+
+// refusedScopeChange proves that every refusal leaves the links and the
+// history as they were.
+func (w *decisionWorld) refusedScopeChange(t *testing.T) {
+	decision := w.initialDecision(t, "Keep my links "+core.NewTaskID())
+	kept := decision.Links()
+	draft, _, err := w.st.CreateRequirement(w.ctx, core.Requirement{ID: "req-scope-draft", Title: "Scope draft"}, core.RequirementVersion{
+		Content: "# Draft", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Draft."}}, Origin: core.RequirementOriginOperator})
+	requireOK(t, err)
+	archived, version, err := w.st.CreateRequirement(w.ctx, core.Requirement{ID: "req-scope-archived", Title: "Scope archived"}, core.RequirementVersion{
+		Content: "# Archived", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Old."}}, Origin: core.RequirementOriginOperator})
+	requireOK(t, err)
+	_, _, err = w.st.ConfirmRequirementVersion(w.ctx, archived.ID, version.Version)
+	requireOK(t, err)
+	requireOK(t, w.st.ArchiveRequirement(w.ctx, archived.ID, "user:adopter", nil))
+	path := func(paths ...string) []core.GovernedScope {
+		return []core.GovernedScope{{Repository: "conveyor", Paths: paths}}
+	}
+	for name, links := range map[string]core.DecisionLinks{
+		"empty":                   {RequirementIDs: []string{}, Governs: []core.GovernedScope{}},
+		"missing requirement":     {RequirementIDs: []string{"req-scope-missing"}},
+		"unconfirmed requirement": {RequirementIDs: []string{draft.ID}},
+		"archived requirement":    {RequirementIDs: []string{archived.ID}},
+		"malformed requirement":   {RequirementIDs: []string{"req/other"}},
+		"unknown repository":      {Governs: []core.GovernedScope{{Repository: "elsewhere", Paths: []string{"**"}}}},
+		"no path":                 {Governs: path()},
+		"absolute path":           {Governs: path("/etc/**")},
+		"escaping path":           {Governs: path("a/../../b")},
+		"malformed glob":          {Governs: path("src/[ab]")},
+		"valid and missing":       {RequirementIDs: []string{w.requirement, "req-scope-missing"}, Governs: path("web/**")},
+		"valid and escaping":      {RequirementIDs: []string{w.requirement}, Governs: path("web/**", "../out")},
+	} {
+		if _, err := w.st.SetDecisionScope(w.person, decision.ID, links); !errors.Is(err, store.ErrDecisionInvalid) {
+			t.Errorf("%s: error=%v, want an invalid decision", name, err)
+		}
+	}
+
+	pending := w.decision("Pending scope " + core.NewTaskID())
+	pending.Origin = core.DecisionOriginOperator
+	pending, err = w.st.ProposeDecision(w.ctx, pending)
+	requireOK(t, err)
+	dismissed := w.decision("Dismissed scope " + core.NewTaskID())
+	dismissed.Origin = core.DecisionOriginOperator
+	dismissed, err = w.st.ProposeDecision(w.ctx, dismissed)
+	requireOK(t, err)
+	_, err = w.st.DismissDecision(w.ctx, dismissed.ID)
+	requireOK(t, err)
+	replaced := w.initialDecision(t, "Replaced scope "+core.NewTaskID())
+	successor := w.decision("Replaces the scope " + core.NewTaskID())
+	successor.Origin, successor.Supersedes = core.DecisionOriginOperator, replaced.ID
+	successor, err = w.st.ProposeDecision(w.person, successor)
+	requireOK(t, err)
+	_, err = w.st.ConfirmDecision(w.person, successor.ID)
+	requireOK(t, err)
+	valid := core.DecisionLinks{Governs: path("web/**")}
+	for _, inactive := range []core.Decision{pending, dismissed, replaced} {
+		before := w.read(t, inactive.ID)
+		if _, err := w.st.SetDecisionScope(w.person, inactive.ID, valid); !errors.Is(err, store.ErrDecisionScopeInactive) {
+			t.Errorf("%s (%s): error=%v, want a decision not in effect", inactive.ID, before.Status, err)
+		}
+		if after := w.read(t, inactive.ID); !after.Links().Equal(before.Links()) || len(w.scopeEvents(t, inactive.ID)) != 0 {
+			t.Errorf("a refused change of %s changed %+v", inactive.ID, after)
+		}
+	}
+
+	for name, actor := range map[string]store.Actor{"system": store.SystemActor(), "agent": {ID: "agent:one", Role: core.ActorAgent}} {
+		if _, err := w.st.SetDecisionScope(store.WithActor(w.ctx, actor), decision.ID, valid); !errors.Is(err, store.ErrDecisionAuthority) {
+			t.Errorf("%s changed the links: %v", name, err)
+		}
+	}
+	_, err = w.st.SetDecisionScope(w.person, "DEC-99999", valid)
+	requireDecisionError(t, err, store.ErrNotFound)
+	if _, err = w.st.SetDecisionScope(store.WithWorkspace(w.person, "decision-elsewhere"), decision.ID, valid); err == nil {
+		t.Fatal("another workspace changed the links")
+	}
+	if got := w.read(t, decision.ID); !got.Links().Equal(kept) {
+		t.Fatalf("refused changes left links %+v, want %+v", got.Links(), kept)
+	}
+	if events := w.scopeEvents(t, decision.ID); len(events) != 0 {
+		t.Fatalf("refused changes recorded %+v", events)
+	}
+}
+
+// scopeChangeRace runs a link change beside the confirmation that replaces the
+// decision. Either the change lands first and the replaced record keeps it, or
+// the replacement lands first and the change is refused. Neither act fails
+// otherwise, and no change is lost half-way.
+func (w *decisionWorld) scopeChangeRace(t *testing.T) {
+	links := core.DecisionLinks{Governs: []core.GovernedScope{{Repository: "conveyor", Paths: []string{"internal/race/**"}}}}
+	for range 4 {
+		prior := w.initialDecision(t, "Raced scope "+core.NewTaskID())
+		successor := w.decision("Replaces the raced scope " + prior.ID)
+		successor.Origin, successor.Supersedes = core.DecisionOriginOperator, prior.ID
+		successor, err := w.st.ProposeDecision(w.person, successor)
+		requireOK(t, err)
+		var group sync.WaitGroup
+		var scopeErr, confirmErr error
+		group.Add(2)
+		go func() { defer group.Done(); _, scopeErr = w.st.SetDecisionScope(w.person, prior.ID, links) }()
+		go func() { defer group.Done(); _, confirmErr = w.st.ConfirmDecision(w.person, successor.ID) }()
+		group.Wait()
+		requireOK(t, confirmErr)
+		after := w.read(t, prior.ID)
+		if after.SupersededBy != successor.ID {
+			t.Fatalf("the replacement did not land: %+v", after)
+		}
+		switch events := w.scopeEvents(t, prior.ID); {
+		case scopeErr == nil:
+			if !after.Links().Equal(links) || len(events) != 1 {
+				t.Fatalf("the change won but links=%+v events=%+v", after.Links(), events)
+			}
+		case errors.Is(scopeErr, store.ErrDecisionScopeInactive):
+			if !after.Links().Equal(prior.Links()) || len(events) != 0 {
+				t.Fatalf("the change lost but links=%+v events=%+v", after.Links(), events)
+			}
+		default:
+			t.Fatalf("link change error=%v", scopeErr)
 		}
 	}
 }

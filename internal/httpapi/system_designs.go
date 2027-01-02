@@ -599,6 +599,49 @@ func (s *Server) adoptDecision(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+// decisionScopeRequest is the whole replacement link set. Both lists are
+// required, so a caller that leaves one out cannot clear it by accident. An
+// empty list clears its category.
+type decisionScopeRequest struct {
+	RequirementIDs *[]string                  `json:"requirement_ids"`
+	Governs        *[]decisionScopeRepository `json:"governs"`
+}
+
+type decisionScopeRepository struct {
+	Repository string   `json:"repository"`
+	Paths      []string `json:"paths"`
+}
+
+// setDecisionScope replaces what a decision in effect governs. The route's
+// capability check admits a person only, and the store records the person
+// from the credential.
+func (s *Server) setDecisionScope(w http.ResponseWriter, r *http.Request) {
+	const act = "set decision scope: "
+	var request decisionScopeRequest
+	if err := decodeStrictBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeBodyTooLarge(w)
+			return
+		}
+		http.Error(w, act+"send one JSON object with only requirement_ids and governs", http.StatusBadRequest)
+		return
+	}
+	if request.RequirementIDs == nil || request.Governs == nil {
+		http.Error(w, act+"send both requirement_ids and governs as lists; send [] to clear one", http.StatusBadRequest)
+		return
+	}
+	links := core.DecisionLinks{RequirementIDs: *request.RequirementIDs, Governs: make([]core.GovernedScope, 0, len(*request.Governs))}
+	for _, scope := range *request.Governs {
+		links.Governs = append(links.Governs, core.GovernedScope{Repository: scope.Repository, Paths: scope.Paths})
+	}
+	item, err := s.Store.SetDecisionScope(r.Context(), chi.URLParam(r, "id"), links)
+	if err != nil {
+		writeSystemDesignMutationError(w, r, act, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
 func (s *Server) dismissDecisionSupersessionSweep(w http.ResponseWriter, r *http.Request) {
 	entry, err := s.Store.DismissDecisionSupersessionSweep(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "tier"), chi.URLParam(r, "document_id"))
 	if err != nil {
@@ -616,7 +659,7 @@ func writeSystemDesignMutationError(w http.ResponseWriter, r *http.Request, act 
 	for _, conflict := range []error{
 		store.ErrSystemDesignIDConflict, store.ErrSystemDesignSlugConflict,
 		store.ErrDecisionIDConflict, store.ErrDecisionSupersessionConflict, store.ErrDecisionSweepTransition,
-		store.ErrDecisionAdoption, store.ErrDecisionHumanOwned, store.ErrDecisionAuthority,
+		store.ErrDecisionAdoption, store.ErrDecisionHumanOwned, store.ErrDecisionAuthority, store.ErrDecisionScopeInactive,
 	} {
 		refusals = append(refusals, refuseNamed(conflict, http.StatusConflict))
 	}

@@ -74,6 +74,12 @@ func (r *decisionRows) SaveDecision(d core.Decision) error {
 	return err
 }
 
+func (r *decisionRows) SaveDecisionLinks(d core.Decision) error {
+	requirementIDs, governs := store.EncodeDecisionLinks(d)
+	_, err := r.tx.Exec(r.ctx, `UPDATE decisions SET requirement_ids=$3,governs=$4 WHERE workspace_id=$1 AND id=$2`, workspace(r.ctx), d.ID, requirementIDs, governs)
+	return err
+}
+
 func (r *decisionRows) AppendDecisionEvent(kind string, payload any) error {
 	return insertWorkspaceEvent(r.ctx, r.q, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 }
@@ -249,6 +255,31 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 			return core.Decision{}, err
 		}
 		return store.AdoptDecision(ctx, rows, id)
+	})
+}
+
+// SetDecisionScope takes the replacement lock first, as an adoption does, so a
+// merge that replaces the decision and this change run one after the other.
+// The archive lock follows it, as it does for an initial decision.
+func (s *Store) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetDecisionScope")
+	links, err := store.PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err = store.CheckDecisionRepositories(ctx, s, core.Decision{Governs: links.Governs}); err != nil {
+		return core.Decision{}, err
+	}
+	return s.decisionTx(ctx, func(rows *decisionRows) (core.Decision, error) {
+		if err := lockDecisionReplacementTx(ctx, rows.tx, id); err != nil {
+			return core.Decision{}, err
+		}
+		// An archive takes this lock before it changes a requirement, so the
+		// requirement check below cannot pass for one that is being archived.
+		if err := lockArchiveAndDecisionsTx(ctx, rows.tx); err != nil {
+			return core.Decision{}, err
+		}
+		return store.SetDecisionScope(ctx, rows, id, links)
 	})
 }
 

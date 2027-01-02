@@ -85,6 +85,13 @@ func (r *decisionRows) SaveDecision(d core.Decision) error {
 	return err
 }
 
+func (r *decisionRows) SaveDecisionLinks(d core.Decision) error {
+	requirementIDs, governs := store.EncodeDecisionLinks(d)
+	_, err := documentExec(r.ctx, r.tx, `UPDATE decisions SET requirement_ids=?,governs=? WHERE workspace_id=? AND id=?`,
+		string(requirementIDs), string(governs), documentWorkspace(r.ctx), d.ID)
+	return err
+}
+
 func (r *decisionRows) AppendDecisionEvent(kind string, payload any) error {
 	return insertWorkspaceEvent(r.ctx, r.tx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 }
@@ -305,6 +312,22 @@ func (s *Store) AdoptDecision(ctx context.Context, id string) (core.Decision, er
 	ctx = dbmetrics.WithReadLabel(ctx, "AdoptDecision")
 	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.replacementTx(ctx, id, fn) }, func(rows *decisionRows) (core.Decision, error) {
 		return store.AdoptDecision(ctx, rows, id)
+	})
+}
+
+// SetDecisionScope runs under the same locks as an adoption, so a merge that
+// replaces the decision and this change run one after the other.
+func (s *Store) SetDecisionScope(ctx context.Context, id string, links core.DecisionLinks) (core.Decision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetDecisionScope")
+	links, err := store.PrepareDecisionScope(links)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if err = store.CheckDecisionRepositories(ctx, s, core.Decision{Governs: links.Governs}); err != nil {
+		return core.Decision{}, err
+	}
+	return s.decisionAct(ctx, func(fn func(*sql.Tx) error) error { return s.replacementTx(ctx, id, fn) }, func(rows *decisionRows) (core.Decision, error) {
+		return store.SetDecisionScope(ctx, rows, id, links)
 	})
 }
 

@@ -155,17 +155,60 @@ func NormalizeDecision(d Decision) (Decision, error) {
 	} else if d.TargetState != "" || d.TransitionRules != "" || d.RollbackPlan != "" {
 		return d, fmt.Errorf("only an architecture decision takes target_state, transition_rules, or rollback_plan")
 	}
-	var err error
-	if d.RequirementIDs, err = normalizeDecisionRequirements(d.RequirementIDs); err != nil {
+	links, err := NormalizeDecisionLinks(d.Links())
+	if err != nil {
 		return d, err
 	}
-	if d.Governs, err = normalizeDecisionScopes(d.Governs); err != nil {
-		return d, err
-	}
-	if len(d.RequirementIDs) == 0 && len(d.Governs) == 0 {
-		return d, fmt.Errorf("a decision must name at least one requirement or code path that it governs")
-	}
+	d.RequirementIDs, d.Governs = links.RequirementIDs, links.Governs
 	return d, nil
+}
+
+// DecisionLinks names what a decision governs: the requirements and the code
+// paths that deliver it to a task. A person can replace them on a decision in
+// effect without writing a new decision.
+type DecisionLinks struct {
+	RequirementIDs []string        `json:"requirement_ids"`
+	Governs        []GovernedScope `json:"governs"`
+}
+
+// Links returns a copy of the decision's requirements and code paths.
+func (d Decision) Links() DecisionLinks {
+	d = d.Clone()
+	return DecisionLinks{RequirementIDs: d.RequirementIDs, Governs: d.Governs}
+}
+
+// Equal reports whether both hold the same links. A nil and an empty list are
+// the same link set.
+func (l DecisionLinks) Equal(other DecisionLinks) bool {
+	if !slices.Equal(l.RequirementIDs, other.RequirementIDs) || len(l.Governs) != len(other.Governs) {
+		return false
+	}
+	for i := range l.Governs {
+		if l.Governs[i].Repository != other.Governs[i].Repository || !slices.Equal(l.Governs[i].Paths, other.Governs[i].Paths) {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeDecisionLinks validates the links of a decision and returns them
+// trimmed, deduplicated and in a stable order. It checks only their shape. The
+// store checks that each requirement and repository exists in the workspace.
+// A decision must keep at least one link, because an unlinked decision reaches
+// no task once the System Designs that cite it retire.
+func NormalizeDecisionLinks(links DecisionLinks) (DecisionLinks, error) {
+	var out DecisionLinks
+	var err error
+	if out.RequirementIDs, err = normalizeDecisionRequirements(links.RequirementIDs); err != nil {
+		return DecisionLinks{}, err
+	}
+	if out.Governs, err = normalizeDecisionScopes(links.Governs); err != nil {
+		return DecisionLinks{}, err
+	}
+	if len(out.RequirementIDs) == 0 && len(out.Governs) == 0 {
+		return DecisionLinks{}, fmt.Errorf("a decision must name at least one requirement or code path that it governs")
+	}
+	return out, nil
 }
 
 func normalizeDecisionRequirements(ids []string) ([]string, error) {

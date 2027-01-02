@@ -32,6 +32,9 @@ var (
 	// ErrDecisionAdoption refuses an adoption that the decision's state rules
 	// out.
 	ErrDecisionAdoption = errors.New("the decision cannot be adopted")
+	// ErrDecisionScopeInactive refuses a link change on a decision that is
+	// pending, lapsed or replaced. Only a decision in effect reaches tasks.
+	ErrDecisionScopeInactive = errors.New("the decision is not in effect")
 )
 
 // Decision events beside the proposal, confirmation and dismissal events.
@@ -42,6 +45,9 @@ const (
 	// DecisionConfirmationEvent records that a person narrowed the permission
 	// under which the factory recorded a pending decision.
 	DecisionConfirmationEvent = "decision.confirmation_required"
+	// DecisionScopeUpdatedEvent records that a person replaced the
+	// requirements and code paths of a decision in effect.
+	DecisionScopeUpdatedEvent = "decision.scope_updated"
 	// TaskDecisionsRecordedEvent is the task event that binds the decisions of
 	// one submission to its work order, so a replay cannot add another.
 	TaskDecisionsRecordedEvent = "work_order.decisions_recorded"
@@ -440,6 +446,9 @@ type DecisionRows interface {
 	InsertDecision(decision core.Decision) (core.Decision, error)
 	// SaveDecision stores the status, ownership and replacement fields.
 	SaveDecision(decision core.Decision) error
+	// SaveDecisionLinks stores only the requirements and code paths, so it
+	// cannot overwrite a status or an owner that another act wrote.
+	SaveDecisionLinks(decision core.Decision) error
 	AppendDecisionEvent(kind string, payload any) error
 	RecomputeSweep(decision core.Decision) error
 	// DecisionState reads the task's state without its pending decisions. The
@@ -536,6 +545,69 @@ func AdoptDecision(ctx context.Context, rows DecisionRows, id string) (core.Deci
 		return core.Decision{}, err
 	}
 	return decision, rows.AppendDecisionEvent(DecisionAdoptedEvent, decisionEventPayload(decision, map[string]any{"adopted_by": actor.ID}))
+}
+
+// PrepareDecisionScope checks the shape of a replacement link set before a
+// backend takes any lock, so a malformed request costs no lock wait.
+func PrepareDecisionScope(links core.DecisionLinks) (core.DecisionLinks, error) {
+	links, err := core.NormalizeDecisionLinks(links)
+	if err != nil {
+		return links, fmt.Errorf("%w: %w", ErrDecisionInvalid, err)
+	}
+	return links, nil
+}
+
+// SetDecisionScope replaces the links of a decision in effect. Any author and
+// owner qualifies, because the links route the decision to tasks and say
+// nothing about who chose it. The statement, status, ownership and replacement
+// chain stay, and no supersession record opens, because the decision itself
+// did not change. A repeat with the same links records nothing, so a retry
+// after a lost answer is safe. The caller checked the repositories against the
+// workspace settings.
+func SetDecisionScope(ctx context.Context, rows DecisionRows, id string, links core.DecisionLinks) (core.Decision, error) {
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if actor.Role != core.ActorUser && actor.Role != core.ActorHuman {
+		return core.Decision{}, fmt.Errorf("%w: only a person can change what decision %s governs", ErrDecisionAuthority, id)
+	}
+	if links, err = PrepareDecisionScope(links); err != nil {
+		return core.Decision{}, err
+	}
+	decision, err := rows.LockDecision(id)
+	if err != nil {
+		return core.Decision{}, err
+	}
+	if !decision.IsActive() {
+		return core.Decision{}, fmt.Errorf("%w: decision %s is not in effect, so its links cannot change", ErrDecisionScopeInactive, id)
+	}
+	if err = CheckDecisionRequirements(rows, core.Decision{RequirementIDs: links.RequirementIDs}); err != nil {
+		return core.Decision{}, err
+	}
+	previous := decision.Links()
+	if previous.Equal(links) {
+		return decision, nil
+	}
+	decision.RequirementIDs, decision.Governs = links.RequirementIDs, links.Governs
+	if err = rows.SaveDecisionLinks(decision); err != nil {
+		return core.Decision{}, err
+	}
+	return decision, rows.AppendDecisionEvent(DecisionScopeUpdatedEvent, decisionEventPayload(decision, map[string]any{
+		"updated_by": actor.ID, "previous": decisionLinksPayload(previous), "current": decisionLinksPayload(links),
+	}))
+}
+
+// decisionLinksPayload writes empty lists as [] so a reader of the history
+// never has to tell a missing field from no link.
+func decisionLinksPayload(links core.DecisionLinks) core.DecisionLinks {
+	if links.RequirementIDs == nil {
+		links.RequirementIDs = []string{}
+	}
+	if links.Governs == nil {
+		links.Governs = []core.GovernedScope{}
+	}
+	return links
 }
 
 // decisionNow is the precision that both databases keep.

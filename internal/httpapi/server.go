@@ -640,6 +640,7 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Put("/tasks/{id}/decision-mode", s.putDecisionMode(store.DecisionModeTask))
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/dismiss", s.dismissDecision)
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/adopt", s.adoptDecision)
+			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/scope", s.setDecisionScope)
 			r.With(s.requireMutationCapability(core.CapabilityConfirmDocuments)).Post("/decisions/{id}/sweep/{tier}/{document_id}/dismiss", s.dismissDecisionSupersessionSweep)
 			r.Get("/planning-sessions", s.listPlanningSessions)
 			r.With(s.requireMutationCapability(core.CapabilityProposeDocuments)).Post("/planning-sessions", s.createPlanningSession)
