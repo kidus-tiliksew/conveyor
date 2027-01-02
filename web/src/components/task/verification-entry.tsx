@@ -138,6 +138,16 @@ export function VerificationEntry({
     contexts.find((candidate) => order && candidate.metadata.work_order_id === order.id) ??
     (order ? undefined : contexts.find((candidate) => candidate.id === first?.current_context_id))
   const superseded = Boolean(context && first?.current_context_id && context.id !== first.current_context_id)
+  // While no run covers the head under review, the summary names no current
+  // run. A run of an earlier revision is still history then, so it folds and
+  // says so like a replaced run.
+  const earlierRevision = Boolean(
+    context &&
+      !first?.current_context_id &&
+      first?.head_sha &&
+      context.metadata.source_sha &&
+      context.metadata.source_sha !== first.head_sha,
+  )
   // An older run's context may sit on a later summary page: keep paging
   // until this entry finds its own or the pages run out. A failed page stops
   // the paging, which would otherwise cancel the retry at the merge gate.
@@ -148,10 +158,16 @@ export function VerificationEntry({
   const outcome = outcomeOf(context, order, job)
   const badge = outcomeBadge[outcome]
   const anchor = context ? `verification-${context.id}` : undefined
+  // A run that waits on a person stays open even after a later run replaced
+  // it, because its grounds ask for an act.
+  const folded = (superseded || earlierRevision) && outcome !== 'needs_operator'
   return (
     <li className="relative pl-7" id={anchor}>
       {dotSlot?.(verificationDot(outcome))}
-      <article aria-label="Verification" className={cn('rounded-lg bg-surface', superseded && 'opacity-80')}>
+      <article
+        aria-label="Verification"
+        className={cn('rounded-lg bg-surface', (superseded || earlierRevision) && 'opacity-80')}
+      >
         <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
           <span className="text-sm font-semibold text-foreground">Verify</span>
           <Badge variant={badge.variant}>{badge.label}</Badge>
@@ -160,7 +176,9 @@ export function VerificationEntry({
               at {short(context.metadata.source_sha)}
             </span>
           )}
-          {superseded && <span className="text-[11px] text-faint">superseded by a later revision</span>}
+          {(superseded || earlierRevision) && (
+            <span className="text-[11px] text-faint">superseded by a later revision</span>
+          )}
           <time className="ml-auto text-[11px] text-faint">{absoluteTime(job.started_at ?? context?.at ?? '')}</time>
         </div>
         {summary.isPending && (
@@ -180,7 +198,14 @@ export function VerificationEntry({
               : 'No verification context was recorded for this run.'}
           </p>
         )}
-        {context && <ContextBody taskId={item.task.id} context={context} outcome={outcome} order={order} />}
+        {context &&
+          (folded && anchor ? (
+            <EarlierRunFold anchor={anchor}>
+              <ContextBody taskId={item.task.id} context={context} outcome={outcome} order={order} />
+            </EarlierRunFold>
+          ) : (
+            <ContextBody taskId={item.task.id} context={context} outcome={outcome} order={order} />
+          ))}
         {/* The links are current and no part of the sealed record, so an entry
             that a later one replaced shows none. */}
         {context && !superseded && (
@@ -197,6 +222,44 @@ export function VerificationEntry({
         {footer}
       </article>
     </li>
+  )
+}
+
+// Whether the address points at this run or at a row inside it, such as a
+// checkpoint ground's attempt.
+function addressTargets(anchor: string) {
+  let hash = window.location.hash.slice(1)
+  try {
+    hash = decodeURIComponent(hash)
+  } catch {
+    // A malformed address names no run.
+  }
+  return hash === anchor || hash.startsWith(`${anchor}-`)
+}
+
+// An earlier run that a later run replaced keeps its header, and its results
+// are read only when a person opens them. Each run's results take five reads,
+// so a task with many runs would otherwise send all of them with the page and
+// slow the rest of it. A link to the run, or to a row in it, opens it.
+function EarlierRunFold({ anchor, children }: { anchor: string; children: ReactNode }) {
+  const [open, setOpen] = useState(() => addressTargets(anchor))
+  useEffect(() => {
+    const follow = () => {
+      if (addressTargets(anchor)) setOpen(true)
+    }
+    follow()
+    window.addEventListener('hashchange', follow)
+    return () => window.removeEventListener('hashchange', follow)
+  }, [anchor])
+  return (
+    // A named group, so the folds inside the results keep their own arrows.
+    <details className="group/run" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="flex cursor-pointer list-none select-none items-center gap-1.5 px-4 py-2 text-xs text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-3.5 transition-transform group-open/run:rotate-90" />
+        {open ? 'Hide results' : 'Show results'}
+      </summary>
+      {open && <div className="border-t border-border/60">{children}</div>}
+    </details>
   )
 }
 

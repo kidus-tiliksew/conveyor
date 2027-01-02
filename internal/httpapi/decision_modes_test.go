@@ -66,14 +66,14 @@ func (h *decisionModeHarness) state() string {
 }
 
 // withTaskDefaults adds what a workspace and a crate answer about new tasks. This
-// server has no configuration, so every mode but Product-only asks for both
-// approvals. A task's answer has no such field.
+// server has no configuration, so only Ask asks for both approvals, and Auto
+// and Product-only ask for neither. A task's answer has no such field.
 func withTaskDefaults(path, setting string) string {
 	if strings.HasPrefix(path, "/v1/tasks/") {
 		return setting
 	}
 	defaults := `{"plan_state":"needed","merge_approval":true}`
-	if strings.Contains(setting, `"effective_mode":"product_only"`) {
+	if !strings.Contains(setting, `"effective_mode":"ask"`) {
 		defaults = `{"plan_state":"not_required","merge_approval":false}`
 	}
 	return strings.TrimSuffix(setting, "}") + `,"task_defaults":` + defaults + "}"

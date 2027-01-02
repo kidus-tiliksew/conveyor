@@ -22,6 +22,7 @@ import (
 // mutations, and a content address alone does not authorize typed evidence.
 func runVerificationScope(t *testing.T, x Fixture) {
 	t.Run("BoundedReadAndObservation", func(t *testing.T) { RunVerificationRead(t, x) })
+	t.Run("SummaryRead", func(t *testing.T) { RunVerificationSummary(t, x) })
 	for _, separateContext := range []bool{false, true} {
 		name := "OtherRun"
 		if separateContext {

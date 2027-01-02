@@ -140,6 +140,27 @@ func (w *githubIssuePublicationWorker) Work(ctx context.Context, job queue.Job) 
 	return nil
 }
 
+// reviewTaskLink links the review comment to the task's page in Conveyor.
+// Without a usable public address it falls back to the issue the task came
+// from, and otherwise to nothing.
+func reviewTaskLink(publicURL string, task core.Task) string {
+	if link := TaskDashboardURL(publicURL, task.Workspace, task.ID); link != "" {
+		return link
+	}
+	if task.GitHub != nil && task.GitHub.IssueURL != "" {
+		return task.GitHub.IssueURL
+	}
+	if strings.HasPrefix(task.Source, "http://") || strings.HasPrefix(task.Source, "https://") {
+		return task.Source
+	}
+	if source, ok := strings.CutPrefix(task.Source, "github:"); ok {
+		if slug, number, found := strings.Cut(source, "#"); found && slug != "" && number != "" {
+			return "https://github.com/" + slug + "/issues/" + number
+		}
+	}
+	return ""
+}
+
 // failEarly records an attempt that stopped before its forge call. The row
 // keeps the error and becomes failed on the last queue attempt, so the
 // bounded automatic re-enqueue finds it instead of a row left retrying
@@ -221,38 +242,13 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 	if !ok || repo.GitHub == "" {
 		return w.failEarly(ctx, job, publication, fmt.Errorf("GitHub repository is not configured for %s", task.Repo), "resolve review publication repository")
 	}
-	var bounceHistory []string
 	// Without the events the round looks unfinished, and its pending status
 	// would be posted as the final one.
 	events, err := w.dispatcher.Store.ListCompactEvents(ctx, task.ID)
 	if err != nil {
 		return w.failEarly(ctx, job, publication, err, "load events for review publication")
 	}
-	for _, event := range events {
-		if event.Kind != "pipeline.bounced" {
-			continue
-		}
-		var item struct {
-			Count      int    `json:"count"`
-			ReasonCode string `json:"reason_code"`
-		}
-		if json.Unmarshal(event.Payload, &item) == nil {
-			bounceHistory = append(bounceHistory, fmt.Sprintf("bounce %d: %s", item.Count, item.ReasonCode))
-		}
-	}
-	taskLink := ""
-	if task.GitHub != nil && task.GitHub.IssueURL != "" {
-		taskLink = task.GitHub.IssueURL
-	}
-	if taskLink == "" && (strings.HasPrefix(task.Source, "http://") || strings.HasPrefix(task.Source, "https://")) {
-		taskLink = task.Source
-	} else if taskLink == "" {
-		if source, ok := strings.CutPrefix(task.Source, "github:"); ok {
-			if slug, number, found := strings.Cut(source, "#"); found && slug != "" && number != "" {
-				taskLink = "https://github.com/" + slug + "/issues/" + number
-			}
-		}
-	}
+	taskLink := reviewTaskLink(w.dispatcher.PublicURL, task)
 	history := reviewHistory(events)
 	statusState := reviewRoundStatus(events, publication.ReviewRound, publication.Verdict)
 	result, publishErr := w.dispatcher.PublishReview(ctx, github.ReviewPublication{
@@ -263,9 +259,8 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 		ReviewerSession: publication.ReviewerSession, SameModelAsImplementer: publication.SameModelAsImplementer,
 		ReviewRound: publication.ReviewRound, ReviewSeat: publication.ReviewSeat,
 		RequiredModel: publication.RequiredModel, RequiredEffort: publication.RequiredEffort, ModelEnforcement: publication.ModelEnforcement,
-		History:       history,
-		BounceHistory: bounceHistory,
-		StatusState:   statusState,
+		History:     history,
+		StatusState: statusState,
 	})
 	if publishErr == nil && result.CommentID <= 0 {
 		publishErr = errors.New("publish review: required aggregate comment returned no comment ID")

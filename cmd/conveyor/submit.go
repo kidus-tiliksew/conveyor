@@ -15,6 +15,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 	"github.com/spf13/cobra"
@@ -27,6 +28,7 @@ func submitCmd() *cobra.Command {
 	var governancePreview bool
 	var skipDesigns, attachDesigns []string
 	var findingDispositionsFile string
+	var notesFlag, notesFile string
 	cmd := &cobra.Command{Use: "submit <task-id>", Short: "Push the task branch, open its pull request locally, and submit for review", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		// --review-seats declares the next round's review seat count only when
 		// set; an invalid count is refused before any credential, template,
@@ -40,6 +42,12 @@ func submitCmd() *cobra.Command {
 			reviewSeats = &declared
 		}
 		dispositions, err := parseSubmitGovernanceFlags(governancePreview, skipDesigns, attachDesigns)
+		if err != nil {
+			return err
+		}
+		// Notes are read and checked before any credential, template, push,
+		// or pull-request effect, so a bad flag leaves the branch untouched.
+		notes, err := submitNotesFromFlags(cmd.Flags().Changed("notes"), notesFlag, cmd.Flags().Changed("notes-file"), notesFile, governancePreview)
 		if err != nil {
 			return err
 		}
@@ -61,7 +69,7 @@ func submitCmd() *cobra.Command {
 				return fmt.Errorf("parse finding dispositions: %w", decErr)
 			}
 		}
-		result, err := c.submitTaskWithOptions(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats, governancePreview, dispositions, findingDispositions)
+		result, err := c.submitTaskWithOptions(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats, governancePreview, dispositions, findingDispositions, notes)
 		if err != nil {
 			return err
 		}
@@ -82,7 +90,44 @@ func submitCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&skipDesigns, "skip-design", nil, "skip a candidate as id=reason; repeatable")
 	cmd.Flags().StringArrayVar(&attachDesigns, "attach-design", nil, "attach a candidate by id; repeatable")
 	cmd.Flags().StringVar(&findingDispositionsFile, "finding-dispositions-file", "", "path to JSON array of finding dispositions")
+	cmd.Flags().StringVar(&notesFlag, "notes", "", "review handoff notes for the reviewers of this head, stored in Conveyor and not in the pull request")
+	cmd.Flags().StringVar(&notesFile, "notes-file", "", "path to a UTF-8 text file of review handoff notes; cannot be combined with --notes")
 	return cmd
+}
+
+// submitNotesFromFlags returns the submission notes that --notes or
+// --notes-file supplies, normalized by the server's own rule so the command
+// refuses the same notes the server would. Each flag counts when it is given,
+// even with an empty value, so an unset shell variable in --notes-file cannot
+// turn into a submission without notes. Both flags together, notes with
+// --governance-preview, an empty file path, and an unreadable file are
+// refused. No flag returns empty notes, and the request then carries no
+// submission_notes field.
+func submitNotesFromFlags(notesSet bool, notes string, fileSet bool, notesFile string, preview bool) (string, error) {
+	if notesSet && fileSet {
+		return "", fmt.Errorf("--notes and --notes-file cannot be combined; choose one")
+	}
+	if !notesSet && !fileSet {
+		return "", nil
+	}
+	if preview {
+		return "", fmt.Errorf("--governance-preview cannot be combined with --notes or --notes-file")
+	}
+	if fileSet {
+		if strings.TrimSpace(notesFile) == "" {
+			return "", fmt.Errorf("--notes-file requires a file path")
+		}
+		raw, err := os.ReadFile(notesFile)
+		if err != nil {
+			return "", fmt.Errorf("read submission notes: %w", err)
+		}
+		notes = string(raw)
+	}
+	normalized, err := store.NormalizeSubmissionNotes(notes)
+	if err != nil {
+		return "", err
+	}
+	return normalized, nil
 }
 
 func parseSubmitGovernanceFlags(preview bool, skips, attaches []string) ([]core.SubmissionGovernanceDisposition, error) {
@@ -118,15 +163,18 @@ func (c *client) submitTask(ctx context.Context, taskID, orderID, session, direc
 }
 
 func (c *client) submitTaskWith(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition) (result map[string]any, retErr error) {
-	return c.submitTaskWithOptions(ctx, taskID, orderID, session, directory, reviewSeats, preview, dispositions, nil)
+	return c.submitTaskWithOptions(ctx, taskID, orderID, session, directory, reviewSeats, preview, dispositions, nil, "")
 }
 
-func (c *client) submitTaskWithOptions(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition, findingDispositions []core.FindingDisposition) (result map[string]any, retErr error) {
+func (c *client) submitTaskWithOptions(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition, findingDispositions []core.FindingDisposition, notes string) (result map[string]any, retErr error) {
 	if orderID == "" || session == "" {
 		return nil, fmt.Errorf("CONVEYOR_WORK_ORDER_ID and CONVEYOR_SESSION_ID are required; run from the claimed task session")
 	}
 	if reviewSeats != nil && *reviewSeats < 1 {
 		return nil, fmt.Errorf("--review-seats must be at least 1")
+	}
+	if preview && notes != "" {
+		return nil, fmt.Errorf("--governance-preview cannot be combined with --notes or --notes-file")
 	}
 	g := c.gitCredentials
 	if g == nil {
@@ -265,6 +313,9 @@ func (c *client) submitTaskWithOptions(ctx context.Context, taskID, orderID, ses
 	}
 	if len(findingDispositions) > 0 {
 		request["finding_dispositions"] = findingDispositions
+	}
+	if notes != "" {
+		request["submission_notes"] = notes
 	}
 	body, _ := json.Marshal(request)
 	err = c.workerDoContext(ctx, http.MethodPost, endpoint+"/submit-for-review", body, &result, c.token)

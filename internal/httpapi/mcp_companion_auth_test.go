@@ -189,8 +189,8 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 		}
 		listed[name] = true
 	}
-	if len(listed) != 71 {
-		t.Fatalf("tools/list holds %d tools, want 71", len(listed))
+	if len(listed) != 72 {
+		t.Fatalf("tools/list holds %d tools, want 72", len(listed))
 	}
 	for name := range listed {
 		if _, ok := mcpCapabilities[name]; !ok {

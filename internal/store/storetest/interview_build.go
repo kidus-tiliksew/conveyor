@@ -407,6 +407,7 @@ func runInterviewBuildSafetyStops(t *testing.T, w interviewBuildCase) {
 
 // case: req-product-level-work AC-2.1
 // case: req-product-level-work AC-2.2
+// case: req-factory-decisions AC-2.4
 func runInterviewBuildApprovals(t *testing.T, w interviewBuildCase) {
 	for _, c := range []struct {
 		name          string
@@ -417,15 +418,27 @@ func runInterviewBuildApprovals(t *testing.T, w interviewBuildCase) {
 	}{
 		{"product only", modeProduct, false, false, core.PlanNotRequired, false},
 		{"product only with operator approvals", modeProduct, true, true, core.PlanNeeded, true},
-		{"auto keeps the workspace's approvals", modeAuto, false, false, core.PlanNeeded, true},
+		{"product only with its merge approval", modeProduct, false, true, core.PlanNotRequired, true},
+		{"auto", modeAuto, false, false, core.PlanNotRequired, false},
+		{"auto with operator approvals", modeAuto, true, true, core.PlanNeeded, true},
+		{"auto with its plan approval", modeAuto, true, false, core.PlanNeeded, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			current, err := w.Backend.WorkspaceConfig(w.person)
 			requireOK(t, err)
 			settings, err := w.Backend.RuntimeConfig(w.person, w.Config)
 			requireOK(t, err)
+			// Ask asks for both, and the mode that the Build does not take holds
+			// the opposite of the case's choices, so a Build that reads the wrong
+			// mode fails.
 			settings.Execution.MergeApproval, settings.Execution.DefaultPlanState = true, string(core.PlanNeeded)
-			settings.Execution.ProductOnlyPlanApproval, settings.Execution.ProductOnlyMergeApproval = c.plan, c.merge
+			settings.Execution.AutoPlanApproval, settings.Execution.AutoMergeApproval = !c.plan, !c.merge
+			settings.Execution.ProductOnlyPlanApproval, settings.Execution.ProductOnlyMergeApproval = !c.plan, !c.merge
+			if c.mode == modeAuto {
+				settings.Execution.AutoPlanApproval, settings.Execution.AutoMergeApproval = c.plan, c.merge
+			} else {
+				settings.Execution.ProductOnlyPlanApproval, settings.Execution.ProductOnlyMergeApproval = c.plan, c.merge
+			}
 			settings.RiskPolicy = &riskpolicy.Settings{Mode: riskpolicy.ModeEnforce}
 			_, err = w.Backend.UpdateWorkspaceConfig(w.person, current.Version, settings)
 			requireOK(t, err)

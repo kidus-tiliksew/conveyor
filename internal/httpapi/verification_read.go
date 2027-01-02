@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -81,11 +80,16 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 	if p.Limit == 0 {
 		p.Limit = 5
 	}
-	contexts, err := b.ReadVerificationPage(r.Context(), a, p)
-	if err != nil {
+	// A malformed contexts page is refused before any read, as the page
+	// read refused it before the task read.
+	contextsPage := p
+	if _, err := store.ValidateVerificationPage(r.Context(), a, &contextsPage); err != nil {
 		verificationReadError(w, r, err)
 		return
 	}
+	// The head decides which context is current, so the task is read first
+	// and the store reads the whole summary in one access check and one
+	// transaction.
 	task, err := s.Store.GetTask(r.Context(), a.TaskID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -94,33 +98,12 @@ func (s *Server) getTaskVerification(w http.ResponseWriter, r *http.Request) {
 		verificationReadError(w, r, err)
 		return
 	}
-	latest := contexts
-	if p.Cursor != "" {
-		latest, err = b.ReadVerificationPage(r.Context(), a, store.VerificationPageRequest{Kind: "contexts", Limit: 1})
-		if err != nil {
-			verificationReadError(w, r, err)
-			return
-		}
+	summary, err := b.ReadVerificationSummary(r.Context(), a, store.VerificationSummaryRequest{Cursor: p.Cursor, Limit: p.Limit, HeadSHA: core.VerifyStageHead(task)})
+	if err != nil {
+		verificationReadError(w, r, err)
+		return
 	}
-	current := ""
-	if len(latest.Items) > 0 {
-		var m map[string]string
-		_ = json.Unmarshal(latest.Items[0].Metadata, &m)
-		if m["source_sha"] == core.VerifyStageHead(task) {
-			current = latest.Items[0].ID
-		}
-	}
-	overview := map[string]store.VerificationReadPage{}
-	if p.Cursor == "" && current != "" {
-		for _, kind := range []string{"selections", "obligations", "assertions", "operations", "publications"} {
-			page, err := b.ReadVerificationPage(r.Context(), a, store.VerificationPageRequest{Kind: kind, ContextID: current, Limit: 5})
-			if err != nil {
-				verificationReadError(w, r, err)
-				return
-			}
-			overview[kind] = page
-		}
-	}
+	contexts, current, overview := summary.Contexts, summary.CurrentContextID, summary.Overview
 	response := map[string]any{"head_sha": core.VerifyStageHead(task), "current_context_id": current, "contexts": contexts, "overview": overview}
 	if previews := s.verificationTaskPreviews(r.Context(), task.Repo); len(previews) > 0 {
 		response["environment_previews"] = previews

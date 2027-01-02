@@ -6,6 +6,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strconv"
@@ -56,6 +58,13 @@ type mergeReadinessCache struct {
 	// revision advances each time a stored value differs from the live one,
 	// so a read can tell a value replaced and restored from one held still.
 	revision uint64
+	// generations count the announcements of each workspace. A read that
+	// cannot list the values it would peek compares this count instead: it
+	// is unchanged only while no value of the workspace changed, appeared,
+	// or expired. epoch names this cache, so a count from another daemon or
+	// an earlier process never equals one of this cache.
+	generations map[string]uint64
+	epoch       string
 }
 
 type mergeReadinessEntry struct {
@@ -73,6 +82,10 @@ func (e mergeReadinessEntry) expires() time.Time { return e.readAt.Add(mergeRead
 // readiness change and signals that task's open streams. The caller holds
 // the mutex, so the change and its announcement become visible together.
 func (c *mergeReadinessCache) announceLocked(id, workspace string) {
+	if c.generations == nil {
+		c.generations = map[string]uint64{}
+	}
+	c.generations[workspace]++
 	if c.notify != nil {
 		c.notify(workspace)
 	}
@@ -82,6 +95,19 @@ func (c *mergeReadinessCache) announceLocked(id, workspace string) {
 		default:
 		}
 	}
+}
+
+// generation names the workspace's readiness state: it changes each time a
+// value a next-action read of the workspace can peek changes or expires.
+func (c *mergeReadinessCache) generation(workspace string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch == "" {
+		var raw [16]byte
+		_, _ = rand.Read(raw[:])
+		c.epoch = hex.EncodeToString(raw[:])
+	}
+	return c.epoch + ":" + strconv.FormatUint(c.generations[workspace], 10)
 }
 
 // watch returns a channel signalled each time the readiness a next-action

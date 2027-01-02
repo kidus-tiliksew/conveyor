@@ -82,6 +82,7 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	"add_task_dependency":   mcpCompanionNever,
 	"set_assignee":          mcpCompanionNever,
 	"attach_task_branch":    mcpCompanionNever,
+	"edit_task":             mcpCompanionNever,
 	"list_work_orders":      mcpCompanionNever,
 
 	"claim_work_order":           mcpCompanionClaim,

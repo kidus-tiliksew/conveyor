@@ -253,6 +253,10 @@ type TaskStore interface {
 	// AttachTaskBranch remaps Task.Branch under WithTaskSideEffectLock.
 	// Same-name is a no-op. A collision names the other open task id.
 	AttachTaskBranch(ctx context.Context, taskID, branch string) (core.Task, error)
+	// TaskEditStore edits an open task's title, body, repository, base
+	// branch, and links before any implement, verify, or review work order
+	// has been claimed.
+	TaskEditStore
 	SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error)
 	RequestChangesCommand(ctx context.Context, lease taskops.TaskLease, request taskops.RequestChanges) (core.Task, error)
 	RejectKitChangeCommand(ctx context.Context, lease taskops.TaskLease, request taskops.KitChangeRejection) (core.Task, error)

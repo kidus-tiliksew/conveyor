@@ -460,7 +460,8 @@ func TestSubmitForReviewAdmitsWithoutEvidenceAndPropagatesOnlyEligibleEvidence(t
 		seats := f.submitAndClaimSeats(t)
 		prBody := *f.prBody
 		if strings.Count(prBody, "<!-- conveyor:verification-evidence -->") != 1 ||
-			!strings.Contains(prBody, evidence.ID) || !strings.Contains(prBody, "image/png") ||
+			!strings.Contains(prBody, "**Evidence attached in Conveyor:** `exercised UI 'proof'.png` (PNG)\n") ||
+			strings.Contains(prBody, evidence.ID) || strings.Contains(prBody, "bytes") ||
 			strings.Contains(prBody, "control-plane.invalid") || strings.Contains(prBody, "token=secret") {
 			t.Fatalf("unsafe or incomplete PR evidence body: %s", prBody)
 		}
@@ -873,7 +874,7 @@ type conflictSubmission struct {
 
 // conflictSubmissionLinked is the managed region of a conflict-submit pull
 // request that already links the task.
-const conflictSubmissionLinked = "<!-- conveyor:task-link -->\nConveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)\n\nSource: \n<!-- conveyor:lifecycle-end -->"
+const conflictSubmissionLinked = "<!-- conveyor:task-link -->\nConveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)\n<!-- conveyor:lifecycle-end -->"
 
 func newConflictSubmission(t *testing.T, policy config.PolicyContract, wrap ...func(store.Store) store.Store) *conflictSubmission {
 	t.Helper()
@@ -2174,7 +2175,7 @@ func TestSubmissionPublicAddress(t *testing.T) {
 		})
 	}
 	t.Run("valid address with a path prefix", func(t *testing.T) {
-		const linked = "<!-- conveyor:task-link -->\nConveyor task [`source-linked`](" + valid + "/w/test/tasks/source-linked)\n\nSource: github:acme/app#7\n\nCloses #7\n"
+		const linked = "<!-- conveyor:task-link -->\nConveyor task [`source-linked`](" + valid + "/w/test/tasks/source-linked)\n\nCloses #7\n"
 		ctx, service, order := newSourceLinkedSubmission(t)
 		service.PublicURL = valid + "/"
 		template, err := service.PullRequestTemplate(ctx, order, "implementer")
@@ -2280,8 +2281,10 @@ func TestRefreshTaskLink(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		region := marker + link + "\n\nSource: \n\n" + evidence +
-			fmt.Sprintf("- `proof.png` — `image/png`, %d bytes, SHA-256 `%s`\n\n", artifact.SizeBytes, artifact.ID) + footer + "\n" + end
+		if !artifact.EligibleVerificationEvidence() {
+			t.Fatalf("the proof is not eligible evidence: %+v", artifact)
+		}
+		region := marker + link + "\n\n<!-- conveyor:verification-evidence -->\n**Evidence attached in Conveyor:** `proof.png` (PNG)\n" + end
 		return refresh{f, recordPullRequestPatches(t, f.ctx, f.service, f.order.ID), region}
 	}
 	complete := func(t *testing.T, f refresh, reads int) {
@@ -2575,5 +2578,241 @@ func TestSubmissionAddressPrecedence(t *testing.T) {
 				t.Fatalf("replay=%v err=%v", replay, err)
 			}
 		})
+	}
+}
+
+// newNotesSubmission is a claimed implementation order on a task without a
+// GitHub repository, with a service that dispatches MCP review after
+// submission.
+func newNotesSubmission(t *testing.T, taskID string) (context.Context, *Service, store.Store, core.WorkOrder) {
+	t.Helper()
+	ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+	st := store.NewMemory()
+	task := core.Task{ID: taskID, Workspace: "test", Repo: "app", Title: "Change", Branch: "conveyor/" + taskID, BaseBranch: "main", Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now()}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	job := core.Job{ID: taskID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending, ModelTier: "implementer", StartedAt: time.Now()}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "implement-session", ClientToken: "implement-token", Agent: "claude-code", Model: "implementer", Lease: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := pack.Load("../../pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Workspace: "test", MaxBounces: 2, Repos: []config.Repo{{Name: "app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{
+		"review": {Execution: config.ExecutionMCP, Timeout: time.Minute},
+	}}}
+	dispatcher := dispatch.New(st, cfg, &staticAgent{})
+	dispatcher.Pack = bundle
+	service := &Service{Store: st, Dispatcher: dispatcher, Pack: bundle, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	prepareSubmissionTest(service)
+	return ctx, service, st, claimed
+}
+
+// queuedReviewOrder creates a queued review seat order for the task, as the
+// review round that the submission starts would, without a head of its own,
+// so the order reads the task's reviewed head.
+func queuedReviewOrder(t *testing.T, ctx context.Context, st store.Store, taskID string) core.WorkOrder {
+	t.Helper()
+	job := core.Job{ID: taskID + "-review-1-seat-1", TaskID: taskID, Stage: core.StageReview, State: core.JobPending}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	order := core.WorkOrder{ID: job.ID, TaskID: taskID, JobID: job.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1}
+	if err := storetest.For(st).CreateWorkOrder(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	created, err := st.GetWorkOrder(ctx, order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return created
+}
+
+// Submission notes are stored with the accepted submission, reach the review
+// order of the submitted head outside the freshness snapshot, are kept as
+// first recorded when the same session replays at the same head, and never
+// reach the implementation order itself.
+func TestSubmitForReviewDeliversSubmissionNotesToReview(t *testing.T) {
+	t.Parallel()
+	ctx, service, st, claimed := newNotesSubmission(t, "task-notes")
+	head := submissionTestHead(service)
+	notes := "Done criteria:\n1. Notes reach reviewers.\n2. Nothing reaches the pull request."
+	result, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "implement-session", head, SubmissionOptions{SubmissionNotes: "\n  " + notes + "  \n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["await_review"] != true {
+		t.Fatalf("result = %+v", result)
+	}
+	review := queuedReviewOrder(t, ctx, st, claimed.TaskID)
+	delivered, err := service.GetVisible(ctx, review.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delivered.SubmissionNotes != notes {
+		t.Fatalf("review submission_notes=%q, want %q", delivered.SubmissionNotes, notes)
+	}
+	outbound, err := json.Marshal(delivered.Outbound())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]json.RawMessage
+	if err = json.Unmarshal(outbound, &wire); err != nil {
+		t.Fatal(err)
+	}
+	var wireNotes string
+	if json.Unmarshal(wire["submission_notes"], &wireNotes) != nil || wireNotes != notes {
+		t.Fatalf("outbound submission_notes=%s", wire["submission_notes"])
+	}
+	freshness, err := json.Marshal(delivered.ContextFreshness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(freshness), "Notes reach reviewers") {
+		t.Fatalf("context freshness holds the notes: %s", freshness)
+	}
+
+	// A replay by the same session at the same head writes nothing and keeps
+	// the recorded notes, whatever notes it sends.
+	before, err := st.ListEvents(ctx, claimed.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "implement-session", head, SubmissionOptions{SubmissionNotes: "replacement notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed["replayed"] != true {
+		t.Fatalf("replay result = %+v", replayed)
+	}
+	after, err := st.ListEvents(ctx, claimed.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("replay wrote %d events", len(after)-len(before))
+	}
+	if delivered, err = service.GetVisible(ctx, review.ID); err != nil || delivered.SubmissionNotes != notes {
+		t.Fatalf("review submission_notes after replay=%q err=%v", delivered.SubmissionNotes, err)
+	}
+
+	// The implementation order never receives the notes.
+	implementation, err := service.GetVisible(ctx, claimed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if implementation.SubmissionNotes != "" {
+		t.Fatalf("implementation submission_notes=%q", implementation.SubmissionNotes)
+	}
+}
+
+// A submission without notes, and one whose notes are only whitespace,
+// behaves as before notes existed: the submission event holds no
+// submission_notes key and the review order has no submission_notes field.
+func TestSubmitForReviewWithoutNotesDeliversNone(t *testing.T) {
+	t.Parallel()
+	for name, notes := range map[string]string{"omitted": "", "blank": " \n\t "} {
+		t.Run(name, func(t *testing.T) {
+			ctx, service, st, claimed := newNotesSubmission(t, "task-no-notes")
+			if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "implement-session", submissionTestHead(service), SubmissionOptions{SubmissionNotes: notes}); err != nil {
+				t.Fatal(err)
+			}
+			events, err := st.ListEvents(ctx, claimed.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				if event.Kind == "work_order.updated" && strings.Contains(string(event.Payload), "submission_notes") {
+					t.Fatalf("event holds submission_notes: %s", event.Payload)
+				}
+			}
+			review := queuedReviewOrder(t, ctx, st, claimed.TaskID)
+			delivered, err := service.GetVisible(ctx, review.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outbound, err := json.Marshal(delivered.Outbound())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if delivered.SubmissionNotes != "" || strings.Contains(string(outbound), `"submission_notes"`) {
+				t.Fatalf("review delivered notes %q", delivered.SubmissionNotes)
+			}
+		})
+	}
+}
+
+// Oversized or malformed notes are refused before admission and before any
+// write, so the order stays claimed and the same session can submit again.
+func TestSubmitForReviewRefusesBadNotesBeforeWrites(t *testing.T) {
+	t.Parallel()
+	ctx, service, st, claimed := newNotesSubmission(t, "task-bad-notes")
+	head := submissionTestHead(service)
+	before, err := st.ListEvents(ctx, claimed.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for code, notes := range map[string]string{
+		"submission_notes_too_long": strings.Repeat("n", store.MaxSubmissionNotesBytes+1),
+		"submission_notes_invalid":  "nul \x00 byte",
+	} {
+		_, err = service.SubmitForReviewWithOptions(ctx, claimed.ID, "implement-session", head, SubmissionOptions{SubmissionNotes: notes})
+		var refusal *core.Refusal
+		if !errors.As(err, &refusal) || refusal.Code != code || refusal.Unchanged != core.RefusalUnchangedChange {
+			t.Fatalf("%s: err=%v", code, err)
+		}
+	}
+	after, err := st.ListEvents(ctx, claimed.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := st.GetWorkOrder(ctx, claimed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) || current.State != core.WorkOrderClaimed {
+		t.Fatalf("refused notes wrote %d events, order %s", len(after)-len(before), current.State)
+	}
+	if _, err = service.SubmitForReviewWithOptions(ctx, claimed.ID, "implement-session", head, SubmissionOptions{SubmissionNotes: "short notes"}); err != nil {
+		t.Fatalf("submission after refused notes: %v", err)
+	}
+}
+
+// A review order reads the notes of the head its comparison reads, then its
+// own head, then the task's reviewed head. A head-risk order reads its
+// subject's head. A plan-risk order and the other stages read none.
+func TestSubmissionNotesHead(t *testing.T) {
+	t.Parallel()
+	task := core.Task{ReviewedHeadSHA: "task-head"}
+	comparison := &dispatch.ReviewComparison{HeadSHA: "compared-head"}
+	for _, tc := range []struct {
+		name   string
+		order  core.WorkOrder
+		review reviewMaterial
+		risk   *RiskContract
+		head   string
+		ok     bool
+	}{
+		{"review comparison", core.WorkOrder{Stage: core.StageReview, HeadSHA: "order-head"}, reviewMaterial{comparison: comparison}, nil, "compared-head", true},
+		{"review order head", core.WorkOrder{Stage: core.StageReview, HeadSHA: "order-head"}, reviewMaterial{}, nil, "order-head", true},
+		{"review task head", core.WorkOrder{Stage: core.StageReview}, reviewMaterial{}, nil, "task-head", true},
+		{"head risk", core.WorkOrder{Stage: core.StageRisk, HeadSHA: "order-head"}, reviewMaterial{comparison: comparison}, &RiskContract{Subject: core.RiskOrderSubject{HeadSHA: "risk-head", BaseSHA: "base"}}, "risk-head", true},
+		{"plan risk", core.WorkOrder{Stage: core.StageRisk}, reviewMaterial{}, &RiskContract{Subject: core.RiskOrderSubject{PlanVersion: 1}}, "", false},
+		{"implement", core.WorkOrder{Stage: core.StageImplement, HeadSHA: "order-head"}, reviewMaterial{}, nil, "", false},
+		{"verify", core.WorkOrder{Stage: core.StageVerify, HeadSHA: "order-head"}, reviewMaterial{}, nil, "", false},
+	} {
+		head, ok := submissionNotesHead(tc.order, task, tc.review, tc.risk)
+		if head != tc.head || ok != tc.ok {
+			t.Fatalf("%s: head=%q ok=%t, want %q %t", tc.name, head, ok, tc.head, tc.ok)
+		}
 	}
 }

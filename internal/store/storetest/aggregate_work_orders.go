@@ -57,6 +57,7 @@ func runWorkOrders(t *testing.T, x Fixture) {
 	t.Run("UsageTelemetryDistinctModels", func(t *testing.T) { runUsageTelemetryDistinctModels(t, x) })
 	t.Run("ImplementationSubmission", func(t *testing.T) { runImplementationSubmission(t, x) })
 	t.Run("ImplementationSubmissionReviewSeats", func(t *testing.T) { runImplementationSubmissionReviewSeats(t, x) })
+	t.Run("ImplementationSubmissionNotes", func(t *testing.T) { runImplementationSubmissionNotes(t, x) })
 	t.Run("BaseConflictCheck", func(t *testing.T) { runBaseConflictCheck(t, x) })
 	t.Run("StoredReadKeepsExpiredClaimUnprojected", func(t *testing.T) { runStoredReadKeepsExpiredClaim(t, x) })
 	t.Run("LiveListing", func(t *testing.T) { runLiveWorkOrderListing(t, x) })
@@ -426,6 +427,106 @@ func runImplementationSubmissionReviewSeats(t *testing.T, x Fixture) {
 		t.Fatal("failed job submission did not roll back")
 	}
 	requireDeclaredReviewSeats(t, x, refused, nil)
+}
+
+// submitImplementationNotes admits SubmitImplementationCommand with
+// submission notes through the submit_for_review command lease.
+func submitImplementationNotes(x Fixture, order core.WorkOrder, head, notes string) (core.Job, error) {
+	order.State, order.HeadSHA = core.WorkOrderSubmitted, head
+	return taskops.ExecuteWorkOrder(x.Context, x.Backend, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+		return x.Backend.SubmitImplementationCommand(x.Context, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC().Truncate(time.Microsecond), SubmissionNotes: notes})
+	})
+}
+
+// requireCompactSubmissionNotes reads the task's compact events and checks
+// the notes that reviewers of head receive.
+func requireCompactSubmissionNotes(t *testing.T, x Fixture, order core.WorkOrder, head, want string) {
+	t.Helper()
+	events, err := x.Backend.ListCompactEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	if got := store.LatestSubmissionNotes(events, head); got != want {
+		t.Fatalf("compact submission notes at %s = %d bytes %.40q, want %d bytes %.40q", head, len(got), got, len(want), want)
+	}
+}
+
+// runImplementationSubmissionNotes proves that submission notes commit with
+// the submission's work_order.updated event, read back unchanged through
+// ListCompactEvents, survive later updates of the submitted order, add no
+// key when omitted, and are refused without any write when they are too
+// long or hold a control character, identically on every backend.
+func runImplementationSubmissionNotes(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("usr-notes"), OwnerUserID: "usr-notes", SessionID: "notes", ClientToken: "fixture", Lease: time.Hour, ExecutionTimeout: time.Hour}
+
+	accepted := newAggregateOrder(t, x)
+	claimed, err := ClaimWorkOrder(ctx, st, accepted.ID, claim)
+	requireOK(t, err)
+	notes := "Done criteria:\n\t1. Notes round-trip \"quoted\" — ünïcode ✓\r\n2. <b>not html</b> & {\"json\": true}"
+	_, err = submitImplementationNotes(x, claimed, "notes-head", "  \n"+notes+"\n  ")
+	requireOK(t, err)
+	payload := submissionUpdatePayload(t, x, accepted)
+	var stored string
+	if json.Unmarshal(payload["submission_notes"], &stored) != nil || stored != notes || string(payload["state"]) != `"submitted"` {
+		t.Fatalf("accepted submission payload=%s", core.JSONPayload(payload))
+	}
+	requireCompactSubmissionNotes(t, x, accepted, "notes-head", notes)
+	requireCompactSubmissionNotes(t, x, accepted, "", notes)
+	requireCompactSubmissionNotes(t, x, accepted, "other-head", "")
+	// A later update of the submitted order writes a work_order.updated
+	// event without notes. It is not a submission and keeps the notes.
+	current, err := st.GetWorkOrder(ctx, accepted.ID)
+	requireOK(t, err)
+	current.Progress = "after submission"
+	requireOK(t, UpdateWorkOrder(ctx, st, current))
+	if payload = submissionUpdatePayload(t, x, accepted); payload["submission_notes"] != nil {
+		t.Fatalf("metadata update payload=%s", core.JSONPayload(payload))
+	}
+	requireCompactSubmissionNotes(t, x, accepted, "notes-head", notes)
+
+	// Notes of exactly the byte limit, in multibyte characters, are kept whole.
+	limit := strings.Repeat("é", store.MaxSubmissionNotesBytes/2)
+	full := newAggregateOrder(t, x)
+	claimed, err = ClaimWorkOrder(ctx, st, full.ID, claim)
+	requireOK(t, err)
+	_, err = submitImplementationNotes(x, claimed, "full-head", limit)
+	requireOK(t, err)
+	requireCompactSubmissionNotes(t, x, full, "full-head", limit)
+
+	// Omitted and blank notes add no key, so the payload keeps its old shape.
+	omitted := newAggregateOrder(t, x)
+	claimed, err = ClaimWorkOrder(ctx, st, omitted.ID, claim)
+	requireOK(t, err)
+	_, err = submitImplementationNotes(x, claimed, "omitted-head", " \n\t ")
+	requireOK(t, err)
+	if payload = submissionUpdatePayload(t, x, omitted); payload["submission_notes"] != nil {
+		t.Fatalf("omitted submission payload=%s", core.JSONPayload(payload))
+	}
+	requireCompactSubmissionNotes(t, x, omitted, "omitted-head", "")
+
+	// Too long or malformed notes are refused before any write.
+	refused := newAggregateOrder(t, x)
+	refusedClaim, err := ClaimWorkOrder(ctx, st, refused.ID, claim)
+	requireOK(t, err)
+	for label, bad := range map[string]string{
+		"one byte over": strings.Repeat("a", store.MaxSubmissionNotesBytes+1),
+		"nul":           "before\x00after",
+		"escape":        "colour \x1b[31m",
+		"invalid utf-8": "bad \xff byte",
+	} {
+		beforeOrder, beforeJobs, beforeEvents, _ := submissionSnapshot(t, x, refused)
+		if _, err = submitImplementationNotes(x, refusedClaim, "refused-head", bad); err == nil {
+			t.Fatalf("%s notes accepted", label)
+		}
+		var refusal *core.Refusal
+		if !errors.As(err, &refusal) {
+			t.Fatalf("%s notes error %T %v is not a typed refusal", label, err, err)
+		}
+		afterOrder, afterJobs, afterEvents, _ := submissionSnapshot(t, x, refused)
+		if afterOrder.State != beforeOrder.State || afterOrder.HeadSHA != beforeOrder.HeadSHA || afterEvents != beforeEvents || afterJobs[refused.JobID] != beforeJobs[refused.JobID] {
+			t.Fatalf("%s notes wrote state", label)
+		}
+	}
+	requireCompactSubmissionNotes(t, x, refused, "", "")
 }
 
 // liveQueueOrder returns the live orders among orders in queue order: oldest

@@ -77,6 +77,31 @@ anchors, route lists, schemas, code values, edit steps, and checklists. They
 find common forms only, and a `Links:` line is not implementation detail. A
 warning refuses no task.
 
+### Edit a task before work starts
+
+A person with `operate_gates` can change an open task's title, description,
+repository, base branch, and requirement and design links. The edit keeps the
+task ID, its branch, and its dependencies. Use `conveyor task edit`,
+`PATCH /v1/tasks/{id}`, or the `edit_task` agent tool.
+
+- Each edit records who made it, the reason, and each field before and after
+  as one `task.edited` event on the task timeline. The event names a
+  description only by its SHA-256 digest and size.
+- The title and the reason pass the same redaction as a new task's title. The
+  description is stored exactly as written.
+- A link list replaces every link of its kind. Additions and removals change
+  one link at a time. A request cannot do both for one kind.
+- A repository change without a base branch takes the repository's configured
+  base. A task in a crate keeps its repository.
+- A retry with the same `request_id` and the same input returns the first
+  result. Other input under that ID is refused.
+
+Conveyor refuses the edit and changes nothing when the task is merged or
+closed, when an implement, verify, or review work order of the task has been
+claimed, or when the task has a pull request. A claim that was released still
+counts. The agent tool also refuses a call that names a work order or a
+session (`req-intake-and-triage` REQ-1, AC-1.4, AC-1.5; DEC-345).
+
 ## Plan state
 
 Every task carries exactly one plan state. It decides whether the task needs
@@ -357,8 +382,15 @@ workspace.
 
 | Mode | Plan state | Merge approval |
 | --- | --- | --- |
-| Ask, Auto | `execution.default_plan_state` | `execution.merge_approval` |
+| Ask | `execution.default_plan_state`, `needed` when unset | `execution.merge_approval` |
+| Auto | `not_required`, or `needed` with `execution.auto_plan_approval` | off, or on with `execution.auto_merge_approval` |
 | Product-only | `not_required`, or `needed` with `execution.product_only_plan_approval` | off, or on with `execution.product_only_merge_approval` |
+
+- Each mode reads only its own keys, so a change to one mode's keys changes no
+  other mode. An absent Auto or Product-only key is off.
+- Before this release, Auto took Ask's values. To keep both approvals in Auto
+  after the upgrade, turn on `execution.auto_plan_approval` and
+  `execution.auto_merge_approval`.
 
 - A value that the request states always applies. This includes a legacy
   `level`, and a filed plan still waits for a person.
