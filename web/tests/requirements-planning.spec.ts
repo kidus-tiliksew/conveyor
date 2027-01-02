@@ -328,6 +328,67 @@ test('requirements renders a document tree, one attention surface, and confirms 
   await expect(page).toHaveURL(/\/requirements/)
 })
 
+test('a partial staleness read asks for attention and flags no delivery', async ({ context }) => {
+  // A confirmed requirement with no proposal, no suspect delivery, and no
+  // drift. Only the completeness of the lineage read differs between the two
+  // pages, and each page reads its own mocked state.
+  for (const partial of [true, false]) {
+    const page = await context.newPage()
+    await initShell(page)
+    const view = {
+      ...requirement,
+      requirement: { ...requirement.requirement, current_version: 1 },
+      current_version: {
+        ...requirement.pending_versions[0],
+        confirmed: true,
+        confirmed_by: 'usr_operator',
+        confirmed_at: '2026-07-30T10:10:00Z',
+      },
+      pending_versions: [],
+      serving_blueprints: [],
+      planning_sessions: [],
+      staleness: { delivery_after_intent: false, partial_evaluation: partial, deliveries: [], active_drift: [] },
+    }
+    await page.route('**/v1/**', async (route) => {
+      const shell = shellResponse(route)
+      if (shell) return await shell
+      const url = new URL(route.request().url())
+      if (url.pathname === '/v1/requirements') return route.fulfill({ json: [summarizeRequirement(view)] })
+      if (url.pathname === '/v1/requirements/req-retries') return route.fulfill({ json: view })
+      if (url.pathname === '/v1/requirements/req-retries/insights/documents')
+        return route.fulfill({ json: noInsightDocuments })
+      if (url.pathname === '/v1/requirements/req-retries/versions')
+        return route.fulfill({ json: [view.current_version] })
+      if (url.pathname === '/v1/requirements/req-retries/events')
+        return route.fulfill({ json: documentEventPage(requirementEvents) })
+      return route.fulfill({ json: [] })
+    })
+    await page.goto('/w/demo/requirements')
+    const canvas = page.getByRole('region', { name: 'Requirement document' })
+    await expect(canvas.getByRole('heading', { name: 'Retry behavior' })).toBeVisible()
+    const attention = page.getByRole('region', { name: 'Needs your attention' })
+    if (partial) {
+      // A truncated lineage walk cannot show that the page is aligned, so it
+      // asks for attention in place of the empty state.
+      await expect(attention).toContainText('Staleness could only be partially evaluated')
+      await expect(attention).toContainText(
+        'The bounded delivery lineage was truncated, so newer delivery may not be reflected here.',
+      )
+      await expect(attention).not.toContainText('Nothing needs your attention')
+      // The partial result flags no delivery, so no delivery control appears.
+      await expect(attention).not.toContainText('may have moved past the confirmed intent')
+      for (const name of ['File a task', 'Dismiss'])
+        await expect(attention.getByRole('button', { name })).toHaveCount(0)
+      await expect(attention.getByRole('link', { name: 'Inspect task' })).toHaveCount(0)
+      await expect(attention.getByRole('link', { name: /Open PR/ })).toHaveCount(0)
+    } else {
+      await expect(attention).toContainText('Nothing needs your attention on this document.')
+      await expect(attention).not.toContainText('Staleness could only be partially evaluated')
+    }
+    await page.close()
+  }
+})
+
 test('requirements archive and restore from the canvas while preserving archived deep links', async ({ page }) => {
   await initShell(page)
   let archived = false
