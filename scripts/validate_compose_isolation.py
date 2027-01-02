@@ -118,8 +118,12 @@ def check_loopback_binding(entry: dict, context: str) -> None:
     mapping = f"published port {entry.get('published')!r}"
     if not isinstance(host, str) or not host.strip():
         fail(f"{context}: {mapping} has no host address; bind it to 127.0.0.1")
+    literal = host.strip()
+    # Only one balanced bracket pair may wrap an IPv6 address.
+    if literal.startswith("[") and literal.endswith("]"):
+        literal = literal[1:-1]
     try:
-        address = ipaddress.ip_address(host.strip().strip("[]"))
+        address = ipaddress.ip_address(literal)
     except ValueError:
         fail(f"{context}: {mapping} host address {host!r} is not an IP address")
     if not address.is_loopback:

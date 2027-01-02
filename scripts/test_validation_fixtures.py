@@ -761,6 +761,13 @@ def dockerfile_instructions(text):
     does, so a comment never counts as an instruction or hides one.
     """
     instructions, pending = [], []
+
+    def finish():
+        # Docker separates the keyword from its arguments with any whitespace,
+        # so a tab must split them as a space does.
+        keyword, *rest = re.split(r"\s+", " ".join(pending), maxsplit=1)
+        instructions.append((keyword.upper(), rest[0].strip() if rest else ""))
+
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -769,12 +776,10 @@ def dockerfile_instructions(text):
             pending.append(line[:-1].strip())
             continue
         pending.append(line)
-        keyword, _, arguments = " ".join(pending).partition(" ")
-        instructions.append((keyword.upper(), arguments.strip()))
+        finish()
         pending = []
     if pending:
-        keyword, _, arguments = " ".join(pending).partition(" ")
-        instructions.append((keyword.upper(), arguments.strip()))
+        finish()
     return instructions
 
 
@@ -791,7 +796,9 @@ def _dockerfile_tokens(arguments):
 
 def _names_github_cli(token):
     path = token.split("?", 1)[0].rstrip("/")
-    return bool(_GH_FILE.match(path.rsplit("/", 1)[-1]))
+    # A package name can carry an architecture qualifier, as in gh:amd64.
+    name = path.rsplit("/", 1)[-1].split(":", 1)[0]
+    return bool(_GH_FILE.match(name))
 
 
 def dockerfile_problems(text):
@@ -860,7 +867,7 @@ class DockerfileHardeningTests(unittest.TestCase):
         self.assertIn("--platform", froms[0])
 
     def test_parser_ignores_comments_and_joins_continuations(self):
-        text = "FROM scratch\nRUN echo one \\\n# gh is mentioned only in a comment\n    two\nUSER 10001\n"
+        text = "FROM scratch\nRUN echo one \\\n# gh is mentioned only in a comment\n    two\nUSER\t10001\n"
         self.assertEqual(dockerfile_instructions(text), [("FROM", "scratch"), ("RUN", "echo one two"), ("USER", "10001")])
         self.assertEqual(dockerfile_problems(text), [])
 
@@ -878,6 +885,10 @@ class DockerfileHardeningTests(unittest.TestCase):
             ("USER overridden to uid 0", "ENTRYPOINT [", "USER 0:0\nENTRYPOINT [", "runs as '0:0'"),
             ("gh package", "ca-certificates git \\", "ca-certificates git gh \\", "GitHub CLI"),
             ("pinned gh package", "ca-certificates git \\", "ca-certificates git gh=2.60.0 \\", "GitHub CLI"),
+            ("gh package with architecture", "ca-certificates git \\", "ca-certificates git gh:amd64 \\", "GitHub CLI"),
+            ("tab-separated root USER", "ENTRYPOINT [", "USER\troot\nENTRYPOINT [", "runs as 'root'"),
+            ("tab-separated gh install", "COPY --from=build /out/conveyor ",
+             "RUN\tapt-get install -y gh\nCOPY --from=build /out/conveyor ", "GitHub CLI"),
             ("gh release download", "COPY --from=build /out/conveyor ",
              "RUN curl -fsSL https://github.com/cli/cli/releases/download/v2.60.0/gh_2.60.0_linux_amd64.tar.gz | tar -xz\n"
              "COPY --from=build /out/conveyor ", "GitHub CLI"),
@@ -951,6 +962,9 @@ class ComposeLoopbackBindingTests(unittest.TestCase):
             ("absent host", [self.mapping()], "has no host address"),
             ("empty host", [self.mapping(host_ip="")], "has no host address"),
             ("malformed host", [self.mapping(host_ip="localhost")], "is not an IP address"),
+            ("unclosed IPv6 bracket", [self.mapping(host_ip="[::1")], "is not an IP address"),
+            ("unopened IPv6 bracket", [self.mapping(host_ip="::1]")], "is not an IP address"),
+            ("doubled IPv6 brackets", [self.mapping(host_ip="[[::1]]")], "is not an IP address"),
             ("IPv4 wildcard", [self.mapping(host_ip="0.0.0.0")], "not a loopback address"),
             ("IPv6 wildcard", [self.mapping(host_ip="::")], "not a loopback address"),
             ("external host", [self.mapping(host_ip="192.0.2.10")], "not a loopback address"),

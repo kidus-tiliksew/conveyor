@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,8 +34,13 @@ var bootstrapOpeners = map[string]string{
 }
 
 // reusableOpeners are opener helpers another command could call to reach
-// the database, keyed to the one file allowed to use them.
-var reusableOpeners = map[string]string{"initOpenStore": "init.go"}
+// the database. Each may be named only in its own file, and there only by its
+// declaration and the bootstrap step that uses it, so a second command added
+// to the same file cannot reuse it either.
+var reusableOpeners = map[string]struct {
+	file  string
+	decls []string
+}{"initOpenStore": {file: "init.go", decls: []string{"initOpenStore", "initializeDeployment"}}}
 
 // forbiddenDatabaseImports are concrete databases and drivers. No CLI file
 // may import them, bootstrap commands included: those open the database only
@@ -139,8 +145,8 @@ func checkDatabaseBoundary(fset *token.FileSet, files map[string]*ast.File) boun
 						problem(n.Pos(), "builds an in-process store with %s.%s", pkg.Name, n.Sel.Name)
 					}
 				case *ast.Ident:
-					if home, ok := reusableOpeners[n.Name]; ok && name != home {
-						problem(n.Pos(), "reuses the bootstrap opener %s outside %s", n.Name, home)
+					if home, ok := reusableOpeners[n.Name]; ok && (name != home.file || !slices.Contains(home.decls, declName)) {
+						problem(n.Pos(), "reuses the bootstrap opener %s outside %s in %s", n.Name, strings.Join(home.decls, " and "), home.file)
 					}
 				}
 				return true
@@ -281,9 +287,15 @@ var _ = Open
 		{name: "second opener in a bootstrap file", want: "uses backend.Open outside", files: map[string]string{"init.go": initOpener + `
 func openAgain(ctx context.Context) { _, _ = backend.Open(ctx, config.Database{}) }
 `}},
+		{name: "init deployment using the init opener", files: map[string]string{"init.go": initOpener + `
+func initializeDeployment(ctx context.Context) { _, _ = initOpenStore(ctx, config.Database{}) }
+`}},
 		{name: "new command reusing the init opener", want: "reuses the bootstrap opener initOpenStore", files: map[string]string{"init.go": initOpener, "repair.go": `import "context"
 
 func repair(ctx context.Context) { _, _ = initOpenStore(ctx, nil) }
+`}},
+		{name: "same-file command reusing the init opener", want: "reuses the bootstrap opener initOpenStore", files: map[string]string{"init.go": initOpener + `
+func repair(ctx context.Context) { _, _ = initOpenStore(ctx, config.Database{}) }
 `}},
 		{name: "database/sql in a bootstrap file", want: "imports database package database/sql", files: map[string]string{"init.go": `import "database/sql"
 
