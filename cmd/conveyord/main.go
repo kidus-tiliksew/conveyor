@@ -217,6 +217,7 @@ func main() {
 	agent.RedactionSecrets = st
 	d := dispatch.New(st, cfg, agent)
 	d.Pack = packBundle
+	d.PublicURL = config.InvitationDeliveryFromEnvironment().PublicURL
 	// The email_send worker uses the same sender as the HTTP server; nil
 	// when mail is disabled (component-email-delivery invariant 8).
 	d.MailSender = mailSender

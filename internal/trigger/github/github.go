@@ -758,7 +758,6 @@ type ReviewPublication struct {
 	RequiredEffort         string
 	ModelEnforcement       string
 	History                []ReviewHistoryItem
-	BounceHistory          []string
 	// StatusState is the aggregate state of the current review round: pending,
 	// success, or failure. It is computed from the durable round-completed event
 	// rather than from one panel seat's verdict.
@@ -926,46 +925,119 @@ func upsertReviewComment(ctx context.Context, repo string, pr int, taskID, body 
 	return result.ID, nil
 }
 
+// reviewPublicationBody renders the one review comment of a task for people
+// who read the pull request. It shows the verdict, the summary, the reviewed
+// commit, the reviewer model, and the task link. Requested changes appear only
+// when the verdict asks for them, and earlier reviews fold away below. Queue
+// and session details stay in Conveyor. The first line is the marker that
+// finds the comment again, so a later review edits it in place.
 func reviewPublicationBody(publication ReviewPublication) string {
 	var body strings.Builder
-	fmt.Fprintf(&body, "%stask=%s -->\n## Conveyor factory code review\n\n", reviewPublicationMarkerPrefix, publication.TaskID)
-	fmt.Fprintf(&body, "- Task: `%s`", publication.TaskID)
+	fmt.Fprintf(&body, "%stask=%s -->\n### Conveyor review: %s", reviewPublicationMarkerPrefix, publication.TaskID, reviewVerdictLabel(publication.Verdict))
+	if place := reviewPlace(publication.ReviewRound, publication.ReviewSeat); place != "" {
+		fmt.Fprintf(&body, " (%s)", place)
+	}
+	body.WriteString("\n\n")
+	if summary := strings.TrimSpace(publication.Summary); summary != "" {
+		body.WriteString(summary + "\n\n")
+	}
+	var facts []string
+	if commit := shortCommit(publication.ReviewedCommitSHA); commit != "" {
+		facts = append(facts, "Commit "+inlineCode(commit))
+	}
+	if model := strings.TrimSpace(publication.ReviewerModel); model != "" {
+		facts = append(facts, "Reviewer "+inlineCode(model))
+	}
+	task := inlineCode(publication.TaskID)
 	if publication.TaskLink != "" {
-		fmt.Fprintf(&body, " ([link](%s))", publication.TaskLink)
+		task = "[" + task + "](" + publication.TaskLink + ")"
 	}
-	fmt.Fprintf(&body, "\n- Review work order: `%s`\n- Verdict: **%s**\n- Reason: `%s`\n- Reviewed commit: `%s`\n- Reviewer model: `%s`\n- Independent reviewer session: `%s`\n- Same model as implementer: `%s`\n\n%s", publication.ReviewWorkOrderID, publication.Verdict, publication.ReasonCode, publication.ReviewedCommitSHA, publication.ReviewerModel, publication.ReviewerSession, publication.SameModelAsImplementer, publication.Summary)
-	if publication.ReviewRound > 0 {
-		fmt.Fprintf(&body, "\n- Review round / seat: `%d / %d`\n- Required model: `%s` (`%s`)", publication.ReviewRound, publication.ReviewSeat, publication.RequiredModel, publication.ModelEnforcement)
-		if publication.RequiredEffort != "" {
-			fmt.Fprintf(&body, "\n- Required effort: `%s`", publication.RequiredEffort)
+	facts = append(facts, "Task "+task)
+	body.WriteString(strings.Join(facts, " · "))
+	if publication.Verdict != "approve" && strings.TrimSpace(publication.Feedback) != "" {
+		fmt.Fprintf(&body, "\n\n### Changes requested\n\n%s", strings.TrimSpace(publication.Feedback))
+	}
+	var earlier []ReviewHistoryItem
+	for _, item := range publication.History {
+		if !isCurrentReview(item, publication) {
+			earlier = append(earlier, item)
 		}
 	}
-	if strings.TrimSpace(publication.Feedback) != "" {
-		fmt.Fprintf(&body, "\n\n### Actionable feedback\n\n%s", publication.Feedback)
-	}
-	if len(publication.BounceHistory) != 0 {
-		body.WriteString("\n\n### Bounce history\n")
-		for _, item := range publication.BounceHistory {
-			fmt.Fprintf(&body, "\n- %s", item)
+	if len(earlier) != 0 {
+		fmt.Fprintf(&body, "\n\n<details><summary>Previous review rounds (%d)</summary>\n\n", len(earlier))
+		for _, item := range earlier {
+			place := reviewPlace(item.Round, item.Seat)
+			if place == "" {
+				place = "single review"
+			}
+			fmt.Fprintf(&body, "- **%s**, %s", reviewVerdictLabel(item.Verdict), place)
+			if state := strings.TrimSpace(item.ResolutionState); state != "" {
+				fmt.Fprintf(&body, " (%s)", state)
+			}
+			if summary := strings.TrimSpace(item.Summary); summary != "" {
+				fmt.Fprintf(&body, ": %s", strings.Join(strings.Fields(summary), " "))
+			}
+			if feedback := strings.TrimSpace(item.Feedback); feedback != "" && item.Verdict != "approve" {
+				fmt.Fprintf(&body, "\n\n  %s", strings.ReplaceAll(feedback, "\n", "\n  "))
+			}
+			body.WriteString("\n")
 		}
-	}
-	if len(publication.History) != 0 {
-		body.WriteString("\n\n### Review and resolution history\n")
-		for _, item := range publication.History {
-			round := fmt.Sprintf("round %d", item.Round)
-			if item.Round == 0 {
-				round = "single review"
-			}
-			if item.Seat > 0 {
-				round += fmt.Sprintf(", seat %d", item.Seat)
-			}
-			fmt.Fprintf(&body, "\n- **%s** — %s — `%s` — %s (`%s`)", item.Verdict, round, item.WorkOrderID, item.ResolutionState, item.ReasonCode)
-			if strings.TrimSpace(item.Feedback) != "" {
-				fmt.Fprintf(&body, "\n  - %s", strings.ReplaceAll(strings.TrimSpace(item.Feedback), "\n", "\n  - "))
-			}
-		}
+		body.WriteString("\n</details>")
 	}
 	return body.String()
+}
+
+// isCurrentReview reports whether a history entry is the review that this
+// comment already shows, so the comment never repeats its own feedback.
+func isCurrentReview(item ReviewHistoryItem, publication ReviewPublication) bool {
+	if item.WorkOrderID != "" && publication.ReviewWorkOrderID != "" {
+		return item.WorkOrderID == publication.ReviewWorkOrderID
+	}
+	return item.Round == publication.ReviewRound && item.Seat == publication.ReviewSeat
+}
+
+// reviewVerdictLabel turns a stored verdict into the words a person reads.
+func reviewVerdictLabel(verdict string) string {
+	switch verdict {
+	case "approve":
+		return "Approved"
+	case "changes_requested":
+		return "Changes requested"
+	}
+	words := strings.TrimSpace(strings.ReplaceAll(verdict, "_", " "))
+	if words == "" {
+		return "Unknown"
+	}
+	return strings.ToUpper(words[:1]) + words[1:]
+}
+
+// reviewPlace names the round, and the seat when the round has more than one
+// reviewer.
+func reviewPlace(round, seat int) string {
+	var parts []string
+	if round > 0 {
+		parts = append(parts, fmt.Sprintf("round %d", round))
+	}
+	if seat > 1 {
+		parts = append(parts, fmt.Sprintf("seat %d", seat))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// shortCommit keeps the first eight characters of a commit SHA, which is
+// enough for a person to find the commit on GitHub.
+func shortCommit(sha string) string {
+	sha = strings.TrimSpace(sha)
+	if len(sha) > 8 {
+		return sha[:8]
+	}
+	return sha
+}
+
+// inlineCode puts text in a Markdown code span on one line. A backtick in the
+// text would end the span early, so it becomes an apostrophe.
+func inlineCode(text string) string {
+	return "`" + strings.Join(strings.Fields(strings.ReplaceAll(text, "`", "'")), " ") + "`"
 }
 
 // ListReadyIssues polls a repo for issues carrying the ready label.

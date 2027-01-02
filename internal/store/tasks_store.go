@@ -84,6 +84,12 @@ type TaskFilter struct {
 	// (component-web-task-surfaces invariant 15; req-operator-next-action
 	// AC-6.12). The Board's activity read sets it; GET /v1/reviews does not.
 	ExcludeBlueprintAnchors bool
+	// Stale selects open tasks whose saved document or decision versions no
+	// longer match the committed authority and that had no implementation,
+	// verification, or review claim. It applies before paging and totals. An
+	// unset member is left out of the encoded filter, so a cache scope that
+	// encodes a filter stays the same as before the member existed.
+	Stale bool `json:",omitempty"`
 }
 
 // Active reports whether any predicate would narrow the workspace. Callers that
@@ -91,7 +97,7 @@ type TaskFilter struct {
 func (f TaskFilter) Active() bool {
 	return len(f.States) > 0 || len(f.PlanStates) > 0 || len(f.Repositories) > 0 || f.Assignee != "" || f.Query != "" || !f.UpdatedFrom.IsZero() ||
 		!f.UpdatedTo.IsZero() || !f.CreatedFrom.IsZero() || !f.CreatedTo.IsZero() || len(f.ServesRequirementIDs) > 0 ||
-		len(f.GoverningDesignIDs) > 0 || f.Open || f.ExcludeBlueprintAnchors || f.Crate != "" || f.NoCrate
+		len(f.GoverningDesignIDs) > 0 || f.Open || f.ExcludeBlueprintAnchors || f.Crate != "" || f.NoCrate || f.Stale
 }
 
 // Validate rejects a range no task can satisfy, so an inverted range fails at
@@ -1404,6 +1410,9 @@ func (m *memory) taskMatchesFilterLocked(task core.Task, filter TaskFilter) bool
 		return false
 	}
 	if filter.NoCrate && task.TaskCrateID() != "" {
+		return false
+	}
+	if filter.Stale && !m.taskStaleLocked(task) {
 		return false
 	}
 	if len(filter.Repositories) > 0 && !slices.Contains(filter.Repositories, task.Repo) {

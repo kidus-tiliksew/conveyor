@@ -47,12 +47,19 @@ func (s *Server) taskResponse(w http.ResponseWriter, r *http.Request, task core.
 		writeStoreFailure(w, r, err)
 		return nil, false
 	}
+	stale, staleAtClaim, err := s.taskStaleContext(r.Context(), task.ID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return nil, false
+	}
 	response := struct {
 		core.Task
-		NextAction nextaction.NextAction `json:"next_action"`
-		PlanActs   store.PlanActs        `json:"plan_acts"`
-		Risk       *core.TaskRisk        `json:"risk,omitempty"`
-	}{Task: task, NextAction: action, PlanActs: store.PlanActsFor(task, orders), Risk: risk}
+		NextAction          nextaction.NextAction   `json:"next_action"`
+		PlanActs            store.PlanActs          `json:"plan_acts"`
+		Risk                *core.TaskRisk          `json:"risk,omitempty"`
+		StaleContext        *core.StaleContext      `json:"stale_context,omitempty"`
+		StaleContextAtClaim *core.StaleContextClaim `json:"stale_context_at_claim,omitempty"`
+	}{Task: task, NextAction: action, PlanActs: store.PlanActsForStale(task, orders, stale != nil), Risk: risk, StaleContext: stale, StaleContextAtClaim: staleAtClaim}
 	if err := s.nameTaskCrates(r.Context(), &response); err != nil {
 		writeStoreFailure(w, r, err)
 		return nil, false
@@ -104,13 +111,22 @@ func (s *Server) writeTasks(w http.ResponseWriter, r *http.Request, page store.T
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+	staleByTask, err := s.staleContextByTask(r.Context(), tasks)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	rows := make([]struct {
 		core.Task
-		NextAction nextaction.Compact `json:"next_action"`
-		Risk       *core.TaskRisk     `json:"risk,omitempty"`
+		NextAction   nextaction.Compact `json:"next_action"`
+		Risk         *core.TaskRisk     `json:"risk,omitempty"`
+		StaleContext *core.StaleContext `json:"stale_context,omitempty"`
 	}, len(tasks))
 	for i, task := range tasks {
 		rows[i].Task = task
+		if stale, ok := staleByTask[task.ID]; ok {
+			rows[i].StaleContext = &stale
+		}
 		rows[i].NextAction = nextaction.CompactFrom(projected[task.ID])
 		if rows[i].NextAction.Deadline != nil {
 			memoHorizon(r.Context(), *rows[i].NextAction.Deadline)

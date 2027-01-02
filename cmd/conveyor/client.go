@@ -143,6 +143,8 @@ type taskListPage struct {
 	Tasks    []core.Task
 	Total    int
 	HasTotal bool
+	// Stale holds the stale context of each listed task that has one.
+	Stale map[string]core.StaleContext
 }
 
 // listTaskPage reads one page of GET /v1/tasks under the shared filter family
@@ -159,6 +161,19 @@ func (c *client) listTaskPage(query url.Values) (taskListPage, error) {
 	var page taskListPage
 	if err = json.Unmarshal(body, &page.Tasks); err != nil {
 		return taskListPage{}, err
+	}
+	var stale []struct {
+		ID           string             `json:"id"`
+		StaleContext *core.StaleContext `json:"stale_context"`
+	}
+	if err = json.Unmarshal(body, &stale); err != nil {
+		return taskListPage{}, err
+	}
+	page.Stale = map[string]core.StaleContext{}
+	for _, row := range stale {
+		if row.StaleContext != nil {
+			page.Stale[row.ID] = *row.StaleContext
+		}
 	}
 	if raw := header.Get("X-Conveyor-Total"); raw != "" {
 		if page.Total, err = strconv.Atoi(raw); err != nil {
@@ -217,6 +232,18 @@ func (c *client) getTaskWithRisk(id string) (core.Task, *core.TaskRisk, error) {
 	}
 	err := c.do(http.MethodGet, "/v1/tasks/"+id, nil, &read)
 	return read.Task, read.Risk, err
+}
+
+// getTaskWithRiskAndStale is getTaskWithRisk that also keeps the task's stale
+// context from the same read.
+func (c *client) getTaskWithRiskAndStale(id string) (core.Task, *core.TaskRisk, staleRead, error) {
+	var read struct {
+		core.Task
+		Risk *core.TaskRisk `json:"risk"`
+		staleRead
+	}
+	err := c.do(http.MethodGet, "/v1/tasks/"+id, nil, &read)
+	return read.Task, read.Risk, read.staleRead, err
 }
 
 type attachBranchError struct {

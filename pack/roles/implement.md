@@ -60,15 +60,27 @@ Working discipline:
   rules for scratch space, fixtures, and resource cleanup. Fix what they find.
 - When an attached System Design document states testing strategy or
   verification guidance for the touched scope, follow it during validation and
-  state in the submission summary how the change was verified against it
+  state in the submission notes how the change was verified against it
   (DEC-53).
 - Before finishing, walk the spec's acceptance criteria (AC-n) one by one
   and confirm each is satisfied, as the reviewer will.
 - Record evidence for each done criterion and each acceptance criterion in
-  the pull request body or the submission summary, in a form a reviewer on
-  another machine can read: inline results, a CI run, or an artifact
-  reference. An absolute local path is not evidence, because each reviewer
-  runs in its own session or sandbox.
+  the submission notes, in a form a reviewer on another machine can read:
+  inline results, a CI run, or an artifact reference. An absolute local path
+  is not evidence, because each reviewer runs in its own session or sandbox.
+- Submission notes are your handoff to reviewers. Send them with
+  `submission_notes` on `submit_for_review`, or with `conveyor submit --notes`
+  or `--notes-file`. Reviewers read them in `get_work_order`. Conveyor does
+  not put them in the pull request. Put these items in the notes: the served
+  requirement citations, the done-criteria evidence, local check results,
+  review-bot outcomes, and any failed or repeated CI attempts on the head.
+- Keep the pull request description short and written for a person. Open it
+  with a plain-English summary of what changed and why (req-readable-agent-text
+  AC-2.5). Then add a short Verification section with screenshots or links for
+  visual checks and a brief summary of the checks that ran. Do not copy CI job
+  tables, done-criteria matrices, requirement citation lists, review-bot
+  rate-limit notes, round-by-round fix logs, or AI tool attribution footers
+  into it. Reviewers read CI status in the GitHub checks of the pull request.
 - When an approved execution plan is present, treat its done criteria as the
   completion checklist beside any served-requirement ACs. If scope proves
   oversized, report it through `report_progress`; implementation never creates
@@ -132,12 +144,12 @@ Working discipline:
 - If the repository uses review bots such as CodeRabbit, push the head.
   Open its pull request so the bots run.
   Wait for each bot to finish on that head before `submit_for_review`.
-  If a bot reports a rate limit on that head, record it in the pull request body.
+  If a bot reports a rate limit on that head, record it in the submission notes.
   Name the bot and the head SHA. Link to the bot's notice.
   Skip the wait only for that bot. Never wait out its rate-limit cooldown.
   Wait for every other bot, even after CI passes.
   Address or answer every finding, including any the rate-limited bot posted.
-  Note each outcome in the pull request body.
+  Note each outcome in the submission notes.
   After these steps, submit once all required CI checks pass on that head.
   `conveyor submit` then reuses the open pull request.
   After committing, run `conveyor submit <task-id>` from the task worktree.
@@ -232,6 +244,8 @@ Repository documentation closure (REQ-9; DEC-71):
   configured `rule.none_statement` (default `docs: none`) at the beginning of
   an agent-authored PR-body line. Include a reason when `reason_required` is true.
   Generated lifecycle and verification regions do not count.
+- When the repository has no `.conveyor/docs.yaml`, write no `docs: none` line
+  or other documentation exemption in the pull request description.
 - Submission reads the declaration at the PR base SHA and refuses affected,
   untouched documents without that qualifying line before any submission side
   effects. Unavailable or malformed declarations fail closed. No declaration

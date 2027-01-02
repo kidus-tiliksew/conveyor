@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -13,37 +15,127 @@ import (
 )
 
 const (
-	maxReferenceDocumentBytes     = 2 << 20
+	maxReferenceDocumentBytes     = core.MaxReferenceDocumentBytes
 	maxReferenceMultipartOverhead = 64 << 10
 	maxReferenceUploadBytes       = maxReferenceDocumentBytes + maxReferenceMultipartOverhead
 )
 
-func referenceUpload(w http.ResponseWriter, r *http.Request) (string, string, string, []byte, error) {
+// referencePublication is one reference document write, whichever client sent
+// it. Name selects a create and DocumentID selects a new version of that
+// document. BaseVersion, when positive, is the version the writer read, and
+// the store appends only onto that exact version.
+type referencePublication struct {
+	Name        string
+	DocumentID  string
+	BaseVersion int
+	Filename    string
+	ContentType string
+	Content     []byte
+}
+
+// referencePublished is the stored result of one publication.
+type referencePublished struct {
+	Document core.ReferenceDocument
+	Version  core.ReferenceDocumentVersion
+	Created  bool
+}
+
+// referenceInputError is a publication that the caller must correct. Its text
+// is safe to show, because it names only the caller's own input.
+type referenceInputError struct{ err error }
+
+func (e referenceInputError) Error() string { return e.err.Error() }
+func (e referenceInputError) Unwrap() error { return e.err }
+
+// publishReferenceDocument is the one write path for reference documents. REST
+// and MCP both call it, so the byte limit, Markdown checks, name rule, and
+// predecessor check cannot drift apart between clients. The workspace and the
+// actor come from ctx, never from the publication.
+func (s *Server) publishReferenceDocument(ctx context.Context, publication referencePublication) (referencePublished, error) {
+	if err := core.CheckReferenceDocumentSize(publication.Content); err != nil {
+		return referencePublished{}, err
+	}
+	markdown, err := core.NormalizeReferenceMarkdown(publication.Filename, publication.ContentType, publication.Content)
+	if err != nil {
+		return referencePublished{}, referenceInputError{err}
+	}
+	version := core.ReferenceDocumentVersion{Filename: publication.Filename, ContentType: publication.ContentType, Content: markdown}
+	if publication.DocumentID == "" {
+		name := strings.TrimSpace(publication.Name)
+		if err = core.ValidateReferenceDocumentName(name); err != nil {
+			return referencePublished{}, referenceInputError{err}
+		}
+		document, first, createErr := s.Store.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: "ref-" + core.NewTaskID(), Name: name}, version)
+		if createErr != nil {
+			return referencePublished{}, createErr
+		}
+		return referencePublished{Document: document, Version: first, Created: true}, nil
+	}
+	if publication.BaseVersion < 0 {
+		return referencePublished{}, referenceInputError{errors.New("base_version must be a positive version number")}
+	}
+	version.SupersedesVersion = publication.BaseVersion
+	next, err := s.Store.SupersedeReferenceDocument(ctx, publication.DocumentID, version)
+	if err != nil {
+		return referencePublished{}, err
+	}
+	return referencePublished{Document: core.ReferenceDocument{ID: next.DocumentID, Workspace: next.Workspace, CurrentVersion: next.Version}, Version: next}, nil
+}
+
+// referenceUpload reads one multipart reference document write: the file, the
+// create-only name, the optional predecessor, and the optional claim pair.
+func referenceUpload(w http.ResponseWriter, r *http.Request) (referencePublication, namedClaim, error) {
 	// Keep every accepted request in memory while parsing. The body cap leaves
 	// bounded room for multipart headers and fields above the file limit, and
 	// matching it here prevents oversized file parts from spilling to disk.
 	if err := parseWholeFormToLimit(w, r, maxReferenceUploadBytes, maxReferenceUploadBytes); err != nil {
-		return "", "", "", nil, err
+		return referencePublication{}, namedClaim{}, err
 	}
 	defer r.MultipartForm.RemoveAll()
+	claim, err := formNamedClaim(r)
+	if err != nil {
+		return referencePublication{}, namedClaim{}, referenceInputError{err}
+	}
+	base, err := formBaseVersion(r)
+	if err != nil {
+		return referencePublication{}, namedClaim{}, referenceInputError{err}
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		return "", "", "", nil, err
+		return referencePublication{}, namedClaim{}, err
 	}
 	defer file.Close()
 	content, err := io.ReadAll(io.LimitReader(file, maxReferenceDocumentBytes+1))
 	if err != nil {
-		return "", "", "", nil, err
+		return referencePublication{}, namedClaim{}, err
 	}
-	if len(content) > maxReferenceDocumentBytes {
-		return "", "", "", nil, errors.New("reference document exceeds 2 MiB")
+	if err = core.CheckReferenceDocumentSize(content); err != nil {
+		return referencePublication{}, namedClaim{}, err
 	}
-	contentType := header.Header.Get("Content-Type")
-	markdown, err := core.NormalizeReferenceMarkdown(header.Filename, contentType, content)
-	if err != nil {
-		return "", "", "", nil, err
+	return referencePublication{
+		Name:        r.FormValue("name"),
+		BaseVersion: base,
+		Filename:    header.Filename,
+		ContentType: header.Header.Get("Content-Type"),
+		Content:     content,
+	}, claim, nil
+}
+
+// formBaseVersion reads the optional base_version field. It must appear at
+// most once and hold a positive whole number.
+func formBaseVersion(r *http.Request) (int, error) {
+	values := r.MultipartForm.Value["base_version"]
+	if len(values) == 0 {
+		return 0, nil
 	}
-	return strings.TrimSpace(r.FormValue("name")), header.Filename, contentType, []byte(markdown), nil
+	if len(values) > 1 {
+		return 0, errors.New("base_version must be sent once")
+	}
+	base, err := strconv.Atoi(strings.TrimSpace(values[0]))
+	if err != nil || base < 1 {
+		return 0, errors.New("base_version must be a positive version number")
+	}
+	return base, nil
 }
 
 const includeDeletedParameter = "include_deleted"
@@ -123,38 +215,44 @@ func (s *Server) listReferenceDocumentVersions(w http.ResponseWriter, r *http.Re
 	writeCorpusPage(w, r, page, versions, total, err)
 }
 func (s *Server) createReferenceDocument(w http.ResponseWriter, r *http.Request) {
-	name, filename, contentType, content, err := referenceUpload(w, r)
+	publication, claim, err := referenceUpload(w, r)
 	if err != nil {
 		writeReferenceUploadError(w, err)
 		return
 	}
-	if err = core.ValidateReferenceDocumentName(name); err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-	document, version, err := s.Store.CreateReferenceDocument(r.Context(), core.ReferenceDocument{ID: "ref-" + core.NewTaskID(), Name: name}, core.ReferenceDocumentVersion{Filename: filename, ContentType: contentType, Content: string(content)})
+	publication.DocumentID, publication.BaseVersion = "", 0
+	published, err := s.publishReferenceDocumentOutsideClaim(r.Context(), claim, publication)
 	if err != nil {
-		if isReferenceDocumentNameConflict(err) {
-			http.Error(w, "a reference document with that name already exists", http.StatusConflict)
-			return
-		}
-		writeStoreError(w, err)
+		writeReferencePublishError(w, err)
 		return
 	}
-	writeJSON(w, 201, map[string]any{"document": document, "version": version})
+	writeJSON(w, 201, map[string]any{"document": published.Document, "version": published.Version})
 }
 func (s *Server) supersedeReferenceDocument(w http.ResponseWriter, r *http.Request) {
-	_, filename, contentType, content, err := referenceUpload(w, r)
+	publication, claim, err := referenceUpload(w, r)
 	if err != nil {
 		writeReferenceUploadError(w, err)
 		return
 	}
-	version, err := s.Store.SupersedeReferenceDocument(r.Context(), chi.URLParam(r, "id"), core.ReferenceDocumentVersion{Filename: filename, ContentType: contentType, Content: string(content)})
+	// The route names the document, so the create-only name field is ignored
+	// here as it always was.
+	publication.Name, publication.DocumentID = "", chi.URLParam(r, "id")
+	published, err := s.publishReferenceDocumentOutsideClaim(r.Context(), claim, publication)
 	if err != nil {
-		writeStoreError(w, err)
+		writeReferencePublishError(w, err)
 		return
 	}
-	writeJSON(w, 201, version)
+	writeJSON(w, 201, published.Version)
+}
+
+// publishReferenceDocumentOutsideClaim refuses a write that names a live work
+// order claim before it publishes. Work orders implement settled authority, so
+// a session that holds one must never change the workspace's reference text.
+func (s *Server) publishReferenceDocumentOutsideClaim(ctx context.Context, claim namedClaim, publication referencePublication) (referencePublished, error) {
+	if err := s.refuseNamedLiveClaim(ctx, claim); err != nil {
+		return referencePublished{}, err
+	}
+	return s.publishReferenceDocument(ctx, publication)
 }
 
 func writeReferenceUploadError(w http.ResponseWriter, err error) {
@@ -162,12 +260,36 @@ func writeReferenceUploadError(w http.ResponseWriter, err error) {
 		writeBodyTooLarge(w)
 		return
 	}
-	if strings.Contains(err.Error(), "exceeds 2 MiB") {
+	if errors.Is(err, core.ErrReferenceDocumentTooLarge) {
 		http.Error(w, "reference document exceeds 2 MiB or form is invalid", http.StatusRequestEntityTooLarge)
 		return
 	}
 	http.Error(w, err.Error(), http.StatusBadRequest)
 }
+
+// writeReferencePublishError answers a refused or failed publication. A store
+// failure answers generic text, so no driver detail reaches the caller.
+func writeReferencePublishError(w http.ResponseWriter, err error) {
+	var input referenceInputError
+	switch {
+	case writeTypedRefusal(w, err, http.StatusForbidden):
+	case errors.Is(err, core.ErrReferenceDocumentTooLarge):
+		writeReferenceUploadError(w, err)
+	case errors.As(err, &input):
+		http.Error(w, input.Error(), http.StatusBadRequest)
+	case isReferenceDocumentNameConflict(err):
+		http.Error(w, "a reference document with that name already exists", http.StatusConflict)
+	case errors.Is(err, store.ErrReferenceDocumentVersionConflict):
+		http.Error(w, referenceVersionConflictText, http.StatusConflict)
+	default:
+		writeStoreError(w, err)
+	}
+}
+
+// referenceVersionConflictText is the answer when the named predecessor is no
+// longer the current version. It carries no version numbers, so it reads the
+// same from every client.
+const referenceVersionConflictText = "the reference document has a newer version than base_version; read the current version and revise from it"
 
 func isReferenceDocumentNameConflict(err error) bool {
 	return errors.Is(err, store.ErrReferenceDocumentNameConflict)

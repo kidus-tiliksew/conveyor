@@ -98,6 +98,7 @@ func newRootCmd() *cobra.Command {
 		taskCmd(),
 		crateCmd(),
 		planCmd(),
+		referenceCmd(),
 		confirmCmd(),
 		dismissCmd(),
 		decisionCmd(),
@@ -395,13 +396,15 @@ func taskCmd() *cobra.Command {
 
 	var listStates []string
 	var listLimit, listOffset int
+	var listStale bool
 	listCmd := &cobra.Command{
 		Use: "list", Short: "List tasks, newest first, one page at a time",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runTaskList(newClient(), cmd.OutOrStdout(), cmd.ErrOrStderr(), listStates, listLimit, listOffset, cmd.Flags().Changed("limit"), cmd.Flags().Changed("offset"))
+			return runTaskListFiltered(newClient(), cmd.OutOrStdout(), cmd.ErrOrStderr(), listStates, listStale, listLimit, listOffset, cmd.Flags().Changed("limit"), cmd.Flags().Changed("offset"))
 		},
 	}
 	listCmd.Flags().StringSliceVar(&listStates, "state", nil, "task state to list (repeatable)")
+	listCmd.Flags().BoolVar(&listStale, "stale", false, "list only open tasks whose saved documents or decisions changed before any claim")
 	listCmd.Flags().IntVar(&listLimit, "limit", 0, "rows per page, 1 to 200 (server default 100)")
 	listCmd.Flags().IntVar(&listOffset, "offset", 0, "rows to skip; requires --limit")
 
@@ -421,7 +424,7 @@ func taskCmd() *cobra.Command {
 		Long: "Show a task and its jobs as JSON. The usage object holds token totals by source. provider holds the counts from the model provider. self_reported holds the counts that agents report about themselves. The totals cover only counts whose source is known. A total shows cost_usd only when the cost of every job of that source is known.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient()
-			t, risk, err := c.getTaskWithRisk(args[0])
+			t, risk, stale, err := c.getTaskWithRiskAndStale(args[0])
 			if err != nil {
 				return err
 			}
@@ -436,6 +439,12 @@ func taskCmd() *cobra.Command {
 			result := map[string]any{"task": t, "jobs": jobs, "usage": core.SumTaskJobUsage(jobs, orders)}
 			if risk != nil {
 				result["risk"] = risk
+			}
+			if stale.StaleContext != nil {
+				result["stale_context"] = stale.StaleContext
+			}
+			if stale.StaleContextAtClaim != nil {
+				result["stale_context_at_claim"] = stale.StaleContextAtClaim
 			}
 			if spec, specErr := c.getLatestSpec(args[0]); specErr == nil {
 				result["spec"] = spec
@@ -452,6 +461,9 @@ func taskCmd() *cobra.Command {
 			for _, line := range riskOrderLines(risk) {
 				fmt.Fprintln(cmd.ErrOrStderr(), line)
 			}
+			for _, line := range staleSummaryLines(args[0], stale) {
+				fmt.Fprintln(cmd.ErrOrStderr(), line)
+			}
 			if t.SupersededBy != "" {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Started over as %s\n", t.SupersededBy)
 			}
@@ -466,6 +478,7 @@ func taskCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(newCmd, listCmd, eventsCmd, showCmd,
+		taskAckStaleCmd(),
 		taskWaitCmd(),
 		taskStatusCmd(),
 		taskRecoverCmd(),
@@ -957,6 +970,12 @@ func runTaskRestart(cmd *cobra.Command, c *client, request core.TaskStartOverReq
 // and page the operator asked for and names the range it printed when more
 // rows match (component-http-api, Task list read).
 func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offset int, limitSet, offsetSet bool) error {
+	return runTaskListFiltered(c, out, errOut, states, false, limit, offset, limitSet, offsetSet)
+}
+
+// runTaskListFiltered is runTaskList with the stale filter. A stale page adds
+// a column that counts each task's changed saved versions.
+func runTaskListFiltered(c *client, out, errOut io.Writer, states []string, stale bool, limit, offset int, limitSet, offsetSet bool) error {
 	if offsetSet && !limitSet {
 		return fmt.Errorf("--offset requires --limit")
 	}
@@ -965,6 +984,9 @@ func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offse
 		if state = strings.TrimSpace(state); state != "" {
 			query.Add("state", state)
 		}
+	}
+	if stale {
+		query.Set("stale", "true")
 	}
 	if limitSet {
 		query.Set("limit", strconv.Itoa(limit))
@@ -977,9 +999,16 @@ func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offse
 		return err
 	}
 	tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATE\tREPO\tSOURCE\tTITLE")
-	for _, t := range page.Tasks {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.State, t.Repo, t.Source, t.Title)
+	if stale {
+		fmt.Fprintln(tw, "ID\tSTATE\tREPO\tCHANGES\tTITLE")
+		for _, t := range page.Tasks {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", t.ID, t.State, t.Repo, len(page.Stale[t.ID].Changes), t.Title)
+		}
+	} else {
+		fmt.Fprintln(tw, "ID\tSTATE\tREPO\tSOURCE\tTITLE")
+		for _, t := range page.Tasks {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.State, t.Repo, t.Source, t.Title)
+		}
 	}
 	if err = tw.Flush(); err != nil {
 		return err

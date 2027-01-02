@@ -152,6 +152,9 @@ func resolvePlanDropTargets(draft *PlanDraft, itemIDs []string) ([]planDropTarge
 
 	if len(itemIDs) > 0 {
 		for _, id := range planUnique(itemIDs) {
+			if strings.HasPrefix(id, planReferenceIDPrefix) {
+				return nil, fmt.Errorf("plan drop: %s is a reference item; drop never removes a published reference document, so delete the item file yourself", id)
+			}
 			items := draft.Item(id)
 			if len(items) > 1 {
 				return nil, fmt.Errorf("plan drop: %s is defined by more than one file", id)

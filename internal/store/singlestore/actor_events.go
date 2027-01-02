@@ -53,6 +53,11 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	if err = noteTaskEventActivity(ctx, tx, e.TaskID, e.At, id); err != nil {
 		return 0, err
 	}
+	// The saved versions of a task change in the transaction that records the
+	// event which brings them.
+	if err = applyStaleContextEventTx(ctx, tx, documentWorkspace(ctx), e, false); err != nil {
+		return 0, fmt.Errorf("save stale-context versions for %q: %w", e.Kind, err)
+	}
 	return id, nil
 }
 

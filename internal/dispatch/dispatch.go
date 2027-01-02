@@ -102,6 +102,10 @@ type Dispatcher struct {
 	// caller that replaces it alone does not pair it with GitHub's file list.
 	defaultChangedPaths, defaultChangedFiles uintptr
 	ReviewComparisonChangedPaths             func(context.Context, *config.Config, core.Task, string, string) ([]string, error)
+	// PublicURL is the deployment's public dashboard origin. Review comments
+	// link to the task page under it, and go without that link when it is
+	// empty or unusable.
+	PublicURL string
 	// MailSender is the process's one outbound mail sender, which the
 	// email_send worker uses. Nil means mail is disabled, and the worker
 	// completes each job without a send (component-email-delivery
