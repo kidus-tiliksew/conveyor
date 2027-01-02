@@ -977,12 +977,8 @@ func TestAgentRolesRequireSafeRepositoryValidation(t *testing.T) {
 	}
 }
 
-// The reviewer requires retained manifest and complete-log references only for
-// gates the repository assigns to local runs; a CI-assigned gate's evidence is
-// the exact-head CI record (DEC-108). Unresolvable evidence is reported apart
-// from code defects, and repository review-bot findings are read. A recorded
-// review-bot rate limit stands in for the bot's review, because a missing bot
-// review is not a critical or major finding.
+// Reviewers distinguish missing evidence from code defects. A rate limit
+// accounts for one absent bot review, not another bot's review or a CI check.
 func TestReviewRoleScopesEvidenceToGateAssignment(t *testing.T) {
 	role, err := (Loader{Dir: filepath.Join("..", "..", "pack")}).Role(core.StageReview)
 	if err != nil {
@@ -997,9 +993,11 @@ func TestReviewRoleScopesEvidenceToGateAssignment(t *testing.T) {
 		"Do not require local manifest or complete-log references for that gate",
 		"state in the verdict that the evidence is unresolvable and why, separately from any code defect",
 		"such as CodeRabbit or a repository review bot, read their findings on the pull request at the reviewed head",
-		"When the pull request body records that a review bot reported a rate limit on the reviewed head, accept that record in place of the bot's review.",
-		"A missing bot review is never a reason to request changes.",
-		"The required CI checks and any findings that the bot posted still apply.",
+		"Check the pull request body for a bot's rate limit on the reviewed head.",
+		"Accept that record in place of that bot's review only.",
+		"Do not request changes just because that bot's review is absent.",
+		"The record does not cover another bot or another head.",
+		"All posted findings and required CI checks still apply.",
 	} {
 		if !strings.Contains(normalized, required) {
 			t.Errorf("review role is missing %q", required)
@@ -1008,12 +1006,13 @@ func TestReviewRoleScopesEvidenceToGateAssignment(t *testing.T) {
 	if strings.Contains(normalized, "For every claimed mandatory run, require") {
 		t.Error("review role still requires retained manifests for every claimed mandatory run")
 	}
+	if strings.Contains(normalized, "A missing bot review is never a reason to request changes.") {
+		t.Error("review role excuses a missing review without a rate-limit record")
+	}
 }
 
-// The implementer records reviewer-readable evidence for every criterion and
-// settles repository review-bot findings on the exact head before submission.
-// A review bot's rate-limit cooldown can last over an hour, so the implementer
-// records the rate limit and submits once CI passes instead of sleeping.
+// CI can finish before a second bot posts findings. A rate limit from the
+// first bot must not shorten the wait for the second.
 func TestImplementRoleRequiresPortableEvidenceAndReviewBotOutcomes(t *testing.T) {
 	role, err := (Loader{Dir: filepath.Join("..", "..", "pack")}).Role(core.StageImplement)
 	if err != nil {
@@ -1023,17 +1022,21 @@ func TestImplementRoleRequiresPortableEvidenceAndReviewBotOutcomes(t *testing.T)
 	for _, required := range []string{
 		"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference.",
 		"An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
-		"such as CodeRabbit or a repository review bot, wait for their findings on the exact head before `submit_for_review`",
-		"address or answer each finding, and note each outcome in the pull request body",
-		"Wait for those findings only while the required CI checks run.",
-		"Never sleep to wait out a review bot's rate-limit cooldown.",
-		"When a review bot reports a rate limit on the head, record the rate limit in the pull request body: name the bot and the head SHA, and link the bot's notice.",
-		"Then submit once the required CI checks pass.",
-		"Still address or answer each finding that a bot posted before CI finished.",
+		"Wait for each bot to finish on that head before `submit_for_review`.",
+		"If a bot reports a rate limit on that head, record it in the pull request body.",
+		"Name the bot and the head SHA. Link to the bot's notice.",
+		"Skip the wait only for that bot. Never wait out its rate-limit cooldown.",
+		"Wait for every other bot, even after CI passes.",
+		"Address or answer every finding, including any the rate-limited bot posted.",
+		"Note each outcome in the pull request body.",
+		"After these steps, submit once all required CI checks pass on that head.",
 	} {
 		if !strings.Contains(normalized, required) {
 			t.Errorf("implement role is missing %q", required)
 		}
+	}
+	if strings.Contains(normalized, "only while the required CI checks run") {
+		t.Error("implement role cuts off normal bot reviews when CI ends")
 	}
 }
 

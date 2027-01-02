@@ -3211,10 +3211,8 @@ func TestExecutionPlaybooksShipOutOfBandGateRules(t *testing.T) {
 	}
 }
 
-// The execution loop maps evidence a reviewer elsewhere can read, answers
-// repository review bots without sleeping through a rate-limit cooldown,
-// merges the base as a merge commit, releases a seat that cannot finish, and
-// checks out verification orders (component-cli-onboarding; DEC-10; DEC-11).
+// Installed copies must preserve the evidence and handoff rules, including
+// the wait for a slow bot when another bot reports a rate limit.
 func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -3227,13 +3225,17 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 		"conveyor-work/conveyor-work.md": {
 			"Map every approved-plan done criterion and every served acceptance criterion to its evidence in the pull request body",
 			"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference. An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
-			"When the repository runs automated pull-request reviewers",
-			"Address or answer each finding, and record each outcome in the pull request body",
-			"Wait for review-bot findings only while the required CI checks run. Never sleep to wait out a review bot's rate-limit cooldown.",
-			"Record the rate limit in the pull request body. Name the bot and the head SHA, and link the bot's notice.",
-			"Address or answer each finding that a bot posted before CI finished.",
-			"Run `conveyor submit <task-id>` once the required CI checks pass on that head.",
-			"A reviewer accepts a recorded rate limit in place of the bot's review. A missing bot review is never a reason to request changes.",
+			"Wait for each bot to finish on that head, even if CI passes first.",
+			"If a bot reports a rate limit on that head, record it in the pull request body.",
+			"Name the bot and the head SHA. Link to the bot's notice.",
+			"Skip the wait only for that bot. Never wait out its rate-limit cooldown.",
+			"Wait for every other bot, even after CI passes.",
+			"Address or answer every finding, including any the rate-limited bot posted.",
+			"Record each outcome in the pull request body.",
+			"Run `conveyor submit <task-id>` once all required CI checks pass on that head.",
+			"A reviewer accepts a recorded rate limit only for the named bot on the reviewed head.",
+			"The reviewer does not ask for changes just because that bot's review is absent.",
+			"All posted findings and required CI checks still apply.",
 			"Never push to the task branch after submission outside a successor order",
 			"merge `origin/<base>` into the task branch as a merge commit",
 			"A merge-conflict order directs the same merge",
@@ -3251,6 +3253,8 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 	}
 	forbidden := map[string][]string{
 		"conveyor-work/conveyor-work.md": {
+			"only while the required CI checks run",
+			"A missing bot review is never a reason to request changes.",
 			"internal/core.DefaultWorkOrderClaimLease",
 			"## Coordinate a bounded queue without changing its policy",
 			"Duplicate reply:",
