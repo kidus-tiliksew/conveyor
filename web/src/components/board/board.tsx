@@ -23,6 +23,7 @@ import { BoardColumn } from './board-column'
 import { type BoardSearch, boardSearchFilter } from './board-search'
 import { BoardToolbar } from './board-toolbar'
 import { startLayoutWorker } from './map/layout-worker'
+import { useColdSheetHold } from './use-cold-sheet-hold'
 
 // The map's graph libraries load with the view, never with the Board (DEC-76).
 // Asking for the map's chunk also starts the ELK worker, so it compiles while
@@ -136,7 +137,9 @@ function Kanban() {
   // A range no task can satisfy is a half-typed date; the filter says so in
   // place rather than emptying the board behind a request the server refuses.
   const rangeError = taskFilterRangeError(filter)
-  const board = useBoardLanes(params, !rangeError && !arrivalKey)
+  // A link that opens a task sheet over this Board loads the task first.
+  const held = useColdSheetHold()
+  const board = useBoardLanes(params, !rangeError && !arrivalKey, held)
   const { data, isFetching, error, refetch } = board
   // With nothing loaded, empty lanes would claim the board has no work.
   const loadFailed = error != null && !data

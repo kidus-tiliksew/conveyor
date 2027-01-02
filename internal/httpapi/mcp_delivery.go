@@ -31,6 +31,7 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		DisputeEscalation      json.RawMessage `json:"dispute_escalation"`
 		DisputeRationale       string          `json:"dispute_rationale"`
 		FactoryDecisions       json.RawMessage `json:"factory_decisions"`
+		SubmissionNotes        json.RawMessage `json:"submission_notes"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		writeBodyDecodeError(w, err)
@@ -93,6 +94,22 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.DisputeRationale != "" {
 		args["dispute_rationale"] = request.DisputeRationale
+	}
+	// A present submission_notes passes unchanged to the shared parser, which
+	// refuses a non-string value and oversized or malformed notes.
+	if request.SubmissionNotes != nil {
+		// The raw bytes are checked before decoding, which would turn
+		// invalid UTF-8 into U+FFFD and hide it from the notes check.
+		if err := submissionNotesLiteralRefusal(request.SubmissionNotes); err != nil {
+			writeWorkOrderToolError(w, r, invalidToolArgument(err))
+			return
+		}
+		value, err := submitReviewSeatsValue(request.SubmissionNotes)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args["submission_notes"] = value
 	}
 	result, err := s.callMCPTool(r, "submit_for_review", args)
 	if err != nil {

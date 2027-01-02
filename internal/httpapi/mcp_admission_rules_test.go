@@ -102,6 +102,7 @@ var f41292Capabilities = map[string]core.Capability{
 	"set_assignee":        core.CapabilitySetAssignee,
 	"add_task_dependency": core.CapabilityOperateGates,
 	"attach_task_branch":  core.CapabilityOperateGates,
+	"edit_task":           core.CapabilityOperateGates,
 
 	"get_forum_thread":     core.CapabilityViewWorkspace,
 	"list_forum_threads":   core.CapabilityViewWorkspace,

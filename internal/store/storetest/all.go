@@ -495,6 +495,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("AnsweredStopClock", func(t *testing.T) { runAnsweredStopClock(t, factory) })
 	run("OperatorRecoveryTargets", func(t *testing.T) { runOperatorRecoveryTargets(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
+	run("TaskEdit", func(t *testing.T) { runTaskEditConformance(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
 	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, taskMapRepos())) })
 	run("TaskMapFinishedBound", func(t *testing.T) { RunTaskMapFinishedBound(t, factory) })
