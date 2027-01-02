@@ -402,6 +402,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == staleContextMigrationVersion {
+			if err := s.migrateStaleContext(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == feedbackAutoFixMigrationVersion {
 			if err := s.migrateFeedbackAutoFix(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)

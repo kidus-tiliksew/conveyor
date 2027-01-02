@@ -191,11 +191,21 @@ func PlanPlanStateChange(task core.Task, orders []core.WorkOrder, to core.PlanSt
 // command applies; before triage finishes, triage's proceed enters the gate
 // (req-task-plan-state AC-3.2; DEC-125(6)).
 func PlanAttachPlan(task core.Task, orders []core.WorkOrder) (PlanStateEffects, error) {
+	return PlanAttachStalePlan(task, orders, false)
+}
+
+// PlanAttachStalePlan is PlanAttachPlan for a task whose stale flag the
+// backend read in the same transaction. A stale task with a completed plan
+// also takes a replacement plan, which is the one way besides updating its
+// saved versions that a person clears the flag. Every other predicate and
+// effect stays as PlanAttachPlan states it.
+func PlanAttachStalePlan(task core.Task, orders []core.WorkOrder, stale bool) (PlanStateEffects, error) {
 	effects := PlanStateEffects{From: task.PlanState, To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanAttached, CancelWorkOrderIDs: []string{}}
 	if core.TaskTerminal(task.State) {
 		return effects, planActRefusal("terminal task %s cannot take a plan", task.ID)
 	}
-	if task.PlanState != core.PlanNotRequired && task.PlanState != core.PlanNeeded {
+	replacement := stale && task.PlanState == core.PlanCompleted
+	if task.PlanState != core.PlanNotRequired && task.PlanState != core.PlanNeeded && !replacement {
 		return effects, planActRefusal("task %s plan_state %s cannot take a plan; it must be %s or %s", task.ID, task.PlanState, core.PlanNotRequired, core.PlanNeeded)
 	}
 	if task.NextStage != core.StageTriage && task.NextStage != core.StageSpec && task.NextStage != core.StageImplement {
@@ -446,7 +456,7 @@ func (m *memory) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLe
 			orders = append(orders, order)
 		}
 	}
-	effects, err := PlanAttachPlan(task, orders)
+	effects, err := PlanAttachStalePlan(task, orders, task.PlanState == core.PlanCompleted && m.taskStaleLocked(task))
 	if err != nil {
 		return AttachPlanResult{}, err
 	}

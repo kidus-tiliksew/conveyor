@@ -1,0 +1,567 @@
+package singlestore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
+)
+
+// staleContextMigrationVersion creates the saved-version tables. Go then
+// replays each open task's recorded events into them.
+const staleContextMigrationVersion = 89
+
+type staleQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func staleInList(values []string) (string, []any) {
+	marks := make([]string, len(values))
+	args := make([]any, len(values))
+	for i, value := range values {
+		marks[i], args[i] = "?", value
+	}
+	return strings.Join(marks, ","), args
+}
+
+func staleDecisionLookup(ctx context.Context, q staleQueryer, workspaceID string) store.StaleDecisionLookup {
+	return func(ids []string) (map[string]core.StaleDecisionState, error) {
+		out := map[string]core.StaleDecisionState{}
+		if len(ids) == 0 {
+			return out, nil
+		}
+		marks, args := staleInList(ids)
+		rows, err := q.QueryContext(ctx, `SELECT id,status,COALESCE(superseded_by,'') FROM decisions WHERE workspace_id=? AND id IN (`+marks+`)`, append([]any{workspaceID}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, status, successor string
+			if err := rows.Scan(&id, &status, &successor); err != nil {
+				return nil, err
+			}
+			out[id] = core.StaleDecisionState{Found: true, Status: core.DecisionStatus(status), SupersededBy: successor}
+		}
+		return out, rows.Err()
+	}
+}
+
+func staleDocumentStatesTx(ctx context.Context, q staleQueryer, table, workspaceID string, ids []string) (map[string]core.StaleDocumentState, error) {
+	out := map[string]core.StaleDocumentState{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	marks, args := staleInList(ids)
+	rows, err := q.QueryContext(ctx, `SELECT id,COALESCE(current_version,0),archived_at IS NOT NULL FROM `+table+` WHERE workspace_id=? AND id IN (`+marks+`)`, append([]any{workspaceID}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var state core.StaleDocumentState
+		if err := rows.Scan(&id, &state.CurrentVersion, &state.Retired); err != nil {
+			return nil, err
+		}
+		state.Found = true
+		out[id] = state
+	}
+	return out, rows.Err()
+}
+
+func staleAuthorityTx(ctx context.Context, q staleQueryer, workspaceID string, pins []core.StaleContextPin) (core.StaleContextAuthority, error) {
+	requirements, designs, decisions := store.StaleContextAuthorityKeys(pins)
+	var authority core.StaleContextAuthority
+	var err error
+	if authority.Requirements, err = staleDocumentStatesTx(ctx, q, "requirements", workspaceID, requirements); err != nil {
+		return authority, err
+	}
+	if authority.Designs, err = staleDocumentStatesTx(ctx, q, "system_designs", workspaceID, designs); err != nil {
+		return authority, err
+	}
+	authority.Decisions, err = store.LoadStaleDecisionChains(decisions, staleDecisionLookup(ctx, q, workspaceID))
+	return authority, err
+}
+
+func stalePinsTx(ctx context.Context, q staleQueryer, workspaceID string, taskIDs []string) (map[string][]core.StaleContextPin, error) {
+	out := map[string][]core.StaleContextPin{}
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	marks, args := staleInList(taskIDs)
+	rows, err := q.QueryContext(ctx, `SELECT task_id,kind,subject_id,version,retired,resolved_id FROM task_stale_context_pins
+		WHERE workspace_id=? AND task_id IN (`+marks+`) ORDER BY task_id,kind,subject_id`, append([]any{workspaceID}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID, kind string
+		var pin core.StaleContextPin
+		if err := rows.Scan(&taskID, &kind, &pin.ID, &pin.Version, &pin.Retired, &pin.ResolvedID); err != nil {
+			return nil, err
+		}
+		pin.Kind = core.StaleContextKind(kind)
+		out[taskID] = append(out[taskID], pin)
+	}
+	return out, rows.Err()
+}
+
+func stalePolicyTx(ctx context.Context, q staleQueryer, workspaceID string) (core.StaleContextPolicySetting, error) {
+	var setting core.StaleContextPolicySetting
+	var policy string
+	err := q.QueryRowContext(ctx, `SELECT policy,updated_by,updated_at FROM workspace_stale_context_policies WHERE workspace_id=?`, workspaceID).Scan(&policy, &setting.UpdatedBy, &setting.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.StaleContextPolicySetting{Policy: core.StaleContextWarn}, nil
+	}
+	if err != nil {
+		return setting, err
+	}
+	setting.Policy = core.EffectiveStaleContextPolicy(policy)
+	setting.UpdatedAt = setting.UpdatedAt.UTC()
+	return setting, nil
+}
+
+// staleEligibleTasksTx returns the listed tasks that detection still covers,
+// or every such task of the workspace when taskIDs is nil: open and never
+// claimed for implementation, verification, or review.
+func staleEligibleTasksTx(ctx context.Context, q staleQueryer, workspaceID string, taskIDs []string) ([]string, error) {
+	query := `SELECT t.id FROM tasks t LEFT JOIN task_stale_context m ON m.workspace_id=t.workspace_id AND m.task_id=t.id
+		WHERE t.workspace_id=? AND t.state NOT IN ('merged','closed') AND m.task_id IS NULL`
+	args := []any{workspaceID}
+	if taskIDs != nil {
+		if len(taskIDs) == 0 {
+			return nil, nil
+		}
+		marks, ids := staleInList(taskIDs)
+		query += ` AND t.id IN (` + marks + `)`
+		args = append(args, ids...)
+	} else {
+		query += ` AND EXISTS (SELECT 1 FROM task_stale_context_pins p WHERE p.workspace_id=t.workspace_id AND p.task_id=t.id)`
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	eligible := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		eligible = append(eligible, id)
+	}
+	return eligible, rows.Err()
+}
+
+func staleChangesTx(ctx context.Context, q staleQueryer, workspaceID string, taskIDs []string) (map[string][]core.StaleContextChange, error) {
+	out := map[string][]core.StaleContextChange{}
+	eligible, err := staleEligibleTasksTx(ctx, q, workspaceID, taskIDs)
+	if err != nil || len(eligible) == 0 {
+		return out, err
+	}
+	pins, err := stalePinsTx(ctx, q, workspaceID, eligible)
+	if err != nil {
+		return nil, err
+	}
+	all := []core.StaleContextPin{}
+	for _, taskPins := range pins {
+		all = append(all, taskPins...)
+	}
+	authority, err := staleAuthorityTx(ctx, q, workspaceID, all)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range eligible {
+		out[id] = core.CompareStaleContext(pins[id], authority)
+	}
+	return out, nil
+}
+
+// staleTaskIDs lists every stale task of the workspace. The task filter
+// narrows with it before paging and totals. It reads every open pin of the
+// workspace, which is the first limit as open work grows.
+func (s *Store) staleTaskIDs(ctx context.Context, workspaceID string) ([]string, error) {
+	var changes map[string][]core.StaleContextChange
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		changes, err = staleChangesTx(ctx, tx, workspaceID, nil)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	for id, taskChanges := range changes {
+		if len(taskChanges) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+func insertStalePinTx(ctx context.Context, q staleQueryer, workspaceID, taskID string, pin core.StaleContextPin, at time.Time, replace bool) error {
+	statement := `INSERT IGNORE INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,pinned_at) VALUES (?,?,?,?,?,?,?,?)`
+	if replace {
+		statement = `INSERT INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,pinned_at) VALUES (?,?,?,?,?,?,?,?)
+			ON DUPLICATE KEY UPDATE version=VALUES(version),retired=VALUES(retired),resolved_id=VALUES(resolved_id),pinned_at=VALUES(pinned_at)`
+	}
+	_, err := q.ExecContext(ctx, statement, workspaceID, taskID, string(pin.Kind), pin.ID, pin.Version, pin.Retired, pin.ResolvedID, at)
+	return err
+}
+
+// applyStaleContextEventTx saves the versions that one recorded task event
+// brings, in the transaction that records it. backfill marks a replay of old
+// events: a replayed claim ends detection and saves no difference, because
+// the authority it saw is not known.
+func applyStaleContextEventTx(ctx context.Context, q staleQueryer, workspaceID string, event core.Event, backfill bool) error {
+	effect, ok := store.StaleContextEffectOf(event)
+	if !ok {
+		return nil
+	}
+	var body string
+	err := q.QueryRowContext(ctx, `SELECT body FROM tasks WHERE workspace_id=? AND id=?`, workspaceID, event.TaskID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var delivered int
+	if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_stale_context WHERE workspace_id=? AND task_id=?`, workspaceID, event.TaskID).Scan(&delivered); err != nil || delivered > 0 {
+		return err
+	}
+	at := event.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if effect.Claim != nil {
+		var record any
+		if !backfill {
+			changes, err := staleChangesTx(ctx, q, workspaceID, []string{event.TaskID})
+			if err != nil {
+				return err
+			}
+			setting, err := stalePolicyTx(ctx, q, workspaceID)
+			if err != nil {
+				return err
+			}
+			claim := *effect.Claim
+			claim.UpdatedAt = at
+			if saved := store.StaleContextClaimRecord(claim, changes[event.TaskID], setting.Policy); saved != nil {
+				record = string(core.JSONPayload(saved))
+			}
+		}
+		_, err = q.ExecContext(ctx, `INSERT IGNORE INTO task_stale_context(workspace_id,task_id,delivery_claimed_at,claim_json) VALUES (?,?,?,?)`, workspaceID, event.TaskID, at, record)
+		return err
+	}
+	if effect.Remove != nil {
+		if _, err = q.ExecContext(ctx, `DELETE FROM task_stale_context_pins WHERE workspace_id=? AND task_id=? AND kind=? AND subject_id=?`,
+			workspaceID, event.TaskID, string(effect.Remove.Kind), effect.Remove.ID); err != nil {
+			return err
+		}
+	}
+	if effect.RefreshAll {
+		if err = refreshStalePinsTx(ctx, q, workspaceID, event.TaskID, at); err != nil {
+			return err
+		}
+	}
+	added := []core.StaleContextPin{}
+	if effect.Add != nil {
+		added = append(added, *effect.Add)
+	}
+	text := ""
+	switch {
+	case effect.Body:
+		text = body
+	case effect.PlanVersion > 0:
+		err = q.QueryRowContext(ctx, `SELECT content FROM task_specs WHERE workspace_id=? AND task_id=? AND version=?`, workspaceID, event.TaskID, effect.PlanVersion).Scan(&text)
+	case effect.DesignID != "":
+		err = q.QueryRowContext(ctx, `SELECT content FROM system_design_versions WHERE workspace_id=? AND document_id=? AND version=?`, workspaceID, effect.DesignID, effect.DesignVersion).Scan(&text)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	decisions, err := store.StaleContextDecisionPins(text, staleDecisionLookup(ctx, q, workspaceID))
+	if err != nil {
+		return err
+	}
+	for _, pin := range append(added, decisions...) {
+		if err = insertStalePinTx(ctx, q, workspaceID, event.TaskID, pin, at, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refreshStalePinsTx moves every saved version of a task to the committed
+// authority.
+func refreshStalePinsTx(ctx context.Context, q staleQueryer, workspaceID, taskID string, at time.Time) error {
+	pins, err := stalePinsTx(ctx, q, workspaceID, []string{taskID})
+	if err != nil {
+		return err
+	}
+	authority, err := staleAuthorityTx(ctx, q, workspaceID, pins[taskID])
+	if err != nil {
+		return err
+	}
+	for _, pin := range core.AcknowledgeStaleContextPins(pins[taskID], authority) {
+		if err = insertStalePinTx(ctx, q, workspaceID, taskID, pin, at, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// staleContextClaimRefusalTx refuses a first delivery claim of a stale task
+// under the block policy. The claim calls it before it writes anything.
+func staleContextClaimRefusalTx(ctx context.Context, q staleQueryer, workspaceID string, order core.WorkOrder) error {
+	if !core.StaleContextDeliveryStage(order.Stage) {
+		return nil
+	}
+	setting, err := stalePolicyTx(ctx, q, workspaceID)
+	if err != nil || setting.Policy != core.StaleContextBlock {
+		return err
+	}
+	changes, err := staleChangesTx(ctx, q, workspaceID, []string{order.TaskID})
+	if err != nil {
+		return err
+	}
+	if stale := core.NewStaleContext(changes[order.TaskID], core.StaleContextBlock); stale != nil {
+		return store.StaleContextBlockedRefusal(order, *stale)
+	}
+	return nil
+}
+
+// migrateStaleContext replays the events of every open task into the new
+// tables. A document keeps the version its attachment recorded, and a cited
+// decision the one in effect now, so no change is invented. A replay that
+// stops part way runs again: every write ignores a row that exists.
+func (s *Store) migrateStaleContext(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT e.workspace_id,e.task_id,e.kind,e.payload_json,e.at FROM events_columnstore e
+		JOIN tasks t ON t.workspace_id=e.workspace_id AND t.id=e.task_id
+		WHERE e.task_id IS NOT NULL AND t.state NOT IN ('merged','closed')
+		  AND e.kind IN ('task.created','spec.version_created','work_order.claimed',
+		    'task.context_requirement_added','task.context_requirement_activated','task.context_requirement_removed',
+		    'task.context_design_added','task.context_design_activated','task.context_design_removed')
+		ORDER BY e.workspace_id,e.task_id,e.at,e.id`)
+	if err != nil {
+		return err
+	}
+	type replayed struct {
+		workspace string
+		event     core.Event
+	}
+	var events []replayed
+	for rows.Next() {
+		var item replayed
+		var payload string
+		if err := rows.Scan(&item.workspace, &item.event.TaskID, &item.event.Kind, &payload, &item.event.At); err != nil {
+			rows.Close()
+			return err
+		}
+		item.event.Payload = json.RawMessage(payload)
+		events = append(events, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range events {
+		if err := applyStaleContextEventTx(ctx, s.db, item.workspace, item.event, true); err != nil {
+			return fmt.Errorf("task %s event %s: %w", item.event.TaskID, item.event.Kind, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) StaleContextForTasks(ctx context.Context, taskIDs []string) (map[string]core.StaleContext, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "StaleContextForTasks")
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]core.StaleContext{}
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	var setting core.StaleContextPolicySetting
+	var changes map[string][]core.StaleContextChange
+	// The read runs in one transaction, whose path translates driver errors.
+	if err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if setting, err = stalePolicyTx(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+		changes, err = staleChangesTx(ctx, tx, workspaceID, taskIDs)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	for id, taskChanges := range changes {
+		if stale := core.NewStaleContext(taskChanges, setting.Policy); stale != nil {
+			out[id] = *stale
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) StaleContextClaim(ctx context.Context, taskID string) (core.StaleContextClaim, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "StaleContextClaim")
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return core.StaleContextClaim{}, false, err
+	}
+	var raw sql.NullString
+	err = documentRow(ctx, s.db, `SELECT claim_json FROM task_stale_context WHERE workspace_id=? AND task_id=?`, workspaceID, taskID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!raw.Valid || raw.String == "")) {
+		return core.StaleContextClaim{}, false, nil
+	}
+	if err != nil {
+		return core.StaleContextClaim{}, false, err
+	}
+	var record core.StaleContextClaim
+	if err := json.Unmarshal([]byte(raw.String), &record); err != nil {
+		return core.StaleContextClaim{}, false, err
+	}
+	return record, true, nil
+}
+
+func (s *Store) StaleContextPins(ctx context.Context, taskID string) ([]core.StaleContextPin, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "StaleContextPins")
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var exists int
+	if err := documentRow(ctx, s.db, `SELECT COUNT(*) FROM tasks WHERE workspace_id=? AND id=?`, workspaceID, taskID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if exists == 0 {
+		return nil, fmt.Errorf("%w: task %s", store.ErrNotFound, taskID)
+	}
+	var pins map[string][]core.StaleContextPin
+	if err = s.withTx(ctx, func(tx *sql.Tx) error {
+		pins, err = stalePinsTx(ctx, tx, workspaceID, []string{taskID})
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	out := append([]core.StaleContextPin{}, pins[taskID]...)
+	core.SortStaleContextPins(out)
+	return out, nil
+}
+
+func (s *Store) GetStaleContextPolicy(ctx context.Context) (core.StaleContextPolicySetting, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetStaleContextPolicy")
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return core.StaleContextPolicySetting{}, err
+	}
+	var setting core.StaleContextPolicySetting
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		setting, err = stalePolicyTx(ctx, tx, workspaceID)
+		return err
+	})
+	return setting, err
+}
+
+func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleContextPolicy) (core.StaleContextPolicySetting, error) {
+	actor, err := store.RequireActor(ctx)
+	if err != nil {
+		return core.StaleContextPolicySetting{}, err
+	}
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return core.StaleContextPolicySetting{}, err
+	}
+	parsed, valid := core.ParseStaleContextPolicy(string(policy))
+	if !valid {
+		return core.StaleContextPolicySetting{}, store.Refusef("stale context policy must be warn or block")
+	}
+	var setting core.StaleContextPolicySetting
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		previous, err := stalePolicyTx(ctx, tx, workspaceID)
+		if err != nil {
+			return err
+		}
+		if previous.Policy == parsed && previous.UpdatedBy != "" {
+			setting = previous
+			return nil
+		}
+		setting = core.StaleContextPolicySetting{Policy: parsed, UpdatedBy: actor.ID, UpdatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO workspace_stale_context_policies(workspace_id,policy,updated_by,updated_at) VALUES (?,?,?,?)
+			ON DUPLICATE KEY UPDATE policy=VALUES(policy),updated_by=VALUES(updated_by),updated_at=VALUES(updated_at)`,
+			workspaceID, string(parsed), setting.UpdatedBy, setting.UpdatedAt); err != nil {
+			return err
+		}
+		return insertWorkspaceEvent(ctx, tx, core.Event{Kind: store.StaleContextPolicyChangedEvent, At: setting.UpdatedAt, Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspaceID, "from": previous.Policy, "to": parsed,
+		})})
+	})
+	return setting, err
+}
+
+func (s *Store) AcknowledgeStaleContext(ctx context.Context, taskID, revision string) (core.StaleContextAcknowledgement, error) {
+	if _, err := store.RequireActor(ctx); err != nil {
+		return core.StaleContextAcknowledgement{}, err
+	}
+	workspaceID, err := workspace(ctx)
+	if err != nil {
+		return core.StaleContextAcknowledgement{}, err
+	}
+	var result core.StaleContextAcknowledgement
+	// The claim takes the same task lock, so a claim and an acknowledgement of
+	// one task never interleave.
+	err = s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		var state string
+		err := tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE workspace_id=? AND id=?`, workspaceID, taskID).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: task %s", store.ErrNotFound, taskID)
+		}
+		if err != nil {
+			return err
+		}
+		var delivered int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_stale_context WHERE workspace_id=? AND task_id=?`, workspaceID, taskID).Scan(&delivered); err != nil {
+			return err
+		}
+		if core.TaskTerminal(core.TaskState(state)) || delivered > 0 {
+			return store.StaleContextNotEligibleRefusal(taskID)
+		}
+		pins, err := stalePinsTx(ctx, tx, workspaceID, []string{taskID})
+		if err != nil {
+			return err
+		}
+		authority, err := staleAuthorityTx(ctx, tx, workspaceID, pins[taskID])
+		if err != nil {
+			return err
+		}
+		result, err = store.PlanStaleContextAcknowledgement(taskID, pins[taskID], authority, revision)
+		if err != nil || !result.Changed {
+			return err
+		}
+		now := time.Now().UTC()
+		for _, pin := range result.After {
+			if err = insertStalePinTx(ctx, tx, workspaceID, taskID, pin, now, true); err != nil {
+				return err
+			}
+		}
+		return insertEvent(ctx, tx, core.Event{TaskID: taskID, Kind: store.StaleContextAcknowledgedEvent, At: now,
+			Payload: store.StaleContextAcknowledgedPayload(result, core.StaleContextRevision(result.Cleared))})
+	})
+	if err != nil {
+		return core.StaleContextAcknowledgement{}, err
+	}
+	return result, nil
+}

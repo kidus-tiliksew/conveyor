@@ -1181,6 +1181,11 @@ func insertEventWithID(ctx context.Context, q *db.Queries, event core.Event) (in
 	if err != nil {
 		return 0, err
 	}
+	// The saved versions of a task change in the transaction that records the
+	// event which brings them.
+	if err := applyStaleContextEventTx(ctx, q.DB(), event, false); err != nil {
+		return 0, fmt.Errorf("save stale-context versions for %q: %w", event.Kind, err)
+	}
 	raiseTaskNotice(ctx, q.DB(), event.TaskID)
 	raiseEventDeadline(q.DB(), workspace(ctx), event.Kind, event.Payload, event.At)
 	event.ID, event.At = inserted.ID, inserted.At.Time

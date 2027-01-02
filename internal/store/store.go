@@ -143,6 +143,7 @@ type Store interface {
 	// DeadlineReader serves the deadline alarm (component-persistence,
 	// Deadlines).
 	DeadlineReader
+	StaleContextStore
 }
 
 // TaskStore owns the task, dependency, job and intervention contract.
@@ -863,6 +864,7 @@ func NewMemoryWithConfig(cfg *config.Config) Store {
 		}
 	}
 	return &memory{
+		staleContext:                newMemoryStaleContext(),
 		changes:                     changes.NewHub(),
 		tasks:                       map[string]core.Task{},
 		repositories:                repositories,
@@ -928,6 +930,9 @@ type memoryDecisionSweepKey struct {
 }
 
 type memory struct {
+	// staleContext holds the saved versions that stale-context detection
+	// compares with the committed authority.
+	staleContext *memoryStaleContext
 	// changes publishes this store's committed change notices; staged, when
 	// set, holds the notices of a staged copy until it is installed
 	// (component-persistence, Change notices).
@@ -1462,6 +1467,7 @@ func (m *memory) appendEventLocked(ctx context.Context, event core.Event) {
 	m.nextEventID++
 	event.ID = m.nextEventID
 	m.events[event.TaskID] = append(m.events[event.TaskID], event)
+	m.applyStaleContextEventLocked(event)
 	NoteCommittedTaskEvent(ctx, event)
 	workspace := workspaceOrDefault(ctx, "")
 	if event.TaskID != "" {

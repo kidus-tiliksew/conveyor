@@ -251,6 +251,15 @@ type dependencyBatchObservationStore struct {
 	calls    [][]string
 }
 
+// The fixture's tasks hold no saved versions, so none is stale.
+func (s *dependencyBatchObservationStore) StaleContextForTasks(context.Context, []string) (map[string]core.StaleContext, error) {
+	return map[string]core.StaleContext{}, nil
+}
+
+func (s *dependencyBatchObservationStore) StaleContextClaim(context.Context, string) (core.StaleContextClaim, bool, error) {
+	return core.StaleContextClaim{}, false, nil
+}
+
 func (s *dependencyBatchObservationStore) ListWorkOrders(context.Context) ([]core.WorkOrder, error) {
 	return append([]core.WorkOrder(nil), s.orders...), nil
 }

@@ -78,7 +78,9 @@ export function TaskCard({ item, selected }: { item: ActivitySummary; selected: 
     (id) => item.task.dependencies?.find((dependency) => dependency.id === id)?.title ?? id,
   )
   const restarted = taskWasRestarted(item.task)
-  const chips = Boolean(restarted || reviewDiagnostic)
+  // A stale task's saved documents or decisions changed before any claim.
+  const stale = item.stale_context
+  const chips = Boolean(restarted || reviewDiagnostic || stale)
   // Finished work states how it finished, quietly, in the status spot.
   const closed = item.task.state === 'closed'
   const merged = item.task.state === 'merged'
@@ -146,6 +148,11 @@ export function TaskCard({ item, selected }: { item: ActivitySummary; selected: 
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {restarted && <Badge variant="mono">restarted</Badge>}
           {reviewDiagnostic && <Badge variant={reviewDiagnostic.variant}>{reviewDiagnostic.label}</Badge>}
+          {stale && (
+            <Badge variant="attention" title={`${stale.change_count} changed document or decision versions`}>
+              Stale context
+            </Badge>
+          )}
         </div>
       )}
       {action?.summary && (

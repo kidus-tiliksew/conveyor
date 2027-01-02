@@ -1,0 +1,146 @@
+package postgres
+
+import (
+	"context"
+	"io/fs"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// TestStaleContextPolicyKindDelta proves that the stale-context migration adds
+// its one event kind to the rule before it and keeps every other kind.
+func TestStaleContextPolicyKindDelta(t *testing.T) {
+	names, err := fs.Glob(migrationFiles, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(names)
+	var previous, current string
+	for _, name := range names {
+		text, err := fs.ReadFile(migrationFiles, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := eventsScopeCheck.FindSubmatch(text)
+		if strings.HasSuffix(name, "_stale_context.sql") {
+			if found == nil {
+				t.Fatalf("%s does not replace the event rule", name)
+			}
+			current = string(found[1])
+			break
+		}
+		if found != nil {
+			previous = string(found[1])
+		}
+	}
+	const last = "'environment.proposed','environment.proposal_approved','environment.proposal_rejected'"
+	if want := strings.Replace(previous, last, last+",\n    '"+store.StaleContextPolicyChangedEvent+"'", 1); previous == "" || current != want {
+		t.Fatal("the migration changes more of the event rule than the one kind")
+	}
+}
+
+// TestStaleContextBackfillIntegration replays recorded events into empty
+// stale-context tables, as the upgrade does, and twice, as a repeated start
+// does. A document keeps the version its attachment recorded, a task with a
+// past delivery claim ends detection without a saved difference, and a cited
+// decision takes the one in effect at the replay.
+func TestStaleContextBackfillIntegration(t *testing.T) {
+	st := conformanceStore(t)
+	workspaceID := "stale-backfill-" + core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspaceID)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, isolationConfig(workspaceID)); err != nil {
+		t.Fatal(err)
+	}
+	design, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "stale-backfill-design", Title: "Backfill", Category: "Component design"},
+		core.SystemDesignVersion{Content: staleBackfillDesign(1), Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, version.Version, 0); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := st.ProposeDecision(ctx, core.Decision{Statement: "Backfill.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision, err = st.ConfirmDecision(ctx, decision.ID); err != nil {
+		t.Fatal(err)
+	}
+	open := isolationTask(workspaceID, "stale-backfill-open-"+core.NewTaskID())
+	open.State, open.Body = core.TaskQueued, "Cites "+decision.ID+"."
+	delivered := isolationTask(workspaceID, "stale-backfill-claimed-"+core.NewTaskID())
+	delivered.State = core.TaskQueued
+	for _, task := range []core.Task{open, delivered} {
+		if err = st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.UpdateTaskContext(ctx, task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design.ID}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed := core.WorkOrder{ID: delivered.ID + "-implement-1", TaskID: delivered.ID, Stage: core.StageImplement, AttemptID: "attempt-1"}
+	if err = st.AppendEvent(ctx, core.Event{TaskID: delivered.ID, Kind: "work_order.claimed", Payload: store.WorkOrderEventPayload(claimed)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: design.ID, Content: staleBackfillDesign(2), Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"task_stale_context_pins", "task_stale_context"} {
+		if _, err = st.pool.Exec(ctx, `DELETE FROM `+table+` WHERE workspace_id=$1`, workspaceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err = backfillInTx(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pins, err := st.StaleContextPins(ctx, open.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []core.StaleContextPin{{Kind: core.StaleContextDecision, ID: decision.ID}, {Kind: core.StaleContextSystemDesign, ID: design.ID, Version: 1}}
+	if !reflect.DeepEqual(pins, want) {
+		t.Fatalf("replayed saved versions = %+v, want %+v", pins, want)
+	}
+	found, err := st.StaleContextForTasks(ctx, []string{open.ID, delivered.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stale := found[open.ID]; !stale {
+		t.Fatal("the open task lost the version change that followed its attachment")
+	}
+	if _, stale := found[delivered.ID]; stale {
+		t.Fatal("a task with a past delivery claim is stale after the replay")
+	}
+	if _, saved, err := st.StaleContextClaim(ctx, delivered.ID); err != nil || saved {
+		t.Fatalf("the replay saved a claim difference: %v %v", saved, err)
+	}
+}
+
+func staleBackfillDesign(version int) string {
+	return "# Backfill v" + string(rune('0'+version)) + "\n\n```conveyor:governs\n- repo: stale-backfill-elsewhere\n  paths:\n    - stale/**\n```\n"
+}
+
+func backfillInTx(ctx context.Context, st *Store) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	tx, err := st.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if err = backfillStaleContext(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

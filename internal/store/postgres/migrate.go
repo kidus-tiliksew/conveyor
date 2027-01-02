@@ -197,6 +197,11 @@ CREATE TABLE IF NOT EXISTS conveyor_schema_migrations (
 				return fmt.Errorf("apply migration %s: %w", name, err)
 			}
 		}
+		if version == staleContextMigrationVersion {
+			if err := backfillStaleContext(ctx, tx); err != nil {
+				return fmt.Errorf("backfill stale context after migration %s: %w", name, err)
+			}
+		}
 		if version == planStateMigrationVersion {
 			if err := fillTaskPlanStates(ctx, tx); err != nil {
 				return fmt.Errorf("fill task plan states after migration %s: %w", name, err)

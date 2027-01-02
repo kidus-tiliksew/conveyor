@@ -122,7 +122,15 @@ func (s *Store) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLea
 	if err != nil {
 		return store.AttachPlanResult{}, err
 	}
-	effects, err := store.PlanAttachPlan(task, orders)
+	stale := false
+	if task.PlanState == core.PlanCompleted {
+		changes, err := staleChangesTx(ctx, tx, workspaceID, []string{task.ID})
+		if err != nil {
+			return store.AttachPlanResult{}, err
+		}
+		stale = len(changes[task.ID]) > 0
+	}
+	effects, err := store.PlanAttachStalePlan(task, orders, stale)
 	if err != nil {
 		return store.AttachPlanResult{}, err
 	}

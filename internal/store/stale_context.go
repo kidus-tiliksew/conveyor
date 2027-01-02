@@ -1,0 +1,323 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
+
+// StaleContextAcknowledgedEvent records a person clearing a task's stale
+// context, with the saved versions before and after.
+const StaleContextAcknowledgedEvent = "task.stale_context_acknowledged"
+
+// StaleContextPolicyChangedEvent records a workspace policy change.
+const StaleContextPolicyChangedEvent = "workspace.stale_context_policy_changed"
+
+// StaleContextStore is the stale-context contract that every backend serves.
+// The flag is derived on each read from the saved versions and the committed
+// authority, so no confirmation writes to every task. A backend may replace
+// its joins with a stored index behind these methods without a caller change.
+type StaleContextStore interface {
+	// StaleContextForTasks returns the current difference of each listed
+	// task that is stale now. A task is left out when it is clean, terminal,
+	// missing, or already had an implementation, verification, or review
+	// claim.
+	StaleContextForTasks(ctx context.Context, taskIDs []string) (map[string]core.StaleContext, error)
+	// StaleContextClaim returns the difference that the task's first
+	// delivery claim saw under the warn policy. False means that claim saw
+	// none or that no such claim happened.
+	StaleContextClaim(ctx context.Context, taskID string) (core.StaleContextClaim, bool, error)
+	// StaleContextPins returns the task's saved versions, sorted.
+	StaleContextPins(ctx context.Context, taskID string) ([]core.StaleContextPin, error)
+	GetStaleContextPolicy(ctx context.Context) (core.StaleContextPolicySetting, error)
+	// SetStaleContextPolicy stores the policy and records who changed it.
+	SetStaleContextPolicy(ctx context.Context, policy core.StaleContextPolicy) (core.StaleContextPolicySetting, error)
+	// AcknowledgeStaleContext moves the task's saved versions to the
+	// committed authority in the task transaction. A revision that no longer
+	// names the current difference is refused, and the saved versions stay.
+	AcknowledgeStaleContext(ctx context.Context, taskID, revision string) (core.StaleContextAcknowledgement, error)
+}
+
+// StaleContextEffect is what one recorded task event does to the task's
+// saved versions. Every backend applies it in the transaction that records the
+// event, so creation, attachment, plan, and claim paths all capture versions
+// without a write of their own.
+type StaleContextEffect struct {
+	// Add saves a document version when the task has none for it.
+	Add *core.StaleContextPin
+	// Remove drops a saved version when the task detaches the document.
+	Remove *core.StaleContextPinKey
+	// Body saves the decisions that the task text cites.
+	Body bool
+	// PlanVersion saves the decisions that this plan version cites.
+	PlanVersion int
+	// RefreshAll moves every saved version to the committed authority. Only a
+	// plan that a person attached does this.
+	RefreshAll bool
+	// DesignID and DesignVersion save the decisions that this design
+	// version cites.
+	DesignID      string
+	DesignVersion int
+	// Claim is the first delivery claim of a work order.
+	Claim *core.WorkOrder
+}
+
+// StaleContextEffectOf decodes the effect of one task event. False means the
+// event touches no saved version.
+func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
+	var effect StaleContextEffect
+	switch event.Kind {
+	case "task.created":
+		effect.Body = true
+		return effect, true
+	case "spec.version_created":
+		var payload struct {
+			Version int             `json:"version"`
+			Origin  core.PlanOrigin `json:"origin"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil || payload.Version < 1 {
+			return effect, false
+		}
+		effect.PlanVersion = payload.Version
+		effect.RefreshAll = payload.Origin == core.PlanOriginOperator
+		return effect, true
+	case TaskContextRequirementAdded, TaskContextRequirementActive, TaskContextDesignAdded, TaskContextDesignActive:
+		var payload struct {
+			ID      string `json:"id"`
+			Version int    `json:"version"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil || strings.TrimSpace(payload.ID) == "" || payload.Version < 1 {
+			return effect, false
+		}
+		kind := core.StaleContextRequirement
+		if event.Kind == TaskContextDesignAdded || event.Kind == TaskContextDesignActive {
+			kind = core.StaleContextSystemDesign
+			effect.DesignID, effect.DesignVersion = payload.ID, payload.Version
+		}
+		effect.Add = &core.StaleContextPin{Kind: kind, ID: payload.ID, Version: payload.Version}
+		return effect, true
+	case TaskContextRequirementRemoved, TaskContextDesignRemoved:
+		var payload struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil || strings.TrimSpace(payload.ID) == "" {
+			return effect, false
+		}
+		kind := core.StaleContextRequirement
+		if event.Kind == TaskContextDesignRemoved {
+			kind = core.StaleContextSystemDesign
+		}
+		effect.Remove = &core.StaleContextPinKey{Kind: kind, ID: payload.ID}
+		return effect, true
+	case "work_order.claimed":
+		var order core.WorkOrder
+		if json.Unmarshal(event.Payload, &order) != nil || !core.StaleContextDeliveryStage(order.Stage) {
+			return effect, false
+		}
+		effect.Claim = &order
+		return effect, true
+	}
+	return effect, false
+}
+
+// StaleDecisionLookup reads the committed state of the named decisions. An ID
+// the workspace does not hold is left out of the answer.
+type StaleDecisionLookup func(ids []string) (map[string]core.StaleDecisionState, error)
+
+// LoadStaleDecisionChains reads the named decisions and every recorded
+// successor of them, so ResolveStaleDecision can follow each chain.
+func LoadStaleDecisionChains(ids []string, lookup StaleDecisionLookup) (map[string]core.StaleDecisionState, error) {
+	states := map[string]core.StaleDecisionState{}
+	pending := uniqueStrings(ids)
+	for len(pending) > 0 {
+		found, err := lookup(pending)
+		if err != nil {
+			return nil, err
+		}
+		next := []string{}
+		for _, id := range pending {
+			state, ok := found[id]
+			if !ok {
+				states[id] = core.StaleDecisionState{}
+				continue
+			}
+			state.Found = true
+			states[id] = state
+			if state.SupersededBy != "" {
+				if _, seen := states[state.SupersededBy]; !seen {
+					next = append(next, state.SupersededBy)
+				}
+			}
+		}
+		pending = uniqueStrings(next)
+	}
+	// An ID that was never found reads as absent, as the comparison expects.
+	for id, state := range states {
+		if !state.Found {
+			delete(states, id)
+		}
+	}
+	return states, nil
+}
+
+// StaleContextDecisionPins returns one pin for each decision that the text
+// cites and the workspace lists, with the decision now in effect for it. A
+// proposed or dismissed decision is not authority, so it gets no pin.
+func StaleContextDecisionPins(text string, lookup StaleDecisionLookup) ([]core.StaleContextPin, error) {
+	tokens := core.DecisionTokens(text)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	states, err := LoadStaleDecisionChains(tokens, lookup)
+	if err != nil {
+		return nil, err
+	}
+	pins := []core.StaleContextPin{}
+	for _, id := range tokens {
+		state, ok := states[id]
+		if !ok || (state.Status != core.DecisionConfirmed && state.Status != core.DecisionSuperseded) {
+			continue
+		}
+		pin := core.StaleContextPin{Kind: core.StaleContextDecision, ID: id}
+		if current := core.ResolveStaleDecision(id, states); current != id {
+			pin.ResolvedID = current
+		}
+		pins = append(pins, pin)
+	}
+	core.SortStaleContextPins(pins)
+	return pins, nil
+}
+
+// StaleContextAuthorityKeys splits pins into the requirement, design, and
+// decision IDs a backend must read.
+func StaleContextAuthorityKeys(pins []core.StaleContextPin) (requirements, designs, decisions []string) {
+	for _, pin := range pins {
+		switch pin.Kind {
+		case core.StaleContextRequirement:
+			requirements = append(requirements, pin.ID)
+		case core.StaleContextSystemDesign:
+			designs = append(designs, pin.ID)
+		case core.StaleContextDecision:
+			decisions = append(decisions, pin.Accepted())
+		}
+	}
+	return uniqueStrings(requirements), uniqueStrings(designs), uniqueStrings(decisions)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// DescribeStaleContextChange is one change in plain words.
+func DescribeStaleContextChange(change core.StaleContextChange) string {
+	label := map[core.StaleContextKind]string{
+		core.StaleContextRequirement:  "Requirement",
+		core.StaleContextSystemDesign: "System Design",
+		core.StaleContextDecision:     "Decision",
+	}[change.Kind]
+	switch change.Reason {
+	case core.StaleContextReasonRetired:
+		return fmt.Sprintf("%s %s was retired.", label, change.ID)
+	case core.StaleContextReasonSuperseded:
+		return fmt.Sprintf("%s %s was replaced by %s.", label, change.ID, change.SupersededBy)
+	}
+	return fmt.Sprintf("%s %s moved from version %s to version %s.", label, change.ID, strconv.Itoa(change.PinnedVersion), strconv.Itoa(change.CurrentVersion))
+}
+
+// StaleContextBlockedRefusal refuses a claim under the block policy. It names
+// each change and the person who can clear them.
+func StaleContextBlockedRefusal(order core.WorkOrder, stale core.StaleContext) error {
+	parts := make([]string, 0, len(stale.Changes))
+	for _, change := range stale.Changes {
+		parts = append(parts, DescribeStaleContextChange(change))
+	}
+	message := "Task " + order.TaskID + " cannot be claimed, because documents or decisions it relies on changed. " + strings.Join(parts, " ")
+	return refusal(nil, core.StaleContextRefusalCode, message, OpClaim.Unchanged(),
+		operatorStep("A person who may decide gates must update the task's saved versions or attach a replacement plan. Then claim the order again.",
+			"conveyor task ack-stale "+order.TaskID))
+}
+
+// StaleContextRevisionRefusal refuses an acknowledgement of an older
+// difference. The saved versions stay as they were.
+func StaleContextRevisionRefusal(taskID string) error {
+	return refusal(nil, core.StaleContextRevisionRefusalCode,
+		"The stale context of task "+taskID+" changed after you read it.", "Nothing changed. The task keeps its saved versions.",
+		operatorStep("Read the task again, check the new changes, and acknowledge them.", "conveyor task show "+taskID))
+}
+
+// StaleContextNotEligibleRefusal refuses an acknowledgement of a task that
+// is terminal or already had a delivery claim.
+func StaleContextNotEligibleRefusal(taskID string) error {
+	return refusal(nil, core.StaleContextNotEligibleCode,
+		"Task "+taskID+" has no stale context to clear, because it is closed, merged, or already claimed for implementation, verification, or review.",
+		"Nothing changed.", readStep(taskID, "Read the task status to see what the task waits for."))
+}
+
+// StaleContextClaimRecord builds what a first delivery claim saves under the
+// warn policy. It returns nil when the task is clean.
+func StaleContextClaimRecord(order core.WorkOrder, changes []core.StaleContextChange, policy core.StaleContextPolicy) *core.StaleContextClaim {
+	stale := core.NewStaleContext(changes, policy)
+	if stale == nil {
+		return nil
+	}
+	return &core.StaleContextClaim{
+		WorkOrderID: order.ID, AttemptID: order.AttemptID, Stage: order.Stage, ClaimedAt: order.UpdatedAt.UTC(),
+		Revision: stale.Revision, Policy: stale.Policy, Changes: stale.Changes,
+	}
+}
+
+// StaleContextAcknowledgedPayload is the audit payload of an acknowledgement.
+func StaleContextAcknowledgedPayload(result core.StaleContextAcknowledgement, revision string) json.RawMessage {
+	return core.JSONPayload(map[string]any{
+		"task_id": result.TaskID, "revision": revision, "cleared": result.Cleared,
+		"before": result.Before, "after": result.After,
+	})
+}
+
+// PlanStaleContextAcknowledgement decides an acknowledgement from the task's
+// pins and the committed authority. A task that is not stale changes nothing
+// and records no event, so a repeated acknowledgement is harmless.
+func PlanStaleContextAcknowledgement(taskID string, pins []core.StaleContextPin, authority core.StaleContextAuthority, revision string) (core.StaleContextAcknowledgement, error) {
+	result := core.StaleContextAcknowledgement{TaskID: taskID, Cleared: []core.StaleContextChange{}, Before: append([]core.StaleContextPin{}, pins...), After: append([]core.StaleContextPin{}, pins...)}
+	core.SortStaleContextPins(result.Before)
+	core.SortStaleContextPins(result.After)
+	changes := core.CompareStaleContext(pins, authority)
+	if len(changes) == 0 {
+		return result, nil
+	}
+	if revision = strings.TrimSpace(revision); revision != "" && revision != core.StaleContextRevision(changes) {
+		return result, StaleContextRevisionRefusal(taskID)
+	}
+	result.Changed, result.Cleared = true, changes
+	result.After = core.AcknowledgeStaleContextPins(pins, authority)
+	return result, nil
+}
+
+// MergeStaleContextPins adds each new pin whose subject the task has no pin
+// for. A saved version is never moved by a later attachment or repin.
+func MergeStaleContextPins(existing map[core.StaleContextPinKey]core.StaleContextPin, added []core.StaleContextPin) []core.StaleContextPin {
+	out := []core.StaleContextPin{}
+	for _, pin := range added {
+		if _, ok := existing[pin.Key()]; ok {
+			continue
+		}
+		existing[pin.Key()] = pin
+		out = append(out, pin)
+	}
+	return out
+}

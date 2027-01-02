@@ -2355,6 +2355,9 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, DependenciesUnmergedRefusal(order, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", ")))
 		}
 	}
+	if err := m.staleContextClaimRefusalLocked(m.tasks[order.TaskID].Workspace, order); err != nil {
+		return core.WorkOrder{}, err
+	}
 	if task := m.tasks[order.TaskID]; ReviewSeatTakesVerifiedPins(task, order) {
 		// A review seat of a task whose verify stage is on takes the pins of
 		// the sealed context its round names at its first claim, and keeps

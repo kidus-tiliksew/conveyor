@@ -1056,6 +1056,44 @@ export type ActivityTask = Pick<
   | 'created_at'
 >
 
+// One saved document or decision version of a task that the confirmed
+// authority moved past: a newer version, a retirement, or a replacement.
+export interface StaleContextChange {
+  kind: 'requirement' | 'system_design' | 'decision'
+  id: string
+  pinned_version?: number
+  current_version?: number
+  retired?: boolean
+  superseded_by?: string
+  reason: 'new_version' | 'retired' | 'superseded'
+}
+
+// A task's stale context. The revision names this exact difference, so an
+// acknowledgement of an older one is refused.
+export interface StaleContext {
+  revision: string
+  policy: 'warn' | 'block'
+  changes: StaleContextChange[]
+}
+
+// The difference the first implementation, verification, or review claim saw.
+export interface StaleContextClaim {
+  work_order_id: string
+  attempt_id: string
+  stage: string
+  claimed_at: string
+  revision: string
+  policy: 'warn' | 'block'
+  changes: StaleContextChange[]
+}
+
+// The bounded form a board row carries.
+export interface StaleContextSummary {
+  revision: string
+  policy: 'warn' | 'block'
+  change_count: number
+}
+
 export interface ActivitySummary {
   task: ActivityTask
   latest_stage?: Stage
@@ -1067,6 +1105,7 @@ export interface ActivitySummary {
   interrupted_review_recovery?: InterruptedReviewRecoveryState
   stalled?: StalledState
   next_action?: NextActionCompact
+  stale_context?: StaleContextSummary
 }
 
 // One page of one Board column. `total` counts every matching task of the

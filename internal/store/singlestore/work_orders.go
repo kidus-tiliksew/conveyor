@@ -1740,6 +1740,12 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				}
 			}
 		}
+		// Under the block policy a stale task takes no first delivery claim.
+		// The refusal rolls back every write above, so the order keeps its
+		// attempt.
+		if err = staleContextClaimRefusalTx(ctx, tx, documentWorkspace(ctx), o); err != nil {
+			return err
+		}
 		if (o.State == core.WorkOrderQueued || o.State == core.WorkOrderClaimed) && !o.ExecutionDeadline.IsZero() && !o.ExecutionDeadline.After(now) {
 			if _, err = s.transitionWorkOrderTx(ctx, tx, o, core.WorkOrderCmdTimeout, "work_order.timed_out", now); err != nil {
 				return err
