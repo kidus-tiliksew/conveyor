@@ -236,6 +236,16 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		r = r.WithContext(admitted)
 	}
+	// A work-order token reaches only its own order's calls, judged here
+	// before any branch below reads the call (work_order_scope.go).
+	tokenScope, isWorkOrderToken := workOrderTokenScopeFromContext(r.Context())
+	if isWorkOrderToken {
+		admitted, err := s.admitWorkOrderTokenCall(r.Context(), name, args)
+		if err != nil {
+			return nil, err
+		}
+		r = r.WithContext(admitted)
+	}
 	if isMCPForumTool(name) {
 		return s.callMCPForum(r, name, args)
 	}
@@ -289,6 +299,10 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 			return nil, invalidToolArgument(errors.New("workspace_id is required"))
 		}
 		workspace = companion.WorkspaceID
+	} else if isWorkOrderToken {
+		// Admission set and checked workspace_id, so no default workspace is
+		// resolved for a token.
+		workspace = tokenScope.Token.WorkspaceID
 	} else {
 		var err error
 		workspace, err = s.resolveMCPWorkspace(r.Context(), stringArg("workspace_id"))
@@ -568,6 +582,11 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 			// accepting claimant_id in the wire schema for compatibility,
 			// but never use or persist the client assertion.
 			claim.ClaimantID = core.TaskRunClaimantID(credential.OwnerUserID)
+		}
+		if isWorkOrderToken {
+			// The claim binds this token to its new attempt in the claim's
+			// own write, and ends every other queued token of the order.
+			claim.WorkOrderTokenID = tokenScope.Token.ID
 		}
 		order, err := s.WorkOrders.Claim(ctx, stringArg("work_order_id"), claim)
 		if err != nil {

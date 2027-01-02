@@ -225,6 +225,9 @@ func (m *volatileMemory) RenewWorkerClaimCommand(ctx context.Context, taskLease 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.WorkOrder{}, err
+	}
 	return m.renewWorkerClaimLocked(ctx, taskLease, workOrderID, claim, lease, m.companionPolicyLocked(ctx))
 }
 

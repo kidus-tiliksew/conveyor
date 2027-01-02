@@ -332,8 +332,35 @@ func (b boundaryDB) used() {
 
 func (b boundaryDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	b.used()
+	// A write of a request that a work-order token authenticated runs in its
+	// own transaction behind the token check, as every transaction does.
+	if _, bound := store.WorkOrderTokenBindingFromContext(ctx); bound {
+		if beginner, ok := b.q.(interface {
+			Begin(context.Context) (pgx.Tx, error)
+		}); ok {
+			return checkedExec(ctx, beginner, sql, args...)
+		}
+	}
 	tag, err := b.q.Exec(ctx, sql, args...)
 	return tag, translateDriverError(err)
+}
+
+func checkedExec(ctx context.Context, beginner interface {
+	Begin(context.Context) (pgx.Tx, error)
+}, sql string, args ...any) (pgconn.CommandTag, error) {
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, translateDriverError(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if err := checkWorkOrderTokenInTx(ctx, tx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return tag, translateDriverError(err)
+	}
+	return tag, translateDriverError(tx.Commit(ctx))
 }
 
 func (b boundaryDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
@@ -350,7 +377,55 @@ func (b boundaryDB) Query(ctx context.Context, sql string, args ...any) (pgx.Row
 
 func (b boundaryDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	b.used()
+	// A write that returns its row, such as a renewal's UPDATE ... RETURNING,
+	// runs behind the token check in its own transaction too.
+	if _, bound := store.WorkOrderTokenBindingFromContext(ctx); bound && writeStatement(sql) {
+		if beginner, ok := b.q.(interface {
+			Begin(context.Context) (pgx.Tx, error)
+		}); ok {
+			return checkedRow{ctx: ctx, beginner: beginner, sql: sql, args: args}
+		}
+	}
 	return boundaryRow{b.q.QueryRow(ctx, sql, args...)}
+}
+
+// writeStatement reports whether sql starts with a statement that can write.
+func writeStatement(sql string) bool {
+	fields := strings.Fields(sql)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "INSERT", "UPDATE", "DELETE", "WITH", "MERGE":
+		return true
+	}
+	return false
+}
+
+// checkedRow runs one row-returning write in a transaction that checks the
+// request's work-order token first, when the caller scans it.
+type checkedRow struct {
+	ctx      context.Context
+	beginner interface {
+		Begin(context.Context) (pgx.Tx, error)
+	}
+	sql  string
+	args []any
+}
+
+func (r checkedRow) Scan(dest ...any) error {
+	tx, err := r.beginner.Begin(r.ctx)
+	if err != nil {
+		return translateDriverError(err)
+	}
+	defer tx.Rollback(r.ctx) //nolint:errcheck
+	if err := checkWorkOrderTokenInTx(r.ctx, tx); err != nil {
+		return err
+	}
+	if err := (boundaryRow{tx.QueryRow(r.ctx, r.sql, r.args...)}).Scan(dest...); err != nil {
+		return err
+	}
+	return translateDriverError(tx.Commit(r.ctx))
 }
 
 // boundaryTx is a transaction whose query, scan, iteration, and commit

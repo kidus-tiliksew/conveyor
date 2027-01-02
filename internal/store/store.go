@@ -968,8 +968,13 @@ type memory struct {
 	// assigned connection as unavailable (component-companions invariants 2
 	// and 10).
 	companionAssigneeLocked func(workspace, companionID string) CompanionClaimState
-	mu                      sync.RWMutex
-	tasks                   map[string]core.Task
+	// workOrderTokenAuthorityLocked reads a work-order token's live authority
+	// under m.mu. The volatile backend sets it over its accounts and role
+	// bindings. A raw memory store keeps no accounts and leaves it nil, so a
+	// bound request finds no token there.
+	workOrderTokenAuthorityLocked func(binding WorkOrderTokenBinding) (WorkOrderTokenAuthority, bool)
+	mu                            sync.RWMutex
+	tasks                         map[string]core.Task
 	// crates holds crate records by workspace and crate ID
 	// (component-crates). Membership lives on each task's Crate.
 	crates map[memoryScopedKey]Crate
@@ -986,12 +991,17 @@ type memory struct {
 	// timelineReads counts ListEvents copies of a whole task timeline, which
 	// the compact and context reads also make, so a test can prove that a
 	// narrow read never copies one (component-work-orders invariant 24).
-	timelineReads               atomic.Int64
-	lineage                     *memoryLineage
-	interventions               map[string][]core.Intervention
-	transcripts                 map[string]core.Transcript
-	specs                       map[string][]core.SpecVersion
-	workOrders                  map[string]core.WorkOrder
+	timelineReads atomic.Int64
+	lineage       *memoryLineage
+	interventions map[string][]core.Intervention
+	transcripts   map[string]core.Transcript
+	specs         map[string][]core.SpecVersion
+	workOrders    map[string]core.WorkOrder
+	// workOrderTokens holds work-order tokens by the hex of their digest, and
+	// workOrderTokensByOrder lists each order's digests, so a claim or a
+	// revocation reads only its own order's tokens.
+	workOrderTokens             map[string]WorkOrderToken
+	workOrderTokensByOrder      map[memoryScopedKey][]string
 	taskFindings                map[string]map[string]core.FindingLedgerEntry
 	seatCoverage                map[memoryScopedKey]map[int]core.SeatApprovalCoverage
 	governanceSnapshots         map[string][]byte
@@ -1378,6 +1388,9 @@ func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcrip
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return err
+	}
 	job, _, ok := m.findJobLocked(transcript.JobID)
 	if !ok {
 		return fmt.Errorf("job %s not found", transcript.JobID)

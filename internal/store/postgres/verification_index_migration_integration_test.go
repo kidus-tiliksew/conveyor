@@ -39,6 +39,15 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	if _, err = st.pool.Exec(ctx, string(failedPolish)); err != nil {
 		t.Fatal(err)
 	}
+	// A claim binds and ends work-order tokens, so the token table of
+	// migration 226 must exist too. Its statements are safe to replay.
+	tokens, err := migrationFiles.ReadFile("migrations/226_work_order_tokens.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.pool.Exec(ctx, string(tokens)); err != nil {
+		t.Fatal(err)
+	}
 	workspace := "verification-index-" + core.NewTaskID()
 	if _, err := st.pool.Exec(ctx, `INSERT INTO workspaces(id,name) VALUES ($1,$1)`, workspace); err != nil {
 		t.Fatal(err)

@@ -58,6 +58,9 @@ func invalidToolArgument(err error) error {
 // with its counts, each with the shared fields added (req-refusal-next-step
 // AC-1.1; feature-refusal-next-step change 3).
 func writeWorkOrderToolError(w http.ResponseWriter, r *http.Request, err error) {
+	if writeWorkOrderTokenRefusal(w, r, err) {
+		return
+	}
 	if errors.Is(err, errWorkspaceNotVisible) {
 		writeWorkspaceNotFound(w)
 		return
@@ -96,4 +99,28 @@ func refusalCauseIsOperationRefusal(err error) bool {
 		return isOperationRefusal(err)
 	}
 	return isOperationRefusal(typed.Unwrap()) || errors.Is(err, store.ErrRefusal)
+}
+
+// writeWorkOrderTokenRefusal answers a refusal of a work-order token's call on
+// a REST delivery route, and reports whether err was one. A token that no
+// longer works answers 401, a call outside its order answers the workspace
+// refusal, a call the order's stage does not use answers 409, and a store
+// failure of the token checks answers the generic 500. A missing session is
+// an invalid argument, which the caller answers with 400.
+func writeWorkOrderTokenRefusal(w http.ResponseWriter, r *http.Request, err error) bool {
+	var failure *workOrderTokenStoreFailure
+	switch {
+	case errors.As(err, &failure):
+		writeStoreFailure(w, r, failure.err)
+	case errors.Is(err, errWorkOrderTokenEnded), errors.Is(err, store.ErrWorkOrderTokenEnded), errors.Is(err, store.ErrWorkOrderTokenBindingLost):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	case errors.Is(err, errWorkOrderTokenScope), errors.Is(err, errWorkOrderTokenToolRefused), errors.Is(err, errWorkOrderTokenRead):
+		writeWorkspaceNotFound(w)
+	case errors.Is(err, errWorkOrderTokenStage):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "work_order_token_stage", "message": errWorkOrderTokenStage.Error()})
+	default:
+		return false
+	}
+	return true
 }

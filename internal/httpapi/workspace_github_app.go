@@ -430,7 +430,8 @@ func githubAppRequestLogger(next http.Handler) http.Handler {
 		githubApp := strings.Contains(r.URL.Path, "/github-app")
 		// OAuth paths carry client state and codes in their query, so the
 		// access log keeps only their path (oauth.go).
-		if githubApp || oauthLoggedPath(r.URL.Path) {
+		tokenPresented := workOrderTokenPresented(r)
+		if githubApp || oauthLoggedPath(r.URL.Path) || tokenPresented {
 			if githubApp {
 				w.Header().Set("Referrer-Policy", "no-referrer")
 				w.Header().Set("Cache-Control", "no-store")
@@ -439,6 +440,11 @@ func githubAppRequestLogger(next http.Handler) http.Handler {
 			u := *r.URL
 			u.RawQuery = ""
 			u.ForceQuery = false
+			if tokenPresented {
+				// A work-order token in the path never reaches the log.
+				u.Path = workOrderTokenShape.ReplaceAllString(u.Path, "[redacted]")
+				u.RawPath = ""
+			}
 			logged.URL = &u
 			logged.RequestURI = u.RequestURI()
 		}

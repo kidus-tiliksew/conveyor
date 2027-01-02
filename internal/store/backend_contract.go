@@ -48,6 +48,7 @@ type Backend interface {
 	ReportStore
 	ReplyLinkStore
 	OAuthStore
+	WorkOrderTokenStore
 	CompanionStore
 	ForumStore
 	Close()

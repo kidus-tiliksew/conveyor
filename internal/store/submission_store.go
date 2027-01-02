@@ -549,6 +549,9 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.Job{}, err
+	}
 	order := request.Order
 	job, index, found := m.findJobLocked(order.JobID)
 	if err := ValidateSubmissionJob(order, job, found); err != nil {

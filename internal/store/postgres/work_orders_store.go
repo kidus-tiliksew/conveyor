@@ -1729,6 +1729,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, store.ExecutionDeadlineRefusal(store.OpClaim, order, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id))
 		}
 	}
+	if err := checkClaimWorkOrderTokenTx(ctx, tx, workspace(ctx), order, claim); err != nil {
+		return core.WorkOrder{}, err
+	}
 	lease := claim.Lease
 	if lease <= 0 {
 		lease = core.DefaultWorkOrderClaimLease
@@ -1786,6 +1789,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		companionID, companionOwner, companionHandle)
 	order, err = scanWorkOrder(row)
 	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if err = bindClaimWorkOrderTokensTx(ctx, tx, workspace(ctx), order, claim, now); err != nil {
 		return core.WorkOrder{}, err
 	}
 	q := s.queries.WithTx(tx)

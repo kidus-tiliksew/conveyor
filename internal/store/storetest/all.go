@@ -476,6 +476,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("FeedbackReportReplyMessages", func(t *testing.T) { runFeedbackReportReplyMessages(t, factory) })
 	run("OAuth", func(t *testing.T) { runOAuth(t, factory) })
 	run("AccountDeactivation", func(t *testing.T) { runAccountDeactivation(t, factory) })
+	run("WorkOrderTokens", func(t *testing.T) { runWorkOrderTokens(t, factory) })
 	run("MemberRecoveryLink", func(t *testing.T) { runMemberRecoveryLink(t, factory) })
 	run("Notifications", func(t *testing.T) {
 		if !factory.Capabilities.Identity || !factory.Capabilities.Membership {

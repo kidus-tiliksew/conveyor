@@ -230,6 +230,11 @@ func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 		}
 		finishNotices(tx, committed)
 	}()
+	// A request that a work-order token authenticated checks the token
+	// before the transaction does anything else.
+	if err = checkWorkOrderTokenInTx(ctx, tx); err != nil {
+		return err
+	}
 	if err = fn(tx); err != nil {
 		return translateBackendConflict(err)
 	}

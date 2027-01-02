@@ -81,6 +81,23 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	if connection, ok := mcpCompanionFromContext(r.Context()); ok {
 		return s.callCompanionVerificationMCP(r, connection, name, args)
 	}
+	// The REST route reaches this call without callMCPTool, so a work-order
+	// token is judged here too. The sessionless personal read never applies
+	// to a token, because admission requires the live attempt's session.
+	admitted, err := s.admitWorkOrderTokenCall(r.Context(), name, args)
+	if err != nil {
+		if errors.Is(err, errWorkOrderTokenSession) {
+			return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_session", "The request names no session_id.", "Send the session_id of the live claim.")
+		}
+		if errors.Is(err, errWorkOrderTokenEnded) {
+			return nil, store.ErrWorkOrderTokenEnded
+		}
+		if errors.Is(err, errWorkOrderTokenStage) || errors.Is(err, errWorkOrderTokenScope) || errors.Is(err, errWorkOrderTokenToolRefused) || errors.Is(err, errWorkOrderTokenEnded) || errors.Is(err, errWorkspaceNotVisible) {
+			return nil, store.ErrVerificationAccess
+		}
+		return nil, err
+	}
+	r = r.WithContext(admitted)
 	if get("workspace_id") == "" {
 		return nil, store.ErrVerificationAccess
 	}
@@ -227,6 +244,16 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 	args["workspace_id"] = ws
 	result, err := s.callVerificationMCP(r, name, args)
 	if err != nil {
+		var failure *workOrderTokenStoreFailure
+		if errors.As(err, &failure) {
+			writeStoreFailure(w, r, failure.err)
+			return
+		}
+		if errors.Is(err, store.ErrWorkOrderTokenEnded) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		var refusal *store.VerificationRefusal
 		if errors.As(err, &refusal) {
 			// component-verification-service: a correctable refusal follows scope

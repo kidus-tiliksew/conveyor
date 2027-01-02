@@ -14,7 +14,7 @@ func (s *Store) begin(ctx context.Context) (pgx.Tx, error) {
 	if err != nil {
 		return nil, translateDriverError(err)
 	}
-	return s.newNoticeTx(newBoundaryTx(tx)), nil
+	return s.checkedTx(ctx, s.newNoticeTx(newBoundaryTx(tx)))
 }
 
 // beginOn opens a translating transaction on a pinned connection.
@@ -24,7 +24,7 @@ func (s *Store) beginOn(ctx context.Context, conn *pgxpool.Conn) (pgx.Tx, error)
 	if err != nil {
 		return nil, translateDriverError(err)
 	}
-	return s.newNoticeTx(newBoundaryTx(tx)), nil
+	return s.checkedTx(ctx, s.newNoticeTx(newBoundaryTx(tx)))
 }
 
 // beginInTaskSession opens a translating transaction on the connection that
@@ -49,5 +49,15 @@ func (s *Store) beginWith(ctx context.Context, options pgx.TxOptions) (pgx.Tx, e
 	if err != nil {
 		return nil, translateDriverError(err)
 	}
-	return s.newNoticeTx(newBoundaryTx(tx)), nil
+	return s.checkedTx(ctx, s.newNoticeTx(newBoundaryTx(tx)))
+}
+
+// checkedTx checks the request's work-order token, when it has one, before the
+// transaction does anything else. A refused token rolls the transaction back.
+func (s *Store) checkedTx(ctx context.Context, tx pgx.Tx) (pgx.Tx, error) {
+	if err := checkWorkOrderTokenInTx(ctx, tx); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
 }

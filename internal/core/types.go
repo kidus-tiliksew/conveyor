@@ -510,7 +510,19 @@ const (
 	// CredentialMethodOAuthMCP marks an OAuth access token, which admits only
 	// `/mcp` (req-mcp-oauth AC-4.3; req-security-boundaries AC-1.4; DEC-147(1)).
 	CredentialMethodOAuthMCP CredentialMethod = "oauth_mcp"
+	// CredentialMethodWorkOrderToken marks a short-lived token that one person
+	// issued for one work order. It carries the issuer as its owner, but it
+	// never gives that person's general authority: the request boundary admits
+	// only the calls of its bound order.
+	CredentialMethodWorkOrderToken CredentialMethod = "work_order_token"
 )
+
+// WorkOrderTokenPrefix starts every work-order token, so the request boundary
+// and redaction can recognize one without a lookup.
+const WorkOrderTokenPrefix = "cwo_"
+
+// IsWorkOrderToken reports whether value has the work-order token prefix.
+func IsWorkOrderToken(value string) bool { return strings.HasPrefix(value, WorkOrderTokenPrefix) }
 
 // TaskRunClaimantPrefix distinguishes an explicit user invocation from worker
 // auto-dispatch without storing local execution configuration (REQ-5, AC-5.1).
@@ -969,10 +981,14 @@ type WorkOrderClaim struct {
 	// is the connection's owning operator. A claim by a person leaves both
 	// empty, and its stored claim attribution stays empty
 	// (component-companions; component-work-orders).
-	CompanionID  string
-	AgentHandle  string
-	Requirements []ServedRequirementContext
-	Governance   *GovernanceSnapshot
+	CompanionID string
+	AgentHandle string
+	// WorkOrderTokenID names the work-order token that authenticated this
+	// claim, when one did. The claim binds that token to its new attempt and
+	// ends every other unbound token of the order in the same write.
+	WorkOrderTokenID string
+	Requirements     []ServedRequirementContext
+	Governance       *GovernanceSnapshot
 	// Delivery is set by the work-order service only. A claim without it
 	// saves no delivery record.
 	Delivery *ClaimDeliveryInputs

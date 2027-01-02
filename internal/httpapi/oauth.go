@@ -366,6 +366,16 @@ func (s *Server) requireMCPEndpointAuth(next http.Handler) http.Handler {
 			challenge()
 			return
 		}
+		if core.IsWorkOrderToken(provided) {
+			// A work-order token goes only to its own verifier, with no
+			// fallback (work_order_scope.go).
+			authenticated, admitted := s.authenticateMCPWorkOrderToken(w, r, provided, challenge)
+			if !admitted {
+				return
+			}
+			next.ServeHTTP(w, authenticated)
+			return
+		}
 		if companions.IsToken(provided) {
 			authenticated, admitted := s.authenticateMCPCompanion(w, r, provided, challenge)
 			if !admitted {
