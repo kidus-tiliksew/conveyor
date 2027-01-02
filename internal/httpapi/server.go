@@ -751,7 +751,10 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/approvals/waive-author", s.waiveTaskAuthorApproval)
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/merge-conflict-fix", s.fixMergeConflict)
 			r.Get("/artifacts", s.listArtifacts)
-			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/artifacts", s.uploadArtifact)
+			// People who may create tasks attach planning files here. The
+			// handler still asks task context and review evidence uploads for
+			// the gate operator capability.
+			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/artifacts", s.uploadArtifact)
 			r.With(requireExplicitArtifactWorkspace, s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/artifacts/{id}/metadata-repair", s.repairArtifactMetadata)
 			r.Get("/artifacts/{id}", s.downloadArtifact)
 		})

@@ -407,6 +407,13 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == crateArtifactLinksMigrationVersion {
+			// After the 0090 marker and before the ledger row: the nullable
+			// crate owner of a planning file link, added only when missing.
+			if err := s.addNullableColumns(ctx, crateArtifactLinkColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == feedbackAutoFixMigrationVersion {
 			if err := s.migrateFeedbackAutoFix(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -673,6 +680,13 @@ func (s *Store) migrateFeedbackAutoFix(ctx context.Context) error {
 }
 
 type nullableColumn struct{ table, name, definition string }
+
+// crateArtifactLinksMigrationVersion adds artifact_links.crate_id, the crate
+// that owns a planning file link.
+const crateArtifactLinksMigrationVersion = 90
+
+// crateArtifactLinkColumn matches the other owner columns of artifact_links.
+var crateArtifactLinkColumn = nullableColumn{"artifact_links", "crate_id", "LONGTEXT NULL"}
 
 // taskCompanionAssigneeMigrationVersion adds tasks.assignee_companion_id, the
 // Companion connection arm of a task's assignee (component-task-lifecycle

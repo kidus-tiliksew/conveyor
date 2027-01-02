@@ -27,12 +27,13 @@ type memoryArtifactKey struct {
 // ArtifactMetadataPageSize bounds one chunk of a chunked artifact metadata read.
 const ArtifactMetadataPageSize = 100
 
-// ArtifactOwners names the task, requirement, and planning-session IDs a
-// scoped metadata read may return.
+// ArtifactOwners names the task, requirement, planning-session, and crate IDs
+// a scoped metadata read may return.
 type ArtifactOwners struct {
 	TaskIDs        []string
 	RequirementIDs []string
 	SessionIDs     []string
+	CrateIDs       []string
 }
 
 // ArtifactOwnerReader selects association metadata for named owners without a
@@ -69,7 +70,12 @@ func ownerIDSet(ids []string) map[string]struct{} {
 	return out
 }
 
-func artifactOwnedBy(artifact core.Artifact, tasks, requirements, sessions map[string]struct{}) bool {
+func artifactOwnedBy(artifact core.Artifact, tasks, requirements, sessions, crates map[string]struct{}) bool {
+	if artifact.CrateID != "" {
+		if _, ok := crates[artifact.CrateID]; ok {
+			return true
+		}
+	}
 	if artifact.TaskID != "" {
 		if _, ok := tasks[artifact.TaskID]; ok {
 			return true
@@ -111,6 +117,9 @@ func (r *ArtifactRefusal) Unwrap() error { return r.cause }
 func (m *memory) CreateArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
 	if artifact.Role == core.ArtifactRoleTypedVerificationEvidence {
 		return core.Artifact{}, ErrVerificationAccess
+	}
+	if artifact.Role == core.ArtifactRolePlanningContext {
+		return core.Artifact{}, RefusePlanningArtifactPath()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -156,6 +165,11 @@ func (m *memory) createArtifactLocked(ctx context.Context, artifact core.Artifac
 			return core.Artifact{}, RefuseArtifact(fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace))
 		}
 	}
+	if artifact.CrateID != "" {
+		if _, ok := m.crates[memoryScopedKey{workspace: artifact.Workspace, id: artifact.CrateID}]; !ok {
+			return core.Artifact{}, RefuseArtifact(fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace))
+		}
+	}
 	if artifact.Role == core.ArtifactRoleTypedVerificationEvidence {
 		if artifact.TaskID == "" {
 			return core.Artifact{}, fmt.Errorf("typed evidence requires a task")
@@ -185,7 +199,7 @@ func (m *memory) createArtifactLocked(ctx context.Context, artifact core.Artifac
 	if existing, ok := m.artifacts[key]; ok {
 		artifact.Name, artifact.ContentType, artifact.SizeBytes, artifact.CreatedAt = existing.meta.Name, existing.meta.ContentType, existing.meta.SizeBytes, existing.meta.CreatedAt
 		for _, link := range existing.links {
-			if link.Workspace == artifact.Workspace && link.TaskID == artifact.TaskID && link.RequirementID == artifact.RequirementID && link.PlanningSessionID == artifact.PlanningSessionID && link.Role == artifact.Role {
+			if link.Workspace == artifact.Workspace && link.TaskID == artifact.TaskID && link.RequirementID == artifact.RequirementID && link.PlanningSessionID == artifact.PlanningSessionID && link.CrateID == artifact.CrateID && link.Role == artifact.Role {
 				return link, nil
 			}
 		}
@@ -288,7 +302,7 @@ func (m *memory) ListArtifactPage(ctx context.Context, page PageQuery) ([]core.A
 	links := m.artifactLinksLocked(ctx, func(core.Artifact) bool { return true })
 	window, total := memoryWindow(page, links, func(a, b core.Artifact) int {
 		return cmp.Or(compareArtifactRows(a, b), cmp.Compare(a.TaskID, b.TaskID),
-			cmp.Compare(a.RequirementID, b.RequirementID), cmp.Compare(a.PlanningSessionID, b.PlanningSessionID))
+			cmp.Compare(a.RequirementID, b.RequirementID), cmp.Compare(a.PlanningSessionID, b.PlanningSessionID), cmp.Compare(a.CrateID, b.CrateID))
 	})
 	return window, total, nil
 }
@@ -321,13 +335,14 @@ func (m *memory) ListArtifactsForOwners(ctx context.Context, owners ArtifactOwne
 	tasks := ownerIDSet(owners.TaskIDs)
 	requirements := ownerIDSet(owners.RequirementIDs)
 	sessions := ownerIDSet(owners.SessionIDs)
-	if len(tasks)+len(requirements)+len(sessions) == 0 {
+	crates := ownerIDSet(owners.CrateIDs)
+	if len(tasks)+len(requirements)+len(sessions)+len(crates) == 0 {
 		return []core.Artifact{}, nil
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := m.artifactLinksLocked(ctx, func(link core.Artifact) bool {
-		return artifactOwnedBy(link, tasks, requirements, sessions)
+		return artifactOwnedBy(link, tasks, requirements, sessions, crates)
 	})
 	slices.SortFunc(out, compareArtifactRows)
 	return out, nil
@@ -389,5 +404,41 @@ func (m *memory) ListArtifactsForLineage(ctx context.Context, nodes []core.Linea
 }
 
 func artifactLineageLinkKey(artifact core.Artifact) string {
-	return strings.Join([]string{artifact.ID, string(artifact.Role), artifact.TaskID, artifact.RequirementID, artifact.PlanningSessionID}, "\x00")
+	return strings.Join([]string{artifact.ID, string(artifact.Role), artifact.TaskID, artifact.RequirementID, artifact.PlanningSessionID, artifact.CrateID}, "\x00")
+}
+
+// AttachPlanningArtifact checks the target under the store lock, which every
+// claim and crate edit also takes, and then writes the file and its link.
+func (m *memory) AttachPlanningArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
+	artifact, err := PreparePlanningArtifact(artifact, content)
+	if err != nil {
+		return core.Artifact{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace := workspaceOrDefault(ctx, artifact.Workspace)
+	if artifact.TaskID != "" {
+		task, ok := m.tasks[artifact.TaskID]
+		if !ok || task.Workspace != workspace {
+			return core.Artifact{}, RefusePlanningArtifactTarget("task", artifact.TaskID)
+		}
+		var orders []core.WorkOrder
+		for _, order := range m.workOrders {
+			if order.TaskID == task.ID {
+				orders = append(orders, order)
+			}
+		}
+		if err := CheckPlanningArtifactTask(task, orders); err != nil {
+			return core.Artifact{}, err
+		}
+	} else {
+		crate, ok := m.crates[memoryScopedKey{workspace: workspace, id: artifact.CrateID}]
+		if !ok {
+			return core.Artifact{}, RefusePlanningArtifactTarget("crate", artifact.CrateID)
+		}
+		if err := CheckPlanningArtifactCrate(crate.ID, crate.State); err != nil {
+			return core.Artifact{}, err
+		}
+	}
+	return m.createArtifactLocked(ctx, artifact, content)
 }

@@ -32,6 +32,6 @@ func artifactCmd() *cobra.Command {
 	repair.Flags().StringVar(&request.NewContentType, "content-type", "", "canonical detected image media type")
 	repair.Flags().StringVar(&request.RequestID, "request-id", "", "workspace-scoped idempotency key")
 	repair.Flags().BoolVar(&request.DryRun, "dry-run", false, "validate without changing metadata or reserving the request ID")
-	command.AddCommand(repair)
+	command.AddCommand(repair, artifactUploadCmd(), artifactListCmd())
 	return command
 }

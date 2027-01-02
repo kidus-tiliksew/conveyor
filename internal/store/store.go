@@ -143,6 +143,7 @@ type Store interface {
 	RequirementFollowUpReader
 	ReviewPolicyReconciliationReader
 	ArtifactOwnerReader
+	PlanningArtifactWriter
 	ImplementerEvidenceStore
 	// DeadlineReader serves the deadline alarm (component-persistence,
 	// Deadlines).

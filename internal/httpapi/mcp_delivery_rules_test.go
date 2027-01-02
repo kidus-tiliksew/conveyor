@@ -263,7 +263,8 @@ var fa2ddeReached = []struct {
 		DELETE /v1/feedback-reports/{id}/links/{link_id}
 		POST /v1/feedback-reports/{id}/close
 		POST /v1/feedback-reports/{id}/reopen
-		PUT /v1/feedback-reports/{id}/fix-task`},
+		PUT /v1/feedback-reports/{id}/fix-task
+		POST /v1/artifacts`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityRecoverWork}, `
 		POST /v1/work-orders/{id}/recover
 		POST /v1/work-orders/{id}/preempt
@@ -298,8 +299,7 @@ var fa2ddeReached = []struct {
 		POST /v1/crates/{id}/approve-plans
 		POST /v1/workspaces/{workspace_id}/verification-kits/proposals/{proposal_id}/decision
 		POST /v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes/approval
-		POST /v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes/rejection
-		POST /v1/artifacts`},
+		POST /v1/workspaces/{workspace_id}/tasks/{task_id}/verification-kit-changes/rejection`},
 }
 
 // fa2ddeAllMethods are the methods of a route mounted for every method.

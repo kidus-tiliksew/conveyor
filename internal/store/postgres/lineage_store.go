@@ -923,7 +923,7 @@ const listArtifactsForLineageSQL = `WITH wanted(node_type,node_id,ord) AS (
 	FROM matched GROUP BY id,workspace_id,name,content_type,size_bytes,created_at,role,task_id,requirement_id,planning_session_id
 )
 SELECT id,workspace_id,name,content_type,size_bytes,created_at,role,
-	COALESCE(task_id,''),COALESCE(requirement_id,''),COALESCE(planning_session_id,'')
+	COALESCE(task_id,''),COALESCE(requirement_id,''),COALESCE(planning_session_id,''),''
 FROM dedup ORDER BY ord,created_at,id,role`
 
 func (s *Store) ListArtifactsForLineage(ctx context.Context, nodes []core.LineageNode) ([]core.Artifact, error) {
