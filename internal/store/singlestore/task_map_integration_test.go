@@ -563,9 +563,10 @@ func TestNextActionHistorySelectsBoundedRowsIntegration(t *testing.T) {
 	}
 	small := observe("history-small-1", 20)
 	large := observe("history-large-1", 200)
-	// Four latest rows (park command, pull request, bounce window, and gate
-	// source), one summary row, two dispatched orders, and one current pin,
-	// over three queries.
+	// Three latest rows (park command, pull request, and the bounce window,
+	// whose event is also the latest gate source), one row that marks the
+	// task's merge-conflict events, one summary row, two dispatched orders,
+	// and one current pin, over three queries.
 	if small != large || small.queries != 3 || small.rows != 8 {
 		t.Fatalf("bounded reads small=%+v large=%+v, want equal with 3 queries and 8 rows", small, large)
 	}
