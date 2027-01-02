@@ -41,6 +41,7 @@ func runReviewFailFast(t *testing.T, x Fixture) {
 	t.Run("SummaryEligibility", func(t *testing.T) { runFailFastSummary(t, x) })
 	t.Run("DistinctModelRefusal", func(t *testing.T) { runFailFastDistinctModelRefusal(t, x) })
 	t.Run("DeltaRetryKeepsPair", func(t *testing.T) { runFailFastDeltaRetryKeepsPair(t, x) })
+	t.Run("ApprovalHeadMismatchBounces", func(t *testing.T) { runReviewApprovalHeadMismatch(t, x) })
 }
 
 const ffWorker = "ff-worker"
@@ -744,5 +745,88 @@ func runFailFastDeltaRetryKeepsPair(t *testing.T, x Fixture) {
 	requireOK(t, taskops.New(x.Backend).AcceptReviewDecision(ctx, decision))
 	if kinds := ffKinds(t, x, seat.TaskID); kinds["review.accepted"] != 1 {
 		t.Fatalf("stored-pair verdict recorded %v, want one review.accepted", kinds)
+	}
+}
+
+// ffHeadRound is the persisted outcome of a two-seat round in which each
+// seat approved the commit it names.
+type ffHeadRound struct {
+	Verdict         string `json:"verdict"`
+	ReasonCode      string `json:"reason_code"`
+	ApprovedHeadSHA string `json:"approved_head_sha"`
+	Reviews         []struct {
+		ReviewSeat        int    `json:"review_seat"`
+		ReviewedCommitSHA string `json:"reviewed_commit_sha"`
+	} `json:"reviews"`
+}
+
+// runReviewApprovalHeadMismatch proves that every backend's round aggregator,
+// not only the event reader, refuses to bind an approval when the seats
+// approved different commits. Each seat is claimed and submitted through the
+// ordinary verdict path, so the order binding to the round's head stays
+// intact; only the commit each reviewer says it judged differs. A matching
+// pair is the control: it binds the shared commit and does not bounce.
+func runReviewApprovalHeadMismatch(t *testing.T, x Fixture) {
+	for _, tc := range []struct {
+		name       string
+		commits    [2]string
+		verdict    string
+		reasonCode string
+		approved   string
+		bounced    int
+	}{
+		{name: "mismatch", commits: [2]string{seatFixtureHead, "other-reviewed-commit"}, verdict: "changes_requested", reasonCode: "review_head_mismatch", bounced: 1},
+		{name: "match", commits: [2]string{seatFixtureHead, seatFixtureHead}, verdict: "approve", reasonCode: "approved", approved: seatFixtureHead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, orders := ffRound(t, x, 2, false)
+			if task.SetupContract.Review.FailFast || task.SetupContract.VerifyStage || task.SetupContract.MaxBounces < 1 {
+				t.Fatalf("fixture policy=%+v, want all-seat settlement, no verification and room to bounce", task.SetupContract)
+			}
+			for i, order := range orders {
+				decision := ffDecision(order, "approve", ffClaim(t, x, order))
+				decision.ReviewedCommitSHA = tc.commits[i]
+				requireOK(t, ffAccept(x, decision))
+				if i == 0 {
+					if _, count := ffRoundCompleted(t, x, task.ID); count != 0 {
+						t.Fatalf("one of two seats settled the round (%d settlements)", count)
+					}
+				}
+			}
+
+			events, err := x.Backend.ListEvents(x.Context, task.ID)
+			requireOK(t, err)
+			var round ffHeadRound
+			settlements := 0
+			for _, event := range events {
+				if event.Kind == "review.round_completed" {
+					settlements++
+					requireOK(t, json.Unmarshal(event.Payload, &round))
+				}
+			}
+			if settlements != 1 || round.Verdict != tc.verdict || round.ReasonCode != tc.reasonCode || round.ApprovedHeadSHA != tc.approved {
+				t.Fatalf("settlements=%d round=%+v, want verdict %s reason %s approved head %q", settlements, round, tc.verdict, tc.reasonCode, tc.approved)
+			}
+			seen := map[int]string{}
+			for _, review := range round.Reviews {
+				seen[review.ReviewSeat] = review.ReviewedCommitSHA
+			}
+			if want := map[int]string{1: tc.commits[0], 2: tc.commits[1]}; !reflect.DeepEqual(seen, want) {
+				t.Fatalf("settled seat commits=%v, want %v", seen, want)
+			}
+
+			kinds := ffKinds(t, x, task.ID)
+			current, err := x.Backend.GetTask(x.Context, task.ID)
+			requireOK(t, err)
+			if kinds["pipeline.bounced"] != tc.bounced || kinds["review.accepted"] != 2 {
+				t.Fatalf("bounced=%d accepted=%d, want %d and 2", kinds["pipeline.bounced"], kinds["review.accepted"], tc.bounced)
+			}
+			if tc.bounced == 1 && current.NextStage != core.StageImplement {
+				t.Fatalf("mismatched approvals left task at state=%s next_stage=%s, want a return to implementation", current.State, current.NextStage)
+			}
+			if tc.bounced == 0 && current.NextStage == core.StageImplement {
+				t.Fatalf("matching approvals returned the task to implementation (state=%s)", current.State)
+			}
+		})
 	}
 }
