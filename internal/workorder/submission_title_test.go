@@ -182,7 +182,8 @@ func (f *titleFixture) crateReadLogs() int {
 func TestSubmissionTitleTemplate(t *testing.T) {
 	for _, tc := range []struct{ title, class, want string }{
 		{"Rotate [REDACTED] in the deploy job", "feature", "[FEAT] Rotate [REDACTED] in the deploy job"},
-		{"docs(api)!: describe [REDACTED]", "bug", "[DOCS] docs(api)!: describe [REDACTED]"},
+		{"docs(api)!: describe [REDACTED]", "bug", "[DOCS] describe [REDACTED]"},
+		{"feat(crates): group [REDACTED]", "chore", "[FEAT] group [REDACTED]"},
 		{"[fix] Rotate the key", "feature", "[fix] Rotate the key"},
 		{"Rotate the key", "", "Rotate the key"},
 	} {
@@ -278,12 +279,14 @@ func TestSubmissionTitleCrateRead(t *testing.T) {
 	}
 }
 
-// TestSubmissionTitleReconcile keeps the author's wording at submission. The
+// TestSubmissionTitleReconcile keeps the author's wording at submission, and
+// a conventional type that opens it becomes the tag in its place. The
 // update comes after the design is attached and before the pull request is
 // recorded. A preview and a repeated submission update nothing.
 func TestSubmissionTitleReconcile(t *testing.T) {
 	for _, tc := range []struct{ name, title, class, observed, desired string }{
-		{"author's wording", "docs: write the guide", "bug", "fix: my own words", "[DOCS] fix: my own words"},
+		{"author's type", "docs: write the guide", "bug", "fix: my own words", "[FIX] my own words"},
+		{"author's wording", "docs: write the guide", "bug", "My own words", "[DOCS] My own words"},
 		{"class", "Write the guide", "feature", "My own words", "[FEAT] My own words"},
 		{"author's tag", "docs: write the guide", "bug", "[wip] my own words", ""},
 		{"tag from an earlier submission", "Write the guide", "feature", "[FEAT] My own words", ""},

@@ -460,7 +460,8 @@ func TestSubmitForReviewAdmitsWithoutEvidenceAndPropagatesOnlyEligibleEvidence(t
 		seats := f.submitAndClaimSeats(t)
 		prBody := *f.prBody
 		if strings.Count(prBody, "<!-- conveyor:verification-evidence -->") != 1 ||
-			!strings.Contains(prBody, evidence.ID) || !strings.Contains(prBody, "image/png") ||
+			!strings.Contains(prBody, "**Evidence attached in Conveyor:** `exercised UI 'proof'.png` (PNG)\n") ||
+			strings.Contains(prBody, evidence.ID) || strings.Contains(prBody, "bytes") ||
 			strings.Contains(prBody, "control-plane.invalid") || strings.Contains(prBody, "token=secret") {
 			t.Fatalf("unsafe or incomplete PR evidence body: %s", prBody)
 		}
@@ -873,7 +874,7 @@ type conflictSubmission struct {
 
 // conflictSubmissionLinked is the managed region of a conflict-submit pull
 // request that already links the task.
-const conflictSubmissionLinked = "<!-- conveyor:task-link -->\nConveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)\n\nSource: \n<!-- conveyor:lifecycle-end -->"
+const conflictSubmissionLinked = "<!-- conveyor:task-link -->\nConveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)\n<!-- conveyor:lifecycle-end -->"
 
 func newConflictSubmission(t *testing.T, policy config.PolicyContract, wrap ...func(store.Store) store.Store) *conflictSubmission {
 	t.Helper()
@@ -2174,7 +2175,7 @@ func TestSubmissionPublicAddress(t *testing.T) {
 		})
 	}
 	t.Run("valid address with a path prefix", func(t *testing.T) {
-		const linked = "<!-- conveyor:task-link -->\nConveyor task [`source-linked`](" + valid + "/w/test/tasks/source-linked)\n\nSource: github:acme/app#7\n\nCloses #7\n"
+		const linked = "<!-- conveyor:task-link -->\nConveyor task [`source-linked`](" + valid + "/w/test/tasks/source-linked)\n\nCloses #7\n"
 		ctx, service, order := newSourceLinkedSubmission(t)
 		service.PublicURL = valid + "/"
 		template, err := service.PullRequestTemplate(ctx, order, "implementer")
@@ -2280,8 +2281,10 @@ func TestRefreshTaskLink(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		region := marker + link + "\n\nSource: \n\n" + evidence +
-			fmt.Sprintf("- `proof.png` — `image/png`, %d bytes, SHA-256 `%s`\n\n", artifact.SizeBytes, artifact.ID) + footer + "\n" + end
+		if !artifact.EligibleVerificationEvidence() {
+			t.Fatalf("the proof is not eligible evidence: %+v", artifact)
+		}
+		region := marker + link + "\n\n<!-- conveyor:verification-evidence -->\n**Evidence attached in Conveyor:** `proof.png` (PNG)\n" + end
 		return refresh{f, recordPullRequestPatches(t, f.ctx, f.service, f.order.ID), region}
 	}
 	complete := func(t *testing.T, f refresh, reads int) {

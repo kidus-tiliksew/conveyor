@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
 	"net/url"
 	"regexp"
 	"slices"
@@ -63,46 +64,79 @@ var (
 	// space. The space keeps a Markdown link from reading as a tag.
 	pullRequestTitleTag = regexp.MustCompile(`^\[[^\[\]\n\v\f\r\x{85}\x{2028}\x{2029}]+\] `)
 	// The colon is required, so a title that only opens with such a word
-	// ("fix the build") states no kind.
-	pullRequestTitleType = regexp.MustCompile(`^(fix|feat|chore|refactor|docs|test|perf|ci)(?:\([^()]+\))?!?:`)
+	// ("fix the build") states no kind. The second group is the scope.
+	pullRequestTitleType = regexp.MustCompile(`^(fix|feat|chore|refactor|docs|test|perf|ci)(?:\(([^()]+)\))?!?:`)
 	// Each class that triage can store, with its tag.
 	pullRequestClassTags = map[string]string{"bug": "FIX", "feature": "FEAT", "chore": "CHORE"}
 )
 
 // TaskPullRequestTitle puts the kind of change at the start of a pull request
-// title. The kind comes from the stored task and never from summary, because
-// summary can be an author's own wording. A summary that already has a tag
-// keeps it, so a repeated submission changes nothing. The result is one line
-// that fits GitHub's title limit.
+// title. A conventional type at the start of summary, such as "fix(web):",
+// names the kind and becomes the tag, so the title never carries the type
+// twice or a class tag that contradicts it. Without one, the type in the task
+// title names the kind, and then the task class. A summary that already has a
+// tag keeps it, so a repeated submission changes nothing. The result is one
+// line that fits GitHub's title limit.
 func TaskPullRequestTitle(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
-	prefix := ""
-	if tag := pullRequestTitleKind(task, repoBase, crate, summary); tag != "" {
-		prefix = "[" + tag + "] "
+	tag, fromSummary := pullRequestTitleKind(task, repoBase, crate, summary)
+	if tag == "" {
+		return boundPullRequestTitle("", summary)
 	}
-	return boundPullRequestTitle(prefix, summary)
+	if fromSummary {
+		summary = stripConventionalType(summary)
+	}
+	return boundPullRequestTitle("["+tag+"] ", summary)
 }
 
-// pullRequestTitleKind returns the tag to add, or nothing. The first case that
+// pullRequestTitleKind returns the tag to add, or nothing, and whether the
+// tag is the conventional type that opens summary. The first case that
 // matches wins.
-func pullRequestTitleKind(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
-	kind := pullRequestTitleType.FindStringSubmatch(task.Title)
+func pullRequestTitleKind(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) (string, bool) {
+	own := pullRequestTitleType.FindStringSubmatch(summary)
+	stored := pullRequestTitleType.FindStringSubmatch(task.Title)
 	switch {
 	case strings.TrimSpace(summary) == "", pullRequestTitleTag.MatchString(summary):
-		return ""
+		return "", false
 	case crate.Linked, crateBranchIntoBase(task, repoBase) && !crate.TargetsCrateBranch:
-		return "CRATE"
+		return "CRATE", false
 	case crate.LookupFailed:
 		// The task may be the crate's consolidation task. A tag is never
 		// replaced, so a guess here would keep the wrong tag for good. The
 		// next submission reads the crate again.
-		return ""
+		return "", false
 	case task.Branch == "develop" && task.BaseBranch == "master":
-		return "DEVELOP>MASTER"
-	case kind != nil:
-		return strings.ToUpper(kind[1])
+		return "DEVELOP>MASTER", false
+	case own != nil:
+		return strings.ToUpper(own[1]), true
+	case stored != nil:
+		return strings.ToUpper(stored[1]), false
 	default:
-		return pullRequestClassTags[task.Class]
+		return pullRequestClassTags[task.Class], false
 	}
+}
+
+// stripConventionalType removes the conventional type that opens summary,
+// because the tag now states it. When nothing follows the colon, the scope is
+// the rest of the title, and without a scope summary stays whole, so the
+// title never becomes a bare tag.
+func stripConventionalType(summary string) string {
+	match := pullRequestTitleType.FindStringSubmatchIndex(summary)
+	if match == nil {
+		return summary
+	}
+	if rest := strings.TrimLeftFunc(summary[match[1]:], isTitleSpace); strings.TrimFunc(rest, isTitleSpace) != "" {
+		return rest
+	}
+	if match[4] >= 0 {
+		return summary[match[4]:match[5]]
+	}
+	return summary
+}
+
+// isTitleSpace is a space or a line break, which the title joins into one
+// line anyway.
+func isTitleSpace(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp)
 }
 
 // crateBranchIntoBase recognizes a crate branch by its name. A member's
@@ -139,16 +173,20 @@ func boundPullRequestTitle(prefix, summary string) string {
 // links to the task's workspace-scoped dashboard page when the deployment has
 // a valid public URL, and stays plain otherwise. A submission checks
 // CheckedTaskDashboardURL first, so it never publishes the plain form. A task
-// filed from an issue
-// in its own repository closes that issue whether or not issue publication
-// published an association, and one issue never gets two closing lines
-// (req-delivery-and-forge AC-8.6; component-git-delivery).
+// filed from an issue in its own repository closes that issue whether or not
+// issue publication published an association, and one issue never gets two
+// closing lines.
+//
+// The region stays short because people read it on GitHub: the task link,
+// any closing lines, and the names of the evidence files. Evidence bytes,
+// digests, and file links stay in Conveyor, where only people with access to
+// the task can read them.
 func PRBody(task core.Task, bodyContext PRBodyContext, evidence ...core.Artifact) string {
 	ref := "`" + task.ID + "`"
 	if link := TaskDashboardURL(bodyContext.PublicURL, task.Workspace, task.ID); link != "" {
 		ref = "[" + ref + "](" + link + ")"
 	}
-	body := fmt.Sprintf("<!-- conveyor:task-link -->\nConveyor task %s\n\nSource: %s\n", ref, task.Source)
+	body := fmt.Sprintf("<!-- conveyor:task-link -->\nConveyor task %s\n", ref)
 	var closes []int
 	if task.GitHub != nil && task.GitHub.IssueNumber > 0 {
 		closes = append(closes, task.GitHub.IssueNumber)
@@ -159,18 +197,42 @@ func PRBody(task core.Task, bodyContext PRBodyContext, evidence ...core.Artifact
 	for _, number := range closes {
 		body += fmt.Sprintf("\nCloses #%d\n", number)
 	}
-	if len(evidence) > 0 {
-		body += "\n<!-- conveyor:verification-evidence -->\n### Verification evidence\n\n"
-		for _, artifact := range evidence {
-			if !artifact.EligibleVerificationEvidence() || artifact.TaskID != task.ID {
-				continue
-			}
-			name := strings.NewReplacer("`", "'", "\r", " ", "\n", " ").Replace(strings.TrimSpace(artifact.Name))
-			body += fmt.Sprintf("- `%s` — `%s`, %d bytes, SHA-256 `%s`\n", name, artifact.ContentType, artifact.SizeBytes, artifact.ID)
+	var files []string
+	for _, artifact := range evidence {
+		if !artifact.EligibleVerificationEvidence() || artifact.TaskID != task.ID {
+			continue
 		}
-		body += "\nEvidence media remains in Conveyor's task-scoped artifact store. This PR mirror intentionally publishes durable metadata only—no control-plane credentials or private artifact URLs.\n"
+		name := strings.NewReplacer("`", "'", "\r", " ", "\n", " ").Replace(strings.TrimSpace(artifact.Name))
+		files = append(files, fmt.Sprintf("`%s` (%s)", name, evidenceMediaLabel(artifact.ContentType)))
+	}
+	if len(files) > 0 {
+		body += "\n<!-- conveyor:verification-evidence -->\n**Evidence attached in Conveyor:** " + strings.Join(files, ", ") + "\n"
 	}
 	return body
+}
+
+// evidenceMediaLabels names each evidence media type the way a person reads
+// it. Only these types are eligible evidence.
+var evidenceMediaLabels = map[string]string{
+	"image/png":  "PNG",
+	"image/jpeg": "JPEG",
+	"image/webp": "WebP",
+	"video/mp4":  "MP4",
+	"video/webm": "WebM",
+}
+
+// evidenceMediaLabel returns the short name of a media type, or the
+// normalized media type when it has no short name.
+func evidenceMediaLabel(contentType string) string {
+	normalized, _, err := mime.ParseMediaType(strings.TrimSpace(contentType))
+	if err != nil {
+		return strings.TrimSpace(contentType)
+	}
+	normalized = strings.ToLower(normalized)
+	if label, ok := evidenceMediaLabels[normalized]; ok {
+		return label
+	}
+	return normalized
 }
 
 // TaskDashboardURL is CheckedTaskDashboardURL for a caller that renders plain

@@ -136,18 +136,54 @@ func TestStoredIssuePublication(t *testing.T) {
 
 func TestPRBodyClosesDurablyAssociatedIssue(t *testing.T) {
 	task := core.Task{ID: "task-1", Source: "cli", GitHub: &core.GitHubLifecycle{IssueNumber: 42}}
-	body := PRBody(task, PRBodyContext{}, core.Artifact{
-		ID: "abc123", Name: "proof `shot`.png", ContentType: "image/png", SizeBytes: 42,
-		Role: core.ArtifactRoleVerificationEvidence, TaskID: task.ID,
-		DownloadURL: "https://private.invalid/artifact?token=secret",
-	})
-	if !strings.Contains(body, "Closes #42") {
-		t.Fatalf("body=%q", body)
+	body := PRBody(task, PRBodyContext{})
+	if want := "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nCloses #42\n"; body != want {
+		t.Fatalf("body=%q, want %q", body, want)
 	}
-	if strings.Count(body, "<!-- conveyor:verification-evidence -->") != 1 ||
-		!strings.Contains(body, "abc123") || !strings.Contains(body, "proof 'shot'.png") ||
-		strings.Contains(body, "private.invalid") || strings.Contains(body, "token=secret") {
-		t.Fatalf("unsafe or incomplete evidence body=%q", body)
+}
+
+// The managed region names each attached evidence file and its kind, and
+// nothing else about it. Bytes, digests, file links, the task source, and
+// the old disclaimer stay out of the pull request.
+func TestPRBodyListsEvidenceCompactly(t *testing.T) {
+	const digest = "9ed9d9aa5b104390d2221a19ac78811991324b58db44ab2b067e776d28995e1e"
+	task := core.Task{ID: "task-1", Workspace: "demo", Source: "github:acme/app#7"}
+	evidence := func(name, contentType string) core.Artifact {
+		return core.Artifact{ID: digest, Name: name, ContentType: contentType, SizeBytes: 4242,
+			Role: core.ArtifactRoleVerificationEvidence, TaskID: task.ID,
+			DownloadURL: "https://private.invalid/artifact?token=secret"}
+	}
+	other := evidence("other.png", "image/png")
+	other.TaskID = "task-2"
+	context := evidence("notes.png", "image/png")
+	context.Role = core.ArtifactRoleTaskContext
+	unsupported := evidence("trace.zip", "application/zip")
+	const link = "<!-- conveyor:task-link -->\nConveyor task [`task-1`](https://conveyor.example/w/demo/tasks/task-1)\n\nCloses #7\n"
+	for _, tc := range []struct {
+		name     string
+		evidence []core.Artifact
+		want     string
+	}{
+		{"no evidence", nil, link},
+		{"only ineligible files", []core.Artifact{other, context, unsupported}, link},
+		{"every media type", []core.Artifact{
+			evidence(" policy `desktop`.png ", "image/png"), evidence("shot.jpg", "image/jpeg"),
+			evidence("shot.webp", "IMAGE/WEBP"), evidence("run.mp4", "video/mp4"),
+			evidence("run\nclip.webm", "video/webm; codecs=vp9"), other,
+		}, link + "\n<!-- conveyor:verification-evidence -->\n**Evidence attached in Conveyor:** " +
+			"`policy 'desktop'.png` (PNG), `shot.jpg` (JPEG), `shot.webp` (WebP), `run.mp4` (MP4), `run clip.webm` (WebM)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := PRBody(task, PRBodyContext{PublicURL: "https://conveyor.example", Repository: "acme/app"}, tc.evidence...)
+			if body != tc.want {
+				t.Fatalf("body=%q\nwant %q", body, tc.want)
+			}
+			for _, leak := range []string{"Source:", digest, "4242", "bytes", "private.invalid", "token=secret", "control-plane", "other.png", "notes.png", "trace.zip"} {
+				if strings.Contains(body, leak) {
+					t.Fatalf("body holds %q: %q", leak, body)
+				}
+			}
+		})
 	}
 }
 
@@ -868,23 +904,38 @@ func TestTaskPRTitleKinds(t *testing.T) {
 		// Only the exact branch pair is a release.
 		{name: "release", title: "Release 4", class: "chore", head: "develop", base: "master", want: "[DEVELOP>MASTER] Release 4"},
 		{name: "release before type", title: "fix: release", class: "bug", head: "develop", base: "master", want: "[DEVELOP>MASTER] fix: release"},
+		{name: "crate before the author's type", title: "Ship June", class: "chore", head: "crate/june", summary: "feat(crates): june", want: "[CRATE] feat(crates): june"},
 		{name: "develop into main", title: "Release 4", class: "chore", head: "develop", base: "main", want: "[CHORE] Release 4"},
 		{name: "other branch into master", title: "Release 4", class: "chore", head: "develop-2", base: "master", want: "[CHORE] Release 4"},
 
-		// The type in the task title wins over the class.
-		{name: "fix", title: "fix: x", class: "feature", want: "[FIX] fix: x"},
-		{name: "feat", title: "feat: x", class: "bug", want: "[FEAT] feat: x"},
-		{name: "chore", title: "chore: x", class: "bug", want: "[CHORE] chore: x"},
-		{name: "refactor", title: "refactor: x", class: "bug", want: "[REFACTOR] refactor: x"},
-		{name: "docs", title: "docs: x", class: "bug", want: "[DOCS] docs: x"},
-		{name: "test", title: "test: x", class: "bug", want: "[TEST] test: x"},
-		{name: "perf", title: "perf: x", class: "bug", want: "[PERF] perf: x"},
-		{name: "ci", title: "ci: x", class: "bug", want: "[CI] ci: x"},
-		{name: "scope and breaking mark", title: "docs(api)!: x", class: "bug", want: "[DOCS] docs(api)!: x"},
-		{name: "scope", title: "perf(store): x", class: "bug", want: "[PERF] perf(store): x"},
-		{name: "breaking mark", title: "refactor!: x", class: "bug", want: "[REFACTOR] refactor!: x"},
-		{name: "colon without a space", title: "docs:x", class: "bug", want: "[DOCS] docs:x"},
-		{name: "type without a class", title: "docs: x", want: "[DOCS] docs: x"},
+		// A type at the start of the title becomes the tag, and the title
+		// keeps only the words after it.
+		{name: "fix", title: "fix: x", class: "feature", want: "[FIX] x"},
+		{name: "feat", title: "feat: x", class: "bug", want: "[FEAT] x"},
+		{name: "chore", title: "chore: x", class: "bug", want: "[CHORE] x"},
+		{name: "refactor", title: "refactor: x", class: "bug", want: "[REFACTOR] x"},
+		{name: "docs", title: "docs: x", class: "bug", want: "[DOCS] x"},
+		{name: "test", title: "test: x", class: "bug", want: "[TEST] x"},
+		{name: "perf", title: "perf: x", class: "bug", want: "[PERF] x"},
+		{name: "ci", title: "ci: x", class: "bug", want: "[CI] x"},
+		{name: "scope and breaking mark", title: "docs(api)!: x", class: "bug", want: "[DOCS] x"},
+		{name: "scope", title: "perf(store): x", class: "bug", want: "[PERF] x"},
+		{name: "breaking mark", title: "refactor!: x", class: "bug", want: "[REFACTOR] x"},
+		{name: "colon without a space", title: "docs:x", class: "bug", want: "[DOCS] x"},
+		{name: "type without a class", title: "docs: x", want: "[DOCS] x"},
+		{name: "scope in a web fix", title: "fix(web): remove flakes", class: "bug", want: "[FIX] remove flakes"},
+		{name: "feature filed as a chore", title: "feat(crates): group tasks", class: "chore", want: "[FEAT] group tasks"},
+		{name: "several spaces and a break after the colon", title: "fix(web):  \n remove flakes", class: "bug", want: "[FIX] remove flakes"},
+		{name: "only a scope after the type", title: "fix(web):", class: "bug", want: "[FIX] web"},
+		{name: "only a scope and spaces", title: "fix(web):  ", class: "bug", want: "[FIX] web"},
+		{name: "nothing after the type", title: "fix:", class: "chore", want: "[FIX] fix:"},
+		{name: "nothing after the breaking mark", title: "feat!: ", class: "chore", want: "[FEAT] feat!: "},
+
+		// The author's own type wins over the task's type and class.
+		{name: "author's own type", title: "Add export", class: "feature", summary: "fix: my words", want: "[FIX] my words"},
+		{name: "author's type over the task's type", title: "feat: export", class: "feature", summary: "fix(api): my words", want: "[FIX] my words"},
+		{name: "author's wording without a type", title: "docs: guide", class: "bug", summary: "My words", want: "[DOCS] My words"},
+		{name: "author's wording, class only", title: "Add export", class: "chore", summary: "My words", want: "[CHORE] My words"},
 
 		// Prose and near misses state no type.
 		{name: "missing colon", title: "fix the build", class: "chore", want: "[CHORE] fix the build"},
@@ -895,10 +946,6 @@ func TestTaskPRTitleKinds(t *testing.T) {
 		{name: "unlisted type", title: "style: x", class: "chore", want: "[CHORE] style: x"},
 		{name: "type later in the title", title: "Then fix: x", class: "chore", want: "[CHORE] Then fix: x"},
 		{name: "space before the type", title: " fix: x", class: "chore", want: "[CHORE]  fix: x"},
-
-		// The author's wording is kept and does not choose the kind.
-		{name: "author's own type", title: "Add export", class: "feature", summary: "fix: my words", want: "[FEAT] fix: my words"},
-		{name: "author's own wording", title: "docs: guide", class: "bug", summary: "My words", want: "[DOCS] My words"},
 
 		{name: "bug", title: "Repair login", class: "bug", want: "[FIX] Repair login"},
 		{name: "feature", title: "Add export", class: "feature", want: "[FEAT] Add export"},
@@ -960,6 +1007,8 @@ func TestTaskPRTitleBounds(t *testing.T) {
 		{"257 without a tag", plain, letters(257), letters(255) + "…", 256},
 		{"257 with a kept tag", typed, "[team A] " + letters(248), "[team A] " + letters(246) + "…", 256},
 		{"breaks count after they are joined", typed, letters(249) + "\r\n", "[FIX] " + letters(249) + " ", 256},
+		{"type taken off before the cut", typed, "feat(web): " + letters(251), "[FEAT] " + letters(248) + "…", 256},
+		{"type taken off within the limit", typed, "feat(web): " + letters(249), "[FEAT] " + letters(249), 256},
 		{"blank", typed, "", "", 0},
 	} {
 		got := TaskPullRequestTitle(tc.task, "main", PullRequestCrateFacts{}, tc.summary)
