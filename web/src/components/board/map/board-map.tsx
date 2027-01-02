@@ -5,7 +5,7 @@
 // workspace's dependency graph. Board loads this module lazily, so React Flow
 // and ELK stay out of the initial route chunk (DEC-76).
 import '@xyflow/react/dist/style.css'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import {
   Background,
@@ -33,6 +33,7 @@ import { Select as FieldSelect } from '../../ui/input'
 import { Skeleton } from '../../ui/skeleton'
 import type { BoardSearch } from '../board-search'
 import { BoardToolbar } from '../board-toolbar'
+import { useColdSheetHold } from '../use-cold-sheet-hold'
 import { docCards } from './doc-map'
 import { buildDocIndex, type DocIndex, type Grouping } from './docs'
 import {
@@ -100,15 +101,20 @@ function BoardMapView() {
   // One read, filtered by the server (AC-3.4). The last answer stays on the
   // canvas while a changed filter loads, and when a refresh fails. A workspace
   // change shows the first-load state, never the previous workspace's map.
+  // A link that opens a task sheet over the map loads the task first, as the
+  // kanban view does. A map read with an answer cached never waits.
+  const queryClient = useQueryClient()
+  const mapKey = ['task-map', workspace, repo, showDone] as const
+  const held = useColdSheetHold() && queryClient.getQueryData(mapKey) === undefined
   const { data, isLoading, isPlaceholderData, error, errorUpdatedAt, isFetching, refetch } = useQuery({
-    queryKey: ['task-map', workspace, repo, showDone],
+    queryKey: mapKey,
     // An incomplete answer is a failed read, so it never replaces the last
     // complete map.
     queryFn: async ({ signal }) =>
       completeTaskMap(
         await fetchTaskMap(workspace, { repositories: repo ? [repo] : [], includeFinished: showDone }, signal),
       ),
-    enabled: Boolean(workspace),
+    enabled: Boolean(workspace) && !held,
     // No interval: the workspace change stream refreshes the map after each
     // task change (component-web-dashboard, Workspace change stream).
     placeholderData: sameWorkspacePlaceholder(workspace),
@@ -438,7 +444,7 @@ function BoardMapView() {
   // reachable while the map's read is loading or has failed. A failure with
   // nothing loaded yet replaces the canvas; once a map has loaded, a failed
   // refresh keeps it and shows a notice instead.
-  if (isLoading)
+  if (isLoading || (held && !data))
     return (
       <>
         <BoardToolbar />
