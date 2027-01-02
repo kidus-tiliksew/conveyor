@@ -1244,3 +1244,76 @@ func TestShortDocDocumentParity(t *testing.T) {
 		})
 	}
 }
+
+// A decision item can state the requirements and code paths it governs. Check
+// judges them by the factory's own rules, keeps a stated empty list apart from
+// an omitted field, and still applies the citation and supersession checks.
+func TestPlanCheckDecisionLinks(t *testing.T) {
+	const item = "draft:dec/use-cli: "
+	const shape = item + "LP-2: decisions/use-cli.yaml: decision YAML: "
+	for _, tc := range []struct {
+		name, links, prefix, reason string
+	}{
+		{"requirement only", "requirement_ids: [req-demo]\n", "", ""},
+		{"path only", "governs:\n  - repository: conveyor\n    paths: [cmd/conveyor/**]\n", "", ""},
+		{"combined with repeats and any order", "requirement_ids: [' req-b ', req-demo, req-b]\ngoverns:\n  - repository: conveyor\n    paths: [internal/**, cmd/*.go, internal/**]\n  - repository: conveyor\n    paths: [docs/**]\n", "", ""},
+		{"malformed requirement ID", "requirement_ids: [\"req demo\"]\n", item + "LP-3: ", `decision requirement id "req demo" is not a requirement document id`},
+		{"repository with a slash", "governs:\n  - repository: org/conveyor\n    paths: [cmd/**]\n", item + "LP-3: ", "governed repository must be a configured repository name"},
+		{"no repository", "governs:\n  - paths: [cmd/**]\n", item + "LP-3: ", "governed repository must be a configured repository name"},
+		{"empty paths", "governs:\n  - repository: conveyor\n    paths: []\n", item + "LP-3: ", `governed repository "conveyor" must name at least one path`},
+		{"traversal", "governs:\n  - repository: conveyor\n    paths: [cmd/../../secret]\n", item + "LP-3: ", `governed path "cmd/../../secret" must be repository-relative`},
+		{"absolute path", "governs:\n  - repository: conveyor\n    paths: [/etc/**]\n", item + "LP-3: ", `governed path "/etc/**" must be repository-relative`},
+		{"character class glob", "governs:\n  - repository: conveyor\n    paths: [\"cmd/[ab]\"]\n", item + "LP-3: ", `governed path glob "cmd/[ab]" uses unsupported character-class syntax`},
+		{"stated empty requirement list", "requirement_ids: []\n", item + "LP-3: ", "a decision must name at least one requirement or code path that it governs"},
+		{"stated empty governs list", "governs: []\n", item + "LP-3: ", "a decision must name at least one requirement or code path that it governs"},
+		{"null requirement list", "requirement_ids:\n", shape, "requirement_ids must be a list of requirement document IDs"},
+		{"scalar requirement list", "requirement_ids: req-demo\n", shape, "requirement_ids must be a list of requirement document IDs"},
+		{"nested requirement entry", "requirement_ids: [{id: req-demo}]\n", shape, "each requirement_ids entry must be one requirement document ID"},
+		{"null governs", "governs:\n", shape, "governs must be a list of entries with repository and paths"},
+		{"governs entry not a mapping", "governs: [conveyor]\n", shape, "governs entry 1 must be a mapping with repository and paths"},
+		{"unknown governs field", "governs:\n  - repo: conveyor\n    paths: [cmd/**]\n", shape, `governs entry 1 has unknown field "repo"; use repository and paths`},
+		{"repeated governs field", "governs:\n  - repository: conveyor\n    repository: other\n    paths: [cmd/**]\n", shape, "governs entry 1 states repository twice"},
+		{"scalar paths", "governs:\n  - repository: conveyor\n    paths: cmd/**\n", shape, "governs entry 1: paths must be a list of path globs"},
+		{"nested path", "governs:\n  - repository: conveyor\n    paths: [[cmd]]\n", shape, "governs entry 1: each path must be one path glob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newPlanFixture(t)
+			writePlanFile(t, root, "decisions/use-cli.yaml", planFixtureDecision+tc.links)
+			if tc.prefix == "" {
+				lines, err := checkPlanLines(t, root)
+				if err != nil || len(planLinesWith(lines, item)) > 0 {
+					t.Fatalf("check = %v\n%s", err, strings.Join(lines, "\n"))
+				}
+				return
+			}
+			lines := expectPlanFailure(t, root, tc.prefix+tc.reason)
+			if got := planLinesWith(lines, item); len(got) != 1 {
+				t.Fatalf("want one failure for the item, got %q", got)
+			}
+		})
+	}
+
+	// An omitted field reads as nil and a stated empty list does not.
+	root := newPlanFixture(t)
+	writePlanFile(t, root, "decisions/listed.yaml", planFixtureDecision+"requirement_ids: []\ngoverns: []\n")
+	draft := readPlanFixture(t, root)
+	if fields := draft.Item("draft:dec/use-cli")[0].Decision; fields.RequirementIDs != nil || fields.Governs != nil || fields.linked() {
+		t.Fatalf("omitted links read as %+v", fields)
+	}
+	if fields := draft.Item("draft:dec/listed")[0].Decision; fields.RequirementIDs == nil || fields.Governs == nil || !fields.linked() {
+		t.Fatalf("stated empty links read as %+v", fields)
+	}
+
+	// Each item reports its own failures, and a linked item still gets the
+	// citation and supersession checks.
+	root = newPlanFixture(t)
+	writePlanFile(t, root, "decisions/use-cli.yaml", "statement: x\ncontext: y\nalternatives_rejected: z\nsupersedes: [DEC-1]\nrequirement_ids: [req-demo]\n")
+	writePlanFile(t, root, "decisions/other.yaml", planFixtureDecision+"governs:\n  - repository: conveyor\n    paths: [../x]\n")
+	writePlanFile(t, root, "decisions/third.yaml", planFixtureDecision+"requirement_ids: [\"bad id\"]\n")
+	lines := expectPlanFailure(t, root, item+"AC-1.5:")
+	for _, want := range []string{item + "AC-1.12:", "draft:dec/other: LP-3: governed path \"../x\" must be repository-relative", "draft:dec/third: LP-3: decision requirement id \"bad id\""} {
+		if len(planLinesWith(lines, want)) != 1 {
+			t.Fatalf("missing %q in %q", want, lines)
+		}
+	}
+}

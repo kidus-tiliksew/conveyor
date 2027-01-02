@@ -940,6 +940,23 @@ alternatives_rejected: |
 Keep the three headings exactly as written. The diagram is optional, and its
 `mermaid` source does not count toward the length ceiling.
 
+- Link each decision to what it governs. Conveyor then gives it to each task
+  that serves the requirement or changes the path. A `decisions/<name>.yaml`
+  item can list `requirement_ids` and `governs`. Each `governs` entry names
+  one `repository` and its `paths`, a list of path globs:
+
+  ```yaml
+  requirement_ids: [req-report-export]
+  governs:
+    - repository: reports
+      paths: [internal/reports/**]
+  ```
+
+  Both fields are optional. `conveyor plan check` applies the factory's rules
+  to the IDs and the globs. Push sends the links with a summary taken from the
+  statement. A requirement that a link names must be confirmed first. Push
+  does not read links from the prose. An item without these fields sends no
+  links.
 - A decision item has no DEC-n: push chooses one above the highest DEC-n
   that `GET /v1/decisions` lists and records it before posting. Set
   `supersedes` only against a currently **confirmed** decision — list first

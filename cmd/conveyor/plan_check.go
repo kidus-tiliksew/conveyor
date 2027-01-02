@@ -474,8 +474,14 @@ func (c *planChecker) checkDecision(item PlanItem) {
 		AlternativesRejected: item.Decision.AlternativesRejected,
 		Origin:               core.DecisionOriginOperator,
 	}
-	if err := core.ValidateDecision(decision); err != nil {
+	err := core.ValidateDecision(decision)
+	if err != nil {
 		c.fail(item.ID, planRuleContent, "%v", err)
+	}
+	// The links are judged by the factory's normalization. Its first check is
+	// the text check above, so a failed text check is not reported twice.
+	if _, linkErr := planDecisionRecord(item); err == nil && linkErr != nil {
+		c.fail(item.ID, planRuleContent, "%v", linkErr)
 	}
 	if !c.citesRequirement(item.Decision.Statement + "\n" + item.Decision.Context) {
 		c.fail(item.ID, "AC-1.5", "statement and context cite no requirement by document ID with a REQ or AC identifier")
