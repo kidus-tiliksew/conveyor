@@ -252,6 +252,9 @@ type batchFixture struct {
 	// stay outside it.
 	requested []core.Task
 	seq       int
+	// reqSeq numbers requirements so repeated copies in one store never
+	// share an ID, which random suffixes could do.
+	reqSeq int
 }
 
 func newBatchFixture(t *testing.T) *batchFixture {
@@ -319,7 +322,8 @@ func (f *batchFixture) history(t *testing.T, taskID string, long bool) {
 func (f *batchFixture) add(t *testing.T, long bool) {
 	t.Helper()
 	confirmedRequirement := func(title string) string {
-		id := "req-batch-" + core.NewTaskID()
+		f.reqSeq++
+		id := fmt.Sprintf("req-batch-%04d", f.reqSeq)
 		title += " " + id
 		_, version, err := f.st.CreateRequirement(f.ctx, core.Requirement{ID: id, Title: title}, core.RequirementVersion{Content: "# " + title, Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "The batch reads " + title + "."}}})
 		if err != nil {

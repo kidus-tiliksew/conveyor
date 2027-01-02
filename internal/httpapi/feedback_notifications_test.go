@@ -631,7 +631,9 @@ func (s *panicFeedbackStore) ReadFeedbackReports(context.Context, []string) ([]s
 //     slots for reuse.
 func TestFeedbackNotificationsSlotReuseAfterTimeoutAndPanic(t *testing.T) {
 	t.Parallel()
-	const waitLimit = 2 * time.Second
+	// waitLimit only bounds waits for signals that must arrive, so a loaded CI
+	// runner gets headroom while every slot assertion stays exact.
+	const waitLimit = 10 * time.Second
 
 	t.Run("timeout frees slot and logs IDs only", func(t *testing.T) {
 		t.Parallel()
