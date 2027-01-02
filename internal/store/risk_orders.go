@@ -697,6 +697,9 @@ func (m *memory) CompleteRiskOrderCommand(ctx context.Context, lease taskops.Tas
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.RiskRating{}, err
+	}
 	task, order, err := m.riskOrderTaskLocked(ctx, request.WorkOrderID)
 	if err != nil {
 		return core.RiskRating{}, err

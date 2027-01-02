@@ -86,7 +86,13 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	// to a token, because admission requires the live attempt's session.
 	admitted, err := s.admitWorkOrderTokenCall(r.Context(), name, args)
 	if err != nil {
-		if errors.Is(err, errWorkOrderTokenScope) || errors.Is(err, errWorkOrderTokenToolRefused) || errors.Is(err, errWorkOrderTokenEnded) || errors.Is(err, errWorkspaceNotVisible) {
+		if errors.Is(err, errWorkOrderTokenSession) {
+			return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_session", "The request names no session_id.", "Send the session_id of the live claim.")
+		}
+		if errors.Is(err, errWorkOrderTokenEnded) {
+			return nil, store.ErrWorkOrderTokenEnded
+		}
+		if errors.Is(err, errWorkOrderTokenStage) || errors.Is(err, errWorkOrderTokenScope) || errors.Is(err, errWorkOrderTokenToolRefused) || errors.Is(err, errWorkOrderTokenEnded) || errors.Is(err, errWorkspaceNotVisible) {
 			return nil, store.ErrVerificationAccess
 		}
 		return nil, err
@@ -241,6 +247,11 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		var failure *workOrderTokenStoreFailure
 		if errors.As(err, &failure) {
 			writeStoreFailure(w, r, failure.err)
+			return
+		}
+		if errors.Is(err, store.ErrWorkOrderTokenEnded) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		var refusal *store.VerificationRefusal

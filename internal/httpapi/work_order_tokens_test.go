@@ -1,9 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,6 +16,8 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // issueToken issues a work-order token as personal for order and returns the
@@ -224,12 +231,15 @@ func TestWorkOrderTokenScope(t *testing.T) {
 		{"await_review", own, "not available to a work-order token"},
 		{"get_work_order", map[string]any{"work_order_id": other.ID, "session_id": "token-session"}, "its own order"},
 		{"get_work_order", map[string]any{"work_order_id": order.ID, "session_id": "another-session"}, "its own order"},
-		{"get_work_order", map[string]any{"work_order_id": order.ID}, "its own order"},
+		{"get_work_order", map[string]any{"work_order_id": order.ID}, "session_id of this work-order token's live claim is required"},
 		{"get_work_order", with(map[string]any{"workspace_id": "beta"}), "cannot open this workspace"},
 		{"report_progress", with(map[string]any{"task_id": other.TaskID, "message": "x"}), "its own order"},
 		{"get_decision", with(map[string]any{"decision_id": "DEC-1", "interview_id": "interview-1"}), "its own order"},
 		{"get_decision", with(map[string]any{"decision_id": "DEC-1", "include_history": true}), "its own order"},
-		{"get_verification_context", map[string]any{"work_order_id": order.ID}, "its own order"},
+		{"get_verification_context", with(nil), "does not serve the stage"},
+		{"submit_review_verdict", with(map[string]any{"verdict": "approve"}), "does not serve the stage"},
+		{"get_decision", with(map[string]any{"decision_id": "DEC-1"}), "only the documents, versions, and decisions that its order pins"},
+		{"get_document", with(map[string]any{"kind": "requirement", "document_id": "req-unrelated"}), "only the documents, versions, and decisions that its order pins"},
 	} {
 		answer := h.mcpCall(secret, refused.name, refused.args)
 		if answer.status != http.StatusOK || !answer.isError || !strings.Contains(answer.text, refused.want) {
@@ -276,6 +286,15 @@ func TestWorkOrderTokenScope(t *testing.T) {
 		{"in the query", http.MethodGet, "/v1/tasks?token=" + secret, "", map[string][]string{"Authorization": {"Bearer " + executor}}, http.StatusUnauthorized},
 		{"malformed", http.MethodPost, "/v1/work-orders/" + order.ID + "/usage", usage, map[string][]string{"Authorization": {"Bearer " + secret + "!"}}, http.StatusUnauthorized},
 		{"another scheme", http.MethodPost, "/v1/work-orders/" + order.ID + "/usage", usage, map[string][]string{"Authorization": {"Basic " + secret}}, http.StatusUnauthorized},
+		{"personal bearer before a short reserved one", http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, map[string][]string{"Authorization": {"Bearer " + executor, "Bearer cwo_x"}}, http.StatusUnauthorized},
+		{"short reserved bearer before a personal one", http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, map[string][]string{"Authorization": {"Bearer cwo_x", "Bearer " + executor}}, http.StatusUnauthorized},
+		{"short reserved bearer alone", http.MethodGet, "/v1/tasks", "", map[string][]string{"Authorization": {"Bearer cwo_x"}}, http.StatusUnauthorized},
+		{"bare reserved prefix", http.MethodGet, "/v1/tasks", "", map[string][]string{"Authorization": {"Bearer cwo_"}}, http.StatusUnauthorized},
+		{"reserved prefix without a scheme", http.MethodGet, "/v1/tasks", "", map[string][]string{"Authorization": {"cwo_x"}}, http.StatusUnauthorized},
+		{"reserved cookie beside a personal bearer", http.MethodGet, "/v1/tasks", "", map[string][]string{"Authorization": {"Bearer " + executor}, "Cookie": {"worker=cwo_x"}}, http.StatusUnauthorized},
+		{"token and personal bearer in one value", http.MethodGet, "/v1/tasks", "", map[string][]string{"Authorization": {"Bearer " + executor + " cwo_x"}}, http.StatusUnauthorized},
+		{"usage without a session", http.MethodPost, "/v1/work-orders/" + order.ID + "/usage", `{"tokens_in":1,"tokens_out":1}`, bearer, http.StatusBadRequest},
+		{"verdict on an implementation order", http.MethodPost, "/v1/work-orders/" + order.ID + "/verdict", `{"session_id":"token-session","verdict":"approve"}`, bearer, http.StatusConflict},
 	} {
 		got := h.tokenRequest(refused.method, refused.path, refused.body, refused.headers)
 		if got.Code != refused.status {
@@ -412,4 +431,240 @@ func sameStrings(got, want []string) bool {
 		seen[value]--
 	}
 	return true
+}
+
+// pinnedOrderStore gives one order the governance pin and served
+// requirements that a claim would have pinned, so the read rule can be
+// tested without a whole corpus.
+type pinnedOrderStore struct {
+	store.Store
+	orderID      string
+	pin          *core.GovernanceSnapshot
+	requirements []core.ServedRequirementContext
+}
+
+func (p pinnedOrderStore) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
+	order, err := p.Store.GetWorkOrder(ctx, id)
+	if err == nil && id == p.orderID {
+		order.GovernanceSnapshot, order.ServedRequirementSnapshot = p.pin, p.requirements
+	}
+	return order, err
+}
+
+// TestWorkOrderTokenReadsOnlyPinnedAuthority holds a token's document and
+// decision reads to what its order pins: pinned decisions and pinned
+// versions work for whole, outline, and section reads, an omitted version
+// reads the pinned one even when a newer one is current, and every other
+// document, version, decision, or reference document is refused before the
+// read.
+// case: AC-6.1
+func TestWorkOrderTokenReadsOnlyPinnedAuthority(t *testing.T) {
+	h := newMCPForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	order := h.queuedOrder(core.StageImplement, "")
+	secret := h.issueToken(executor, "alpha", order.ID, "")["token"].(string)
+	h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, "read-session"))
+	h.server.Store = pinnedOrderStore{Store: h.st, orderID: order.ID,
+		pin:          &core.GovernanceSnapshot{Decisions: []core.Decision{{ID: "DEC-7"}}, Designs: []core.GovernanceDesignContext{{ID: "design-pinned", Version: 3}}},
+		requirements: []core.ServedRequirementContext{{ID: "req-pinned", Version: 2}}}
+	ctx, err := h.server.authenticateWorkOrderToken(t.Context(), secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := func(extra map[string]any) map[string]any {
+		args := map[string]any{"work_order_id": order.ID, "session_id": "read-session"}
+		for key, value := range extra {
+			args[key] = value
+		}
+		return args
+	}
+	for _, read := range []struct {
+		name, tool string
+		args       map[string]any
+		admitted   bool
+		version    int
+	}{
+		{"pinned decision", "get_decision", own(map[string]any{"decision_id": "DEC-7"}), true, 0},
+		{"unrelated active decision", "get_decision", own(map[string]any{"decision_id": "DEC-8"}), false, 0},
+		{"pinned requirement, whole, version omitted", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-pinned"}), true, 2},
+		{"pinned requirement, outline", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-pinned", "outline": true}), true, 2},
+		{"pinned requirement, section at its version", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-pinned", "section_id": "s1", "version": float64(2)}), true, 2},
+		{"pinned requirement, a newer version", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-pinned", "version": float64(3)}), false, 0},
+		{"pinned requirement, local ID", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-pinned", "local_id": "REQ-1"}), true, 2},
+		{"pinned design, section", "get_document", own(map[string]any{"kind": "system_design", "document_id": "design-pinned", "section_id": "rules"}), true, 3},
+		{"pinned design, an older version", "get_document", own(map[string]any{"kind": "system_design", "document_id": "design-pinned", "version": float64(2)}), false, 0},
+		{"unrelated requirement", "get_document", own(map[string]any{"kind": "requirement", "document_id": "req-other"}), false, 0},
+		{"design ID read as a requirement", "get_document", own(map[string]any{"kind": "requirement", "document_id": "design-pinned"}), false, 0},
+		{"reference document", "get_document", own(map[string]any{"kind": "reference", "document_id": "ref-any"}), false, 0},
+	} {
+		err := h.server.admitWorkOrderTokenRead(ctx, read.tool, read.args)
+		if read.admitted != (err == nil) || (!read.admitted && !errors.Is(err, errWorkOrderTokenRead)) {
+			t.Errorf("%s: admission error %v, want admitted=%v", read.name, err, read.admitted)
+			continue
+		}
+		if read.version > 0 {
+			if version, _ := readInteger(read.args, "version"); version != read.version {
+				t.Errorf("%s: reads version %d, want the pinned %d", read.name, version, read.version)
+			}
+		}
+	}
+	// Over /mcp an unpinned read is refused in band and reads nothing.
+	h.mcpRefused(secret, "get_decision", own(map[string]any{"decision_id": "DEC-8"}), "only the documents, versions, and decisions that its order pins")
+}
+
+// TestWorkOrderTokenCallsByStage holds each call to the order stages it
+// serves. The expected table is written by hand, so a policy change that
+// opens a call to another stage fails here.
+func TestWorkOrderTokenCallsByStage(t *testing.T) {
+	h := newMCPForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	everyStage := "claim_work_order renew_work_order release_work_order get_work_order read_artifact report_progress report_usage upload_transcript get_document get_decision"
+	allowed := map[core.Stage]string{
+		core.StageImplement: everyStage + " upload_implementer_evidence request_plan_revision submit_for_review pull_request_template",
+		core.StageReview:    everyStage + " read_review_material submit_review_verdict get_verification_context get_verification_publication read_verification_evidence get_evidence_schemas",
+		core.StageVerify: everyStage + " prepare_verification_operation reconcile_verification_operation submit_verification prepare_verification get_verification_context get_verification_publication" +
+			" register_verification_obligation start_verification_attempt report_verification_outcome submit_verification_evidence upload_verification_artifact read_verification_evidence get_evidence_schemas",
+		core.StageSpec: everyStage + " submit_plan",
+	}
+	for _, stage := range []core.Stage{core.StageImplement, core.StageReview, core.StageVerify, core.StageSpec} {
+		order := h.queuedOrder(stage, "")
+		secret := h.issueToken(executor, "alpha", order.ID, "")["token"].(string)
+		session := "stage-" + string(stage)
+		h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, session))
+		ctx, err := h.server.authenticateWorkOrderToken(t.Context(), secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := map[string]bool{}
+		for _, name := range strings.Fields(allowed[stage]) {
+			open[name] = true
+		}
+		for name, rule := range workOrderTokenTools {
+			_, err := h.server.admitWorkOrderTokenCall(ctx, name, map[string]any{"work_order_id": order.ID, "session_id": session})
+			switch {
+			case rule.read:
+				// Reads pass admission here and meet the pin rule next.
+				if err != nil {
+					t.Errorf("%s order: %s refused with %v", stage, name, err)
+				}
+			case open[name] && err != nil:
+				t.Errorf("%s order: %s refused with %v", stage, name, err)
+			case !open[name] && !errors.Is(err, errWorkOrderTokenStage):
+				t.Errorf("%s order: %s answered %v, want the stage refusal", stage, name, err)
+			}
+		}
+	}
+}
+
+// TestWorkOrderTokenEndsOnBothTransports proves that each way a token can end
+// stops it at its next use on /mcp and on a REST delivery route, over one
+// kept-alive connection that worked before the end, and that a later attempt
+// of the same order never revives it.
+// case: AC-6.2
+func TestWorkOrderTokenEndsOnBothTransports(t *testing.T) {
+	h := newMCPForumHarness(t)
+	server := httptest.NewServer(h.handler)
+	t.Cleanup(server.Close)
+	client := server.Client()
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	ownerCtx := store.WithWorkspace(h.ownerTx, "alpha")
+	send := func(secret, method, path, body string) (int, bool) {
+		t.Helper()
+		reused := false
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		request, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), method, server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+secret)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		return response.StatusCode, reused
+	}
+	both := func(secret string, order core.WorkOrder, session string) (int, int, bool) {
+		t.Helper()
+		mcp, _ := send(secret, http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		rest, reused := send(secret, http.MethodPost, "/v1/work-orders/"+order.ID+"/usage", `{"session_id":"`+session+`","tokens_in":1,"tokens_out":1}`)
+		return mcp, rest, reused
+	}
+	sequence := 0
+	for _, end := range []struct {
+		name string
+		run  func(order core.WorkOrder, tokenID, session string)
+	}{
+		{"expiry", func(core.WorkOrder, string, string) { time.Sleep(2100 * time.Millisecond) }},
+		{"revocation", func(order core.WorkOrder, tokenID, _ string) {
+			h.want(http.StatusNoContent, executor, http.MethodDelete, "/v1/workspaces/alpha/work-orders/"+order.ID+"/tokens/"+tokenID, "")
+		}},
+		{"loss of claim_work", func(core.WorkOrder, string, string) {
+			if _, err := h.st.GrantWorkspaceRole(ownerCtx, "executor@example.test", "alpha", core.WorkspaceRoleViewer); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"task close", func(order core.WorkOrder, _, _ string) {
+			if _, err := taskops.New(h.st).Perform(ownerCtx, order.TaskID, taskops.Command{Kind: core.TaskCancel}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"release and a later attempt", func(order core.WorkOrder, _, session string) {
+			if _, err := storetest.ReleaseWorkerClaim(ownerCtx, h.st, order.ID, "", core.WorkOrderRelease{SessionID: session, Reason: "The worker stopped.", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := storetest.RecoverWorkOrder(ownerCtx, h.st, order.ID, "token-later-attempt", time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.mcpOK(h.operator(), "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": recovered.ID, "session_id": session, "client_token": "later-client", "agent": "a", "model": "m"})
+		}},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			if end.name == "loss of claim_work" {
+				// The role change below applies to the executor, so the role
+				// is restored before each later case.
+				defer func() {
+					_, _ = h.st.GrantWorkspaceRole(ownerCtx, "executor@example.test", "alpha", core.WorkspaceRoleExecutor)
+				}()
+			}
+			sequence++
+			order := h.queuedOrder(core.StageImplement, "")
+			body := ""
+			if end.name == "expiry" {
+				body = `{"ttl_seconds":2}`
+			}
+			issued := h.issueToken(executor, "alpha", order.ID, body)
+			secret := issued["token"].(string)
+			session := fmt.Sprintf("ends-%d", sequence)
+			h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, session))
+			if mcp, rest, _ := both(secret, order, session); mcp != http.StatusOK || rest != http.StatusOK {
+				t.Fatalf("a live token answered /mcp %d and REST %d", mcp, rest)
+			}
+			end.run(order, issued["token_id"].(string), session)
+			mcp, rest, reused := both(secret, order, session)
+			if mcp != http.StatusUnauthorized || rest != http.StatusUnauthorized {
+				t.Fatalf("after %s the token answered /mcp %d and REST %d, want 401 on both", end.name, mcp, rest)
+			}
+			if !reused {
+				t.Fatalf("after %s the refused request did not reuse the kept-alive connection", end.name)
+			}
+		})
+	}
+	t.Run("issuer deactivation", func(t *testing.T) {
+		_, issuerPAT := h.member("token-ends-issuer@example.test", "Token issuer", "alpha", core.WorkspaceRoleExecutor)
+		order := h.queuedOrder(core.StageImplement, "")
+		secret := h.issueToken(issuerPAT, "alpha", order.ID, "")["token"].(string)
+		h.mcpOK(secret, "claim_work_order", tokenClaimArgs(order, "ends-deactivation"))
+		if mcp, rest, _ := both(secret, order, "ends-deactivation"); mcp != http.StatusOK || rest != http.StatusOK {
+			t.Fatalf("a live token answered /mcp %d and REST %d", mcp, rest)
+		}
+		if _, err := h.st.DeactivateAccount(h.ownerTx, "token-ends-issuer@example.test"); err != nil {
+			t.Fatal(err)
+		}
+		if mcp, rest, reused := both(secret, order, "ends-deactivation"); mcp != http.StatusUnauthorized || rest != http.StatusUnauthorized || !reused {
+			t.Fatalf("after deactivation the token answered /mcp %d and REST %d, reused=%v", mcp, rest, reused)
+		}
+	})
 }

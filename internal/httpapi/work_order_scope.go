@@ -41,49 +41,59 @@ import (
 type workOrderTokenRule struct {
 	// claim marks the one call that may start from a queued order.
 	claim bool
-	// read marks a document or decision read, which reads only the active
-	// corpus on the claim route.
+	// read marks a document or decision read, which reads only what the
+	// order pins (admitWorkOrderTokenRead).
 	read bool
+	// stages lists the order stages the call serves. An empty list serves
+	// every stage.
+	stages []core.Stage
 }
 
-// workOrderTokenTools is every call a work-order token may make. Each needs
-// the bound order's ID. Every call except the claim also needs the bound
-// attempt's session.
+var (
+	anyStage          []core.Stage
+	implementStage    = []core.Stage{core.StageImplement}
+	verifyStage       = []core.Stage{core.StageVerify}
+	verificationReads = []core.Stage{core.StageVerify, core.StageReview}
+)
+
+// workOrderTokenTools is every call a work-order token may make, with the
+// order stages it serves. Each needs the bound order's ID. Every call except
+// the claim also needs the bound attempt's session.
 var workOrderTokenTools = map[string]workOrderTokenRule{
-	"claim_work_order":            {claim: true},
-	"renew_work_order":            {},
-	"release_work_order":          {},
-	"get_work_order":              {},
-	"read_artifact":               {},
-	"read_review_material":        {},
-	"report_progress":             {},
-	"report_usage":                {},
-	"upload_transcript":           {},
-	uploadImplementerEvidenceTool: {},
-	"request_plan_revision":       {},
-	"submit_plan":                 {},
-	"submit_for_review":           {},
-	"submit_review_verdict":       {},
-	"submit_risk_rating":          {},
-	"get_document":                {read: true},
-	"get_decision":                {read: true},
+	"claim_work_order":            {claim: true, stages: anyStage},
+	"renew_work_order":            {stages: anyStage},
+	"release_work_order":          {stages: anyStage},
+	"get_work_order":              {stages: anyStage},
+	"read_artifact":               {stages: anyStage},
+	"read_review_material":        {stages: []core.Stage{core.StageReview, core.StageRisk}},
+	"report_progress":             {stages: anyStage},
+	"report_usage":                {stages: anyStage},
+	"upload_transcript":           {stages: anyStage},
+	uploadImplementerEvidenceTool: {stages: implementStage},
+	"request_plan_revision":       {stages: implementStage},
+	"submit_plan":                 {stages: []core.Stage{core.StageSpec}},
+	"submit_for_review":           {stages: implementStage},
+	"submit_review_verdict":       {stages: []core.Stage{core.StageReview}},
+	"submit_risk_rating":          {stages: []core.Stage{core.StageRisk}},
+	"get_document":                {read: true, stages: anyStage},
+	"get_decision":                {read: true, stages: anyStage},
 	// The REST route that gives the pull request template has no tool of its
 	// own, so it is judged under this name.
-	workOrderTokenTemplateCall: {},
+	workOrderTokenTemplateCall: {stages: implementStage},
 
-	"prepare_verification_operation":   {},
-	"reconcile_verification_operation": {},
-	"submit_verification":              {},
-	"prepare_verification":             {},
-	"get_verification_context":         {},
-	"get_verification_publication":     {},
-	"register_verification_obligation": {},
-	"start_verification_attempt":       {},
-	"report_verification_outcome":      {},
-	"submit_verification_evidence":     {},
-	"upload_verification_artifact":     {},
-	"read_verification_evidence":       {},
-	"get_evidence_schemas":             {},
+	"prepare_verification_operation":   {stages: verifyStage},
+	"reconcile_verification_operation": {stages: verifyStage},
+	"submit_verification":              {stages: verifyStage},
+	"prepare_verification":             {stages: verifyStage},
+	"get_verification_context":         {stages: verificationReads},
+	"get_verification_publication":     {stages: verificationReads},
+	"register_verification_obligation": {stages: verifyStage},
+	"start_verification_attempt":       {stages: verifyStage},
+	"report_verification_outcome":      {stages: verifyStage},
+	"submit_verification_evidence":     {stages: verifyStage},
+	"upload_verification_artifact":     {stages: verifyStage},
+	"read_verification_evidence":       {stages: verificationReads},
+	"get_evidence_schemas":             {stages: verificationReads},
 }
 
 const workOrderTokenTemplateCall = "pull_request_template"
@@ -107,6 +117,15 @@ var (
 	errWorkOrderTokenScope = errors.New("a work-order token reaches only the work_order_id and session_id of its own order")
 	// errWorkOrderTokenEnded refuses a token whose order no longer admits it.
 	errWorkOrderTokenEnded = errors.New("this work-order token no longer admits its order")
+	// errWorkOrderTokenSession answers a call that names no session, which
+	// the caller corrects.
+	errWorkOrderTokenSession = errors.New("session_id of this work-order token's live claim is required")
+	// errWorkOrderTokenStage answers a call that the order's stage does not
+	// use, such as a review verdict on an implementation order.
+	errWorkOrderTokenStage = errors.New("this call does not serve the stage of this work-order token's order")
+	// errWorkOrderTokenRead answers a read of a document, version, or
+	// decision that the order does not pin.
+	errWorkOrderTokenRead = errors.New("a work-order token reads only the documents, versions, and decisions that its order pins")
 )
 
 // workOrderTokenShape finds a work-order token anywhere in a header value or
@@ -136,6 +155,18 @@ func workOrderTokenScopeFromContext(ctx context.Context) (workOrderTokenScope, b
 // workOrderTokenPresented reports whether any header value or the query of
 // the request holds a work-order token.
 func workOrderTokenPresented(r *http.Request) bool {
+	// In a credential position the reserved prefix alone counts, whatever
+	// follows it, so a short or malformed value is refused too.
+	for _, value := range r.Header.Values("Authorization") {
+		if slices.ContainsFunc(strings.Fields(value), func(field string) bool { return strings.HasPrefix(field, core.WorkOrderTokenPrefix) }) {
+			return true
+		}
+	}
+	for _, cookie := range r.Cookies() {
+		if strings.HasPrefix(cookie.Value, core.WorkOrderTokenPrefix) {
+			return true
+		}
+	}
 	for _, values := range r.Header {
 		if slices.ContainsFunc(values, workOrderTokenShape.MatchString) {
 			return true
@@ -273,6 +304,8 @@ func (s *Server) authenticateWorkOrderToken(ctx context.Context, secret string) 
 	ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(token.IssuerUserID), Role: core.ActorUser})
 	ctx = store.WithWorkspaceRoleMemo(ctx)
 	ctx = context.WithValue(ctx, workOrderTokenScopeKey{}, workOrderTokenScope{Token: token})
+	// Every store transaction of this request checks the token again.
+	ctx = store.WithWorkOrderTokenBinding(ctx, store.WorkOrderTokenBinding{TokenID: token.ID, WorkspaceID: token.WorkspaceID, WorkOrderID: token.WorkOrderID})
 	return ctx, nil
 }
 
@@ -283,7 +316,7 @@ func (s *Server) liveWorkOrderTokenOrder(ctx context.Context, token store.WorkOr
 	ctx = store.WithWorkspace(ctx, token.WorkspaceID)
 	order, err := s.Store.GetWorkOrder(ctx, token.WorkOrderID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrWorkOrderTokenEnded) {
 			return core.WorkOrder{}, errWorkOrderTokenEnded
 		}
 		return core.WorkOrder{}, err
@@ -357,9 +390,15 @@ func (s *Server) admitWorkOrderTokenCall(ctx context.Context, name string, args 
 			return ctx, errWorkOrderTokenScope
 		}
 	}
+	if len(rule.stages) > 0 && !slices.Contains(rule.stages, order.Stage) {
+		return ctx, errWorkOrderTokenStage
+	}
 	if !rule.claim {
 		session, _ := args["session_id"].(string)
-		if token.AttemptID == "" || session == "" || session != order.SessionID {
+		if session == "" {
+			return ctx, invalidToolArgument(errWorkOrderTokenSession)
+		}
+		if token.AttemptID == "" || session != order.SessionID {
 			return ctx, errWorkOrderTokenScope
 		}
 	}
@@ -497,4 +536,70 @@ func (s *Server) authenticateMCPWorkOrderToken(w http.ResponseWriter, r *http.Re
 		return r, false
 	}
 	return r.WithContext(ctx), true
+}
+
+// admitWorkOrderTokenRead holds a token's document or decision read to what
+// the order pins: a decision of its governance pin, or a requirement or
+// System Design at the version the order pins. An omitted version reads the
+// pinned one, so a newer current version never replaces it, and any other
+// version, document, or reference document is refused before the read looks
+// anything up.
+func (s *Server) admitWorkOrderTokenRead(ctx context.Context, name string, args map[string]any) error {
+	scope, scoped := workOrderTokenScopeFromContext(ctx)
+	if !scoped {
+		return nil
+	}
+	ctx = store.WithWorkspace(ctx, scope.Token.WorkspaceID)
+	order, err := s.Store.GetWorkOrder(ctx, scope.Token.WorkOrderID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrWorkOrderTokenEnded) {
+			return errWorkOrderTokenEnded
+		}
+		return &workOrderTokenStoreFailure{err: err}
+	}
+	pin := order.GovernanceSnapshot
+	if pin == nil {
+		if pin, err = s.Store.GetWorkOrderGovernancePin(ctx, order.ID); err != nil {
+			return &workOrderTokenStoreFailure{err: err}
+		}
+	}
+	if pin == nil {
+		pin = &core.GovernanceSnapshot{}
+	}
+	switch name {
+	case "get_decision":
+		id := readString(args, "decision_id")
+		if slices.ContainsFunc(pin.Decisions, func(decision core.Decision) bool { return decision.ID == id }) {
+			return nil
+		}
+		return errWorkOrderTokenRead
+	case "get_document":
+		id, pinned := readString(args, "document_id"), 0
+		switch readString(args, "kind") {
+		case "requirement":
+			for _, requirement := range order.ServedRequirementSnapshot {
+				if requirement.ID == id {
+					pinned = requirement.Version
+				}
+			}
+		case "system_design":
+			for _, design := range pin.Designs {
+				if design.ID == id {
+					pinned = design.Version
+				}
+			}
+		}
+		if pinned <= 0 {
+			return errWorkOrderTokenRead
+		}
+		if requested, supplied := readInteger(args, "version"); supplied {
+			if requested != pinned {
+				return errWorkOrderTokenRead
+			}
+			return nil
+		}
+		args["version"] = float64(pinned)
+		return nil
+	}
+	return errWorkOrderTokenRead
 }

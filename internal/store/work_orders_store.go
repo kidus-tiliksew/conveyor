@@ -405,6 +405,9 @@ func (m *memory) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.WorkOrder{}, err
+	}
 	return m.renewWorkerClaimLocked(ctx, taskLease, workOrderID, claim, lease, refuseMemoryCompanionClaim)
 }
 
@@ -496,6 +499,9 @@ func (m *memory) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskop
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.WorkOrder{}, err
+	}
 	order, ok := m.workOrders[workOrderID]
 	now := time.Now().UTC()
 	if ok && !taskLease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdRelease)) {
@@ -781,6 +787,9 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return err
+	}
 	task, ok := m.tasks[decision.TaskID]
 	if !ok {
 		return fmt.Errorf("task %s: %w", decision.TaskID, ErrNotFound)
@@ -2426,6 +2435,9 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, ExecutionDeadlineRefusal(OpClaim, order, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id))
 		}
 	}
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return core.WorkOrder{}, err
+	}
 	if err := m.checkClaimWorkOrderTokenLocked(m.tasks[order.TaskID].Workspace, order, claim, now); err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -3043,6 +3055,9 @@ func (m *memory) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return err
+	}
 	return m.updateWorkOrderCommandLocked(ctx, lease, order, commands...)
 }
 

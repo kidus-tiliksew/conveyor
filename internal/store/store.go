@@ -959,8 +959,13 @@ type memory struct {
 	// assigned connection as unavailable (component-companions invariants 2
 	// and 10).
 	companionAssigneeLocked func(workspace, companionID string) CompanionClaimState
-	mu                      sync.RWMutex
-	tasks                   map[string]core.Task
+	// workOrderTokenAuthorityLocked reads a work-order token's live authority
+	// under m.mu. The volatile backend sets it over its accounts and role
+	// bindings. A raw memory store keeps no accounts and leaves it nil, so a
+	// bound request finds no token there.
+	workOrderTokenAuthorityLocked func(binding WorkOrderTokenBinding) (WorkOrderTokenAuthority, bool)
+	mu                            sync.RWMutex
+	tasks                         map[string]core.Task
 	// crates holds crate records by workspace and crate ID
 	// (component-crates). Membership lives on each task's Crate.
 	crates map[memoryScopedKey]Crate
@@ -1374,6 +1379,9 @@ func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcrip
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return err
+	}
 	job, _, ok := m.findJobLocked(transcript.JobID)
 	if !ok {
 		return fmt.Errorf("job %s not found", transcript.JobID)

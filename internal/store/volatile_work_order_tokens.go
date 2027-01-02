@@ -53,7 +53,7 @@ func (m *volatileMemory) ResolveWorkOrderToken(_ context.Context, secret string)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	token, ok := m.workOrderTokens[hex.EncodeToString(WorkOrderTokenDigest(secret))]
-	if !ok || !WorkOrderTokenUsable(token, time.Now()) || !m.userActive(token.IssuerUserID) {
+	if !ok || CheckWorkOrderTokenAuthority(m.workOrderTokenAuthority(token), time.Now()) != nil {
 		return WorkOrderToken{}, core.ErrInvalidCredential
 	}
 	return token, nil
@@ -142,4 +142,45 @@ func (m *memory) revokeIssuerWorkOrderTokensLocked(userID string, now time.Time)
 			m.workOrderTokens[digest] = token
 		}
 	}
+}
+
+// checkWorkOrderTokenLocked runs under m.mu in each claim-bound command of a
+// request that a work-order token authenticated, before the command changes
+// anything. A revocation takes the same mutex, so it lands before the check
+// or after the command.
+func (m *memory) checkWorkOrderTokenLocked(ctx context.Context) error {
+	binding, bound := WorkOrderTokenBindingFromContext(ctx)
+	if !bound {
+		return nil
+	}
+	if m.workOrderTokenAuthorityLocked == nil {
+		return ErrWorkOrderTokenEnded
+	}
+	authority, found := m.workOrderTokenAuthorityLocked(binding)
+	if !found {
+		return ErrWorkOrderTokenEnded
+	}
+	return CheckWorkOrderTokenAuthority(authority, time.Now())
+}
+
+// workOrderTokenAuthority builds the live authority of one token from the
+// memory maps. The caller holds m.mu.
+func (m *volatileMemory) workOrderTokenAuthority(token WorkOrderToken) WorkOrderTokenAuthority {
+	authority := WorkOrderTokenAuthority{Token: token, IssuerActive: m.userActive(token.IssuerUserID)}
+	if binding, ok := m.memberships[memoryScopedKey{workspace: token.WorkspaceID, id: token.IssuerUserID}]; ok && !m.archivedLocked(token.WorkspaceID) {
+		authority.IssuerRole = binding.Role
+	}
+	if order, ok := m.workOrders[token.WorkOrderID]; ok && m.tasks[order.TaskID].Workspace == token.WorkspaceID {
+		authority.OrderAttemptID, authority.OrderLastAttemptID = order.AttemptID, order.LastAttemptID
+	}
+	return authority
+}
+
+func (m *volatileMemory) workOrderTokenAuthorityByBinding(binding WorkOrderTokenBinding) (WorkOrderTokenAuthority, bool) {
+	for _, digest := range m.workOrderTokensByOrder[memoryScopedKey{workspace: binding.WorkspaceID, id: binding.WorkOrderID}] {
+		if token := m.workOrderTokens[digest]; token.ID == binding.TokenID {
+			return m.workOrderTokenAuthority(token), true
+		}
+	}
+	return WorkOrderTokenAuthority{}, false
 }

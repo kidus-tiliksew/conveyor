@@ -176,12 +176,7 @@ func (s *Server) getSubmissionTemplate(w http.ResponseWriter, r *http.Request) {
 	session := r.URL.Query().Get("session_id")
 	// A work-order token reads only its own live attempt's template.
 	if _, err := s.admitWorkOrderTokenCall(ctx, workOrderTokenTemplateCall, map[string]any{"workspace_id": workspace, "work_order_id": chi.URLParam(r, "id"), "session_id": session}); err != nil {
-		var failure *workOrderTokenStoreFailure
-		if errors.As(err, &failure) {
-			writeStoreFailure(w, r, failure.err)
-			return
-		}
-		writeWorkspaceNotFound(w)
+		writeWorkOrderToolError(w, r, err)
 		return
 	}
 	if s.Workspaces != nil {

@@ -85,26 +85,74 @@ func (s *Store) IssueWorkOrderToken(ctx context.Context, issue store.WorkOrderTo
 	return issued, nil
 }
 
-// ResolveWorkOrderToken implements store.WorkOrderTokenStore. The token and
-// its issuer's status come from one statement.
+// workOrderTokenAuthoritySelect reads a token with its issuer's status, the
+// issuer's role in a live workspace, and the order's attempts, in one
+// statement. A caller appends the WHERE clause.
+const workOrderTokenAuthoritySelect = `SELECT t.token_id, t.workspace_id, t.work_order_id, t.issuer_user_id, COALESCE(t.attempt_id,''), t.issued_at, t.expires_at, t.revoked_at,
+		u.status=$1, COALESCE(b.role,''), COALESCE(o.attempt_id,''), COALESCE(o.last_attempt_id,'')
+	FROM work_order_tokens t
+	JOIN users u ON u.id=t.issuer_user_id
+	LEFT JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.issuer_user_id
+		AND EXISTS (SELECT 1 FROM workspaces live WHERE live.id=b.workspace_id AND NOT live.archived)
+	LEFT JOIN work_orders o ON o.workspace_id=t.workspace_id AND o.id=t.work_order_id `
+
+func scanWorkOrderTokenAuthority(row pgx.Row) (store.WorkOrderTokenAuthority, error) {
+	var authority store.WorkOrderTokenAuthority
+	var revoked pgtype.Timestamptz
+	var role string
+	token := &authority.Token
+	if err := row.Scan(&token.ID, &token.WorkspaceID, &token.WorkOrderID, &token.IssuerUserID, &token.AttemptID, &token.IssuedAt, &token.ExpiresAt, &revoked,
+		&authority.IssuerActive, &role, &authority.OrderAttemptID, &authority.OrderLastAttemptID); err != nil {
+		return store.WorkOrderTokenAuthority{}, err
+	}
+	token.IssuedAt, token.ExpiresAt = token.IssuedAt.UTC(), token.ExpiresAt.UTC()
+	if revoked.Valid {
+		token.RevokedAt = revoked.Time.UTC()
+	}
+	authority.IssuerRole = core.WorkspaceRole(role)
+	return authority, nil
+}
+
+// ResolveWorkOrderToken implements store.WorkOrderTokenStore. The token, its
+// issuer, the issuer's role, and the order's attempts come from one
+// statement.
 func (s *Store) ResolveWorkOrderToken(ctx context.Context, secret string) (store.WorkOrderToken, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ResolveWorkOrderToken")
 	if !store.WellFormedWorkOrderToken(secret) {
 		return store.WorkOrderToken{}, core.ErrInvalidCredential
 	}
-	token, err := scanWorkOrderToken(s.boundary.QueryRow(ctx, `SELECT t.token_id, t.workspace_id, t.work_order_id, t.issuer_user_id, COALESCE(t.attempt_id,''), t.issued_at, t.expires_at, t.revoked_at
-		FROM work_order_tokens t JOIN users u ON u.id=t.issuer_user_id
-		WHERE t.token_hash=$1 AND u.status=$2`, store.WorkOrderTokenDigest(secret), store.AccountActive))
+	authority, err := scanWorkOrderTokenAuthority(s.boundary.QueryRow(ctx, workOrderTokenAuthoritySelect+`WHERE t.token_hash=$2`, store.AccountActive, store.WorkOrderTokenDigest(secret)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.WorkOrderToken{}, core.ErrInvalidCredential
 	}
 	if err != nil {
 		return store.WorkOrderToken{}, err
 	}
-	if !store.WorkOrderTokenUsable(token, time.Now()) {
+	if store.CheckWorkOrderTokenAuthority(authority, time.Now()) != nil {
 		return store.WorkOrderToken{}, core.ErrInvalidCredential
 	}
-	return token, nil
+	return authority.Token, nil
+}
+
+// checkWorkOrderTokenInTx runs first in every transaction of a request that a
+// work-order token authenticated. It reads the token again and keeps a share
+// lock on its row until the transaction ends, so a revocation or an issuer's
+// deactivation, which update that row, commits either before this check or
+// after this transaction.
+func checkWorkOrderTokenInTx(ctx context.Context, tx pgx.Tx) error {
+	binding, bound := store.WorkOrderTokenBindingFromContext(ctx)
+	if !bound {
+		return nil
+	}
+	authority, err := scanWorkOrderTokenAuthority(tx.QueryRow(ctx, workOrderTokenAuthoritySelect+`WHERE t.token_id=$2 AND t.workspace_id=$3 AND t.work_order_id=$4 FOR SHARE OF t`,
+		store.AccountActive, binding.TokenID, binding.WorkspaceID, binding.WorkOrderID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.ErrWorkOrderTokenEnded
+	}
+	if err != nil {
+		return translateBackendConflict(err)
+	}
+	return store.CheckWorkOrderTokenAuthority(authority, time.Now())
 }
 
 // RevokeWorkOrderToken implements store.WorkOrderTokenStore.

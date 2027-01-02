@@ -350,10 +350,14 @@ func (s *Store) lockOnTaskSession(ctx context.Context, ws, task, key string) err
 }
 
 func (s *Store) lockTaskOperation(ctx context.Context, tx *sql.Tx, ws, task string) error {
-	if s.ownsTaskLock(ctx, ws, task) {
-		return nil
+	if !s.ownsTaskLock(ctx, ws, task) {
+		if err := lockKey(ctx, tx, "task-operation:"+ws+":"+task); err != nil {
+			return err
+		}
 	}
-	return lockKey(ctx, tx, "task-operation:"+ws+":"+task)
+	// The token is read again under the task lock, which a revocation also
+	// takes.
+	return checkWorkOrderTokenInTx(ctx, tx)
 }
 func (s *Store) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
 	ws, err := workspace(ctx)

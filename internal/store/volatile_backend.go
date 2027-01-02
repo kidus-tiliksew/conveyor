@@ -92,6 +92,7 @@ func NewVolatileBackend() Backend {
 		log:                 logqueue.Notify(memlog.New(), mem.changes),
 	}
 	backend.companionAssigneeLocked = backend.companionClaimStateLocked
+	backend.workOrderTokenAuthorityLocked = backend.workOrderTokenAuthorityByBinding
 	backend.readClockPolicy = func(workspace string) (config.RecoveryPolicy, time.Duration, error) {
 		record, ok := backend.workspaces[workspace]
 		if !ok || strings.TrimSpace(record.ConfigYAML) == "" {

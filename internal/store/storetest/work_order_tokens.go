@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // workOrderTokenCase is one fresh workspace with an active issuer, a second
@@ -88,6 +90,10 @@ func runWorkOrderTokens(t *testing.T, factory Factory) {
 		{"ReleaseAndReclaim", workOrderTokenReleaseAndReclaim},
 		{"Revoke", workOrderTokenRevoke},
 		{"Deactivation", workOrderTokenDeactivation},
+		{"PermissionLoss", workOrderTokenPermissionLoss},
+		{"Finish", workOrderTokenFinish},
+		{"Close", workOrderTokenClose},
+		{"RevokedBeforeWrite", workOrderTokenRevokedBeforeWrite},
 	} {
 		t.Run(test.name, func(t *testing.T) { test.run(t, newWorkOrderTokenCase(t, factory)) })
 	}
@@ -336,4 +342,123 @@ func workOrderTokenDeactivation(t *testing.T, c *workOrderTokenCase) {
 	c.act(t, reactivateAct, c.ctx, c.member.Email, accountResult("active", 0))
 	c.requireRefused(t, "a token after the issuer's reactivation", issued.Secret)
 	c.resolve(t, kept.Secret)
+}
+
+// workOrderTokenPermissionLoss proves that a token stops while its issuer may
+// not claim work in the workspace, and works again once the issuer may.
+// case: AC-6.2
+func workOrderTokenPermissionLoss(t *testing.T, c *workOrderTokenCase) {
+	order := c.queued(t)
+	issued := c.issue(t, order.ID, c.member.ID, 0)
+	c.grantIn(t, c.member.Email, c.x.Workspace, core.WorkspaceRoleViewer)
+	c.requireRefused(t, "a token of an issuer without claim_work", issued.Secret)
+	if _, err := c.st.IssueWorkOrderToken(c.ctx, store.WorkOrderTokenIssue{WorkOrderID: order.ID, IssuerUserID: c.member.ID}); err != nil && !errors.Is(err, store.ErrWorkOrderTokenIneligible) {
+		t.Fatalf("an issue by a viewer answered %v", err)
+	}
+	c.grantIn(t, c.member.Email, c.x.Workspace, core.WorkspaceRoleExecutor)
+	c.resolve(t, issued.Secret)
+	requireOK(t, c.st.RevokeWorkspaceRole(c.ctx, c.member.ID, c.x.Workspace))
+	c.requireRefused(t, "a token of an issuer without a role", issued.Secret)
+}
+
+// workOrderTokenFinish proves that a submitted order ends its bound token.
+// case: AC-6.2
+func workOrderTokenFinish(t *testing.T, c *workOrderTokenCase) {
+	order := c.queued(t)
+	issued := c.issue(t, order.ID, c.owner.ID, 0)
+	claimed, err := ClaimWorkOrder(c.ctx, c.st, order.ID, c.claim(c.owner.ID, issued.Token.ID))
+	requireOK(t, err)
+	bound := c.resolve(t, issued.Secret)
+	claimed.State, claimed.HeadSHA = core.WorkOrderSubmitted, "token-finish-head"
+	_, err = taskops.ExecuteWorkOrder(c.ctx, c.st, claimed.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+		return c.st.SubmitImplementationCommand(c.ctx, lease, store.ImplementationSubmission{Order: claimed, EndedAt: time.Now().UTC().Truncate(time.Microsecond)})
+	})
+	requireOK(t, err)
+	if finished := c.order(t, order.ID); store.WorkOrderTokenAdmitsOrder(bound, finished, time.Now()) {
+		t.Fatalf("a %s order admits its token", finished.State)
+	}
+}
+
+// workOrderTokenClose proves that closing the task ends its order's queued
+// and bound tokens.
+// case: AC-6.2
+func workOrderTokenClose(t *testing.T, c *workOrderTokenCase) {
+	queued := c.queued(t)
+	waiting := c.issue(t, queued.ID, c.owner.ID, 0)
+	_, err := taskops.New(c.st).Perform(c.ctx, queued.TaskID, taskops.Command{Kind: core.TaskCancel})
+	requireOK(t, err)
+	if closed := c.order(t, queued.ID); store.WorkOrderTokenAdmitsOrder(c.resolveOrZero(t, waiting.Secret), closed, time.Now()) {
+		t.Fatalf("a %s order admits its queued token", closed.State)
+	}
+	claimedOrder := c.queued(t)
+	issued := c.issue(t, claimedOrder.ID, c.owner.ID, 0)
+	_, err = ClaimWorkOrder(c.ctx, c.st, claimedOrder.ID, c.claim(c.owner.ID, issued.Token.ID))
+	requireOK(t, err)
+	bound := c.resolve(t, issued.Secret)
+	_, err = taskops.New(c.st).Perform(c.ctx, claimedOrder.TaskID, taskops.Command{Kind: core.TaskCancel})
+	requireOK(t, err)
+	if closed := c.order(t, claimedOrder.ID); store.WorkOrderTokenAdmitsOrder(bound, closed, time.Now()) {
+		t.Fatalf("a %s order admits its bound token", closed.State)
+	}
+}
+
+// resolveOrZero resolves a token, or returns the zero token when the store
+// refuses it, for cases where either answer ends the token.
+func (c *workOrderTokenCase) resolveOrZero(t *testing.T, secret string) store.WorkOrderToken {
+	t.Helper()
+	token, err := c.st.ResolveWorkOrderToken(c.x.Context, secret)
+	if err != nil && !errors.Is(err, core.ErrInvalidCredential) {
+		t.Fatal(err)
+	}
+	return token
+}
+
+// workOrderTokenRevokedBeforeWrite proves that a store write made under a
+// token checks the token inside its own write: a revocation that commits
+// after the request's first check and before the write stops a renewal, a
+// submission, and a release, and none of them changes the order.
+// case: AC-6.2
+func workOrderTokenRevokedBeforeWrite(t *testing.T, c *workOrderTokenCase) {
+	order := c.queued(t)
+	issued := c.issue(t, order.ID, c.owner.ID, 0)
+	claim := c.claim(c.owner.ID, issued.Token.ID)
+	bound := store.WithWorkOrderTokenBinding(c.ctx, store.WorkOrderTokenBinding{TokenID: issued.Token.ID, WorkspaceID: c.x.Workspace, WorkOrderID: order.ID})
+	claimed, err := ClaimWorkOrder(bound, c.st, order.ID, claim)
+	requireOK(t, err)
+	renewed, err := RenewWorkerClaim(bound, c.st, order.ID, "", claim.SessionID, 2*time.Minute)
+	requireOK(t, err)
+	requireOK(t, c.st.RevokeWorkOrderToken(c.ctx, order.ID, issued.Token.ID))
+	before := c.order(t, order.ID)
+	for _, write := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"renewal", func(ctx context.Context) error {
+			_, err := RenewWorkerClaim(ctx, c.st, order.ID, "", claim.SessionID, 10*time.Minute)
+			return err
+		}},
+		{"submission", func(ctx context.Context) error {
+			submitted := renewed
+			submitted.State, submitted.HeadSHA = core.WorkOrderSubmitted, "token-revoked-head"
+			_, err := taskops.ExecuteWorkOrder(ctx, c.st, claimed.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+				return c.st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: submitted, EndedAt: time.Now().UTC().Truncate(time.Microsecond)})
+			})
+			return err
+		}},
+		{"release", func(ctx context.Context) error {
+			_, err := ReleaseWorkerClaim(ctx, c.st, order.ID, "", core.WorkOrderRelease{SessionID: claim.SessionID, Reason: "work-order token conformance", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+			return err
+		}},
+	} {
+		if err := write.run(bound); !errors.Is(err, store.ErrWorkOrderTokenEnded) {
+			t.Fatalf("a %s after revocation answered %v, want the ended-token refusal", write.name, err)
+		}
+		after := c.order(t, order.ID)
+		if after.State != before.State || after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) || after.HeadSHA != before.HeadSHA {
+			t.Fatalf("a refused %s changed the order: state %s lease %s head %q", write.name, after.State, after.LeaseExpiresAt, after.HeadSHA)
+		}
+	}
+	// The same writes without the token still work for the person.
+	_, err = RenewWorkerClaim(c.ctx, c.st, order.ID, "", claim.SessionID, 10*time.Minute)
+	requireOK(t, err)
 }

@@ -86,6 +86,9 @@ func (m *memory) RequestPlanRevisionCommand(ctx context.Context, taskLease tasko
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkWorkOrderTokenLocked(ctx); err != nil {
+		return PlanRevisionRequestResult{}, err
+	}
 	rationale = strings.TrimSpace(rationale)
 	if rationale == "" {
 		return PlanRevisionRequestResult{}, fmt.Errorf("rationale is required")

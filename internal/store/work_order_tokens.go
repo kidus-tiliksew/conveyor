@@ -215,3 +215,60 @@ func CheckWorkOrderTokenIssue(ctx context.Context, issue WorkOrderTokenIssue) (s
 	}
 	return workspace, nil
 }
+
+// ErrWorkOrderTokenEnded refuses a store call made under a work-order token
+// that no longer works: it was revoked or expired, its issuer is inactive or
+// may no longer claim work in the workspace, or its order moved on to another
+// attempt. The call changes nothing.
+var ErrWorkOrderTokenEnded = errors.New("work order token: this token no longer admits its order")
+
+// WorkOrderTokenBinding names the token that authenticated a request. A
+// context that carries one makes every store transaction of that request
+// check the token again before it reads or writes, so a revocation that
+// commits after the request's first check still stops its later writes.
+type WorkOrderTokenBinding struct {
+	TokenID     string
+	WorkspaceID string
+	WorkOrderID string
+}
+
+type workOrderTokenBindingKey struct{}
+
+// WithWorkOrderTokenBinding returns ctx bound to one token.
+func WithWorkOrderTokenBinding(ctx context.Context, binding WorkOrderTokenBinding) context.Context {
+	return context.WithValue(ctx, workOrderTokenBindingKey{}, binding)
+}
+
+// WorkOrderTokenBindingFromContext returns the token a context is bound to.
+func WorkOrderTokenBindingFromContext(ctx context.Context) (WorkOrderTokenBinding, bool) {
+	binding, ok := ctx.Value(workOrderTokenBindingKey{}).(WorkOrderTokenBinding)
+	return binding, ok && binding.TokenID != ""
+}
+
+// WorkOrderTokenAuthority is what a store reads about one token in a single
+// statement: the token, its issuer's status and live role in the token's
+// workspace, and the order's current and last attempt.
+type WorkOrderTokenAuthority struct {
+	Token              WorkOrderToken
+	IssuerActive       bool
+	IssuerRole         core.WorkspaceRole
+	OrderAttemptID     string
+	OrderLastAttemptID string
+}
+
+// CheckWorkOrderTokenAuthority is the one rule every store applies when it
+// resolves a token and inside each transaction of a bound request. A bound
+// token works while its attempt is the order's current or last attempt, so a
+// request whose own write just ended the attempt can still finish its
+// follow-up reads, and a later attempt never revives it. A claim that ends
+// an attempt is refused by the claim checks of each command.
+func CheckWorkOrderTokenAuthority(authority WorkOrderTokenAuthority, now time.Time) error {
+	token := authority.Token
+	if !WorkOrderTokenUsable(token, now) || !authority.IssuerActive || !core.RoleAllows(authority.IssuerRole, core.CapabilityClaimWork) {
+		return ErrWorkOrderTokenEnded
+	}
+	if token.AttemptID != "" && token.AttemptID != authority.OrderAttemptID && token.AttemptID != authority.OrderLastAttemptID {
+		return ErrWorkOrderTokenEnded
+	}
+	return nil
+}
