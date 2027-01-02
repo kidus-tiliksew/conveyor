@@ -87,6 +87,9 @@ type RiskOrderCreateRequest struct {
 	Subject      core.RiskOrderSubject
 	ChangedPaths []string
 	MatchedRules []riskpolicy.RuleMatch
+	// Evidence is what a head's submission or refresh recorded; nil for a
+	// plan subject.
+	Evidence     *core.RiskOrderEvidence
 	QueueTimeout time.Duration
 	Now          time.Time
 }
@@ -209,7 +212,7 @@ func PlanRiskOrderCreate(task core.Task, ratings []core.RiskRating, existing []c
 		QueueEnteredAt:       now, QueueDeadline: now.Add(timeout), CreatedAt: now, UpdatedAt: now,
 	}
 	risk := core.RiskOrder{Order: order, Subject: request.Subject, ChangedPaths: slices.Clone(request.ChangedPaths),
-		MatchedRules: cloneRuleMatches(request.MatchedRules), CreatedAt: now}.Clone()
+		MatchedRules: cloneRuleMatches(request.MatchedRules), Evidence: request.Evidence, CreatedAt: now}.Clone()
 	job := core.Job{ID: id, TaskID: task.ID, Stage: core.StageRisk, Harness: "external-mcp", AuthMode: "byoa", Runner: "external", Confinement: "none", State: core.JobPending}
 	return RiskOrderCreatePlan{Created: true, Job: job, Order: risk}, nil
 }
@@ -571,6 +574,7 @@ type memoryRiskOrder struct {
 	subject      core.RiskOrderSubject
 	changedPaths []string
 	matchedRules []riskpolicy.RuleMatch
+	evidence     *core.RiskOrderEvidence
 	createdAt    time.Time
 }
 
@@ -583,7 +587,7 @@ func (m *memory) riskOrderLocked(workspace string, order core.WorkOrder) (core.R
 	if !ok || record.taskID != order.TaskID {
 		return core.RiskOrder{}, false
 	}
-	return core.RiskOrder{Order: order, Subject: record.subject, ChangedPaths: record.changedPaths, MatchedRules: record.matchedRules, CreatedAt: record.createdAt}.Clone(), true
+	return core.RiskOrder{Order: order, Subject: record.subject, ChangedPaths: record.changedPaths, MatchedRules: record.matchedRules, Evidence: record.evidence, CreatedAt: record.createdAt}.Clone(), true
 }
 
 func (m *memory) taskRiskOrdersLocked(workspace, taskID string) []core.RiskOrder {
@@ -642,7 +646,7 @@ func (m *memory) createRiskOrderLocked(ctx context.Context, task core.Task, requ
 		m.riskOrders = map[string]memoryRiskOrder{}
 	}
 	m.riskOrders[memoryRiskOrderKey(workspace, order.ID)] = memoryRiskOrder{workspace: workspace, taskID: task.ID, subject: plan.Order.Subject,
-		changedPaths: plan.Order.ChangedPaths, matchedRules: plan.Order.MatchedRules, createdAt: now}
+		changedPaths: plan.Order.ChangedPaths, matchedRules: plan.Order.MatchedRules, evidence: plan.Order.Evidence.Clone(), createdAt: now}
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, JobID: order.ID, Kind: "work_order.created", Payload: WorkOrderEventPayload(order), At: now})
 	return order, true, nil
 }
@@ -848,4 +852,27 @@ func (m *memory) riskClaimCheckLocked(ctx context.Context, order core.WorkOrder,
 		}
 	}
 	return RiskClaimCheck(order, claim.SessionID, hash, m.claimIdentities[memoryScopedKey{workspace: workspace, id: order.TaskID}], orders, m.events[order.TaskID])
+}
+
+// EncodeRiskOrderEvidence returns the stored form of a risk order's
+// evidence: JSON, or nil for a plan subject, which stores NULL.
+func EncodeRiskOrderEvidence(evidence *core.RiskOrderEvidence) any {
+	if evidence == nil {
+		return nil
+	}
+	return core.JSONPayload(evidence)
+}
+
+// DecodeRiskOrderEvidence reads a stored evidence column. NULL and an empty
+// value read as nil, the state of a plan subject and of an order stored
+// before evidence was recorded.
+func DecodeRiskOrderEvidence(raw []byte) (*core.RiskOrderEvidence, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var evidence core.RiskOrderEvidence
+	if err := json.Unmarshal(raw, &evidence); err != nil {
+		return nil, fmt.Errorf("decode risk order evidence: %w", err)
+	}
+	return &evidence, nil
 }

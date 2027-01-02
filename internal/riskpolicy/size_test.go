@@ -147,7 +147,8 @@ func TestPathMinimumsLineThresholds(t *testing.T) {
 		{"one line over", present(base + thresholds), complete(FileLines{Path: "a.go", Additions: lines(11), Deletions: lines(0)}), TierMedium, lines(11), "", &LineThreshold{AboveLines: 10, MinTier: TierMedium}},
 		{"largest exceeded wins", present(base + thresholds), complete(FileLines{Path: "a.go", Additions: lines(60), Deletions: lines(41)}), TierHigh, lines(101), "", &LineThreshold{AboveLines: 100, MinTier: TierHigh}},
 		{"generated lines do not count", present(base + thresholds), complete(FileLines{Path: "gen/a.go", Additions: lines(900), Deletions: lines(0)}, FileLines{Path: "b.go", Additions: lines(3), Deletions: lines(0)}), TierLow, lines(3), "", nil},
-		{"incomplete files with thresholds take high", present(base + thresholds), &FileInput{Reason: "too many files"}, TierHigh, nil, "line counts could not be read in full: too many files", nil},
+		{"incomplete files with thresholds take high", present(base + thresholds), &FileInput{Reason: "too many files"}, TierHigh, nil, "changed file names could not be read in full: too many files", nil},
+		{"incomplete files without thresholds take high", present(base), &FileInput{Reason: "too many files"}, TierHigh, nil, "changed file names could not be read in full: too many files", nil},
 		{"no file reader with thresholds takes high", present(base + thresholds), nil, TierHigh, nil, "no changed-file reader", nil},
 		{"missing count with thresholds takes high", present(base + thresholds), complete(FileLines{Path: "a.go", Additions: lines(1)}), TierHigh, nil, "no line count", nil},
 		{"missing count without thresholds is no floor", present(base), complete(FileLines{Path: "a.go", Additions: lines(1)}), TierLow, nil, "", nil},
@@ -170,6 +171,21 @@ func TestPathMinimumsLineThresholds(t *testing.T) {
 				t.Fatalf("a size floor invented a path match: %+v", got.Matches)
 			}
 		})
+	}
+}
+
+// A protected file renamed away keeps its minimum when another file of the
+// same change has no line count and no threshold is declared.
+func TestProtectedRenameIgnoresMissingCounts(t *testing.T) {
+	files := &FileInput{Complete: true, Files: []FileLines{
+		{Path: "docs/rules.yaml", PreviousPath: VerificationDeclarationPath, Additions: lines(0), Deletions: lines(0)},
+		{Path: "big.bin", Additions: nil, Deletions: nil},
+	}}
+	for _, decl := range []DeclarationInput{{State: DeclarationAbsent}, present("schema_version: 1\nrules: []\n"), present("schema_version: 1\nrules: []\nline_thresholds:\n  - {above_lines: 1, min_tier: low}\n")} {
+		got := PathMinimums(PathInput{Declaration: decl, ChangedPaths: []string{"docs/rules.yaml", "big.bin"}, ChangedPathsComplete: true, Files: files})
+		if got.Tier.Rank() < TierMedium.Rank() || got.HumanApprovals != 1 || len(got.Matches) != 1 || got.Matches[0].Paths[0] != VerificationDeclarationPath {
+			t.Fatalf("declaration %s: %+v, want the verification rules minimum", decl.State, got)
+		}
 	}
 }
 

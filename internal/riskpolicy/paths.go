@@ -87,8 +87,10 @@ type PathMinimum struct {
 //
 // Path rules match every changed path, old rename names included, before any
 // line is excluded, so a generated-path pattern never removes a path rule. A
-// declaration with line thresholds whose files or counts cannot be read in
-// full gives high, never a zero count.
+// file list that cannot be read in full gives high, because old names are
+// then unknown. A declaration with line thresholds whose counts cannot be
+// read gives high, never a zero count. A file whose count alone is missing
+// keeps its names.
 func PathMinimums(in PathInput) PathMinimum {
 	result := PathMinimum{Tier: TierLow, Matches: []RuleMatch{}}
 	names := in.ChangedPaths
@@ -136,6 +138,12 @@ func PathMinimums(in PathInput) PathMinimum {
 	if !in.ChangedPathsComplete {
 		result.fallback(describe("changed paths could not be read in full", in.ChangedPathsReason))
 	}
+	// Without the file list a renamed file's old name is unknown, so a
+	// protected file moved away could go unseen. That is incomplete path
+	// evidence, whatever the declaration states.
+	if in.Files != nil && !in.Files.Complete {
+		result.fallback(describe("changed file names could not be read in full", in.Files.Reason))
+	}
 	result.applySize(declared, in.Files)
 	return result
 }
@@ -152,14 +160,14 @@ func (p *PathMinimum) applySize(declared *Declaration, files *FileInput) {
 		// The declaration was validated, so every glob compiles.
 		generated, _ = CompileGlobs(declared.GeneratedPaths)
 	}
-	if files == nil || !files.Complete {
+	if files == nil {
 		if len(thresholds) > 0 {
-			reason := "no changed-file reader is configured"
-			if files != nil {
-				reason = files.Reason
-			}
-			p.fallback(describe("line counts could not be read in full", reason))
+			p.fallback("line counts could not be read in full: no changed-file reader is configured")
 		}
+		return
+	}
+	if !files.Complete {
+		// The missing file list already gave high above.
 		return
 	}
 	lines, err := CountNonGeneratedLines(files.Files, generated)

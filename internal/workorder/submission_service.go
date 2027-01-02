@@ -584,6 +584,15 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if headRisk, err = dispatch.HeadRiskOrderRequest(ctx, s.Store, cfg, task, headSHA, target.Base.SHA, paths); err != nil {
 			return nil, err
 		}
+		// The order keeps what this submission brings, so a later read shows
+		// this submission's facts and not the task's later state.
+		if headRisk != nil {
+			var submitted []core.Decision
+			if decisions != nil {
+				submitted = decisions.Decisions
+			}
+			headRisk.Evidence = dispatch.HeadRiskOrderEvidence(ctx, s.Store, cfg, task, submitted)
+		}
 	}
 	governanceResult := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
 	if pathsRead {
@@ -809,7 +818,7 @@ func (s *Service) submissionChangedFileResolver() func(context.Context, *config.
 	switch {
 	case s.SubmissionChangedPaths != nil:
 	case s.Dispatcher != nil:
-		live = s.Dispatcher.ReviewChangedFiles
+		live = s.Dispatcher.ChangedFilesReader()
 	default:
 		live = dispatch.ReviewBranchChangedFiles
 	}
@@ -820,7 +829,7 @@ func (s *Service) submissionChangedFileResolver() func(context.Context, *config.
 			}
 		}
 		if live == nil {
-			return nil, errors.New("no changed-file reader is configured")
+			return nil, dispatch.ErrNoChangedFileReader
 		}
 		return live(ctx, cfg, task)
 	}

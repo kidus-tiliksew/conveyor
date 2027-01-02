@@ -31,12 +31,14 @@ func TestRecordHeadPathRiskLineThresholds(t *testing.T) {
 		wantApproval int
 		wantReason   string
 	}{
+		{"missing count with thresholds takes high", declared, []riskpolicy.FileLines{{Path: "a.go", Additions: countOf(1)}}, nil, riskpolicy.TierHigh, 0, "line counts could not be read in full"},
 		{"under the threshold", declared, []riskpolicy.FileLines{{Path: "a.go", Additions: countOf(10), Deletions: countOf(0)}}, nil, riskpolicy.TierLow, 0, "no sensitive path rule matched"},
 		{"over the threshold", declared, []riskpolicy.FileLines{{Path: "a.go", Additions: countOf(11), Deletions: countOf(0)}}, nil, riskpolicy.TierMedium, 0, "11 non-generated changed lines exceed the 10-line threshold (medium)"},
 		{"generated lines only", declared, []riskpolicy.FileLines{{Path: "gen/a.go", Additions: countOf(900), Deletions: countOf(0)}}, nil, riskpolicy.TierLow, 0, "no sensitive path rule matched"},
-		{"unread counts take high", declared, nil, errors.New("compare lists 300 or more files"), riskpolicy.TierHigh, 0, "line counts could not be read in full: compare lists 300 or more files"},
-		{"no thresholds ignore unread counts", []byte("schema_version: 1\nrules: []\n"), nil, errors.New("compare failed"), riskpolicy.TierLow, 0, "no sensitive path rule matched"},
+		{"unread counts take high", declared, nil, errors.New("compare lists 300 or more files"), riskpolicy.TierHigh, 0, "changed file names could not be read in full: compare lists 300 or more files"},
 		{"renamed risk declaration", []byte("schema_version: 1\nrules: []\n"), []riskpolicy.FileLines{{Path: "docs/risk.yaml", PreviousPath: riskpolicy.DeclarationPath, Additions: countOf(0), Deletions: countOf(0)}}, nil, riskpolicy.TierMedium, 1, "risk declaration (medium)"},
+		{"renamed verification rules beside a file with no count", []byte("schema_version: 1\nrules: []\n"), []riskpolicy.FileLines{{Path: "docs/rules.yaml", PreviousPath: riskpolicy.VerificationDeclarationPath, Additions: countOf(0), Deletions: countOf(0)}, {Path: "big.bin"}}, nil, riskpolicy.TierMedium, 1, "verification rules (medium)"},
+		{"unread file names take high without thresholds", []byte("schema_version: 1\nrules: []\n"), nil, errors.New("a renamed file has no old name"), riskpolicy.TierHigh, 0, "changed file names could not be read in full: a renamed file has no old name"},
 		{"verification rules under a generated pattern", []byte("schema_version: 1\nrules: []\ngenerated_paths: [\".conveyor/**\"]\n"), []riskpolicy.FileLines{{Path: riskpolicy.VerificationDeclarationPath, Additions: countOf(1), Deletions: countOf(0)}}, nil, riskpolicy.TierMedium, 1, "verification rules (medium)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

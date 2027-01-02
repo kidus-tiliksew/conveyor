@@ -1225,16 +1225,30 @@ func parseChangedFiles(raw []byte, head string) ([]riskpolicy.FileLines, error) 
 	if len(*comparison.Files) >= compareFileLimit {
 		return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("files count %d reaches GitHub's %d-file limit; completeness cannot be established", len(*comparison.Files), compareFileLimit))
 	}
-	if _, err := indexComparedFiles(*comparison.Files); err != nil {
-		return nil, fmt.Errorf("compare head %s: %w", head, err)
-	}
+	// The names decide which path rules apply, so a bad name, a repeated
+	// name, or a rename without its old name fails the whole list. A count
+	// GitHub left out stays unknown on that file alone, and only a line
+	// threshold needs it.
+	seen := make(map[string]bool, len(*comparison.Files))
 	files := make([]riskpolicy.FileLines, 0, len(*comparison.Files))
 	for _, file := range *comparison.Files {
-		if strings.Contains(file.Filename, "\\") || strings.Contains(file.PreviousFilename, "\\") {
-			return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("invalid repository-relative filename"))
+		if seen[file.Filename] || !repositoryPath(file.Filename) || (file.PreviousFilename != "" && !repositoryPath(file.PreviousFilename)) ||
+			strings.Contains(file.Filename, "\\") || strings.Contains(file.PreviousFilename, "\\") {
+			return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("invalid or repeated repository-relative filename"))
 		}
-		additions, deletions := *file.Additions, *file.Deletions
-		entry := riskpolicy.FileLines{Path: file.Filename, Additions: &additions, Deletions: &deletions}
+		if (file.Status == "renamed" || file.Status == "copied") && file.PreviousFilename == "" {
+			return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("a renamed file has no old name"))
+		}
+		seen[file.Filename] = true
+		entry := riskpolicy.FileLines{Path: file.Filename}
+		if file.Additions != nil {
+			additions := *file.Additions
+			entry.Additions = &additions
+		}
+		if file.Deletions != nil {
+			deletions := *file.Deletions
+			entry.Deletions = &deletions
+		}
 		if file.PreviousFilename != file.Filename {
 			entry.PreviousPath = file.PreviousFilename
 		}

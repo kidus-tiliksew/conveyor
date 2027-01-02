@@ -81,9 +81,9 @@ func (s *Store) createRiskOrderTx(ctx context.Context, tx *sql.Tx, task core.Tas
 		return core.WorkOrder{}, false, err
 	}
 	subject := plan.Order.Subject
-	if _, err = documentExec(ctx, tx, `INSERT INTO risk_orders (workspace_id,task_id,work_order_id,subject_key,plan_version,head_sha,base_sha,changed_paths,matched_rules,created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`, documentWorkspace(ctx), task.ID, order.ID, subject.Key(), subject.PlanVersion, subject.HeadSHA, subject.BaseSHA,
-		core.JSONPayload(plan.Order.ChangedPaths), core.JSONPayload(plan.Order.MatchedRules), now); err != nil {
+	if _, err = documentExec(ctx, tx, `INSERT INTO risk_orders (workspace_id,task_id,work_order_id,subject_key,plan_version,head_sha,base_sha,changed_paths,matched_rules,evidence,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, documentWorkspace(ctx), task.ID, order.ID, subject.Key(), subject.PlanVersion, subject.HeadSHA, subject.BaseSHA,
+		core.JSONPayload(plan.Order.ChangedPaths), core.JSONPayload(plan.Order.MatchedRules), store.EncodeRiskOrderEvidence(plan.Order.Evidence), now); err != nil {
 		return core.WorkOrder{}, false, err
 	}
 	stored, err := getOrderRow(ctx, tx, order.ID)
@@ -286,9 +286,9 @@ func (s *Store) ListRiskOrdersForTasks(ctx context.Context, workspaceID string, 
 		return result, nil
 	}
 	args := append([]any{workspaceID}, taskMapArgs(taskIDs)...)
-	rows, err := documentRows(ctx, s.db, `SELECT `+activityWorkOrderColumns+`, r.pv, r.hs, r.bs, r.paths, r.rules, r.created
+	rows, err := documentRows(ctx, s.db, `SELECT `+activityWorkOrderColumns+`, r.pv, r.hs, r.bs, r.paths, r.rules, r.ev, r.created
 		FROM work_orders JOIN (SELECT workspace_id AS ws, task_id AS tid, work_order_id AS wid,
-		plan_version AS pv, head_sha AS hs, base_sha AS bs, changed_paths AS paths, matched_rules AS rules, created_at AS created
+		plan_version AS pv, head_sha AS hs, base_sha AS bs, changed_paths AS paths, matched_rules AS rules, evidence AS ev, created_at AS created
 		FROM risk_orders) r ON r.ws=work_orders.workspace_id AND r.tid=work_orders.task_id AND r.wid=work_orders.id
 		WHERE work_orders.workspace_id=? AND work_orders.task_id IN (`+taskMapMarks(len(taskIDs))+`) AND stage='risk'`, args...)
 	if err != nil {
@@ -298,9 +298,12 @@ func (s *Store) ListRiskOrdersForTasks(ctx context.Context, workspaceID string, 
 	now := time.Now().UTC()
 	for rows.Next() {
 		var risk core.RiskOrder
-		var paths, rules []byte
-		order, err := scanWorkOrder(riskOrderBatchScanner{rows, []any{&risk.Subject.PlanVersion, &risk.Subject.HeadSHA, &risk.Subject.BaseSHA, &paths, &rules, &risk.CreatedAt}})
+		var paths, rules, evidence []byte
+		order, err := scanWorkOrder(riskOrderBatchScanner{rows, []any{&risk.Subject.PlanVersion, &risk.Subject.HeadSHA, &risk.Subject.BaseSHA, &paths, &rules, &evidence, &risk.CreatedAt}})
 		if err != nil {
+			return nil, err
+		}
+		if risk.Evidence, err = store.DecodeRiskOrderEvidence(evidence); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(paths, &risk.ChangedPaths); err != nil {
@@ -407,9 +410,9 @@ func riskOrderSubjectTx(ctx context.Context, db s2log.Executor, order core.WorkO
 		return core.RiskOrder{}, fmt.Errorf("%w: %s", store.ErrNotRiskOrder, order.ID)
 	}
 	var risk core.RiskOrder
-	var paths, rules []byte
-	err := documentRow(ctx, db, `SELECT plan_version,head_sha,base_sha,changed_paths,matched_rules,created_at FROM risk_orders WHERE workspace_id=? AND task_id=? AND work_order_id=?`,
-		documentWorkspace(ctx), order.TaskID, order.ID).Scan(&risk.Subject.PlanVersion, &risk.Subject.HeadSHA, &risk.Subject.BaseSHA, &paths, &rules, &risk.CreatedAt)
+	var paths, rules, evidence []byte
+	err := documentRow(ctx, db, `SELECT plan_version,head_sha,base_sha,changed_paths,matched_rules,evidence,created_at FROM risk_orders WHERE workspace_id=? AND task_id=? AND work_order_id=?`,
+		documentWorkspace(ctx), order.TaskID, order.ID).Scan(&risk.Subject.PlanVersion, &risk.Subject.HeadSHA, &risk.Subject.BaseSHA, &paths, &rules, &evidence, &risk.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.RiskOrder{}, fmt.Errorf("%w: %s has no subject", store.ErrNotRiskOrder, order.ID)
 	}
@@ -420,6 +423,9 @@ func riskOrderSubjectTx(ctx context.Context, db s2log.Executor, order core.WorkO
 		return core.RiskOrder{}, err
 	}
 	if err = json.Unmarshal(rules, &risk.MatchedRules); err != nil {
+		return core.RiskOrder{}, err
+	}
+	if risk.Evidence, err = store.DecodeRiskOrderEvidence(evidence); err != nil {
 		return core.RiskOrder{}, err
 	}
 	risk.CreatedAt = risk.CreatedAt.UTC()

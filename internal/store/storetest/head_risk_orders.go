@@ -3,6 +3,7 @@ package storetest
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -239,6 +240,45 @@ func RunHeadRiskOrderConformance(t *testing.T, x Fixture) {
 			}
 		})
 	}
+
+	// The facts a submission records with its head risk order read back on
+	// every read path, and an order created without them reads as nil.
+	t.Run("SubmittedEvidenceRoundTrips", func(t *testing.T) {
+		task := fileTask(t, &record, core.TaskRunning, core.StageImplement)
+		earlier := ensure(t, request(task.ID, "h0", "a.go"))
+		implement := claimedImplement(t, task.ID)
+		evidence := &core.RiskOrderEvidence{
+			SelectionPins:       []core.RiskEvidencePin{{Kind: "requirement", DocumentID: "req-a", Version: 3}, {Kind: "system_design", DocumentID: "component-a", Version: 2}},
+			Criteria:            []core.RiskEvidencePin{{Kind: "acceptance_criterion", DocumentID: "req-a", Version: 3, AcceptanceCriterionID: "AC-1.1"}},
+			ChangedRequirements: []core.RiskChangedRequirement{{ID: "req-a", Change: core.RiskRequirementVersionChanged, FromVersion: 2, ToVersion: 3}},
+			ChangedDecisions:    []core.RiskChangedDecision{{Kind: "standard", Summary: "One queue owns job order", Statement: "Jobs queue in one place."}},
+			Unavailable:         []core.RiskFactDiagnostic{{Fact: "selection_pins", Message: "example"}},
+		}
+		risk := request(task.ID, "h1", "a.go")
+		risk.Evidence = evidence
+		requireOK(t, submit(t, implement, "h1", &risk))
+		listed := riskOrders(t, task.ID)
+		current, ok := store.HeadRiskOrderFor(listed, "h1")
+		if !ok || !reflect.DeepEqual(current.Evidence, evidence) {
+			t.Fatalf("listed evidence=%+v, want %+v", current.Evidence, evidence)
+		}
+		for _, order := range listed {
+			if order.Order.ID == earlier.Order.ID && order.Evidence != nil {
+				t.Fatalf("an order created without evidence read %+v", order.Evidence)
+			}
+		}
+		batch, err := st.ListRiskOrdersForTasks(ctx, x.Workspace, []string{task.ID})
+		requireOK(t, err)
+		if fromBatch, ok := store.HeadRiskOrderFor(batch[task.ID], "h1"); !ok || !reflect.DeepEqual(fromBatch.Evidence, evidence) {
+			t.Fatalf("batch evidence=%+v", fromBatch.Evidence)
+		}
+		claimRisk(t, current.Order.ID, "evidence-session")
+		completeRisk(t, task.ID, current.Order.ID, "evidence-session", riskpolicy.TierLow)
+		after, ok := store.HeadRiskOrderFor(riskOrders(t, task.ID), "h1")
+		if !ok || !reflect.DeepEqual(after.Evidence, evidence) {
+			t.Fatalf("completed order evidence=%+v", after.Evidence)
+		}
+	})
 
 	t.Run("RefusedSubmissionWritesNoRiskEffect", func(t *testing.T) {
 		task := fileTask(t, &record, core.TaskRunning, core.StageImplement)

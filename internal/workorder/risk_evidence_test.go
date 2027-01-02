@@ -23,6 +23,11 @@ type riskEvidenceStore struct {
 	decisions    []core.Decision
 	decisionsErr error
 	context      []core.Event
+	approvals    []store.VerificationKitProposal
+}
+
+func (s riskEvidenceStore) ApprovedVerificationKitBaseline(context.Context, string) ([]store.VerificationKitProposal, error) {
+	return s.approvals, nil
 }
 
 func (s riskEvidenceStore) ListTaskPendingDecisions(context.Context, string) ([]core.Decision, error) {
@@ -47,6 +52,8 @@ type riskEvidenceFixture struct {
 	orderAt    time.Time
 	store      *riskEvidenceStore
 	riskPolicy riskpolicy.Policy
+	manifest   *verification.Manifest
+	trees      map[string][]verification.TreeEntry
 }
 
 func newRiskEvidenceFixture(t *testing.T) *riskEvidenceFixture {
@@ -77,6 +84,9 @@ func newRiskEvidenceFixture(t *testing.T) *riskEvidenceFixture {
 		},
 		DiscoverVerificationKits: func(_ context.Context, _, revision string) github.VerificationDiscovery {
 			f.kitReads = append(f.kitReads, revision)
+			if f.manifest != nil {
+				return github.VerificationDiscovery{Revision: revision, State: "present", Manifest: f.manifest, Trees: f.trees}
+			}
 			return github.VerificationDiscovery{Revision: revision, State: f.kitState}
 		},
 	}
@@ -84,7 +94,8 @@ func newRiskEvidenceFixture(t *testing.T) *riskEvidenceFixture {
 }
 
 func (f *riskEvidenceFixture) head() core.RiskOrder {
-	return core.RiskOrder{Order: core.WorkOrder{ID: "risk-evidence-risk-2"}, Subject: core.RiskOrderSubject{HeadSHA: strings.Repeat("h", 40), BaseSHA: strings.Repeat("b", 40)}, CreatedAt: f.orderAt}
+	return core.RiskOrder{Order: core.WorkOrder{ID: "risk-evidence-risk-2"}, Subject: core.RiskOrderSubject{HeadSHA: strings.Repeat("h", 40), BaseSHA: strings.Repeat("b", 40)}, CreatedAt: f.orderAt,
+		Evidence: &core.RiskOrderEvidence{SelectionPins: []core.RiskEvidencePin{}, Criteria: []core.RiskEvidencePin{}, ChangedRequirements: []core.RiskChangedRequirement{}, ChangedDecisions: []core.RiskChangedDecision{}}}
 }
 
 func TestRiskEvidencePlanGuidance(t *testing.T) {
@@ -118,20 +129,12 @@ func TestRiskEvidenceHeadFacts(t *testing.T) {
 		{Path: "internal/a.go", Additions: lines(7), Deletions: lines(3)},
 		{Path: "src/b.go", PreviousPath: "gen/b.go", Additions: lines(2), Deletions: lines(40)},
 	}
-	inWindow, before, after := f.task.CreatedAt.Add(time.Hour), f.task.CreatedAt.Add(-time.Minute), f.orderAt.Add(time.Minute)
-	f.store.decisions = []core.Decision{
-		{ID: "DEC-9", Kind: core.DecisionKind("standard"), Status: core.DecisionStatus("pending"), Summary: "Queue jobs in one place", OriginTaskID: f.task.ID, CreatedAt: inWindow},
-		{ID: "DEC-10", Status: core.DecisionStatus("pending"), OriginTaskID: f.task.ID, CreatedAt: after},
-		{ID: "DEC-11", Status: core.DecisionStatus("pending"), OriginTaskID: "other-task", CreatedAt: inWindow},
-	}
-	f.store.context = []core.Event{
-		{Kind: store.TaskContextRequirementAdded, At: before, Payload: core.JSONPayload(map[string]any{"id": "req-old", "version": 1})},
-		{Kind: store.TaskContextRequirementAdded, At: inWindow, Payload: core.JSONPayload(map[string]any{"id": "req-new", "version": 3})},
-		{Kind: store.TaskContextRequirementRemoved, At: inWindow.Add(time.Second), Payload: core.JSONPayload(map[string]any{"id": "req-old", "version": 1})},
-		{Kind: store.TaskContextRequirementAdded, At: after, Payload: core.JSONPayload(map[string]any{"id": "req-later", "version": 1})},
-		{Kind: store.TaskContextDesignAdded, At: inWindow, Payload: core.JSONPayload(map[string]any{"id": "component-x", "version": 2})},
-	}
 	order := f.head()
+	order.Evidence.ChangedRequirements = []core.RiskChangedRequirement{{ID: "req-new", Change: core.RiskRequirementVersionChanged, FromVersion: 2, ToVersion: 3}}
+	order.Evidence.ChangedDecisions = []core.RiskChangedDecision{{Kind: "standard", Summary: "Queue jobs in one place", Statement: "One queue owns job order."}}
+	// Live task records that the order did not record change nothing.
+	f.store.decisions = []core.Decision{{ID: "DEC-10", Status: core.DecisionStatus("pending"), OriginTaskID: f.task.ID, CreatedAt: f.orderAt.Add(-time.Minute)}}
+	f.store.context = []core.Event{{Kind: store.TaskContextRequirementAdded, At: f.orderAt.Add(-time.Minute), Payload: core.JSONPayload(map[string]any{"id": "req-live", "version": 9})}}
 	guidance, facts := f.service.riskEvidence(f.ctx, f.task, order, nil)
 	if guidance.Availability != GuidancePresent || guidance.Text != "Keep schema changes small." || guidance.SourceBaseSHA != order.Subject.BaseSHA || guidance.Label != RepositoryGuidanceLabel {
 		t.Fatalf("guidance=%+v", guidance)
@@ -142,45 +145,125 @@ func TestRiskEvidenceHeadFacts(t *testing.T) {
 	if facts == nil || facts.NonGeneratedLines == nil || *facts.NonGeneratedLines != 12 {
 		t.Fatalf("facts=%+v, want 12 non-generated lines", facts)
 	}
-	wantRequirements := []RiskChangedRequirement{{ID: "req-new", Version: 3, Change: "added", At: inWindow}, {ID: "req-old", Version: 1, Change: "removed", At: inWindow.Add(time.Second)}}
-	if !reflect.DeepEqual(facts.ChangedRequirements, wantRequirements) {
-		t.Fatalf("changed requirements=%+v, want %+v", facts.ChangedRequirements, wantRequirements)
-	}
-	if len(facts.ChangedDecisions) != 1 || facts.ChangedDecisions[0].ID != "DEC-9" || facts.ChangedDecisions[0].Summary != "Queue jobs in one place" {
-		t.Fatalf("changed decisions=%+v, want only the task's decision before the order", facts.ChangedDecisions)
+	if !reflect.DeepEqual(facts.ChangedRequirements, order.Evidence.ChangedRequirements) || !reflect.DeepEqual(facts.ChangedDecisions, order.Evidence.ChangedDecisions) {
+		t.Fatalf("changed requirements=%+v decisions=%+v, want the recorded ones", facts.ChangedRequirements, facts.ChangedDecisions)
 	}
 	if facts.MatchingApprovedKits == nil || len(facts.MatchingApprovedKits) != 0 || len(facts.Diagnostics) != 0 {
 		t.Fatalf("kits=%+v diagnostics=%+v, want a known empty list", facts.MatchingApprovedKits, facts.Diagnostics)
 	}
-	// A second read of the same order gives the same facts.
+	// After the decision takes effect and the requirements move on, a second
+	// read of the same order gives the same facts.
+	f.store.decisions = nil
+	f.store.context = append(f.store.context, core.Event{Kind: store.TaskContextRequirementRemoved, At: f.orderAt.Add(time.Hour), Payload: core.JSONPayload(map[string]any{"id": "req-new", "version": 3})})
 	again, againFacts := f.service.riskEvidence(f.ctx, f.task, order, nil)
 	if again != guidance || !reflect.DeepEqual(againFacts, facts) {
 		t.Fatalf("replay gave %+v %+v", again, againFacts)
 	}
 }
 
-// A failed read is stated as unknown, never as an empty or zero fact.
+// An approved kit that pins both a requirement and a design matches through
+// the pins that the order recorded, and a later change of live authority
+// changes nothing.
+func TestRiskEvidenceMixedPinKit(t *testing.T) {
+	manifest, err := verification.Parse(strings.NewReader(`schema_version: 1
+kits:
+  - id: sample
+    name: Sample kit
+    version: "1.0"
+    path: kits/sample
+    governing_pins:
+      requirements: [{document_id: req-example, version: 3}]
+      system_designs: [{document_id: component-example, version: 2}]
+    exercises:
+      - id: observe
+        stages: [verify]
+        kind: script
+        argv: ["./exercise.sh"]
+        cwd: "."
+        timeout_seconds: 120
+        prerequisites: [{id: api, kind: service, environment_binding: api}]
+        permissions: [{kind: network, target_binding: api}]
+        inputs: [{name: case_id, type: string, required: true, sensitive: false}]
+        required_assertions: [readable]
+        retry_policy: reconciliation_required
+        operations:
+          - id: create
+            target_binding: api
+            reconciliation: {argv: ["./reconcile.sh"], timeout_seconds: 60}
+        evidence_outputs: [{type: api_exchange, schema_version: 1, minimum_items: 1}]
+        supports: [{document_id: req-example, version: 3, acceptance_criterion_id: AC-1.1}]
+    ui: {argv: ["./ui.sh"], port: 8080, assets: [index.html]}
+`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := []verification.TreeEntry{{Mode: "100755", Path: "exercise.sh", BlobOID: strings.Repeat("a", 40)}, {Mode: "100644", Path: "index.html", BlobOID: strings.Repeat("b", 40)}}
+	digest, err := verification.ContentDigest(manifest.Kits[0], tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRiskEvidenceFixture(t)
+	f.decl = riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}
+	f.files = []riskpolicy.FileLines{}
+	f.manifest, f.trees = manifest, map[string][]verification.TreeEntry{"sample": tree}
+	decided := f.orderAt.Add(-time.Hour)
+	f.store.approvals = []store.VerificationKitProposal{{ID: "kp-1", VerificationKitProposalInput: store.VerificationKitProposalInput{KitID: "sample", KitDigest: digest}, State: store.VerificationKitApproved, DecidedAt: &decided}}
+	order := f.head()
+	order.Evidence.SelectionPins = []core.RiskEvidencePin{{Kind: verification.PinRequirement, DocumentID: "req-example", Version: 3}, {Kind: verification.PinSystemDesign, DocumentID: "component-example", Version: 2}}
+	_, facts := f.service.riskEvidence(f.ctx, f.task, order, nil)
+	want := []RiskMatchingKit{{KitID: "sample", KitVersion: "1.0", Digest: digest, ApprovalID: "kp-1"}}
+	if !reflect.DeepEqual(facts.MatchingApprovedKits, want) || len(facts.Diagnostics) != 0 {
+		t.Fatalf("kits=%+v diagnostics=%+v, want %+v", facts.MatchingApprovedKits, facts.Diagnostics, want)
+	}
+	// Without the design pin the same kit is not selected, as verification
+	// would not select it either.
+	requirementOnly := f.head()
+	requirementOnly.Evidence.SelectionPins = order.Evidence.SelectionPins[:1]
+	if _, facts := f.service.riskEvidence(f.ctx, f.task, requirementOnly, nil); len(facts.MatchingApprovedKits) != 0 {
+		t.Fatalf("a kit matched without its design pin: %+v", facts.MatchingApprovedKits)
+	}
+}
+
+// A failed read or an unrecorded fact is stated as unknown, never as an
+// empty or zero fact.
 func TestRiskEvidenceUnreadFacts(t *testing.T) {
+	recordedMissing := func(fact string) func(*core.RiskOrder) {
+		return func(order *core.RiskOrder) {
+			order.Evidence.Unavailable = []core.RiskFactDiagnostic{{Fact: fact, Message: "the store could not be read"}}
+			switch fact {
+			case "changed_decisions":
+				order.Evidence.ChangedDecisions = nil
+			case "selection_pins":
+				order.Evidence.SelectionPins, order.Evidence.Criteria = nil, nil
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name         string
 		decl         riskpolicy.DeclarationInput
 		filesErr     error
-		decisionsErr error
 		kitState     string
+		adjust       func(*core.RiskOrder)
 		availability string
 		unread       []string
 	}{
-		{"unavailable declaration", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationUnavailable, Reason: "GitHub timed out"}, nil, nil, "no_manifest", GuidanceUnavailable, []string{"non_generated_lines"}},
-		{"malformed declaration", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte("schema_version: 2\n")}, nil, nil, "no_manifest", GuidanceMalformed, []string{"non_generated_lines"}},
-		{"unread files", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, errors.New("files count 300 reaches the limit"), nil, "no_manifest", GuidanceNoDeclaration, []string{"non_generated_lines"}},
-		{"unread decisions", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, errors.New("store offline"), "no_manifest", GuidanceNoDeclaration, []string{"changed_decisions"}},
-		{"unread kits", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, nil, "unavailable", GuidanceNoDeclaration, []string{"matching_approved_kits"}},
+		{"unavailable declaration", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationUnavailable, Reason: "GitHub timed out"}, nil, "no_manifest", nil, GuidanceUnavailable, []string{"non_generated_lines"}},
+		{"malformed declaration", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte("schema_version: 2\n")}, nil, "no_manifest", nil, GuidanceMalformed, []string{"non_generated_lines"}},
+		{"unread files", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, errors.New("files count 300 reaches the limit"), "no_manifest", nil, GuidanceNoDeclaration, []string{"non_generated_lines"}},
+		{"unrecorded decisions", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, "no_manifest", recordedMissing("changed_decisions"), GuidanceNoDeclaration, []string{"changed_decisions"}},
+		{"unrecorded kit pins", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, "no_manifest", recordedMissing("selection_pins"), GuidanceNoDeclaration, []string{"selection_pins", "matching_approved_kits"}},
+		{"unread kits", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, "unavailable", nil, GuidanceNoDeclaration, []string{"matching_approved_kits"}},
+		{"order before recorded facts", riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}, nil, "no_manifest", func(order *core.RiskOrder) { order.Evidence = nil }, GuidanceNoDeclaration, []string{"changed_requirements", "changed_decisions", "matching_approved_kits"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRiskEvidenceFixture(t)
-			f.decl, f.filesErr, f.store.decisionsErr, f.kitState = tc.decl, tc.filesErr, tc.decisionsErr, tc.kitState
+			f.decl, f.filesErr, f.kitState = tc.decl, tc.filesErr, tc.kitState
 			f.files = []riskpolicy.FileLines{}
-			guidance, facts := f.service.riskEvidence(f.ctx, f.task, f.head(), nil)
+			order := f.head()
+			if tc.adjust != nil {
+				tc.adjust(&order)
+			}
+			guidance, facts := f.service.riskEvidence(f.ctx, f.task, order, nil)
 			if guidance.Availability != tc.availability || guidance.Text != "" {
 				t.Fatalf("guidance=%+v, want %s", guidance, tc.availability)
 			}
@@ -188,7 +271,7 @@ func TestRiskEvidenceUnreadFacts(t *testing.T) {
 			for _, diagnostic := range facts.Diagnostics {
 				unread[diagnostic.Fact] = true
 			}
-			for _, fact := range []string{"non_generated_lines", "changed_decisions", "matching_approved_kits"} {
+			for _, fact := range []string{"non_generated_lines", "changed_requirements", "changed_decisions", "matching_approved_kits", "selection_pins"} {
 				want := false
 				for _, name := range tc.unread {
 					want = want || name == fact
@@ -197,7 +280,8 @@ func TestRiskEvidenceUnreadFacts(t *testing.T) {
 					t.Fatalf("fact %s unread=%v, want %v (%+v)", fact, unread[fact], want, facts.Diagnostics)
 				}
 			}
-			if unread["non_generated_lines"] != (facts.NonGeneratedLines == nil) || unread["changed_decisions"] != (facts.ChangedDecisions == nil) || unread["matching_approved_kits"] != (facts.MatchingApprovedKits == nil) {
+			if unread["non_generated_lines"] != (facts.NonGeneratedLines == nil) || unread["changed_requirements"] != (facts.ChangedRequirements == nil) ||
+				unread["changed_decisions"] != (facts.ChangedDecisions == nil) || unread["matching_approved_kits"] != (facts.MatchingApprovedKits == nil) {
 				t.Fatalf("an unread fact reads as known, or a known fact as unread: %+v", facts)
 			}
 			if !unread["non_generated_lines"] && *facts.NonGeneratedLines != 0 {

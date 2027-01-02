@@ -108,6 +108,9 @@ func (d *Dispatcher) ensureRefreshHeadRiskOrder(ctx context.Context, cfg *config
 	if err != nil || request == nil {
 		return err
 	}
+	// A refresh records no decision, and its order keeps the requirement
+	// and design versions in force now.
+	request.Evidence = HeadRiskOrderEvidence(ctx, d.Store, cfg, task, nil)
 	_, err = taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (store.HeadRiskOrderResult, error) {
 		return d.Store.EnsureHeadRiskOrderCommand(ctx, lease, *request)
 	})

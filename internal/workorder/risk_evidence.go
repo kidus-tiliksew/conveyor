@@ -1,9 +1,7 @@
 package workorder
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -44,25 +42,13 @@ type RepositoryGuidance struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
-// RiskChangedRequirement is one change record of the task's requirement
-// context that the rated submission brought: the requirement, the version the
-// record names, and whether the task added, activated, or removed it.
-type RiskChangedRequirement struct {
-	ID      string    `json:"id"`
-	Version int       `json:"version,omitempty"`
-	Change  string    `json:"change"`
-	At      time.Time `json:"at"`
-}
-
-// RiskChangedDecision is one factory decision that the task recorded for its
-// change and that still waits for the merge.
-type RiskChangedDecision struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind,omitempty"`
-	Status    string    `json:"status"`
-	Summary   string    `json:"summary,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-}
+// RiskChangedRequirement, RiskChangedDecision, and RiskFactDiagnostic are the
+// records that a head's submission or refresh stored with its risk order.
+type (
+	RiskChangedRequirement = core.RiskChangedRequirement
+	RiskChangedDecision    = core.RiskChangedDecision
+	RiskFactDiagnostic     = core.RiskFactDiagnostic
+)
 
 // RiskMatchingKit is one approved verification kit that the rated head would
 // select. Its digest is the same at the base and the head, and a person
@@ -72,12 +58,6 @@ type RiskMatchingKit struct {
 	KitVersion string `json:"kit_version"`
 	Digest     string `json:"digest"`
 	ApprovalID string `json:"approval_id"`
-}
-
-// RiskFactDiagnostic says why one head fact could not be read.
-type RiskFactDiagnostic struct {
-	Fact    string `json:"fact"`
-	Message string `json:"message"`
 }
 
 // HeadRiskFacts are the facts of a rated head beside its changed paths and
@@ -159,12 +139,35 @@ func (s *Service) riskEvidence(ctx context.Context, task core.Task, risk core.Ri
 	default:
 		facts.NonGeneratedLines = s.riskHeadLines(ctx, cfg, task, slug, risk.Subject, declaration, diagnose)
 	}
-	facts.ChangedRequirements = s.riskChangedRequirements(ctx, task, risk, diagnose)
-	facts.ChangedDecisions = s.riskChangedDecisions(ctx, task, risk, diagnose)
-	if cfgErr != nil || slug == "" {
-		diagnose("matching_approved_kits", "the repository has no GitHub repository to read kits from")
+	// The changed records and the kit selection inputs come from what the
+	// submission or refresh stored with the order, so a later change of the
+	// task or of the documents never changes them.
+	recorded := risk.Evidence
+	unrecorded := map[string]bool{}
+	if recorded == nil {
+		for _, fact := range []string{"changed_requirements", "changed_decisions", "matching_approved_kits"} {
+			diagnose(fact, "the risk order was created before submission facts were recorded")
+		}
 	} else {
-		facts.MatchingApprovedKits = s.riskMatchingKits(ctx, cfg, task, slug, risk, diagnose)
+		for _, missing := range recorded.Unavailable {
+			unrecorded[missing.Fact] = true
+			diagnose(missing.Fact, missing.Message)
+		}
+		if !unrecorded["changed_requirements"] && recorded.ChangedRequirements != nil {
+			facts.ChangedRequirements = slices.Clone(recorded.ChangedRequirements)
+		}
+		if !unrecorded["changed_decisions"] && recorded.ChangedDecisions != nil {
+			facts.ChangedDecisions = slices.Clone(recorded.ChangedDecisions)
+		}
+	}
+	switch {
+	case recorded == nil:
+	case unrecorded["selection_pins"] || recorded.SelectionPins == nil:
+		diagnose("matching_approved_kits", "the risk order recorded no kit selection inputs")
+	case cfgErr != nil || slug == "":
+		diagnose("matching_approved_kits", "the repository has no GitHub repository to read kits from")
+	default:
+		facts.MatchingApprovedKits = s.riskMatchingKits(ctx, task, slug, risk, *recorded, diagnose)
 	}
 	return guidance, facts
 }
@@ -182,7 +185,7 @@ func (s *Service) riskHeadLines(ctx context.Context, cfg *config.Config, task co
 		generated = globs
 	}
 	forgeCtx := ctx
-	if s.SubmissionChangedFiles == nil && (s.Dispatcher == nil || s.Dispatcher.ReviewChangedFiles == nil) {
+	if s.SubmissionChangedFiles == nil && (s.Dispatcher == nil || s.Dispatcher.ChangedFilesReader() == nil) {
 		var err error
 		if forgeCtx, err = s.workspaceForgeContext(ctx, slug); err != nil {
 			diagnose("non_generated_lines", err.Error())
@@ -204,96 +207,18 @@ func (s *Service) riskHeadLines(ctx context.Context, cfg *config.Config, task co
 	return &lines
 }
 
-// riskChangedRequirements lists the requirement context records that the task
-// made after the previous head risk order, or after the approved plan or the
-// task's creation for the first one, and no later than this order. Records
-// outside that window belong to another submission.
-func (s *Service) riskChangedRequirements(ctx context.Context, task core.Task, risk core.RiskOrder, diagnose func(string, string)) []RiskChangedRequirement {
-	since := task.CreatedAt
-	if plan, ok, err := s.Store.GetApprovedSpecVersion(ctx, task.ID); err == nil && ok && plan.ApprovedAt.After(since) && !plan.ApprovedAt.After(risk.CreatedAt) {
-		since = plan.ApprovedAt
-	}
-	orders, err := s.Store.ListTaskRiskOrders(ctx, task.ID)
-	if err != nil {
-		diagnose("changed_requirements", err.Error())
-		return nil
-	}
-	for _, order := range orders {
-		if order.Order.ID != risk.Order.ID && order.Subject.Kind() == riskpolicy.RiskSubjectHead && order.CreatedAt.Before(risk.CreatedAt) && order.CreatedAt.After(since) {
-			since = order.CreatedAt
-		}
-	}
-	events, err := s.Store.ListTaskContextEvents(ctx, task.ID)
-	if err != nil {
-		diagnose("changed_requirements", err.Error())
-		return nil
-	}
-	changes := map[string]string{
-		store.TaskContextRequirementAdded:   "added",
-		store.TaskContextRequirementActive:  "activated",
-		store.TaskContextRequirementRemoved: "removed",
-	}
-	out := []RiskChangedRequirement{}
-	for _, event := range events {
-		change, ok := changes[event.Kind]
-		if !ok || !event.At.After(since) || event.At.After(risk.CreatedAt) {
-			continue
-		}
-		var payload struct {
-			ID      string `json:"id"`
-			Version int    `json:"version"`
-		}
-		if json.Unmarshal(event.Payload, &payload) != nil || payload.ID == "" {
-			diagnose("changed_requirements", "a requirement context record names no requirement")
-			return nil
-		}
-		out = append(out, RiskChangedRequirement{ID: payload.ID, Version: payload.Version, Change: change, At: event.At})
-	}
-	slices.SortStableFunc(out, func(a, b RiskChangedRequirement) int {
-		return cmp.Or(a.At.Compare(b.At), strings.Compare(a.ID, b.ID))
-	})
-	return out
-}
-
-// riskChangedDecisions lists the factory decisions that the task recorded no
-// later than this order and that still wait for the merge.
-func (s *Service) riskChangedDecisions(ctx context.Context, task core.Task, risk core.RiskOrder, diagnose func(string, string)) []RiskChangedDecision {
-	pending, err := s.Store.ListTaskPendingDecisions(ctx, task.ID)
-	if err != nil {
-		diagnose("changed_decisions", err.Error())
-		return nil
-	}
-	out := []RiskChangedDecision{}
-	for _, decision := range pending {
-		if decision.OriginTaskID != "" && decision.OriginTaskID != task.ID || decision.CreatedAt.After(risk.CreatedAt) {
-			continue
-		}
-		out = append(out, RiskChangedDecision{ID: decision.ID, Kind: string(decision.Kind), Status: string(decision.Status), Summary: decision.Summary, CreatedAt: decision.CreatedAt})
-	}
-	slices.SortFunc(out, func(a, b RiskChangedDecision) int { return strings.Compare(a.ID, b.ID) })
-	return out
-}
-
 // riskMatchingKits lists the approved kits that verification would select for
 // the head, with the selection rules verification uses. A kit counts only
 // when its digest is the same at the base and the head and a person approved
 // that digest before the order was created, so a kit the change adds or edits
 // never counts, whatever its proposal says.
-func (s *Service) riskMatchingKits(ctx context.Context, cfg *config.Config, task core.Task, slug string, risk core.RiskOrder, diagnose func(string, string)) []RiskMatchingKit {
+func (s *Service) riskMatchingKits(ctx context.Context, task core.Task, slug string, risk core.RiskOrder, recorded core.RiskOrderEvidence, diagnose func(string, string)) []RiskMatchingKit {
 	approvals, ok := s.Store.(store.VerificationKitProposalStore)
 	if !ok {
 		diagnose("matching_approved_kits", "this store keeps no kit approvals")
 		return nil
 	}
-	served, err := store.ServedRequirementsForTask(ctx, s.Store, task.ID, config.ServedRequirementAuthorityNodes(cfg))
-	if err != nil {
-		diagnose("matching_approved_kits", err.Error())
-		return nil
-	}
-	pins := make([]verification.Pin, 0, len(served.Requirements))
-	for _, requirement := range served.Requirements {
-		pins = append(pins, verification.Pin{Kind: "requirement", DocumentID: requirement.ID, Version: requirement.Version})
-	}
+	pins, criteria := riskVerificationPins(recorded.SelectionPins), riskVerificationPins(recorded.Criteria)
 	head := s.discoverRiskKits(ctx, task.Workspace, slug, risk.Subject.HeadSHA)
 	if head.State == "no_manifest" {
 		return []RiskMatchingKit{}
@@ -302,7 +227,7 @@ func (s *Service) riskMatchingKits(ctx context.Context, cfg *config.Config, task
 		diagnose("matching_approved_kits", "the kit manifest at the head could not be read: "+head.State)
 		return nil
 	}
-	receipt := verification.Evaluate(head.Manifest, verification.SelectionContext{Pins: pins, Criteria: verificationCriteria(served.Requirements), Stage: "verify", ManifestRevision: risk.Subject.HeadSHA, SourceRevision: risk.Subject.HeadSHA}, head.Trees)
+	receipt := verification.Evaluate(head.Manifest, verification.SelectionContext{Pins: pins, Criteria: criteria, Stage: "verify", ManifestRevision: risk.Subject.HeadSHA, SourceRevision: risk.Subject.HeadSHA}, head.Trees)
 	if !anyEligibleKit(receipt) {
 		return []RiskMatchingKit{}
 	}
@@ -319,8 +244,17 @@ func (s *Service) riskMatchingKits(ctx context.Context, cfg *config.Config, task
 		diagnose("matching_approved_kits", "the kit manifest at the base could not be read: "+base.State)
 		return nil
 	}
-	baseReceipt := verification.Evaluate(base.Manifest, verification.SelectionContext{Pins: pins, Criteria: verificationCriteria(served.Requirements), Stage: "verify", ManifestRevision: risk.Subject.BaseSHA, SourceRevision: risk.Subject.BaseSHA}, base.Trees)
+	baseReceipt := verification.Evaluate(base.Manifest, verification.SelectionContext{Pins: pins, Criteria: criteria, Stage: "verify", ManifestRevision: risk.Subject.BaseSHA, SourceRevision: risk.Subject.BaseSHA}, base.Trees)
 	return matchApprovedKits(receipt, baseReceipt, head.Manifest, baseline, risk.CreatedAt)
+}
+
+// riskVerificationPins turns recorded pins into kit selection pins.
+func riskVerificationPins(recorded []core.RiskEvidencePin) []verification.Pin {
+	pins := make([]verification.Pin, 0, len(recorded))
+	for _, pin := range recorded {
+		pins = append(pins, verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version, AcceptanceCriterionID: pin.AcceptanceCriterionID})
+	}
+	return pins
 }
 
 func anyEligibleKit(receipt verification.SelectionReceipt) bool {

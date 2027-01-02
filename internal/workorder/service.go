@@ -1195,6 +1195,7 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		if riskContract, riskReview, err = s.riskMaterialForOrder(ctx, order, task); err != nil {
 			return Context{}, err
 		}
+		s.withRiskEvidence(ctx, task, riskContract)
 		role += pack.RiskOrderContract(riskContract.Subject, riskContract.Mode, riskContract.Tiers, len(riskContract.MatchedRules), riskContract.RepositoryGuidance.Availability)
 	}
 	if order.Stage == core.StageVerify {

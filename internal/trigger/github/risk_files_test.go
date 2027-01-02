@@ -24,11 +24,11 @@ func TestCompareChangedFiles(t *testing.T) {
 	}{
 		{name: "empty", body: `{"files":[]}`},
 		{name: "edit and rename", body: `{"files":[` + file("a.go", "", "modified", "3", "1") + `,` + file("src/b.go", "gen/b.go", "renamed", "2", "9") + `,` + file("big.txt", "", "modified", "9000", "0") + `]}`, want: 3},
-		{name: "missing additions", body: `{"files":[{"filename":"a.go","status":"modified","deletions":1,"changes":1}]}`, cause: "malformed"},
-		{name: "rename without old name", body: `{"files":[` + file("b.go", "", "renamed", "0", "0") + `]}`, cause: "malformed"},
+		{name: "missing count keeps every name", body: `{"files":[{"filename":"a.go","status":"modified","deletions":1,"changes":1},` + file("docs/rules.yaml", ".conveyor/verification.yaml", "renamed", "0", "0") + `]}`, want: 2},
+		{name: "rename without old name", body: `{"files":[` + file("b.go", "", "renamed", "0", "0") + `]}`, cause: "old name"},
 		{name: "repeated name", body: `{"files":[` + file("a.go", "", "modified", "1", "1") + `,` + file("a.go", "", "modified", "1", "1") + `]}`, cause: "repeated"},
-		{name: "unsafe old name", body: `{"files":[` + file("b.go", "../x", "renamed", "0", "0") + `]}`, cause: "malformed"},
-		{name: "backslash", body: `{"files":[` + file(`a\\b.go`, "", "modified", "1", "1") + `]}`, cause: "filename"},
+		{name: "unsafe old name", body: `{"files":[` + file("b.go", "../x", "renamed", "0", "0") + `]}`, cause: "invalid"},
+		{name: "backslash", body: `{"files":[` + file(`a\\b.go`, "", "modified", "1", "1") + `]}`, cause: "invalid"},
 		{name: "missing files", body: `{}`, cause: "files"},
 		{name: "at limit", cause: "300-file limit"},
 	} {
@@ -57,6 +57,11 @@ func TestCompareChangedFiles(t *testing.T) {
 			}
 			if err != nil || len(files) != tc.want {
 				t.Fatalf("files=%+v err=%v", files, err)
+			}
+			if tc.name == "missing count keeps every name" {
+				if files[0].Additions != nil || *files[0].Deletions != 1 || files[1].PreviousPath != ".conveyor/verification.yaml" {
+					t.Fatalf("files=%+v, want the unknown count left nil and the rename kept", files)
+				}
 			}
 			if tc.want == 3 {
 				if files[1].Path != "src/b.go" || files[1].PreviousPath != "gen/b.go" || *files[1].Additions != 2 || *files[1].Deletions != 9 || files[0].PreviousPath != "" || *files[2].Additions != 9000 {

@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
+
+// ErrNoChangedFileReader reports that a caller has no reader of changed
+// files, as a test that supplies only changed paths does. It differs from a
+// failed read, which is incomplete path evidence.
+var ErrNoChangedFileReader = errors.New("no changed-file reader is configured")
 
 // HeadPathRiskInput is what RecordHeadPathRisk needs to rate one submitted
 // head. Declaration and ChangedPaths are read only when the task's frozen
@@ -84,9 +90,12 @@ func RecordHeadPathRisk(ctx context.Context, st store.Store, in HeadPathRiskInpu
 		if err := ctx.Err(); err != nil {
 			return core.RiskRating{}, false, err
 		}
-		if fileErr != nil {
+		switch {
+		case errors.Is(fileErr, ErrNoChangedFileReader):
+			// A caller with only a path reader rates as before file lists.
+		case fileErr != nil:
 			pathInput.Files = &riskpolicy.FileInput{Reason: riskReasonText(fileErr.Error())}
-		} else {
+		default:
 			pathInput.Files = &riskpolicy.FileInput{Files: files, Complete: true}
 		}
 	}
@@ -188,7 +197,8 @@ func (d *Dispatcher) recordRefreshPathRisk(ctx context.Context, cfg *config.Conf
 // refreshChangedFiles returns the reader of a refresh head's changed files
 // against the observed base commit, or nil when the dispatcher has none.
 func (d *Dispatcher) refreshChangedFiles(cfg *config.Config, task core.Task, observed github.PullRequest) func(context.Context) ([]riskpolicy.FileLines, error) {
-	if d.ReviewChangedFiles == nil {
+	read := d.ChangedFilesReader()
+	if read == nil {
 		return nil
 	}
 	return func(ctx context.Context) ([]riskpolicy.FileLines, error) {
@@ -197,7 +207,7 @@ func (d *Dispatcher) refreshChangedFiles(cfg *config.Config, task core.Task, obs
 		}
 		comparison := task
 		comparison.ReviewedHeadSHA, comparison.BaseBranch = observed.HeadSHA, observed.BaseSHA
-		files, err := d.ReviewChangedFiles(ctx, cfg, comparison)
+		files, err := read(ctx, cfg, comparison)
 		startupPRRunFrom(ctx).noteLimit(err)
 		return files, err
 	}
