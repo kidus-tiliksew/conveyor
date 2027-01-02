@@ -108,6 +108,42 @@ func TestReconcilePullRequestBodyUpdatesOneEvidenceSection(t *testing.T) {
 	}
 }
 
+// A pull request opened before the compact footer still carries the old
+// source line, digests, and disclaimer. Its next reconciliation replaces that
+// whole region with the compact one and keeps the author's text around it.
+func TestReconcilePullRequestBodyReplacesLegacyFooterWithCompactOne(t *testing.T) {
+	const digest = "9ed9d9aa5b104390d2221a19ac78811991324b58db44ab2b067e776d28995e1e"
+	compact := "<!-- conveyor:task-link -->\nConveyor task [`task-1`](https://conveyor.example/w/demo/tasks/task-1)\n\nCloses #7\n\n" +
+		verificationEvidenceMarker + "\n**Evidence attached in Conveyor:** `desktop.png` (PNG), `mobile.png` (PNG)\n"
+	legacyEvidence := "\n\n" + verificationEvidenceMarker + "\n### Verification evidence\n\n- `old.png` — `image/png`, 42 bytes, SHA-256 `" + digest + "`\n\n" + verificationEvidenceFooter
+	legacyLink := "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nSource: github:acme/app#7\n\nCloses #7"
+	before, after := "## Summary\n\nagent-authored context", "## Validation\n\nCI run 1 attempt 1: success"
+	for _, tc := range []struct{ name, existing string }{
+		{"old link without the end marker", before + "\n\n" + legacyLink + "\n\n" + after},
+		{"old evidence without the end marker", before + "\n\n" + legacyLink + legacyEvidence + "\n\n" + after},
+		{"old evidence with the end marker", before + "\n\n" + legacyLink + legacyEvidence + "\n" + pullRequestLifecycleEndMarker + "\n\n" + after},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := reconcilePullRequestBody(tc.existing, compact)
+			want := before + "\n\n" + strings.TrimSpace(compact) + "\n" + pullRequestLifecycleEndMarker + "\n\n" + after
+			if updated != want {
+				t.Fatalf("reconciled body:\n%q\nwant:\n%q", updated, want)
+			}
+			for _, stale := range []string{"Source:", digest, "bytes", verificationEvidenceFooter, "old.png"} {
+				if strings.Contains(updated, stale) {
+					t.Fatalf("reconciled body keeps %q: %q", stale, updated)
+				}
+			}
+			if again := reconcilePullRequestBody(updated, compact); again != updated {
+				t.Fatalf("second reconcile changed body:\nfirst=%q\nsecond=%q", updated, again)
+			}
+			if !HasManagedTaskLink(updated, compact) || !HasManagedTaskLink(tc.existing, strings.Replace(compact, "[`task-1`](https://conveyor.example/w/demo/tasks/task-1)", "`task-1`", 1)) {
+				t.Fatalf("managed task line not read from %q", updated)
+			}
+		})
+	}
+}
+
 func TestReconcilePullRequestBodyPreservesAgentContentAroundLifecycle(t *testing.T) {
 	lifecycle := "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nSource: mcp\n\nCloses #42"
 	existing := "## Before\n\nagent-authored context\n\n" + lifecycle + "\n" + pullRequestLifecycleEndMarker + "\n\n## After\n\nbenchmark results"
@@ -717,8 +753,7 @@ func TestPublishReviewRetryUpdatesAggregateStatusAndStickyComment(t *testing.T) 
 			{WorkOrderID: "review-1", Round: 1, Seat: 1, Verdict: "changes_requested", ReasonCode: "tests", Feedback: "Add the missing test.", ResolutionState: "resolved"},
 			{WorkOrderID: "review-2", Round: 2, Seat: 1, Verdict: "changes_requested", ReasonCode: "tests", Feedback: "Add another test.", ResolutionState: "unresolved"},
 		},
-		BounceHistory: []string{"bounce 1: tests"},
-		StatusState:   "failure",
+		StatusState: "failure",
 	}, run)
 	if err != nil {
 		t.Fatal(err)
@@ -726,7 +761,7 @@ func TestPublishReviewRetryUpdatesAggregateStatusAndStickyComment(t *testing.T) 
 	if got := strings.Join(calls[2], " "); !strings.Contains(got, "POST repos/acme/api/statuses/def456") || !strings.Contains(got, "state=failure") {
 		t.Fatalf("status retry args = %v", calls[2])
 	}
-	if got := strings.Join(calls[4], " "); !strings.Contains(got, "PATCH repos/acme/api/issues/comments/52") || !strings.Contains(got, "bounce 1: tests") || !strings.Contains(got, "resolved") || !strings.Contains(got, "unresolved") || !strings.Contains(got, "round 2, seat 1") || !strings.Contains(got, "Required effort: `high`") {
+	if got := strings.Join(calls[4], " "); !strings.Contains(got, "PATCH repos/acme/api/issues/comments/52") || !strings.Contains(got, "Changes requested (round 2)") || !strings.Contains(got, "Previous review rounds (1)") || !strings.Contains(got, "(resolved)") || strings.Contains(got, "Add another test.") || strings.Contains(got, "Required effort") {
 		t.Fatalf("comment retry args = %v", calls[4])
 	}
 }
@@ -769,8 +804,8 @@ func TestPublishReviewLaterApprovalResolvesHistoryInSameComment(t *testing.T) {
 	if err != nil || first.CommentID != 52 {
 		t.Fatalf("requested-changes result=%+v err=%v", first, err)
 	}
-	if got := strings.Join(calls[4], " "); !strings.Contains(got, "unresolved") {
-		t.Fatalf("first comment did not render unresolved history: %v", calls[4])
+	if got := strings.Join(calls[4], " "); !strings.Contains(got, "### Changes requested\n\nAdd coverage.") || strings.Contains(got, "<details>") {
+		t.Fatalf("first comment did not show only its own requested changes: %v", calls[4])
 	}
 
 	second, err := publishReview(context.Background(), ReviewPublication{
@@ -787,7 +822,7 @@ func TestPublishReviewLaterApprovalResolvesHistoryInSameComment(t *testing.T) {
 		t.Fatalf("approval result=%+v err=%v", second, err)
 	}
 	if got := strings.Join(calls[9], " "); !strings.Contains(got, "PATCH repos/acme/api/issues/comments/52") ||
-		!strings.Contains(got, "resolved") || !strings.Contains(got, "review-2") {
+		!strings.Contains(got, "Conveyor review: Approved (round 2)") || !strings.Contains(got, "(resolved)") || strings.Contains(got, "### Changes requested") {
 		t.Fatalf("later approval did not update the existing resolved history: %v", calls[9])
 	}
 }
@@ -830,10 +865,66 @@ func TestFactoryMarkedFeedbackIsNeverHuman(t *testing.T) {
 	}
 }
 
-func TestReviewPublicationBodyOmitsUnsetLegacyEffort(t *testing.T) {
-	body := reviewPublicationBody(ReviewPublication{TaskID: "task-1", ReviewWorkOrderID: "review-1", Verdict: "approve", ReviewRound: 1, ReviewSeat: 1, RequiredModel: "gpt", ModelEnforcement: "worker-pinned"})
-	if strings.Contains(body, "Required effort") {
-		t.Fatalf("legacy publication invented effort: %s", body)
+// The review comment shows what a person needs on GitHub and nothing of the
+// queue behind it.
+func TestReviewPublicationBodyIsConcise(t *testing.T) {
+	const marker = "<!-- conveyor:review-publication task=task-1 -->\n"
+	base := ReviewPublication{
+		TaskID: "task-1", TaskLink: "https://conveyor.example/w/demo/tasks/task-1",
+		ReviewWorkOrderID: "task-1-review-3", ReasonCode: "tests_missing",
+		ReviewedCommitSHA: "0123456789abcdef0123456789abcdef01234567", ReviewerModel: "gpt-5",
+		ReviewerSession: "session-secret", SameModelAsImplementer: "false",
+		RequiredModel: "gpt-5", RequiredEffort: "high", ModelEnforcement: "worker-pinned",
+	}
+	internal := []string{"task-1-review-3", "tests_missing", "session-secret", "worker-pinned",
+		"Review work order", "Reason", "Independent reviewer session", "Same model as implementer",
+		"Required model", "Required effort", "Bounce history", "0123456789abcdef0123"}
+	prior := []ReviewHistoryItem{
+		{WorkOrderID: "task-1-review-1", Round: 1, Seat: 1, Verdict: "changes_requested", ReasonCode: "tests_missing", Summary: "Tests are missing.", Feedback: "Add the\nmissing test.", ResolutionState: "resolved"},
+		{WorkOrderID: "task-1-review-2", Round: 1, Seat: 2, Verdict: "approve", Summary: "Looks right.", Feedback: "Nothing to add.", ResolutionState: "accepted"},
+	}
+	for _, tc := range []struct {
+		name     string
+		edit     func(*ReviewPublication)
+		want     []string
+		unwanted []string
+	}{
+		{name: "approval", edit: func(p *ReviewPublication) {
+			p.Verdict, p.Summary, p.Feedback = "approve", "All criteria pass.", "Optional polish."
+		}, want: []string{marker + "### Conveyor review: Approved\n\nAll criteria pass.\n\n",
+			"Commit `01234567` · Reviewer `gpt-5` · Task [`task-1`](https://conveyor.example/w/demo/tasks/task-1)"},
+			unwanted: []string{"Changes requested", "Optional polish.", "<details>"}},
+		{name: "changes requested in a later round", edit: func(p *ReviewPublication) {
+			p.Verdict, p.Summary, p.Feedback, p.ReviewRound, p.ReviewSeat = "changes_requested", "One gap.", "Cover the empty case.", 2, 1
+			p.History = append(append([]ReviewHistoryItem(nil), prior...), ReviewHistoryItem{WorkOrderID: "task-1-review-3", Round: 2, Seat: 1, Verdict: "changes_requested", Feedback: "Cover the empty case.", ResolutionState: "unresolved"})
+		}, want: []string{marker + "### Conveyor review: Changes requested (round 2)\n\nOne gap.\n\n",
+			"\n\n### Changes requested\n\nCover the empty case.\n\n<details><summary>Previous review rounds (2)</summary>\n\n",
+			"- **Changes requested**, round 1 (resolved): Tests are missing.\n\n  Add the\n  missing test.\n",
+			"- **Approved**, round 1, seat 2 (accepted): Looks right.\n", "\n</details>"},
+			unwanted: []string{"Nothing to add.", "unresolved"}},
+		{name: "second seat without a link, model, or summary", edit: func(p *ReviewPublication) {
+			p.Verdict, p.ReviewRound, p.ReviewSeat, p.TaskLink, p.ReviewerModel, p.ReviewedCommitSHA = "changes_requested", 1, 2, "", "", "abc"
+		}, want: []string{marker + "### Conveyor review: Changes requested (round 1, seat 2)\n\nCommit `abc` · Task `task-1`"},
+			unwanted: []string{"### Changes requested\n", "Reviewer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			publication := base
+			tc.edit(&publication)
+			body := reviewPublicationBody(publication)
+			if !strings.HasPrefix(body, marker) {
+				t.Fatalf("body does not open with the marker: %q", body)
+			}
+			for _, want := range tc.want {
+				if strings.Count(body, want) != 1 {
+					t.Errorf("body lacks one %q:\n%s", want, body)
+				}
+			}
+			for _, unwanted := range append(internal, tc.unwanted...) {
+				if strings.Contains(body, unwanted) {
+					t.Errorf("body holds %q:\n%s", unwanted, body)
+				}
+			}
+		})
 	}
 }
 

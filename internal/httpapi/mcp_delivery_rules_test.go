@@ -1156,10 +1156,14 @@ func TestFa2ddeTemplate(t *testing.T) {
 				t.Fatalf("template %s mismatch: %q, want %q", field.name, field.got, field.want)
 			}
 		}
-		for _, marker := range []string{"<!-- conveyor:task-link -->", "Conveyor task [`" + f.task.ID + "`](https://conveyor.example/w/alpha/tasks/" + f.task.ID + ")", "Source: " + f.task.Source} {
+		for _, marker := range []string{"<!-- conveyor:task-link -->", "Conveyor task [`" + f.task.ID + "`](https://conveyor.example/w/alpha/tasks/" + f.task.ID + ")"} {
 			if !strings.Contains(template.Body, marker) {
 				t.Fatalf("template body %q lacks %q", template.Body, marker)
 			}
+		}
+		// The task source means nothing to a person who reads the pull request.
+		if strings.Contains(template.Body, "Source:") {
+			t.Fatalf("template body %q names the task source", template.Body)
 		}
 	})
 }
