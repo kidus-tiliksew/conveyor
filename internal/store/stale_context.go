@@ -187,6 +187,11 @@ type StaleDecisionInputs struct {
 	// Active is every decision in effect in the workspace, with its
 	// requirements and governed paths, for the scope selection.
 	Active []core.Decision
+	// Pinned holds the record of each decision the task already pins, in
+	// any status. A pinned decision keeps its scope source while its own
+	// requirements or paths still match the task, even after a successor
+	// replaced it, so a replacement never drops the change it made.
+	Pinned []core.Decision
 }
 
 // StaleDecisionSources returns each decision that the task relies on and
@@ -217,7 +222,19 @@ func StaleDecisionSources(in StaleDecisionInputs) map[string][]string {
 	if in.Plan != "" {
 		paths = paths.Merge(core.DeclaredScopePaths(core.PlanFilesSection(in.Plan)))
 	}
-	matches, _ := core.SelectDecisionScope(in.Active, core.DecisionScopeSubject{Repository: in.Repository, RequirementIDs: in.RequirementIDs, Paths: paths})
+	subject := core.DecisionScopeSubject{Repository: in.Repository, RequirementIDs: in.RequirementIDs, Paths: paths}
+	matches, _ := core.SelectDecisionScope(in.Active, subject)
+	for _, match := range matches {
+		add(match.ID, StaleSourceScope)
+	}
+	// The selector reads only decisions in effect, so a pinned decision is
+	// judged by its own links as if it were still in effect.
+	held := make([]core.Decision, 0, len(in.Pinned))
+	for _, decision := range in.Pinned {
+		decision.Status, decision.SupersededBy = core.DecisionConfirmed, ""
+		held = append(held, decision)
+	}
+	matches, _ = core.SelectDecisionScope(held, subject)
 	for _, match := range matches {
 		add(match.ID, StaleSourceScope)
 	}
@@ -293,28 +310,26 @@ func SplitStaleSources(value string) []string {
 	return strings.Split(value, ",")
 }
 
-// StaleClaimResult is the one comparison that a claim transaction makes. The
-// admission check fills it, and the claim event saves the warning from it,
-// so the refusal and the saved difference never come from two reads.
-type StaleClaimResult struct {
-	TaskID   string
-	Computed bool
-	Changes  []core.StaleContextChange
-	Policy   core.StaleContextPolicy
+// StaleClaimComparison is one comparison a claim transaction makes: the
+// workspace policy and the task's changes.
+type StaleClaimComparison struct {
+	Changes []core.StaleContextChange
+	Policy  core.StaleContextPolicy
 }
 
-type staleClaimResultKey struct{}
-
-// WithStaleClaimResult gives a claim transaction a place for its comparison.
-func WithStaleClaimResult(ctx context.Context) context.Context {
-	return context.WithValue(ctx, staleClaimResultKey{}, &StaleClaimResult{})
-}
-
-// StaleClaimResultFrom returns the claim transaction's comparison holder, or
-// nil outside a claim.
-func StaleClaimResultFrom(ctx context.Context) *StaleClaimResult {
-	result, _ := ctx.Value(staleClaimResultKey{}).(*StaleClaimResult)
-	return result
+// StaleClaimOutcome decides the claim event from a comparison made after the
+// claim moved its design versions. Under the block policy a task that is
+// stale at that point is refused, and the refusal rolls back the claim, so no
+// clean admission can take a version that a confirmation changed meanwhile.
+// Under warn the claim saves the difference it saw.
+func StaleClaimOutcome(order core.WorkOrder, comparison StaleClaimComparison) (*core.StaleContextClaim, error) {
+	if comparison.Policy == core.StaleContextBlock {
+		if stale := core.NewStaleContext(comparison.Changes, core.StaleContextBlock); stale != nil {
+			return nil, StaleContextBlockedRefusal(order, *stale)
+		}
+		return nil, nil
+	}
+	return StaleContextClaimRecord(order, comparison.Changes, comparison.Policy), nil
 }
 
 // StaleContextAuthorityKeys splits pins into the requirement, design, and

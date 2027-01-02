@@ -261,18 +261,20 @@ func applyStaleContextEventTx(ctx context.Context, q staleQueryer, workspaceID s
 	if effect.Claim != nil {
 		var record any
 		if !backfill {
-			// The claim's admission check made the one comparison that the
-			// saved warning uses. Only a claim outside the claim command
-			// compares here.
-			result := store.StaleClaimResultFrom(ctx)
-			if result == nil || !result.Computed || result.TaskID != event.TaskID {
-				if result, err = staleClaimComparisonTx(ctx, q, workspaceID, event.TaskID); err != nil {
-					return err
-				}
+			// The claim compares again after it moved its design versions.
+			// Under block a task stale at this point refuses the claim and
+			// rolls it back; under warn the claim saves what it saw.
+			result, err := staleClaimComparisonTx(ctx, q, workspaceID, event.TaskID)
+			if err != nil {
+				return err
 			}
 			claim := *effect.Claim
 			claim.UpdatedAt = at
-			if saved := store.StaleContextClaimRecord(claim, result.Changes, result.Policy); saved != nil {
+			saved, err := store.StaleClaimOutcome(claim, *result)
+			if err != nil {
+				return err
+			}
+			if saved != nil {
 				record = string(core.JSONPayload(saved))
 			}
 		}
@@ -333,17 +335,35 @@ func syncStaleDecisionPinsTx(ctx context.Context, q staleQueryer, workspaceID, t
 			in.Designs[pin.ID] = content
 		}
 	}
-	rows, err := q.QueryContext(ctx, `SELECT id,requirement_ids,governs FROM decisions WHERE workspace_id=? AND status='confirmed' AND COALESCE(superseded_by,'')=''`, workspaceID)
+	pinned := map[string]bool{}
+	for _, pin := range pins[taskID] {
+		if pin.Kind == core.StaleContextDecision {
+			pinned[pin.ID] = true
+		}
+	}
+	query := `SELECT id,status,COALESCE(superseded_by,''),requirement_ids,governs FROM decisions WHERE workspace_id=? AND ((status='confirmed' AND COALESCE(superseded_by,'')='')`
+	args := []any{workspaceID}
+	if len(pinned) > 0 {
+		ids := make([]string, 0, len(pinned))
+		for id := range pinned {
+			ids = append(ids, id)
+		}
+		marks, values := staleInList(ids)
+		query += ` OR id IN (` + marks + `)`
+		args = append(args, values...)
+	}
+	rows, err := q.QueryContext(ctx, query+`)`, args...)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		decision := core.Decision{Status: core.DecisionConfirmed}
-		var requirements, governs string
-		if err := rows.Scan(&decision.ID, &requirements, &governs); err != nil {
+		var decision core.Decision
+		var status, requirements, governs string
+		if err := rows.Scan(&decision.ID, &status, &decision.SupersededBy, &requirements, &governs); err != nil {
 			rows.Close()
 			return err
 		}
+		decision.Status = core.DecisionStatus(status)
 		if err := json.Unmarshal([]byte(requirements), &decision.RequirementIDs); err != nil {
 			rows.Close()
 			return fmt.Errorf("decision %s requirement_ids: %w", decision.ID, err)
@@ -352,7 +372,12 @@ func syncStaleDecisionPinsTx(ctx context.Context, q staleQueryer, workspaceID, t
 			rows.Close()
 			return fmt.Errorf("decision %s governs: %w", decision.ID, err)
 		}
-		in.Active = append(in.Active, decision)
+		if decision.IsActive() {
+			in.Active = append(in.Active, decision)
+		}
+		if pinned[decision.ID] {
+			in.Pinned = append(in.Pinned, decision)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -379,7 +404,7 @@ func syncStaleDecisionPinsTx(ctx context.Context, q staleQueryer, workspaceID, t
 // staleClaimComparisonTx makes the one comparison a claim uses. It reads the
 // policy row FOR UPDATE, so a policy change that holds the row waits for the
 // claim or the claim waits for it.
-func staleClaimComparisonTx(ctx context.Context, q staleQueryer, workspaceID, taskID string) (*store.StaleClaimResult, error) {
+func staleClaimComparisonTx(ctx context.Context, q staleQueryer, workspaceID, taskID string) (*store.StaleClaimComparison, error) {
 	var policy string
 	err := q.QueryRowContext(ctx, `SELECT policy FROM workspace_stale_context_policies WHERE workspace_id=? FOR UPDATE`, workspaceID).Scan(&policy)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -389,7 +414,7 @@ func staleClaimComparisonTx(ctx context.Context, q staleQueryer, workspaceID, ta
 	if err != nil {
 		return nil, err
 	}
-	return &store.StaleClaimResult{TaskID: taskID, Computed: true, Changes: changes[taskID], Policy: core.EffectiveStaleContextPolicy(policy)}, nil
+	return &store.StaleClaimComparison{Changes: changes[taskID], Policy: core.EffectiveStaleContextPolicy(policy)}, nil
 }
 
 // refreshStalePinsTx moves every saved version of a task to the committed
@@ -413,6 +438,11 @@ func refreshStalePinsTx(ctx context.Context, q staleQueryer, workspaceID, taskID
 
 // staleContextClaimRefusalTx refuses a first delivery claim of a stale task
 // under the block policy. The claim calls it before it writes anything.
+// staleClaimAdmittedHook is a test seam that runs after the claim's early
+// stale-context check, so a test can commit a confirmation before the claim
+// moves its design versions. Production code never sets it.
+var staleClaimAdmittedHook func(context.Context, core.WorkOrder)
+
 func staleContextClaimRefusalTx(ctx context.Context, q staleQueryer, workspaceID string, order core.WorkOrder) error {
 	if !core.StaleContextDeliveryStage(order.Stage) {
 		return nil
@@ -424,9 +454,8 @@ func staleContextClaimRefusalTx(ctx context.Context, q staleQueryer, workspaceID
 	if err != nil {
 		return err
 	}
-	// The claim event saves its warning from this same comparison.
-	if holder := store.StaleClaimResultFrom(ctx); holder != nil {
-		*holder = *result
+	if staleClaimAdmittedHook != nil {
+		staleClaimAdmittedHook(ctx, order)
 	}
 	if result.Policy != core.StaleContextBlock {
 		return nil
@@ -652,6 +681,17 @@ func (s *Store) AcknowledgeStaleContext(ctx context.Context, taskID, revision st
 				return err
 			}
 		}
+		// The accepted design versions can cite other decisions, so the
+		// decision sources follow them, and the audit names the result.
+		if err = syncStaleDecisionPinsTx(ctx, tx, workspaceID, taskID, now); err != nil {
+			return err
+		}
+		after, err := stalePinsTx(ctx, tx, workspaceID, []string{taskID})
+		if err != nil {
+			return err
+		}
+		result.After = append([]core.StaleContextPin{}, after[taskID]...)
+		core.SortStaleContextPins(result.After)
 		return insertEvent(ctx, tx, core.Event{TaskID: taskID, Kind: store.StaleContextAcknowledgedEvent, At: now,
 			Payload: store.StaleContextAcknowledgedPayload(result, core.StaleContextRevision(result.Cleared))})
 	})

@@ -462,6 +462,32 @@ func (w *decisionWorld) pendingUntilMerge(t *testing.T) {
 			t.Fatalf("task %s is not stale after the factory successor merged", id)
 		}
 	}
+	// A later agent plan and an unrelated attachment recompute the task's
+	// decisions. The scope-only task keeps the replaced decision while the
+	// requirement it governs stays attached, so the difference and a block
+	// refusal stay until a person clears them.
+	_, err = w.st.CreateSpecVersion(w.ctx, core.SpecVersion{TaskID: scoped, Content: "## Approach\nKeep going.", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`), Origin: core.PlanOriginPlanOrder})
+	requireOK(t, err)
+	unrelated := claimPinDesign(t, w.x, "scope-unrelated")
+	_, err = w.st.UpdateTaskContext(w.ctx, scoped, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{unrelated}}})
+	requireOK(t, err)
+	if !staleOn("after an agent plan and an unrelated attachment", scoped, active.ID) {
+		t.Fatal("the scope-only task lost the replaced decision")
+	}
+	job := core.Job{ID: scoped + "-implement-1", TaskID: scoped, Stage: core.StageImplement, State: core.JobPending}
+	now := time.Now().UTC()
+	order := core.WorkOrder{ID: job.ID, TaskID: scoped, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+	_, err = CreateStageWorkOrder(w.ctx, w.st, job, order)
+	requireOK(t, err)
+	_, err = w.st.SetStaleContextPolicy(w.ctx, core.StaleContextBlock)
+	requireOK(t, err)
+	_, claimErr := ClaimWorkOrder(w.ctx, w.st, order.ID, core.WorkOrderClaim{ClaimantID: "run:decider", SessionID: "scope-block-" + scoped, ClientToken: "scope-block-token-" + scoped, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	_, err = w.st.SetStaleContextPolicy(w.ctx, core.StaleContextWarn)
+	requireOK(t, err)
+	var refusal *core.Refusal
+	if !errors.As(claimErr, &refusal) || refusal.Code != core.StaleContextRefusalCode {
+		t.Fatalf("claim of the scope-only task under block = %v, want %s", claimErr, core.StaleContextRefusalCode)
+	}
 	if err = w.perform(w.allowed, request.TaskID, core.TaskMergeConfirm); err == nil {
 		t.Fatal("a merged task merged again")
 	}

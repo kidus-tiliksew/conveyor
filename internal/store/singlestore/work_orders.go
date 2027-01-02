@@ -1638,8 +1638,6 @@ func verifiedReviewSeatPinsTx(ctx context.Context, tx *sql.Tx, task core.Task, s
 
 func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClaimWorkOrderCommand")
-	// The stale-context check and the claim event share one comparison.
-	ctx = store.WithStaleClaimResult(ctx)
 	var result core.WorkOrder
 	var lifecycleErr error
 	err := s.orderTx(ctx, id, func(tx *sql.Tx, o core.WorkOrder) error {

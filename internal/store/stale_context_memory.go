@@ -180,6 +180,14 @@ func (m *memory) syncStaleDecisionPinsLocked(task core.Task, existing map[core.S
 			in.Active = append(in.Active, decision)
 		}
 	}
+	for _, pin := range pins {
+		if pin.Kind != core.StaleContextDecision {
+			continue
+		}
+		if decision, ok := m.decisions[memoryScopedKey{workspace: workspace, id: pin.ID}]; ok {
+			in.Pinned = append(in.Pinned, decision)
+		}
+	}
 	upserts, deletes, _ := SyncStaleDecisionPins(pins, StaleDecisionSources(in), m.staleDecisionLookupLocked(workspace))
 	for _, id := range deletes {
 		delete(existing, core.StaleContextPinKey{Kind: core.StaleContextDecision, ID: id})
@@ -321,6 +329,10 @@ func (m *memory) AcknowledgeStaleContext(ctx context.Context, taskID, revision s
 		saved[pin.Key()] = pin
 	}
 	m.staleContext.pins[taskID] = saved
+	// The accepted design versions can cite other decisions, so the
+	// decision sources follow them, and the audit names the result.
+	m.syncStaleDecisionPinsLocked(task, saved)
+	result.After = m.staleContext.taskPins(taskID)
 	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: StaleContextAcknowledgedEvent, At: time.Now().UTC(),
 		Payload: StaleContextAcknowledgedPayload(result, core.StaleContextRevision(result.Cleared))})
 	return result, nil
