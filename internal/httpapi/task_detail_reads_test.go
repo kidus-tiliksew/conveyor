@@ -580,9 +580,9 @@ func (c *taskDetailCountingStore) ListCheckpointContextCandidates(a0 context.Con
 	return c.Store.ListCheckpointContextCandidates(a0, a1)
 }
 
-func (c *taskDetailCountingStore) ListDecisionPage(a0 context.Context, a1 store.PageQuery) ([]core.Decision, int, error) {
+func (c *taskDetailCountingStore) ListDecisionPage(a0 context.Context, a1 store.PageQuery, a2 store.DecisionPageFilter) ([]core.Decision, int, error) {
 	c.count("ListDecisionPage")
-	return c.Store.ListDecisionPage(a0, a1)
+	return c.Store.ListDecisionPage(a0, a1, a2)
 }
 
 func (c *taskDetailCountingStore) ListDecisions(a0 context.Context) ([]core.Decision, error) {

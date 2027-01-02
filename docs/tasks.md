@@ -191,7 +191,9 @@ creation or by a membership act of a person with `create_tasks`:
   workspace. The server checks it in the transaction that creates the task. A
   missing crate, or a crate of another workspace, answers 404 `crate_not_found`.
   A closed crate answers 409 `crate_closed`. Both name the crate and record no
-  task. When the crate has a `branch` and `base_branch` is omitted, the task's
+  task. A crate with a `branch` holds tasks from one repository only. A task
+  from another repository answers 409 `crate_repository_conflict` and records
+  no task. When the crate has a `branch` and `base_branch` is omitted, the task's
   `base_branch` defaults to the crate's `branch`. A crate attaches no
   requirement by itself: the task gets only the `requirement_ids` that its
   request names. An idempotent retry, a request that repeats the multipart
@@ -200,7 +202,9 @@ creation or by a membership act of a person with `create_tasks`:
   another crate.
 - **Join.** `PUT /v1/tasks/{id}/crate` with `crate_id` moves the task into an
   open crate. The task leaves the crate it was in. A closed crate answers 409
-  `crate_closed`.
+  `crate_closed`. A crate with a `branch` whose tasks come from another
+  repository answers 409 `crate_repository_conflict`, and the task stays where
+  it was.
 - **Leave.** `DELETE /v1/tasks/{id}/crate` removes the task from its crate. A
   task can leave a closed crate.
 
@@ -313,6 +317,12 @@ records nothing. The refusals are:
 - 404 `crate_not_found` with the `crate_id`. A crate of another workspace
   answers the same.
 - 409 `crate_closed` with the `crate_id`.
+- 409 `crate_repository_conflict` with the `crate_id`, when a crate with a
+  `branch` would hold tasks from two repositories. A `branch` edit on a crate
+  whose tasks come from two repositories, and a join or intake from a second
+  repository, answer it. The message names the repositories and a next step.
+  Removing a crate's `branch` and leaving a crate are never refused for this
+  reason.
 - 500 with no detail when the store fails, also when the workspace configuration
   cannot be read while checking a `branch` against configured repository base
   branches. Read the crate before you send the request again.

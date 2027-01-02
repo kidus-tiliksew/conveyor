@@ -32,6 +32,8 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateAutoBranchConcurrentSameName", func(t *testing.T) { runCrateAutoBranchRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateAutoBranchAfterBranchWrites", func(t *testing.T) { runCrateAutoBranchAfterWrites(t, factory.fresh(t, nil)) })
 	t.Run("CrateMembership", func(t *testing.T) { runCrateMembership(t, factory.fresh(t, nil)) })
+	t.Run("CrateSingleRepository", func(t *testing.T) { runCrateSingleRepository(t, factory.fresh(t, nil)) })
+	t.Run("CrateSingleRepositoryRace", func(t *testing.T) { runCrateSingleRepositoryRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateBaseRetargetEdit", func(t *testing.T) { runCrateBaseRetargetEdit(t, factory.fresh(t, nil)) })
 	t.Run("CrateBaseRetargetJoin", func(t *testing.T) { runCrateBaseRetargetJoin(t, factory.fresh(t, nil)) })
 	t.Run("CrateBaseRetargetRace", func(t *testing.T) { runCrateBaseRetargetRace(t, factory.fresh(t, nil)) })

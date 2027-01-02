@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -469,13 +470,40 @@ func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"document": document, "version": dismissed})
 }
 
+// listDecisions serves GET /v1/decisions: one page of the workspace's
+// decisions. The optional origin_task_id parameter narrows the page and its
+// total to the decisions one task recorded, so a task page reads only its
+// own decisions instead of paging the whole workspace list.
 func (s *Server) listDecisions(w http.ResponseWriter, r *http.Request) {
+	filter, err := parseDecisionPageFilter(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	items, total, err := s.Store.ListDecisionPage(r.Context(), page.query())
+	items, total, err := s.Store.ListDecisionPage(r.Context(), page.query(), filter)
 	writeCorpusPage(w, r, page, items, total, err)
+}
+
+// parseDecisionPageFilter reads the decision list's optional origin_task_id
+// parameter. It appears at most once and is not blank after trimming, because
+// a blank value would read as no filter and silently serve every decision.
+func parseDecisionPageFilter(values url.Values) (store.DecisionPageFilter, error) {
+	list, present := values["origin_task_id"]
+	if !present {
+		return store.DecisionPageFilter{}, nil
+	}
+	if len(list) != 1 {
+		return store.DecisionPageFilter{}, errors.New("origin_task_id must be supplied once")
+	}
+	originTaskID := strings.TrimSpace(list[0])
+	if originTaskID == "" {
+		return store.DecisionPageFilter{}, errors.New("origin_task_id must not be blank")
+	}
+	return store.DecisionPageFilter{OriginTaskID: originTaskID}, nil
 }
 
 // listDecisionCitations serves GET /v1/decision-citations: one page of the live

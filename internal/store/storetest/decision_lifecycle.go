@@ -237,7 +237,7 @@ func (w *decisionWorld) scope(t *testing.T) {
 	dismissed, err := w.st.DismissDecision(w.ctx, proposed.ID)
 	requireOK(t, err)
 	requireDecisionState(t, dismissed, core.DecisionDismissed, core.DecisionLapsed, core.DecisionHuman, core.DecisionHuman)
-	page, total, err := w.st.ListDecisionPage(w.ctx, store.PageQuery{Limit: 1, Offset: total(t, w) - 1})
+	page, total, err := w.st.ListDecisionPage(w.ctx, store.PageQuery{Limit: 1, Offset: total(t, w) - 1}, store.DecisionPageFilter{})
 	requireOK(t, err)
 	if total == 0 || len(page) != 1 || page[0].Summary == "" || page[0].Lifecycle == "" {
 		t.Fatalf("page=%+v total=%d", page, total)

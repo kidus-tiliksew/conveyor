@@ -100,6 +100,13 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 			return Crate{}, err
 		}
 	}
+	if next.Branch != nil && !sameOptionalString(current.Branch, next.Branch) {
+		// The store mutex holds the member read and the branch write
+		// together, so no task from another repository joins in between.
+		if err := CheckCrateBranchRepositories(next.ID, next.Branch, m.crateRepositoriesLocked(workspace, next.ID)); err != nil {
+			return Crate{}, err
+		}
+	}
 	if kind != "" {
 		if next.Branch != nil && !sameOptionalString(current.Branch, next.Branch) {
 			var retargets []CrateRetargetedTask
@@ -442,6 +449,12 @@ func (m *memory) moveTaskCrateUnderPolicy(ctx context.Context, taskID, crateID s
 	}
 	left := task.TaskCrateID()
 	changed := left != crateID
+	if changed && crateID != "" {
+		crate := m.crates[memoryScopedKey{workspace: task.Workspace, id: crateID}]
+		if err := CheckCrateJoinRepository(crateID, crate.Branch, m.crateRepositoriesLocked(task.Workspace, crateID), task.Repo); err != nil {
+			return core.Task{}, false, err
+		}
+	}
 	if changed {
 		payload := TaskCrateMovePayload{TaskID: taskID, CrateID: crateID, LeftCrateID: left}
 		if crateID == "" {
@@ -481,6 +494,23 @@ func (m *memory) crateJoinableLocked(workspace, crateID string) error {
 		return &CrateClosedError{ID: crateID}
 	}
 	return nil
+}
+
+// crateRepositoriesLocked returns at most CrateRepositoryLimit distinct
+// repository names of the crate's tasks in every state, closed and merged
+// ones included. It stops at the first second name.
+func (m *memory) crateRepositoriesLocked(workspace, crateID string) []string {
+	var repos []string
+	for _, task := range m.tasks {
+		if task.Workspace != workspace || task.TaskCrateID() != crateID || slices.Contains(repos, task.Repo) {
+			continue
+		}
+		repos = append(repos, task.Repo)
+		if len(repos) >= CrateRepositoryLimit {
+			break
+		}
+	}
+	return repos
 }
 
 func (m *memory) crateMembersLocked(crate Crate) []core.Task {

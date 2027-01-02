@@ -373,6 +373,19 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 			}
 		}
 		if changesBranch && next.Branch != nil {
+			// The member claim waits until the last membership write is
+			// visible and keeps every later join out until this edit
+			// commits, so the repository read below is complete.
+			if err := claimCrateMembers(ctx, tx, ws, id); err != nil {
+				return err
+			}
+			repos, err := crateRepositoriesTx(ctx, tx, ws, id)
+			if err != nil {
+				return err
+			}
+			if err := store.CheckCrateBranchRepositories(id, next.Branch, repos); err != nil {
+				return err
+			}
 			// Lock member tasks before requirement rows, as UpdateTaskContext
 			// does (component-persistence invariant 7).
 			retargets, err := s.retargetCrateMembersTx(ctx, tx, ws, id, current.Branch, *next.Branch, patch.RepoBases)
@@ -928,6 +941,17 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 		if current.String == crateID {
 			return nil
 		}
+		if crateID != "" && crateBranch != nil {
+			// The destination member claim above makes every earlier
+			// membership write visible, so this read is complete.
+			repos, err := crateRepositoriesTx(ctx, tx, ws, crateID)
+			if err != nil {
+				return err
+			}
+			if err := store.CheckCrateJoinRepository(crateID, crateBranch, repos, repo); err != nil {
+				return err
+			}
+		}
 		payload := store.TaskCrateMovePayload{TaskID: taskID, CrateID: crateID, LeftCrateID: current.String}
 		values := map[string]any{"crate_id": nullString(crateID)}
 		if crateID != "" && crateBranch != nil {
@@ -1146,6 +1170,26 @@ func crateRequirementIDsTx(ctx context.Context, tx *sql.Tx, ws, crateID string) 
 	return ids, rows.Err()
 }
 
+// crateRepositoriesTx reads at most store.CrateRepositoryLimit distinct
+// repository names of the crate's tasks in every state. The caller holds the
+// crate's member claim, so the read sees every committed member.
+func crateRepositoriesTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT repo_name FROM tasks WHERE workspace_id=? AND crate_id=? ORDER BY repo_name LIMIT ?`, ws, crateID, store.CrateRepositoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var repos []string
+	for rows.Next() {
+		var repo string
+		if err := rows.Scan(&repo); err != nil {
+			return nil, err
+		}
+		repos = append(repos, repo)
+	}
+	return repos, rows.Err()
+}
+
 func crateMembersTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]store.CrateMember, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,state FROM tasks WHERE workspace_id=? AND crate_id=?`, ws, crateID)
 	if err != nil {
@@ -1194,10 +1238,13 @@ func lockIntakeCrateTx(ctx context.Context, tx *sql.Tx, ws string, t core.Task) 
 	crateID := t.TaskCrateID()
 	intake := store.TaskIntakeBranchFromContext(ctx)
 	var consolidated *store.Crate
+	var crateBranch *string
 	if crateID != "" {
-		if _, err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
+		branch, err := lockJoinableCrateTx(ctx, tx, ws, crateID)
+		if err != nil {
 			return nil, err
 		}
+		crateBranch = branch
 	}
 	if intake.Stated() {
 		if crateID != "" && intake.Consolidation {
@@ -1230,6 +1277,17 @@ func lockIntakeCrateTx(ctx context.Context, tx *sql.Tx, ws string, t core.Task) 
 	if crateID != "" {
 		if err := claimCrateMembers(ctx, tx, ws, crateID); err != nil {
 			return nil, err
+		}
+		if crateBranch != nil {
+			// The member claim makes every earlier membership write
+			// visible, so this read is complete.
+			repos, err := crateRepositoriesTx(ctx, tx, ws, crateID)
+			if err != nil {
+				return nil, err
+			}
+			if err := store.CheckCrateJoinRepository(crateID, crateBranch, repos, t.Repo); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return consolidated, nil
