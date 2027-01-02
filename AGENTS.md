@@ -32,16 +32,26 @@ and historical phase status lives in the "Roadmap" reference document.
   `make test-integration-singlestore-ci` are available locally for focused
   iteration and CI-failure diagnosis. `make test` is the ordinary local
   aggregate: Go tests plus web typecheck, Biome lint/format checking, and
-  Playwright. Review evidence for these heavy gates is a green run of every
-  `.github/workflows/ci.yml` job on the task pull request at the exact reviewed
-  head (DEC-200); its PostgreSQL service uses the CI-only
-  `make test-integration-ci` entrypoint. Do not run `make validate`,
-  `make test-integration`, or `make test-integration-singlestore-ci` locally
-  to satisfy review, and record the CI run URL, attempt, head SHA, and every
-  job's conclusion, including failed attempts. With the merge gate off, Conveyor
-  reads the approved head's check status before an automatic merge and holds
-  it on a failed or pending check (DEC-200 rule 3). With the merge gate on, the
+  Playwright. Review evidence for these heavy gates — including the CI split of
+  `make test` (`Go tests and web lint` and both `Playwright tests` shards) — is
+  a green run of every `.github/workflows/ci.yml` job on the task pull request
+  at the exact reviewed head (DEC-200); its PostgreSQL service uses the CI-only
+  `make test-integration-ci` entrypoint. Do not run full local `make test` (or
+  the full Playwright suite), `make validate`, `make test-integration`, or
+  `make test-integration-singlestore-ci` to satisfy review; locally, run
+  targeted `go test` on touched packages plus `make fmt-check`, `make vet`, and
+  `make build` (and touched Playwright specs plus required visual checks when
+  `web/` changes), then open the pull request so CI runs the full matrix.
+  Record the CI run URL, attempt, head SHA, and every job's conclusion,
+  including failed attempts. With the merge gate off, Conveyor reads the
+  approved head's check status before an automatic merge and holds it on a
+  failed or pending check (DEC-200 rule 3). With the merge gate on, the
   operator decides, and no code path reads check status.
+- Automated review bots (such as CodeRabbit): while CI runs, wait for any
+  review-bot findings posted before CI finishes and address or answer them.
+  Never sleep waiting out a review-bot rate-limit cooldown; if a review bot
+  reports a rate limit on the head, record the rate limit in the pull request
+  body and proceed to `conveyor submit` once CI is green.
 - Run local validation in this repository only through the Make targets
   above. Never run raw `docker compose down` commands here: validation
   resources are removed by ID after their labels and project are rechecked
