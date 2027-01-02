@@ -39,6 +39,10 @@ type PlanState struct {
 	DraftID   string                    `json:"draft_id,omitempty"`
 	Approvals map[string]string         `json:"approvals"`
 	Pushes    map[string]PlanPushRecord `json:"pushes"`
+	// References holds the push records of reference items apart from
+	// Pushes, because a reference item raises no proposal for drop or
+	// recovery to act on. A draft without reference items omits it.
+	References map[string]PlanReferenceRecord `json:"references,omitempty"`
 }
 
 func planStatePath(root string) string {
@@ -236,6 +240,9 @@ func approvePlanItems(draft *PlanDraft, pairs []string) ([]planApproval, []planA
 		id, digest := pair[:at], pair[at+1:]
 		items := draft.Item(id)
 		switch {
+		case strings.HasPrefix(id, planReferenceIDPrefix):
+			failures = append(failures, planApprovalFailure{ItemID: id, Reason: "a reference item needs no approval; push it with --layer references"})
+			continue
 		case len(items) == 0:
 			failures = append(failures, planApprovalFailure{ItemID: id, Reason: "the draft defines no such item"})
 			continue
@@ -265,6 +272,7 @@ func approvePlanItems(draft *PlanDraft, pairs []string) ([]planApproval, []planA
 	for id, record := range state.Pushes {
 		next.Pushes[id] = record
 	}
+	next.References = state.References
 	if next.DraftID == "" {
 		id, err := newPlanDraftID()
 		if err != nil {

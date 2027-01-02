@@ -765,7 +765,7 @@ func TestRequirementCitationContractsAreAuthorityAware(t *testing.T) {
 	unlinked := WithRequirementCitationContract("review", core.StageReview, nil)
 	unlinkedImplement := WithRequirementCitationContract("implement", core.StageImplement, nil)
 	commentRule := []string{"plain-English reason", "holds no requirement, acceptance-criterion, or decision ID", "`// case: <ID>`"}
-	for _, required := range append([]string{"REQ-3: Retries stop.", "User story: as operator, I want retries to stop, so that the queue drains", "AC-3.1: Retry state is durable.", "in the pull request description"}, commentRule...) {
+	for _, required := range append([]string{"REQ-3: Retries stop.", "User story: as operator, I want retries to stop, so that the queue drains", "AC-3.1: Retry state is durable.", "in the submission notes", "`submission_notes` on `submit_for_review`", "`conveyor submit --notes`", "Keep those IDs out of the pull request description."}, commentRule...) {
 		if !strings.Contains(implement, required) {
 			t.Fatalf("implement contract missing %q: %s", required, implement)
 		}
@@ -988,12 +988,16 @@ func TestReviewRoleScopesEvidenceToGateAssignment(t *testing.T) {
 	for _, required := range []string{
 		"For every claimed mandatory run of a gate that the repository's validation documentation assigns to a local run, require resolvable retained manifest and complete-log references",
 		"A transcript tail is diagnostic context, not the original complete log and not proof that the mandatory run passed",
-		"For a gate that the documentation assigns to CI, the evidence is the exact-head CI record in the pull request body",
-		"including failed attempts (DEC-108)",
+		"For a gate that the documentation assigns to CI, the evidence is the GitHub checks of the pull request at the reviewed head",
+		"including failed attempts (DEC-108; DEC-200; DEC-319)",
+		"Do not require a CI job table in the pull request body.",
+		"Read `submission_notes` in `get_work_order` beside the pull request description.",
+		"read the body when the notes are empty",
 		"Do not require local manifest or complete-log references for that gate",
 		"state in the verdict that the evidence is unresolvable and why, separately from any code defect",
 		"such as CodeRabbit or a repository review bot, read their findings on the pull request at the reviewed head",
-		"Check the pull request body for a bot's rate limit on the reviewed head.",
+		"the outcome the implementer noted in the submission notes, or in the pull request body for an older submission",
+		"Check the submission notes, then the pull request body, for a bot's rate limit on the reviewed head.",
 		"Accept that record in place of that bot's review only.",
 		"Do not request changes just because that bot's review is absent.",
 		"The record does not cover another bot or another head.",
@@ -1002,6 +1006,9 @@ func TestReviewRoleScopesEvidenceToGateAssignment(t *testing.T) {
 		if !strings.Contains(normalized, required) {
 			t.Errorf("review role is missing %q", required)
 		}
+	}
+	if strings.Contains(normalized, "the evidence is the exact-head CI record in the pull request body") {
+		t.Error("review role still requires a CI record copied into the pull request body")
 	}
 	if strings.Contains(normalized, "For every claimed mandatory run, require") {
 		t.Error("review role still requires retained manifests for every claimed mandatory run")
@@ -1020,15 +1027,20 @@ func TestImplementRoleRequiresPortableEvidenceAndReviewBotOutcomes(t *testing.T)
 	}
 	normalized := strings.Join(strings.Fields(role), " ")
 	for _, required := range []string{
-		"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference.",
+		"Record evidence for each done criterion and each acceptance criterion in the submission notes, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference.",
+		"Send them with `submission_notes` on `submit_for_review`, or with `conveyor submit --notes` or `--notes-file`.",
+		"Open it with a plain-English summary of what changed and why",
+		"Do not copy CI job tables, done-criteria matrices, requirement citation lists, review-bot rate-limit notes, round-by-round fix logs, or AI tool attribution footers into it.",
+		"Reviewers read CI status in the GitHub checks of the pull request.",
+		"When the repository has no `.conveyor/docs.yaml`, write no `docs: none` line",
 		"An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
 		"Wait for each bot to finish on that head before `submit_for_review`.",
-		"If a bot reports a rate limit on that head, record it in the pull request body.",
+		"If a bot reports a rate limit on that head, record it in the submission notes.",
 		"Name the bot and the head SHA. Link to the bot's notice.",
 		"Skip the wait only for that bot. Never wait out its rate-limit cooldown.",
 		"Wait for every other bot, even after CI passes.",
 		"Address or answer every finding, including any the rate-limited bot posted.",
-		"Note each outcome in the pull request body.",
+		"Note each outcome in the submission notes.",
 		"After these steps, submit once all required CI checks pass on that head.",
 	} {
 		if !strings.Contains(normalized, required) {
@@ -1037,6 +1049,15 @@ func TestImplementRoleRequiresPortableEvidenceAndReviewBotOutcomes(t *testing.T)
 	}
 	if strings.Contains(normalized, "only while the required CI checks run") {
 		t.Error("implement role cuts off normal bot reviews when CI ends")
+	}
+	for _, obsolete := range []string{
+		"in the pull request body or the submission summary",
+		"record it in the pull request body.",
+		"Note each outcome in the pull request body.",
+	} {
+		if strings.Contains(normalized, obsolete) {
+			t.Errorf("implement role still sends factory bookkeeping to the pull request body: %q", obsolete)
+		}
 	}
 }
 

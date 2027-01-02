@@ -379,8 +379,10 @@ planner finds the detail in the checkout. Do not move it into the description.
 - **Done criteria.** Write observable, agent-satisfiable criteria ending with the
   gates the repository's validation documentation names for the touched scope.
   Where that documentation designates CI as a gate's evidence, the gate is
-  exact-head green CI recorded in the pull request body: run URL, attempt, each
-  job's conclusion, head SHA, and any failed attempts.
+  exact-head green CI in the GitHub checks of the pull request. Reviewers read
+  each job's conclusion there. Ask for no CI job table in the pull request
+  body. Ask for the evidence map, local check results, and any failed
+  attempts in the implementer's submission notes.
 - **Verification notes.** Add them only where they apply.
 
 ## Authority boundary in acceptance criteria

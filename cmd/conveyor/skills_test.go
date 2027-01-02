@@ -625,11 +625,13 @@ func TestConveyorWorkSkillOmitsRepositoryValidationProcedure(t *testing.T) {
 				"`AGENTS.md` or `CLAUDE.md` guidance and any testing-strategy document",
 				"validation documentation can designate continuous integration (CI) jobs as a gate's review evidence",
 				"push the task branch, and open its pull request so the designated jobs run on the exact head you will submit",
-				"record each job's run URL, attempt, conclusion, and head SHA in `report_progress` and in the pull request body",
-				"Also record every failed attempt on that head",
+				"record the CI run URL and head SHA in `report_progress` and in the submission notes",
+				"Also record every failed attempt on that head in the submission notes",
+				"Do not copy a CI job table into the pull request body",
+				"Reviewers read each job's conclusion in the GitHub checks of the pull request at the reviewed head",
 				"Do not rerun a CI-designated gate locally to satisfy review",
 				"missing, cancelled, or failed on the submitted head leaves its gate unsatisfied",
-				"only when the pull request body lists the failed attempts",
+				"only when the submission notes list the failed attempts",
 				"CI evidence is review evidence, not a task gate",
 			},
 		},
@@ -644,7 +646,8 @@ func TestConveyorWorkSkillOmitsRepositoryValidationProcedure(t *testing.T) {
 			path: filepath.Join("conveyor-file-tasks", "conveyor-task-filing.md"),
 			required: []string{
 				"ending with the gates the repository's validation documentation names for the touched scope",
-				"the gate is exact-head green CI recorded in the pull request body",
+				"the gate is exact-head green CI in the GitHub checks of the pull request",
+				"Ask for no CI job table in the pull request body",
 				"may designate exact-head green CI as a gate's review evidence",
 			},
 		},
@@ -767,10 +770,11 @@ func TestConveyorWorkSkillShipsForumObservationRule(t *testing.T) {
 		}
 	}
 	// The source wrapper and the embedded wrapper stay identical, as do the
-	// source playbook and the embedded playbook.
+	// source playbooks and their embedded copies.
 	for source, embedded := range map[string]string{
 		filepath.Join("..", "..", ".claude", "skills", "conveyor-work", "SKILL.md"): filepath.Join("skills_assets", "conveyor-work", "SKILL.md"),
 		filepath.Join("..", "..", "docs", "playbooks", "conveyor-work.md"):          filepath.Join("skills_assets", "conveyor-work", "conveyor-work.md"),
+		filepath.Join("..", "..", "docs", "playbooks", "conveyor-task-filing.md"):   filepath.Join("skills_assets", "conveyor-file-tasks", "conveyor-task-filing.md"),
 	} {
 		left, err := os.ReadFile(source)
 		if err != nil {
@@ -1738,7 +1742,7 @@ func TestTaskFilingGuidancePutsTechnicalWorkInThePlan(t *testing.T) {
 			"Carry evidence inline in the plan",
 			"conformance suites extend, never shrink",
 			"ending with the gates the repository's validation documentation names for the touched scope",
-			"the gate is exact-head green CI recorded in the pull request body",
+			"the gate is exact-head green CI in the GitHub checks of the pull request",
 		} {
 			if !strings.Contains(plan, fragment) {
 				t.Errorf("%s does not put %q in the plan", copied.label, fragment)
@@ -3358,15 +3362,21 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 
 	required := map[string][]string{
 		"conveyor-work/conveyor-work.md": {
-			"Map every approved-plan done criterion and every served acceptance criterion to its evidence in the pull request body",
-			"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference. An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
+			"Map every approved-plan done criterion and every served acceptance criterion to its evidence in the submission notes",
+			"Record evidence for each done criterion and each acceptance criterion in the submission notes, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference. An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
+			"Send them with `conveyor submit <task-id> --notes <text>` or `--notes-file <path>`, or with `submission_notes` on `submit_for_review`.",
+			"Name the served requirement statements by their IDs in the submission notes",
+			"### Write a short pull request description",
+			"Open it with a plain-English summary of what changed and why",
+			"Do not copy CI job tables, done-criteria matrices, requirement citation lists, review-bot rate-limit notes, round-by-round fix logs, or AI tool attribution footers into it.",
+			"When the repository has no `.conveyor/docs.yaml`, write no exemption line.",
 			"Wait for each bot to finish on that head, even if CI passes first.",
-			"If a bot reports a rate limit on that head, record it in the pull request body.",
+			"If a bot reports a rate limit on that head, record it in the submission notes.",
 			"Name the bot and the head SHA. Link to the bot's notice.",
 			"Skip the wait only for that bot. Never wait out its rate-limit cooldown.",
 			"Wait for every other bot, even after CI passes.",
 			"Address or answer every finding, including any the rate-limited bot posted.",
-			"Record each outcome in the pull request body.",
+			"Record each outcome in the submission notes.",
 			"Run `conveyor submit <task-id>` once all required CI checks pass on that head.",
 			"A reviewer accepts a recorded rate limit only for the named bot on the reviewed head.",
 			"The reviewer does not ask for changes just because that bot's review is absent.",
@@ -3393,6 +3403,10 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 			"internal/core.DefaultWorkOrderClaimLease",
 			"## Coordinate a bounded queue without changing its policy",
 			"Duplicate reply:",
+			"in the pull request body or the submission summary",
+			"record it in the pull request body.",
+			"Record each outcome in the pull request body.",
+			"in `report_progress` and in the pull request body",
 		},
 	}
 	for _, destination := range destinations {

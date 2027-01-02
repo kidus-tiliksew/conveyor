@@ -924,6 +924,27 @@ scenario of a new check. While the hold stands, `merge_readiness.state` is
 `KIT_CHANGE_HELD` with the reason in `merge_readiness.kit_changes`, and a
 submission's result holds `verification_kit_changes`.
 
+## Reference documents
+
+`put_reference_document` publishes a workspace reference document, or a new
+version of one, at once. It raises no inbox proposal, and a reference document
+sets no rule for tasks. The caller needs `manage_reference_documents` and a
+personal credential. A Companion connection cannot call it.
+
+- It takes `workspace_id`, `filename` (`.md` or `.markdown`), and
+  `content_base64`, standard base64 with padding of at most 2 MiB of Markdown.
+  Send `name` to create a document or `document_id` to add a version, never
+  both.
+- It returns `document_id`, `version`, and `supersedes_version`.
+- `work_order_id` and `session_id` are optional and go together. When they name
+  a live claim, the tool refuses the call with `named_claim_live`. A pair that
+  Conveyor cannot match to the caller's own claim is refused with
+  `named_claim_unverified`. The REST routes `POST /v1/reference-documents` and
+  `POST /v1/reference-documents/{id}/versions` take the same two form fields.
+- The version route also takes an optional `base_version` form field. Conveyor
+  then adds the version only when `base_version` is still the current version,
+  and answers 409 otherwise.
+
 ## Environment proposals
 
 `propose_environment_change` asks a workspace manager to approve one change to an

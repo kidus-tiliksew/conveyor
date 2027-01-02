@@ -19,10 +19,11 @@ func planCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "plan",
 		Short: "Check, approve, inspect, and push a local planning draft",
-		Long: "Work with a local planning draft: a git-ignored directory of requirement, decision, System Design, and task items.\n" +
+		Long: "Work with a local planning draft: a git-ignored directory of requirement, decision, System Design, task, and reference items.\n" +
 			"check, approve, and status run offline. A local approval confirms nothing.\n" +
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs approve before push. Other items push directly after check passes.\n" +
 			"push posts one checked layer as unconfirmed proposals and tasks. An operator confirms them.\n" +
+			"push --layer references publishes reference documents at once. They need no approval and no confirmation.\n" +
 			"migrate reads one confirmed document and writes local files that help you convert or retire it.",
 	}
 	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd(), planDropCmd(), planMigrateCmd())
@@ -50,9 +51,9 @@ func planCheckCmd() *cobra.Command {
 				return err
 			}
 			if failures > 0 {
-				return fmt.Errorf("plan check: %d failure(s) in %d item(s)", failures, len(draft.Items))
+				return fmt.Errorf("plan check: %d failure(s) in %d item(s)", failures, len(draft.Items)+len(draft.References))
 			}
-			_, err = fmt.Fprintf(out, "plan check: %d item(s) passed with %d warning(s)\n", len(draft.Items), warnings)
+			_, err = fmt.Fprintf(out, "plan check: %d item(s) passed with %d warning(s)\n", len(draft.Items)+len(draft.References), warnings)
 			return err
 		},
 	}
@@ -149,7 +150,7 @@ func planStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rows := PlanStatus(draft)
+			rows := append(PlanStatus(draft), planReferenceStatus(draft)...)
 			table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 			fmt.Fprintln(table, "ITEM\tLAYER\tDIGEST\tSTATE\tPUSHED")
 			invalid := 0
@@ -180,19 +181,21 @@ func planStatusCmd() *cobra.Command {
 func planPushCmd() *cobra.Command {
 	var options planPushOptions
 	command := &cobra.Command{
-		Use:   "push <draft-dir> --layer requirements|decisions|system-designs|tasks [--dry-run] [--confirm]",
+		Use:   "push <draft-dir> --layer requirements|decisions|system-designs|tasks|references [--dry-run] [--confirm]",
 		Short: "Post one checked draft layer as unconfirmed proposals and tasks",
 		Long: "Run the draft check and every read-only pre-check for the layer, then post its items in dependency order.\n" +
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs conveyor plan approve at its current digest. Other items need no approval.\n" +
 			"Any refused item stops the whole layer before its first post. A rerun recovers an interrupted post from factory state.\n" +
 			"A real push saves a new draft_id when the draft has none. --dry-run uses a placeholder and writes no state.\n" +
-			"By default, push calls no confirm or dismiss route. With --confirm, push confirms each posted or recovered proposal after posting it. A migration draft refuses --confirm. --dry-run applies every check, prints each request, and posts nothing.",
+			"By default, push calls no confirm or dismiss route. With --confirm, push confirms each posted or recovered proposal after posting it. A migration draft refuses --confirm. --dry-run applies every check, prints each request, and posts nothing.\n" +
+			"--layer references publishes each references/<name>.md item as a reference document or a new version at once, with no proposal. It refuses --confirm.\n" +
+			"A reference item states mode: create and name, or mode: revise with document_id and base_version, in its front matter.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runPlanPush(cmd.Context(), args[0], options, newPlanAPI(), cmd.OutOrStdout())
 		},
 	}
-	command.Flags().StringVar(&options.Layer, "layer", "", "layer to push: "+strings.Join(PlanLayers, ", "))
+	command.Flags().StringVar(&options.Layer, "layer", "", "layer to push: "+strings.Join(append(append([]string{}, PlanLayers...), PlanLayerReferences), ", "))
 	command.Flags().BoolVar(&options.DryRun, "dry-run", false, "apply every check and print the requests without posting")
 	command.Flags().BoolVar(&options.Confirm, "confirm", false, "confirm each posted or recovered proposal in this layer")
 	_ = command.MarkFlagRequired("layer")

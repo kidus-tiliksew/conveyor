@@ -182,7 +182,11 @@ func (f *titleFixture) crateReadLogs() int {
 func TestSubmissionTitleTemplate(t *testing.T) {
 	for _, tc := range []struct{ title, class, want string }{
 		{"Rotate [REDACTED] in the deploy job", "feature", "[FEAT] Rotate [REDACTED] in the deploy job"},
-		{"docs(api)!: describe [REDACTED]", "bug", "[DOCS] docs(api)!: describe [REDACTED]"},
+		{"docs(api)!: describe [REDACTED]", "bug", "[DOCS] describe [REDACTED]"},
+		{"feat(crates): group [REDACTED]", "chore", "[FEAT] group [REDACTED]"},
+		{"fix: fix(web): remove flakes", "chore", "[FIX] remove flakes"},
+		{"fix(web):", "chore", "[FIX] web"},
+		{"fix:", "chore", "[FIX] Conveyor task task-title"},
 		{"[fix] Rotate the key", "feature", "[fix] Rotate the key"},
 		{"Rotate the key", "", "Rotate the key"},
 	} {
@@ -195,6 +199,15 @@ func TestSubmissionTitleTemplate(t *testing.T) {
 		}
 		if after := f.state(t); !reflect.DeepEqual(after, before) || after.task.Title != tc.title {
 			t.Errorf("the read changed the task:\nbefore %+v\n after %+v", before, after)
+		}
+		// The opened title is the observed title of the next submission, which
+		// must keep it.
+		stored, err := f.st.GetTask(f.ctx, f.task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again := f.service.pullRequestTitle(f.ctx, stored, "main", got.Title); again != got.Title {
+			t.Errorf("a second pass changed %q to %q", got.Title, again)
 		}
 	}
 }
@@ -278,12 +291,16 @@ func TestSubmissionTitleCrateRead(t *testing.T) {
 	}
 }
 
-// TestSubmissionTitleReconcile keeps the author's wording at submission. The
+// TestSubmissionTitleReconcile keeps the author's wording at submission, and
+// a conventional type that opens it becomes the tag in its place. The
 // update comes after the design is attached and before the pull request is
 // recorded. A preview and a repeated submission update nothing.
 func TestSubmissionTitleReconcile(t *testing.T) {
 	for _, tc := range []struct{ name, title, class, observed, desired string }{
-		{"author's wording", "docs: write the guide", "bug", "fix: my own words", "[DOCS] fix: my own words"},
+		{"author's type", "docs: write the guide", "bug", "fix: my own words", "[FIX] my own words"},
+		{"author's wording", "docs: write the guide", "bug", "My own words", "[DOCS] My own words"},
+		{"author's repeated types", "Write the guide", "feature", "fix: fix(web): my own words", "[FIX] my own words"},
+		{"author's empty type", "Write the guide", "feature", "fix:", "[FIX] Write the guide"},
 		{"class", "Write the guide", "feature", "My own words", "[FEAT] My own words"},
 		{"author's tag", "docs: write the guide", "bug", "[wip] my own words", ""},
 		{"tag from an earlier submission", "Write the guide", "feature", "[FEAT] My own words", ""},
@@ -323,6 +340,18 @@ func TestSubmissionTitleReconcile(t *testing.T) {
 			}
 			if !reflect.DeepEqual(f.writes, want) {
 				t.Errorf("the repeated submission wrote %+v", f.writes[1:])
+			}
+			if tc.desired == "" {
+				return
+			}
+			// A pull request that already has the new title needs no update.
+			again := newTitleFixture(t, core.Task{Title: tc.title, Class: tc.class}, "", false)
+			again.observed = tc.desired
+			if _, err = again.act(false); err != nil {
+				t.Fatal(err)
+			}
+			if len(again.writes) != 1 || again.writes[0].desired != "" {
+				t.Errorf("a second pass over %q wrote %+v", tc.desired, again.writes)
 			}
 		})
 	}

@@ -1123,6 +1123,23 @@ retained. Never cited, never gates — promote enforceable claims into
 requirements instead. An upload or re-upload publishes immediately, with no
 proposal or confirmation step, so treat it as outward-facing.
 
+Three clients reach the same routes with a personal credential outside a work
+order:
+
+- `conveyor reference push --file <path> --name <name>` creates a document.
+  `--document-id <id>` in place of `--name` adds a version.
+- A draft item `references/<name>.md` holds front matter `mode: create` and
+  `name`, or `mode: revise` with `document_id` and `base_version`. Push it with
+  `conveyor plan push <draft-dir> --layer references`. It needs no approval,
+  and push refuses `--confirm` for this layer. `plan drop` never deletes a
+  published reference document.
+- The MCP tool `put_reference_document` takes `filename`, `content_base64`, and
+  `name` or `document_id`.
+
+Conveyor refuses each of them when the call names a live work order claim. The
+commands send `CONVEYOR_WORK_ORDER_ID` and `CONVEYOR_SESSION_ID` when both are
+set.
+
 ## Restructuring a corpus
 
 A restructuring changes many documents at once; order and checks matter

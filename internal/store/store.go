@@ -29,15 +29,19 @@ var (
 	ErrNotFound                      = errors.New("resource not found")
 	ErrDispatchJobConflict           = errors.New("dispatch job already exists")
 	ErrReferenceDocumentNameConflict = errors.New("reference document name already exists")
-	ErrLastWorkspaceOperator         = errors.New("cannot revoke the sole workspace operator; grant another operator first")
-	ErrWorkspaceConflict             = errors.New("workspace id or name already exists")
-	ErrRequirementSlugConflict       = errors.New("requirement slug already exists")
-	ErrSystemDesignIDConflict        = errors.New("system design id already exists")
-	ErrSystemDesignSlugConflict      = errors.New("system design slug already exists")
-	ErrDecisionIDConflict            = errors.New("decision id already exists")
-	ErrDecisionSupersessionConflict  = errors.New("decision supersession conflicts with current state")
-	ErrDecisionSweepTransition       = errors.New("invalid decision supersession sweep transition")
-	ErrTaskContextProposalTransition = errors.New("invalid task context proposal transition")
+	// ErrReferenceDocumentVersionConflict reports that a new version named a
+	// predecessor that is no longer the document's current version, so the
+	// writer would otherwise replace text it never read.
+	ErrReferenceDocumentVersionConflict = errors.New("reference document version conflict")
+	ErrLastWorkspaceOperator            = errors.New("cannot revoke the sole workspace operator; grant another operator first")
+	ErrWorkspaceConflict                = errors.New("workspace id or name already exists")
+	ErrRequirementSlugConflict          = errors.New("requirement slug already exists")
+	ErrSystemDesignIDConflict           = errors.New("system design id already exists")
+	ErrSystemDesignSlugConflict         = errors.New("system design slug already exists")
+	ErrDecisionIDConflict               = errors.New("decision id already exists")
+	ErrDecisionSupersessionConflict     = errors.New("decision supersession conflicts with current state")
+	ErrDecisionSweepTransition          = errors.New("invalid decision supersession sweep transition")
+	ErrTaskContextProposalTransition    = errors.New("invalid task context proposal transition")
 	// ErrRequirementServesTransition is the compatibility name retained for
 	// callers migrated onto the unified task-context proposal lifecycle.
 	ErrRequirementServesTransition = ErrTaskContextProposalTransition

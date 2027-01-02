@@ -115,6 +115,9 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.Layer == PlanLayerReferences {
+		return runPlanReferencePush(ctx, dir, opts, api, out)
+	}
 	rank := planLayerRank(opts.Layer)
 	if rank >= len(PlanLayers) {
 		return fmt.Errorf("plan push: --layer must be one of %s, not %q", strings.Join(PlanLayers, ", "), opts.Layer)

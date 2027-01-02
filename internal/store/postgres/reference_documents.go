@@ -49,6 +49,9 @@ func (s *Store) SupersedeReferenceDocument(ctx context.Context, documentID strin
 		if err := tx.QueryRow(ctx, `SELECT current_version FROM reference_documents WHERE workspace_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`, workspace(ctx), documentID).Scan(&current); err != nil {
 			return notFound(err, "reference document %s", documentID)
 		}
+		if err := store.CheckReferenceDocumentBase(documentID, version.SupersedesVersion, current); err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		version.Workspace, version.DocumentID = workspace(ctx), documentID
 		version.Version, version.SupersedesVersion = current+1, current
