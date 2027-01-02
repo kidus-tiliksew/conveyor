@@ -72,12 +72,17 @@ const (
 // accepted its retirement. A decision pin keeps the decision that the task
 // cites and the active decision the task accepted for it, which is the
 // cited decision itself until a person accepts a successor.
+//
+// Sources name why a decision pin exists: the task text, the plan, an
+// attached design, or the scope that the task's requirements and declared
+// paths select. A pin lasts while any source holds it.
 type StaleContextPin struct {
 	Kind       StaleContextKind `json:"kind"`
 	ID         string           `json:"id"`
 	Version    int              `json:"version,omitempty"`
 	Retired    bool             `json:"retired,omitempty"`
 	ResolvedID string           `json:"resolved_id,omitempty"`
+	Sources    []string         `json:"sources,omitempty"`
 }
 
 // Key names the pin's subject, which is unique within one task.
@@ -162,7 +167,12 @@ type StaleContextChange struct {
 // retired.
 func CompareStaleContext(pins []StaleContextPin, authority StaleContextAuthority) []StaleContextChange {
 	changes := []StaleContextChange{}
+	seen := map[StaleContextPinKey]bool{}
 	for _, pin := range pins {
+		if seen[pin.Key()] {
+			continue
+		}
+		seen[pin.Key()] = true
 		switch pin.Kind {
 		case StaleContextRequirement, StaleContextSystemDesign:
 			documents := authority.Requirements

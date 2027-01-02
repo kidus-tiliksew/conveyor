@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS task_stale_context_pins (
   version integer NOT NULL DEFAULT 0 CHECK (version >= 0),
   retired boolean NOT NULL DEFAULT false,
   resolved_id text NOT NULL DEFAULT '',
+  -- sources names why a decision pin exists, comma-separated: text, plan,
+  -- scope, or design:<id>. A document pin has none.
+  sources text NOT NULL DEFAULT '',
   pinned_at timestamptz NOT NULL,
   PRIMARY KEY (workspace_id, task_id, kind, subject_id)
 );

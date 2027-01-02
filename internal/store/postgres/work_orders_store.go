@@ -1459,6 +1459,8 @@ func workOrderTaskIDTx(ctx context.Context, tx pgx.Tx, workspaceID, id string) (
 
 func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClaimWorkOrderCommand")
+	// The stale-context check and the claim event share one comparison.
+	ctx = store.WithStaleClaimResult(ctx)
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return core.WorkOrder{}, err

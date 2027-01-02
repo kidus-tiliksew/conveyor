@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,17 +53,14 @@ type StaleContextEffect struct {
 	Add *core.StaleContextPin
 	// Remove drops a saved version when the task detaches the document.
 	Remove *core.StaleContextPinKey
-	// Body saves the decisions that the task text cites.
-	Body bool
-	// PlanVersion saves the decisions that this plan version cites.
-	PlanVersion int
 	// RefreshAll moves every saved version to the committed authority. Only a
-	// plan that a person attached does this.
+	// plan that a person attached does this, and a replay of old events never
+	// does, because the authority of that time is not known.
 	RefreshAll bool
-	// DesignID and DesignVersion save the decisions that this design
-	// version cites.
-	DesignID      string
-	DesignVersion int
+	// SyncDecisions recomputes the decisions the task relies on and their
+	// sources: the task text, the latest plan, the attached designs, and the
+	// scope of the attached requirements and declared paths.
+	SyncDecisions bool
 	// Claim is the first delivery claim of a work order.
 	Claim *core.WorkOrder
 }
@@ -73,7 +71,7 @@ func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
 	var effect StaleContextEffect
 	switch event.Kind {
 	case "task.created":
-		effect.Body = true
+		effect.SyncDecisions = true
 		return effect, true
 	case "spec.version_created":
 		var payload struct {
@@ -83,7 +81,7 @@ func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
 		if json.Unmarshal(event.Payload, &payload) != nil || payload.Version < 1 {
 			return effect, false
 		}
-		effect.PlanVersion = payload.Version
+		effect.SyncDecisions = true
 		effect.RefreshAll = payload.Origin == core.PlanOriginOperator
 		return effect, true
 	case TaskContextRequirementAdded, TaskContextRequirementActive, TaskContextDesignAdded, TaskContextDesignActive:
@@ -97,9 +95,9 @@ func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
 		kind := core.StaleContextRequirement
 		if event.Kind == TaskContextDesignAdded || event.Kind == TaskContextDesignActive {
 			kind = core.StaleContextSystemDesign
-			effect.DesignID, effect.DesignVersion = payload.ID, payload.Version
 		}
 		effect.Add = &core.StaleContextPin{Kind: kind, ID: payload.ID, Version: payload.Version}
+		effect.SyncDecisions = true
 		return effect, true
 	case TaskContextRequirementRemoved, TaskContextDesignRemoved:
 		var payload struct {
@@ -113,6 +111,7 @@ func StaleContextEffectOf(event core.Event) (StaleContextEffect, bool) {
 			kind = core.StaleContextSystemDesign
 		}
 		effect.Remove = &core.StaleContextPinKey{Kind: kind, ID: payload.ID}
+		effect.SyncDecisions = true
 		return effect, true
 	case "work_order.claimed":
 		var order core.WorkOrder
@@ -165,32 +164,157 @@ func LoadStaleDecisionChains(ids []string, lookup StaleDecisionLookup) (map[stri
 	return states, nil
 }
 
-// StaleContextDecisionPins returns one pin for each decision that the text
-// cites and the workspace lists, with the decision now in effect for it. A
-// proposed or dismissed decision is not authority, so it gets no pin.
-func StaleContextDecisionPins(text string, lookup StaleDecisionLookup) ([]core.StaleContextPin, error) {
-	tokens := core.DecisionTokens(text)
-	if len(tokens) == 0 {
-		return nil, nil
+// Sources of a decision pin.
+const (
+	StaleSourceText         = "text"
+	StaleSourcePlan         = "plan"
+	StaleSourceScope        = "scope"
+	StaleSourceDesignPrefix = "design:"
+)
+
+// StaleDecisionInputs is what a task relies on for its decisions, as one
+// store transaction reads it.
+type StaleDecisionInputs struct {
+	Repository string
+	// Text is the task title and body.
+	Text string
+	// Plan is the latest plan version, or empty.
+	Plan string
+	// Designs holds the text of each attached design at its saved version.
+	Designs map[string]string
+	// RequirementIDs are the attached requirements.
+	RequirementIDs []string
+	// Active is every decision in effect in the workspace, with its
+	// requirements and governed paths, for the scope selection.
+	Active []core.Decision
+}
+
+// StaleDecisionSources returns each decision that the task relies on and
+// every source that holds it. A cited ID is a candidate that the store
+// checks. A scope match comes from the same selection that delivers a
+// work order's decision scope, over the task's requirements and the paths its
+// text and plan declare.
+func StaleDecisionSources(in StaleDecisionInputs) map[string][]string {
+	sources := map[string]map[string]bool{}
+	add := func(id, source string) {
+		if sources[id] == nil {
+			sources[id] = map[string]bool{}
+		}
+		sources[id][source] = true
 	}
-	states, err := LoadStaleDecisionChains(tokens, lookup)
+	for _, id := range core.DecisionTokens(in.Text) {
+		add(id, StaleSourceText)
+	}
+	for _, id := range core.DecisionTokens(in.Plan) {
+		add(id, StaleSourcePlan)
+	}
+	for designID, content := range in.Designs {
+		for _, id := range core.DecisionTokens(content) {
+			add(id, StaleSourceDesignPrefix+designID)
+		}
+	}
+	paths := core.DeclaredScopePaths(in.Text)
+	if in.Plan != "" {
+		paths = paths.Merge(core.DeclaredScopePaths(core.PlanFilesSection(in.Plan)))
+	}
+	matches, _ := core.SelectDecisionScope(in.Active, core.DecisionScopeSubject{Repository: in.Repository, RequirementIDs: in.RequirementIDs, Paths: paths})
+	for _, match := range matches {
+		add(match.ID, StaleSourceScope)
+	}
+	out := make(map[string][]string, len(sources))
+	for id, set := range sources {
+		list := make([]string, 0, len(set))
+		for source := range set {
+			list = append(list, source)
+		}
+		sort.Strings(list)
+		out[id] = list
+	}
+	return out
+}
+
+// SyncStaleDecisionPins plans the decision pins of a task from the sources
+// that hold each decision now. A pin whose every source is gone is dropped. A
+// pin that keeps a source keeps the decision it accepted, so a shared
+// citation stays and a later successor is still found. A new pin takes the
+// decision now in effect. A cited decision that the workspace does not list
+// as confirmed or superseded gets no pin, because it is not authority.
+func SyncStaleDecisionPins(existing []core.StaleContextPin, desired map[string][]string, lookup StaleDecisionLookup) (upserts []core.StaleContextPin, deletes []string, err error) {
+	held := map[string]core.StaleContextPin{}
+	for _, pin := range existing {
+		if pin.Kind == core.StaleContextDecision {
+			held[pin.ID] = pin
+		}
+	}
+	fresh := []string{}
+	for id := range desired {
+		if _, ok := held[id]; !ok {
+			fresh = append(fresh, id)
+		}
+	}
+	states, err := LoadStaleDecisionChains(fresh, lookup)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	pins := []core.StaleContextPin{}
-	for _, id := range tokens {
+	for id, pin := range held {
+		sources, ok := desired[id]
+		if !ok {
+			deletes = append(deletes, id)
+			continue
+		}
+		if !slices.Equal(pin.Sources, sources) {
+			pin.Sources = sources
+			upserts = append(upserts, pin)
+		}
+	}
+	for _, id := range fresh {
 		state, ok := states[id]
 		if !ok || (state.Status != core.DecisionConfirmed && state.Status != core.DecisionSuperseded) {
 			continue
 		}
-		pin := core.StaleContextPin{Kind: core.StaleContextDecision, ID: id}
+		pin := core.StaleContextPin{Kind: core.StaleContextDecision, ID: id, Sources: desired[id]}
 		if current := core.ResolveStaleDecision(id, states); current != id {
 			pin.ResolvedID = current
 		}
-		pins = append(pins, pin)
+		upserts = append(upserts, pin)
 	}
-	core.SortStaleContextPins(pins)
-	return pins, nil
+	core.SortStaleContextPins(upserts)
+	sort.Strings(deletes)
+	return upserts, deletes, nil
+}
+
+// JoinStaleSources and SplitStaleSources store a pin's sources in one column.
+func JoinStaleSources(sources []string) string { return strings.Join(sources, ",") }
+
+func SplitStaleSources(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return strings.Split(value, ",")
+}
+
+// StaleClaimResult is the one comparison that a claim transaction makes. The
+// admission check fills it, and the claim event saves the warning from it,
+// so the refusal and the saved difference never come from two reads.
+type StaleClaimResult struct {
+	TaskID   string
+	Computed bool
+	Changes  []core.StaleContextChange
+	Policy   core.StaleContextPolicy
+}
+
+type staleClaimResultKey struct{}
+
+// WithStaleClaimResult gives a claim transaction a place for its comparison.
+func WithStaleClaimResult(ctx context.Context) context.Context {
+	return context.WithValue(ctx, staleClaimResultKey{}, &StaleClaimResult{})
+}
+
+// StaleClaimResultFrom returns the claim transaction's comparison holder, or
+// nil outside a claim.
+func StaleClaimResultFrom(ctx context.Context) *StaleClaimResult {
+	result, _ := ctx.Value(staleClaimResultKey{}).(*StaleClaimResult)
+	return result
 }
 
 // StaleContextAuthorityKeys splits pins into the requirement, design, and

@@ -3565,7 +3565,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		// The plan acts come from the task and orders this read already
 		// holds, with the predicates the two acts apply
 		// (component-plan-state invariant 6; DEC-61).
-		PlanActs: planActsPointer(store.PlanActsFor(task, workOrders)),
+		PlanActs: planActsPointer(store.PlanActsForStale(task, workOrders, stale != nil)),
 		Risk:     risk,
 	}
 	if !bounded {

@@ -15,7 +15,7 @@ const changes = [
   { kind: 'decision', id: 'DEC-300', superseded_by: 'DEC-310', reason: 'superseded' },
 ]
 
-type StaleServer = { stale: boolean; acks: string[]; refuse: boolean }
+type StaleServer = { stale: boolean; acks: string[]; refuse: boolean; planState?: string }
 
 async function serve(page: Page, state: StaleServer, capabilities = ['operate_gates']) {
   await page.addInitScript(() => localStorage.setItem('conveyor-workspace', 'demo'))
@@ -44,8 +44,17 @@ async function serve(page: Page, state: StaleServer, capabilities = ['operate_ga
         Object.fromEntries(boardLaneNames.map((name) => [name, name === 'implement' ? [row] : []])),
       )
     }
-    if (path === `/v1/tasks/${taskId}/activity`)
-      return route.fulfill({ json: { ...item, ...(state.stale ? { stale_context: stale } : {}) } })
+    if (path === `/v1/tasks/${taskId}/activity`) {
+      // The server offers a replacement plan for a stale task whose plan is
+      // approved, and not for a clean one.
+      const planned = state.planState
+        ? {
+            task: { ...item.task, plan_state: state.planState },
+            plan_acts: { set_needed: false, set_not_required: false, attach: state.stale },
+          }
+        : {}
+      return route.fulfill({ json: { ...item, ...planned, ...(state.stale ? { stale_context: stale } : {}) } })
+    }
     if (path === `/v1/tasks/${taskId}/next-action`)
       return route.fulfill({
         json: {
@@ -122,4 +131,17 @@ test('an older revision is refused, and a person without the gate right sees no 
   await page.goto(`/w/demo/tasks/${taskId}/full`)
   await expect(notice(page)).toContainText('A person who may decide gates can accept the changes.')
   await expect(notice(page).getByRole('button', { name: 'Accept the changes' })).toHaveCount(0)
+})
+
+test('a stale task with an approved plan offers a replacement plan, and a clean one does not', async ({ page }) => {
+  await serve(page, { stale: true, acks: [], refuse: false, planState: 'completed' })
+  await page.goto(`/w/demo/tasks/${taskId}/full`)
+  await expect(notice(page)).toContainText('You can also attach a replacement plan.')
+  await expect(page.getByRole('button', { name: 'Attach plan' })).toBeVisible()
+
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await serve(page, { stale: false, acks: [], refuse: false, planState: 'completed' })
+  await page.goto(`/w/demo/tasks/${taskId}/full`)
+  await expect(notice(page)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Attach plan' })).toHaveCount(0)
 })

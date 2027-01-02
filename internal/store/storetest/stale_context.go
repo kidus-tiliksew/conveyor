@@ -1,8 +1,12 @@
 package storetest
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +25,192 @@ func runStaleContext(t *testing.T, x Fixture) {
 	t.Run("DecisionSupersession", func(t *testing.T) { runStaleContextDecisions(t, x) })
 	t.Run("PolicyAndClaims", func(t *testing.T) { runStaleContextClaims(t, x) })
 	t.Run("PlanReplacement", func(t *testing.T) { runStaleContextPlanReplacement(t, x) })
+	t.Run("DecisionSources", func(t *testing.T) { runStaleContextDecisionSources(t, x) })
+	t.Run("ExpiredDeliveryClaim", func(t *testing.T) { runStaleContextExpiredClaim(t, x) })
+	t.Run("ConcurrentClaims", func(t *testing.T) { runStaleContextConcurrentClaims(t, x) })
+}
+
+// staleSourceDesign creates a confirmed design whose text cites the named
+// decisions. It governs a repository no fixture task uses.
+func staleSourceDesign(t *testing.T, x Fixture, name string, cited ...string) string {
+	t.Helper()
+	id := "stale-source-" + name + "-" + strings.ToLower(fixtureTaskID())
+	content := claimPinDesignContent(name, 1) + "\nFollow " + strings.Join(cited, " and ") + ".\n"
+	document, version, err := x.Backend.CreateSystemDesign(x.Context, core.SystemDesign{ID: id, Title: "Stale source " + name, Category: "Component design"},
+		core.SystemDesignVersion{Content: content, Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = x.Backend.ConfirmSystemDesignVersion(x.Context, document.ID, version.Version, 0)
+	requireOK(t, err)
+	return id
+}
+
+func decisionPinSources(t *testing.T, x Fixture, taskID string) map[string][]string {
+	t.Helper()
+	pins, err := x.Backend.StaleContextPins(x.Context, taskID)
+	requireOK(t, err)
+	out := map[string][]string{}
+	for _, pin := range pins {
+		if pin.Kind == core.StaleContextDecision {
+			out[pin.ID] = pin.Sources
+		}
+	}
+	return out
+}
+
+// runStaleContextDecisionSources proves that a decision pin lasts while any
+// source holds it: a detached design drops the decisions only it cited, a
+// citation the task text shares stays, and a new plan version drops the
+// decisions that only the earlier plan cited.
+func runStaleContextDecisionSources(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	onlyDesign := confirmedDecision(t, st, ctx, "Stale source only in the design.", "")
+	shared := confirmedDecision(t, st, ctx, "Stale source shared.", "")
+	onlyPlan := confirmedDecision(t, st, ctx, "Stale source only in the plan.", "")
+	design := staleSourceDesign(t, x, "design", onlyDesign.ID, shared.ID)
+	id := fixtureTaskID()
+	task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: id, Body: "Keep " + shared.ID + ".", BaseBranch: "main", Branch: "conveyor/task-" + id,
+		State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	requireOK(t, st.CreateTask(ctx, task))
+	_, err := st.UpdateTaskContext(ctx, id, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design}}})
+	requireOK(t, err)
+	want := map[string][]string{onlyDesign.ID: {store.StaleSourceDesignPrefix + design}, shared.ID: {store.StaleSourceDesignPrefix + design, store.StaleSourceText}}
+	if got := decisionPinSources(t, x, id); !reflect.DeepEqual(got, want) {
+		t.Fatalf("decision sources after attachment = %v, want %v", got, want)
+	}
+	_, err = st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: id, Content: "## Approach\nFollow " + onlyPlan.ID + ".", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`), Origin: core.PlanOriginPlanOrder})
+	requireOK(t, err)
+	if got := decisionPinSources(t, x, id)[onlyPlan.ID]; !reflect.DeepEqual(got, []string{store.StaleSourcePlan}) {
+		t.Fatalf("plan source = %v", got)
+	}
+
+	// Detaching the design drops the decision that only it cited and keeps the
+	// one the task text also cites. A replacement of the dropped decision then
+	// marks nothing.
+	_, err = st.UpdateTaskContext(ctx, id, store.TaskContextChange{Remove: store.TaskContextInput{DesignIDs: []string{design}}})
+	requireOK(t, err)
+	want = map[string][]string{shared.ID: {store.StaleSourceText}, onlyPlan.ID: {store.StaleSourcePlan}}
+	if got := decisionPinSources(t, x, id); !reflect.DeepEqual(got, want) {
+		t.Fatalf("decision sources after detaching = %v, want %v", got, want)
+	}
+	confirmedDecision(t, st, ctx, "Stale source replaces the design-only decision.", onlyDesign.ID)
+	requireStaleChanges(t, x, "after replacing a dropped decision", id, nil)
+
+	// A new plan version that no longer cites a decision drops it.
+	_, err = st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: id, Content: "## Approach\nNo citation.", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`), Origin: core.PlanOriginPlanOrder})
+	requireOK(t, err)
+	want = map[string][]string{shared.ID: {store.StaleSourceText}}
+	if got := decisionPinSources(t, x, id); !reflect.DeepEqual(got, want) {
+		t.Fatalf("decision sources after a new plan = %v, want %v", got, want)
+	}
+	confirmedDecision(t, st, ctx, "Stale source replaces the plan-only decision.", onlyPlan.ID)
+	requireStaleChanges(t, x, "after replacing a plan-only decision", id, nil)
+	successor := confirmedDecision(t, st, ctx, "Stale source replaces the shared decision.", shared.ID)
+	requireStaleChanges(t, x, "after replacing the shared decision", id, []core.StaleContextChange{{Kind: core.StaleContextDecision, ID: shared.ID, SupersededBy: successor.ID, Reason: core.StaleContextReasonSuperseded}})
+}
+
+// runStaleContextExpiredClaim proves that a delivery claim whose lease the
+// clock expires still ends detection.
+func runStaleContextExpiredClaim(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	design := claimPinDesign(t, x, "stale-expiry")
+	task := newAggregateTask(t, x)
+	_, err := st.UpdateTaskContext(ctx, task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design}}})
+	requireOK(t, err)
+	job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	order := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued,
+		QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
+	created, err := CreateStageWorkOrder(ctx, st, job, order)
+	requireOK(t, err)
+	if !created {
+		t.Fatal("implement order was not created")
+	}
+	claim := core.WorkOrderClaim{ClaimantID: "run:stale", SessionID: "stale-expiry-" + task.ID, ClientToken: "stale-expiry-token-" + task.ID, Lease: time.Second, ExecutionTimeout: time.Hour}
+	_, err = ClaimWorkOrder(ctx, st, order.ID, claim)
+	requireOK(t, err)
+	tickTask(t, x, task.ID, time.Now().UTC().Add(time.Minute))
+	claimPinPropose(t, x, design, 2)
+	claimPinConfirm(t, x, design, 2)
+	requireStaleChanges(t, x, "after an expired delivery claim", task.ID, nil)
+	if _, err = st.AcknowledgeStaleContext(ctx, task.ID, ""); err == nil {
+		t.Fatal("an acknowledgement after an expired delivery claim was accepted")
+	}
+}
+
+// runStaleContextConcurrentClaims races a claim against a confirmation and a
+// policy change. Whatever the order, a claim under the block policy never
+// saves a difference, and a saved difference always names the warn policy
+// and the change that the claim saw.
+func runStaleContextConcurrentClaims(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	t.Cleanup(func() {
+		if _, err := st.SetStaleContextPolicy(ctx, core.StaleContextWarn); err != nil {
+			t.Errorf("restore warn policy: %v", err)
+		}
+	})
+	for round := range 4 {
+		design := claimPinDesign(t, x, fmt.Sprintf("stale-race-%d", round))
+		task := newAggregateTask(t, x)
+		_, err := st.UpdateTaskContext(ctx, task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design}}})
+		requireOK(t, err)
+		job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+		order := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued,
+			QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
+		_, err = CreateStageWorkOrder(ctx, st, job, order)
+		requireOK(t, err)
+		claimPinPropose(t, x, design, 2)
+		start := core.StaleContextBlock
+		if round%2 == 1 {
+			start = core.StaleContextWarn
+		}
+		_, err = st.SetStaleContextPolicy(ctx, start)
+		requireOK(t, err)
+		var group sync.WaitGroup
+		var claimErr error
+		group.Add(3)
+		go func() {
+			defer group.Done()
+			_, _, confirmErr := st.ConfirmSystemDesignVersion(ctx, design, 2, 1)
+			if confirmErr != nil {
+				t.Errorf("confirm: %v", confirmErr)
+			}
+		}()
+		go func() {
+			defer group.Done()
+			flip := core.StaleContextWarn
+			if start == core.StaleContextWarn {
+				flip = core.StaleContextBlock
+			}
+			if _, policyErr := st.SetStaleContextPolicy(ctx, flip); policyErr != nil {
+				t.Errorf("policy: %v", policyErr)
+			}
+		}()
+		go func() {
+			defer group.Done()
+			_, claimErr = ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "run:stale", SessionID: "stale-race-" + task.ID, ClientToken: "stale-race-token-" + task.ID, Lease: time.Hour, ExecutionTimeout: time.Hour})
+		}()
+		group.Wait()
+		record, saved, err := st.StaleContextClaim(ctx, task.ID)
+		requireOK(t, err)
+		stored, err := st.GetWorkOrder(ctx, order.ID)
+		requireOK(t, err)
+		if claimErr != nil {
+			var refusal *core.Refusal
+			if !errors.As(claimErr, &refusal) || refusal.Code != core.StaleContextRefusalCode {
+				t.Fatalf("round %d: claim = %v", round, claimErr)
+			}
+			if saved || stored.State != core.WorkOrderQueued {
+				t.Fatalf("round %d: a refused claim saved %v or changed the order to %s", round, saved, stored.State)
+			}
+			continue
+		}
+		if stored.State != core.WorkOrderClaimed {
+			t.Fatalf("round %d: claimed order state = %s", round, stored.State)
+		}
+		if saved && (record.Policy != core.StaleContextWarn || len(record.Changes) != 1 || record.Changes[0].ID != design) {
+			t.Fatalf("round %d: a claim saved %+v", round, record)
+		}
+		requireStaleChanges(t, x, fmt.Sprintf("round %d after the claim", round), task.ID, nil)
+	}
 }
 
 // runStaleContextPlanReplacement proves that a person's replacement plan
@@ -231,7 +421,7 @@ func runStaleContextDecisions(t *testing.T, x Fixture) {
 	requireStaleChanges(t, x, "after acknowledgement", task.ID, nil)
 	pins, err := st.StaleContextPins(ctx, task.ID)
 	requireOK(t, err)
-	wantPins := sortedPins([]core.StaleContextPin{{Kind: core.StaleContextDecision, ID: first.ID}, {Kind: core.StaleContextDecision, ID: already.ID, ResolvedID: later.ID}})
+	wantPins := sortedPins([]core.StaleContextPin{{Kind: core.StaleContextDecision, ID: first.ID, Sources: []string{store.StaleSourceText}}, {Kind: core.StaleContextDecision, ID: already.ID, ResolvedID: later.ID, Sources: []string{store.StaleSourceText}}})
 	if !reflect.DeepEqual(pins, wantPins) {
 		t.Fatalf("decision pins = %+v, want %+v", pins, wantPins)
 	}

@@ -78,18 +78,19 @@ func stalePinsTx(ctx context.Context, q db.DBTX, workspaceID string, taskIDs []s
 	if len(taskIDs) == 0 {
 		return out, nil
 	}
-	rows, err := q.Query(ctx, `SELECT task_id,kind,subject_id,version,retired,resolved_id FROM task_stale_context_pins
+	rows, err := q.Query(ctx, `SELECT task_id,kind,subject_id,version,retired,resolved_id,sources FROM task_stale_context_pins
 		WHERE workspace_id=$1 AND task_id=ANY($2::text[]) ORDER BY task_id,kind,subject_id`, workspaceID, taskIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var taskID string
+		var taskID, sources string
 		var pin core.StaleContextPin
-		if err := rows.Scan(&taskID, &pin.Kind, &pin.ID, &pin.Version, &pin.Retired, &pin.ResolvedID); err != nil {
+		if err := rows.Scan(&taskID, &pin.Kind, &pin.ID, &pin.Version, &pin.Retired, &pin.ResolvedID, &sources); err != nil {
 			return nil, err
 		}
+		pin.Sources = store.SplitStaleSources(sources)
 		out[taskID] = append(out[taskID], pin)
 	}
 	return out, rows.Err()
@@ -154,14 +155,14 @@ func staleChangesTx(ctx context.Context, q db.DBTX, workspaceID string, taskIDs 
 }
 
 func insertStalePinTx(ctx context.Context, q db.DBTX, workspaceID, taskID string, pin core.StaleContextPin, at time.Time, replace bool) error {
-	statement := `INSERT INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,pinned_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (workspace_id,task_id,kind,subject_id) DO NOTHING`
+	statement := `INSERT INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,sources,pinned_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (workspace_id,task_id,kind,subject_id) DO NOTHING`
 	if replace {
-		statement = `INSERT INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,pinned_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (workspace_id,task_id,kind,subject_id)
-		DO UPDATE SET version=EXCLUDED.version,retired=EXCLUDED.retired,resolved_id=EXCLUDED.resolved_id,pinned_at=EXCLUDED.pinned_at`
+		statement = `INSERT INTO task_stale_context_pins(workspace_id,task_id,kind,subject_id,version,retired,resolved_id,sources,pinned_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (workspace_id,task_id,kind,subject_id)
+		DO UPDATE SET version=EXCLUDED.version,retired=EXCLUDED.retired,resolved_id=EXCLUDED.resolved_id,sources=EXCLUDED.sources,pinned_at=EXCLUDED.pinned_at`
 	}
-	_, err := q.Exec(ctx, statement, workspaceID, taskID, string(pin.Kind), pin.ID, pin.Version, pin.Retired, pin.ResolvedID, at)
+	_, err := q.Exec(ctx, statement, workspaceID, taskID, string(pin.Kind), pin.ID, pin.Version, pin.Retired, pin.ResolvedID, store.JoinStaleSources(pin.Sources), at)
 	return err
 }
 
@@ -178,9 +179,9 @@ func applyStaleContextEventTx(ctx context.Context, q db.DBTX, event core.Event, 
 	// write, so an older fixture or a start before the upgrade saves nothing.
 	// The check rides on the task read, because a failed statement would end
 	// the caller's transaction.
-	var workspaceID, body string
+	var workspaceID string
 	var present bool
-	err := q.QueryRow(ctx, `SELECT workspace_id,body,to_regclass('task_stale_context_pins') IS NOT NULL FROM tasks WHERE id=$1`, event.TaskID).Scan(&workspaceID, &body, &present)
+	err := q.QueryRow(ctx, `SELECT workspace_id,to_regclass('task_stale_context_pins') IS NOT NULL FROM tasks WHERE id=$1`, event.TaskID).Scan(&workspaceID, &present)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !present) {
 		return nil
 	}
@@ -198,17 +199,18 @@ func applyStaleContextEventTx(ctx context.Context, q db.DBTX, event core.Event, 
 	if effect.Claim != nil {
 		var record any
 		if !backfill {
-			changes, err := staleChangesTx(ctx, q, workspaceID, []string{event.TaskID})
-			if err != nil {
-				return err
-			}
-			setting, err := stalePolicyTx(ctx, q, workspaceID)
-			if err != nil {
-				return err
+			// The claim's admission check made the one comparison that the
+			// saved warning uses. Only a claim outside the claim command
+			// compares here.
+			result := store.StaleClaimResultFrom(ctx)
+			if result == nil || !result.Computed || result.TaskID != event.TaskID {
+				if result, err = staleClaimComparisonTx(ctx, q, workspaceID, event.TaskID); err != nil {
+					return err
+				}
 			}
 			claim := *effect.Claim
 			claim.UpdatedAt = at
-			if saved := store.StaleContextClaimRecord(claim, changes[event.TaskID], setting.Policy); saved != nil {
+			if saved := store.StaleContextClaimRecord(claim, result.Changes, result.Policy); saved != nil {
 				record = core.JSONPayload(saved)
 			}
 		}
@@ -222,37 +224,116 @@ func applyStaleContextEventTx(ctx context.Context, q db.DBTX, event core.Event, 
 			return err
 		}
 	}
-	if effect.RefreshAll {
+	// A replayed plan attach keeps the recorded versions: the authority of
+	// that time is not known, and today's would accept later changes.
+	if effect.RefreshAll && !backfill {
 		if err = refreshStalePinsTx(ctx, q, workspaceID, event.TaskID, at); err != nil {
 			return err
 		}
 	}
-	added := []core.StaleContextPin{}
 	if effect.Add != nil {
-		added = append(added, *effect.Add)
+		if err = insertStalePinTx(ctx, q, workspaceID, event.TaskID, *effect.Add, at, false); err != nil {
+			return err
+		}
 	}
-	text := ""
-	switch {
-	case effect.Body:
-		text = body
-	case effect.PlanVersion > 0:
-		err = q.QueryRow(ctx, `SELECT content FROM task_specs WHERE task_id=$1 AND version=$2`, event.TaskID, effect.PlanVersion).Scan(&text)
-	case effect.DesignID != "":
-		err = q.QueryRow(ctx, `SELECT content FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspaceID, effect.DesignID, effect.DesignVersion).Scan(&text)
+	if effect.SyncDecisions {
+		return syncStaleDecisionPinsTx(ctx, q, workspaceID, event.TaskID, at)
 	}
+	return nil
+}
+
+// syncStaleDecisionPinsTx recomputes the decisions the task relies on and
+// their sources, and adds, updates, or drops decision pins to match.
+func syncStaleDecisionPinsTx(ctx context.Context, q db.DBTX, workspaceID, taskID string, at time.Time) error {
+	in := store.StaleDecisionInputs{Designs: map[string]string{}}
+	var title, body string
+	if err := q.QueryRow(ctx, `SELECT repo_name,title,body FROM tasks WHERE workspace_id=$1 AND id=$2`, workspaceID, taskID).Scan(&in.Repository, &title, &body); err != nil {
+		return err
+	}
+	in.Text = title + "\n" + body
+	err := q.QueryRow(ctx, `SELECT content FROM task_specs WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, taskID).Scan(&in.Plan)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	decisions, err := store.StaleContextDecisionPins(text, staleDecisionLookup(ctx, q, workspaceID))
+	pins, err := stalePinsTx(ctx, q, workspaceID, []string{taskID})
 	if err != nil {
 		return err
 	}
-	for _, pin := range append(added, decisions...) {
-		if err = insertStalePinTx(ctx, q, workspaceID, event.TaskID, pin, at, false); err != nil {
+	for _, pin := range pins[taskID] {
+		switch pin.Kind {
+		case core.StaleContextRequirement:
+			in.RequirementIDs = append(in.RequirementIDs, pin.ID)
+		case core.StaleContextSystemDesign:
+			var content string
+			err := q.QueryRow(ctx, `SELECT content FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspaceID, pin.ID, pin.Version).Scan(&content)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			in.Designs[pin.ID] = content
+		}
+	}
+	rows, err := q.Query(ctx, `SELECT id,requirement_ids,governs FROM decisions WHERE workspace_id=$1 AND status='confirmed' AND superseded_by IS NULL`, workspaceID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		decision := core.Decision{Status: core.DecisionConfirmed}
+		var requirements, governs []byte
+		if err := rows.Scan(&decision.ID, &requirements, &governs); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := json.Unmarshal(requirements, &decision.RequirementIDs); err != nil {
+			rows.Close()
+			return fmt.Errorf("decision %s requirement_ids: %w", decision.ID, err)
+		}
+		if err := json.Unmarshal(governs, &decision.Governs); err != nil {
+			rows.Close()
+			return fmt.Errorf("decision %s governs: %w", decision.ID, err)
+		}
+		in.Active = append(in.Active, decision)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	upserts, deletes, err := store.SyncStaleDecisionPins(pins[taskID], store.StaleDecisionSources(in), staleDecisionLookup(ctx, q, workspaceID))
+	if err != nil {
+		return err
+	}
+	if len(deletes) > 0 {
+		if _, err := q.Exec(ctx, `DELETE FROM task_stale_context_pins WHERE workspace_id=$1 AND task_id=$2 AND kind='decision' AND subject_id=ANY($3::text[])`, workspaceID, taskID, deletes); err != nil {
+			return err
+		}
+	}
+	for _, pin := range upserts {
+		if err := insertStalePinTx(ctx, q, workspaceID, taskID, pin, at, true); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// staleClaimComparisonTx makes the one comparison a claim uses. It takes the
+// shared form of the lock that a policy change takes, so a claim never reads
+// a policy that a change is replacing.
+func staleClaimComparisonTx(ctx context.Context, q db.DBTX, workspaceID, taskID string) (*store.StaleClaimResult, error) {
+	if _, err := q.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext($1))", staleContextPolicyLockKey(workspaceID)); err != nil {
+		return nil, err
+	}
+	setting, err := stalePolicyTx(ctx, q, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := staleChangesTx(ctx, q, workspaceID, []string{taskID})
+	if err != nil {
+		return nil, err
+	}
+	return &store.StaleClaimResult{TaskID: taskID, Computed: true, Changes: changes[taskID], Policy: setting.Policy}, nil
+}
+
+func staleContextPolicyLockKey(workspaceID string) string {
+	return "conveyor:stale-context-policy:" + workspaceID
 }
 
 // refreshStalePinsTx moves every saved version of a task to the committed
@@ -283,15 +364,18 @@ func staleContextClaimRefusalTx(ctx context.Context, q db.DBTX, workspaceID stri
 	if present, err := staleTablesPresentTx(ctx, q); err != nil || !present {
 		return err
 	}
-	setting, err := stalePolicyTx(ctx, q, workspaceID)
-	if err != nil || setting.Policy != core.StaleContextBlock {
-		return err
-	}
-	changes, err := staleChangesTx(ctx, q, workspaceID, []string{order.TaskID})
+	result, err := staleClaimComparisonTx(ctx, q, workspaceID, order.TaskID)
 	if err != nil {
 		return err
 	}
-	if stale := core.NewStaleContext(changes[order.TaskID], core.StaleContextBlock); stale != nil {
+	// The claim event saves its warning from this same comparison.
+	if holder := store.StaleClaimResultFrom(ctx); holder != nil {
+		*holder = *result
+	}
+	if result.Policy != core.StaleContextBlock {
+		return nil
+	}
+	if stale := core.NewStaleContext(result.Changes, core.StaleContextBlock); stale != nil {
 		return store.StaleContextBlockedRefusal(order, *stale)
 	}
 	return nil
@@ -441,7 +525,7 @@ func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleCont
 		return core.StaleContextPolicySetting{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "conveyor:stale-context-policy:"+workspaceID); err != nil {
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", staleContextPolicyLockKey(workspaceID)); err != nil {
 		return core.StaleContextPolicySetting{}, err
 	}
 	previous, err := stalePolicyTx(ctx, tx, workspaceID)

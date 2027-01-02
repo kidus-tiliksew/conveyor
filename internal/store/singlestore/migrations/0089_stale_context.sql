@@ -5,7 +5,8 @@
 -- authority, so no confirmation writes to every task. migrate.go fills the rows
 -- of every open task after this file runs, by replaying its recorded events.
 -- SingleStore has no CHECK, so the Go writers keep kind to requirement,
--- system_design, or decision.
+-- system_design, or decision. sources names why a decision pin exists,
+-- comma-separated: text, plan, scope, or design:<id>. A document pin has none.
 CREATE ROWSTORE TABLE IF NOT EXISTS task_stale_context_pins (
  workspace_id VARCHAR(255) NOT NULL,
  task_id VARCHAR(255) NOT NULL,
@@ -14,6 +15,7 @@ CREATE ROWSTORE TABLE IF NOT EXISTS task_stale_context_pins (
  version INT NOT NULL DEFAULT 0,
  retired BOOLEAN NOT NULL DEFAULT false,
  resolved_id VARCHAR(255) NOT NULL DEFAULT '',
+ sources LONGTEXT NOT NULL DEFAULT '',
  pinned_at DATETIME(6) NOT NULL,
  PRIMARY KEY (workspace_id, task_id, kind, subject_id),
  KEY task_stale_context_pins_subject (workspace_id, kind, subject_id),

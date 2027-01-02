@@ -143,28 +143,50 @@ func (m *memory) applyStaleContextEventLocked(event core.Event) {
 			existing[pin.Key()] = pin
 		}
 	}
-	added := []core.StaleContextPin{}
 	if effect.Add != nil {
-		added = append(added, *effect.Add)
+		MergeStaleContextPins(existing, []core.StaleContextPin{*effect.Add})
 	}
-	text := ""
-	switch {
-	case effect.Body:
-		text = task.Body
-	case effect.PlanVersion > 0:
-		for _, spec := range m.specs[task.ID] {
-			if spec.Version == effect.PlanVersion {
-				text = spec.Content
+	if effect.SyncDecisions {
+		m.syncStaleDecisionPinsLocked(task, existing)
+	}
+}
+
+// syncStaleDecisionPinsLocked recomputes the decisions the task relies on and
+// their sources, and adds, updates, or drops decision pins to match.
+func (m *memory) syncStaleDecisionPinsLocked(task core.Task, existing map[core.StaleContextPinKey]core.StaleContextPin) {
+	workspace := task.Workspace
+	in := StaleDecisionInputs{Repository: task.Repo, Text: task.Title + "\n" + task.Body, Designs: map[string]string{}}
+	latest := 0
+	for _, spec := range m.specs[task.ID] {
+		if spec.Version > latest {
+			latest, in.Plan = spec.Version, spec.Content
+		}
+	}
+	pins := make([]core.StaleContextPin, 0, len(existing))
+	for _, pin := range existing {
+		pins = append(pins, pin)
+		switch pin.Kind {
+		case core.StaleContextRequirement:
+			in.RequirementIDs = append(in.RequirementIDs, pin.ID)
+		case core.StaleContextSystemDesign:
+			versions := m.systemDesignVersions[memoryScopedKey{workspace: workspace, id: pin.ID}]
+			if pin.Version >= 1 && pin.Version <= len(versions) {
+				in.Designs[pin.ID] = versions[pin.Version-1].Content
 			}
 		}
-	case effect.DesignID != "":
-		versions := m.systemDesignVersions[memoryScopedKey{workspace: workspace, id: effect.DesignID}]
-		if effect.DesignVersion <= len(versions) {
-			text = versions[effect.DesignVersion-1].Content
+	}
+	for key, decision := range m.decisions {
+		if key.workspace == workspace && decision.IsActive() {
+			in.Active = append(in.Active, decision)
 		}
 	}
-	decisions, _ := StaleContextDecisionPins(text, m.staleDecisionLookupLocked(workspace))
-	MergeStaleContextPins(existing, append(added, decisions...))
+	upserts, deletes, _ := SyncStaleDecisionPins(pins, StaleDecisionSources(in), m.staleDecisionLookupLocked(workspace))
+	for _, id := range deletes {
+		delete(existing, core.StaleContextPinKey{Kind: core.StaleContextDecision, ID: id})
+	}
+	for _, pin := range upserts {
+		existing[pin.Key()] = pin
+	}
 }
 
 // staleContextClaimRefusalLocked refuses a first delivery claim of a stale

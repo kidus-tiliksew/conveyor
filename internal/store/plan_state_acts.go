@@ -31,9 +31,15 @@ type PlanActs struct {
 // already loaded them, with the predicates the two acts apply, so the read
 // makes no store call of its own (component-plan-state invariant 6).
 func PlanActsFor(task core.Task, orders []core.WorkOrder) PlanActs {
+	return PlanActsForStale(task, orders, false)
+}
+
+// PlanActsForStale is PlanActsFor for a task whose stale flag the read already
+// holds, so the attach act matches what the attach route accepts.
+func PlanActsForStale(task core.Task, orders []core.WorkOrder, stale bool) PlanActs {
 	_, needed := PlanPlanStateChange(task, orders, core.PlanNeeded)
 	_, notRequired := PlanPlanStateChange(task, orders, core.PlanNotRequired)
-	_, attach := PlanAttachPlan(task, orders)
+	_, attach := PlanAttachStalePlan(task, orders, stale)
 	return PlanActs{SetNeeded: needed == nil, SetNotRequired: notRequired == nil, Attach: attach == nil}
 }
 

@@ -372,12 +372,42 @@ func (w *decisionWorld) deniedClaims(t *testing.T) {
 
 func (w *decisionWorld) pendingUntilMerge(t *testing.T) {
 	prior := w.initialDecision(t, "Cache in memory.")
+	// Two open tasks rely on the prior decision: one cites it, and one only
+	// serves the requirement it governs. A merged factory successor marks both
+	// stale, and nothing before the merge does.
+	citing, scoped := fixtureTaskID(), fixtureTaskID()
+	for _, id := range []string{citing, scoped} {
+		observer := core.Task{ID: id, Workspace: w.x.Workspace, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+			State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+		if id == citing {
+			observer.Body = "Follow " + prior.ID + "."
+		}
+		requireOK(t, w.st.CreateTask(w.ctx, observer))
+	}
+	_, err := w.st.UpdateTaskContext(w.ctx, scoped, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: []string{w.requirement}}})
+	requireOK(t, err)
+	staleOn := func(label, id, successor string) bool {
+		t.Helper()
+		found, err := w.st.StaleContextForTasks(w.ctx, []string{id})
+		requireOK(t, err)
+		for _, change := range found[id].Changes {
+			if change.ID == prior.ID && change.SupersededBy == successor && change.Reason == core.StaleContextReasonSuperseded {
+				return true
+			}
+		}
+		return false
+	}
 	replacement := w.decision("Cache on disk.")
 	replacement.Supersedes = prior.ID
 	_, request := w.claim(t, core.StageImplement)
 	request.Decision = replacement
 	recorded, err := w.st.RecordTaskDecision(w.allowed, request)
 	requireOK(t, err)
+	for _, id := range []string{citing, scoped} {
+		if staleOn("before the merge", id, recorded.ID) {
+			t.Fatalf("task %s is stale on a pending factory decision", id)
+		}
+	}
 	retried, err := w.st.RecordTaskDecision(w.allowed, request)
 	requireOK(t, err)
 	if retried.ID != recorded.ID {
@@ -427,6 +457,11 @@ func (w *decisionWorld) pendingUntilMerge(t *testing.T) {
 		t.Fatalf("replaced=%+v active=%+v", replaced, active)
 	}
 	w.requireEvents(t, active.ID, store.DecisionActivatedEvent, 1)
+	for _, id := range []string{citing, scoped} {
+		if !staleOn("after the merge", id, active.ID) {
+			t.Fatalf("task %s is not stale after the factory successor merged", id)
+		}
+	}
 	if err = w.perform(w.allowed, request.TaskID, core.TaskMergeConfirm); err == nil {
 		t.Fatal("a merged task merged again")
 	}

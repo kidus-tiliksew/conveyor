@@ -59,7 +59,7 @@ func (s *Server) taskResponse(w http.ResponseWriter, r *http.Request, task core.
 		Risk                *core.TaskRisk          `json:"risk,omitempty"`
 		StaleContext        *core.StaleContext      `json:"stale_context,omitempty"`
 		StaleContextAtClaim *core.StaleContextClaim `json:"stale_context_at_claim,omitempty"`
-	}{Task: task, NextAction: action, PlanActs: store.PlanActsFor(task, orders), Risk: risk, StaleContext: stale, StaleContextAtClaim: staleAtClaim}
+	}{Task: task, NextAction: action, PlanActs: store.PlanActsForStale(task, orders, stale != nil), Risk: risk, StaleContext: stale, StaleContextAtClaim: staleAtClaim}
 	if err := s.nameTaskCrates(r.Context(), &response); err != nil {
 		writeStoreFailure(w, r, err)
 		return nil, false
