@@ -32,10 +32,19 @@ export function taskHistoryQueryKey(workspace: string, taskId: string, selection
 /**
  * The workspace's decision list, the one read behind the Decisions surface,
  * each decision page, and the System Design attention surface's proposed
- * decisions (component-web-decision-surfaces).
+ * decisions (component-web-decision-surfaces). With a task ID it names the
+ * list of that task's decisions alone. That key starts with the workspace
+ * key, so refreshing or invalidating the workspace key reaches it too.
  */
-export function decisionsQueryKey(workspace: string) {
-  return ['decisions', workspace] as const
+export function decisionsQueryKey(workspace: string): readonly ['decisions', string]
+export function decisionsQueryKey(
+  workspace: string,
+  originTaskId: string,
+): readonly ['decisions', string, 'origin-task', string]
+export function decisionsQueryKey(workspace: string, originTaskId?: string) {
+  return originTaskId === undefined
+    ? (['decisions', workspace] as const)
+    : (['decisions', workspace, 'origin-task', originTaskId] as const)
 }
 
 /**

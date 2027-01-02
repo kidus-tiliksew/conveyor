@@ -30,6 +30,15 @@ func (q PageQuery) Validate() error {
 	return nil
 }
 
+// DecisionPageFilter narrows a decision page. The zero value selects every
+// decision of the workspace, so a new field must keep its zero value neutral.
+type DecisionPageFilter struct {
+	// OriginTaskID, when not empty, selects only the decisions that this task
+	// recorded. A task page reads its own decisions this way instead of
+	// loading the whole workspace list.
+	OriginTaskID string
+}
+
 // JobPage is one page of a task's jobs in ListJobs order. Total counts every
 // job of the task, so a page past the end still states it.
 type JobPage struct {

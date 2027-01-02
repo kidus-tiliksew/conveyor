@@ -916,9 +916,95 @@ func (st *corpusDesignPageStore) ListSystemDesignVersionPage(ctx context.Context
 	return corpusFixturePage(st.versions, page, st.err)
 }
 
-func (st *corpusDesignPageStore) ListDecisionPage(_ context.Context, page store.PageQuery) ([]core.Decision, int, error) {
-	st.calls = append(st.calls, corpusPageCall("ListDecisionPage", "all", page))
+func (st *corpusDesignPageStore) ListDecisionPage(_ context.Context, page store.PageQuery, filter store.DecisionPageFilter) ([]core.Decision, int, error) {
+	scope := "all"
+	if filter.OriginTaskID != "" {
+		scope = "task:" + filter.OriginTaskID
+	}
+	st.calls = append(st.calls, corpusPageCall("ListDecisionPage", scope, page))
 	return corpusFixturePage(st.decisions, page, st.err)
+}
+
+// TestDecisionListOriginTaskFilter covers the origin_task_id parameter of the
+// decision list. The route passes the trimmed task ID to the store, counts only
+// that task's decisions in X-Conveyor-Total, and refuses a repeated or blank
+// value before any store read. Without the parameter it still serves every
+// decision of the workspace.
+func TestDecisionListOriginTaskFilter(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "decision-filter-operator", Role: core.ActorHuman}), "demo")
+	for _, decision := range []core.Decision{
+		{ID: "DEC-1", Origin: core.DecisionOriginOperator},
+		{ID: "DEC-2", Origin: core.DecisionOriginImplementation, OriginTaskID: "task-a"},
+		{ID: "DEC-3", Origin: core.DecisionOriginImplementation, OriginTaskID: "task-b"},
+		{ID: "DEC-10", Origin: core.DecisionOriginImplementation, OriginTaskID: "task-a"},
+		{ID: "DEC-4", Origin: core.DecisionOriginImplementation, OriginTaskID: "task-a"},
+	} {
+		decision.Statement, decision.Context, decision.AlternativesRejected = "Filter "+decision.ID+".", "Fixture.", "None."
+		if _, err := st.ProposeDecision(ctx, decision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorder := &decisionFilterRecorder{Store: st}
+	server := NewServer(recorder)
+	server.Workspace, server.BearerToken = "demo", "token"
+	for _, c := range []struct {
+		name   string
+		query  string
+		status int
+		ids    []string
+		paging []string
+		calls  []string
+	}{
+		{name: "unfiltered", status: http.StatusOK, ids: []string{"DEC-1", "DEC-2", "DEC-3", "DEC-4", "DEC-10"}, paging: []string{"5", "100", "0"}, calls: []string{"ListDecisionPage all 100 0"}},
+		{name: "one task", query: "origin_task_id=task-a", status: http.StatusOK, ids: []string{"DEC-2", "DEC-4", "DEC-10"}, paging: []string{"3", "100", "0"}, calls: []string{"ListDecisionPage task:task-a 100 0"}},
+		{name: "one task paged", query: "origin_task_id=task-a&limit=2&offset=1", status: http.StatusOK, ids: []string{"DEC-4", "DEC-10"}, paging: []string{"3", "2", "1"}, calls: []string{"ListDecisionPage task:task-a 2 1"}},
+		{name: "trimmed", query: "origin_task_id=%20task-b%20", status: http.StatusOK, ids: []string{"DEC-3"}, paging: []string{"1", "100", "0"}, calls: []string{"ListDecisionPage task:task-b 100 0"}},
+		{name: "no decisions", query: "origin_task_id=task-absent", status: http.StatusOK, ids: []string{}, paging: []string{"0", "100", "0"}, calls: []string{"ListDecisionPage task:task-absent 100 0"}},
+		{name: "repeated", query: "origin_task_id=task-a&origin_task_id=task-b", status: http.StatusBadRequest},
+		{name: "empty", query: "origin_task_id=", status: http.StatusBadRequest},
+		{name: "blank", query: "origin_task_id=%20%20", status: http.StatusBadRequest},
+	} {
+		recorder.calls = nil
+		response := corpusPageGet(server, "/v1/decisions", c.query, "token")
+		if response.Code != c.status {
+			t.Fatalf("%s: status %d, want %d: %s", c.name, response.Code, c.status, response.Body)
+		}
+		if c.status != http.StatusOK {
+			if len(recorder.calls) != 0 {
+				t.Fatalf("%s: refused request read the store: %v", c.name, recorder.calls)
+			}
+			continue
+		}
+		var rows []core.Decision
+		if err := json.Unmarshal(response.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("%s: body %s: %v", c.name, response.Body, err)
+		}
+		ids := make([]string, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		paging := []string{response.Header().Get("X-Conveyor-Total"), response.Header().Get("X-Conveyor-Limit"), response.Header().Get("X-Conveyor-Offset")}
+		if !slices.Equal(ids, c.ids) || !slices.Equal(paging, c.paging) || !slices.Equal(recorder.calls, c.calls) {
+			t.Fatalf("%s: rows %v paging %v calls %v, want %v %v %v", c.name, ids, paging, recorder.calls, c.ids, c.paging, c.calls)
+		}
+	}
+}
+
+// decisionFilterRecorder records each decision page read, with its filter,
+// and answers it from the store beneath.
+type decisionFilterRecorder struct {
+	store.Store
+	calls []string
+}
+
+func (st *decisionFilterRecorder) ListDecisionPage(ctx context.Context, page store.PageQuery, filter store.DecisionPageFilter) ([]core.Decision, int, error) {
+	scope := "all"
+	if filter.OriginTaskID != "" {
+		scope = "task:" + filter.OriginTaskID
+	}
+	st.calls = append(st.calls, corpusPageCall("ListDecisionPage", scope, page))
+	return st.Store.ListDecisionPage(ctx, page, filter)
 }
 
 func TestDesignAndDecisionArrayPages(t *testing.T) {

@@ -489,7 +489,10 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 		},
 	}.run(t, ctx, away)
 	corpusWindowRead[core.Decision]{name: "decisions", limit: 40, key: func(row core.Decision) string { return row.ID }, want: decisionIDs, away: []string{"DEC-1", "DEC-101"},
-		page: st.ListDecisionPage, whole: st.ListDecisions,
+		page: func(ctx context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+			return st.ListDecisionPage(ctx, page, store.DecisionPageFilter{})
+		},
+		whole: st.ListDecisions,
 		// SingleStore's unpaged read loads no supersession record. The next
 		// case compares the records.
 		strip: func(row core.Decision) core.Decision { row.Sweep = core.DecisionSupersessionSweep{}; return row },
@@ -526,7 +529,7 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 				"system_design design-window-b open"},
 		}
 		for offset := 0; offset < decisions; offset += 40 {
-			rows, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 40, Offset: offset})
+			rows, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 40, Offset: offset}, store.DecisionPageFilter{})
 			requireOK(t, err)
 			for _, row := range rows {
 				if got := statuses(row.Sweep); !slices.Equal(got, want[row.ID]) || row.Sweep.Clean != (want[row.ID] == nil) {
@@ -539,14 +542,106 @@ func runCorpusWindow(t *testing.T, x Fixture) {
 				}
 			}
 		}
-		rows, _, err := st.ListDecisionPage(away, store.PageQuery{Limit: 1, Offset: 1})
+		rows, _, err := st.ListDecisionPage(away, store.PageQuery{Limit: 1, Offset: 1}, store.DecisionPageFilter{})
 		requireOK(t, err)
 		if got := statuses(rows[0].Sweep); !slices.Equal(got, []string{"requirement req-window-a open", "system_design design-window-a open"}) {
 			t.Fatalf("second workspace records = %v", got)
 		}
 	})
 
+	t.Run("decisions by origin task", func(t *testing.T) { runCorpusWindowDecisionOrigin(t, x, away) })
 	t.Run("drift of one page", func(t *testing.T) { runCorpusWindowDrift(t, x, away) })
+}
+
+// runCorpusWindowDecisionOrigin pins the origin task filter of the decision
+// page. It runs after the 101 operator decisions exist, so the filter must
+// pick the few task decisions out of a list longer than one page. Each
+// backend keeps the unfiltered order, counts only the matching decisions,
+// and stays in its workspace even where another workspace holds a decision
+// that names the same task ID.
+func runCorpusWindowDecisionOrigin(t *testing.T, x Fixture, away context.Context) {
+	st, ctx := x.Backend, x.Context
+	recorder, other, silent := newAggregateTask(t, x), newAggregateTask(t, x), newAggregateTask(t, x)
+	record := func(ctx context.Context, id, taskID string, confirm bool) {
+		t.Helper()
+		_, err := st.ProposeDecision(ctx, core.Decision{ID: id, Statement: "Origin " + id + ".", Context: "Origin fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginImplementation, OriginTaskID: taskID})
+		requireOK(t, err)
+		if confirm {
+			_, err = st.ConfirmDecision(ctx, id)
+			requireOK(t, err)
+		}
+	}
+	// DEC-110 sorts after DEC-102 by number even though it sorts first as
+	// text, so the filtered page keeps the numeric order.
+	record(ctx, "DEC-110", recorder.ID, false)
+	record(ctx, "DEC-102", recorder.ID, true)
+	record(ctx, "DEC-105", other.ID, true)
+	record(ctx, "DEC-103", recorder.ID, false)
+	_, err := st.DismissDecision(ctx, "DEC-103")
+	requireOK(t, err)
+	record(away, "DEC-104", recorder.ID, true)
+
+	ids := func(rows []core.Decision) []string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.ID
+		}
+		return out
+	}
+	byRecorder := store.DecisionPageFilter{OriginTaskID: recorder.ID}
+	for _, c := range []struct {
+		name   string
+		ctx    context.Context
+		filter store.DecisionPageFilter
+		page   store.PageQuery
+		want   []string
+		total  int
+	}{
+		{name: "whole list", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 200}, want: []string{"DEC-102", "DEC-103", "DEC-110"}, total: 3},
+		{name: "first window", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2}, want: []string{"DEC-102", "DEC-103"}, total: 3},
+		{name: "second window", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2, Offset: 2}, want: []string{"DEC-110"}, total: 3},
+		{name: "past the end", ctx: ctx, filter: byRecorder, page: store.PageQuery{Limit: 2, Offset: 3}, want: []string{}, total: 3},
+		{name: "another task", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: other.ID}, page: store.PageQuery{Limit: 200}, want: []string{"DEC-105"}, total: 1},
+		{name: "task without decisions", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: silent.ID}, page: store.PageQuery{Limit: 200}, want: []string{}, total: 0},
+		{name: "unknown task", ctx: ctx, filter: store.DecisionPageFilter{OriginTaskID: "task-absent"}, page: store.PageQuery{Limit: 200}, want: []string{}, total: 0},
+		{name: "second workspace", ctx: away, filter: byRecorder, page: store.PageQuery{Limit: 200}, want: []string{"DEC-104"}, total: 1},
+	} {
+		rows, total, err := st.ListDecisionPage(c.ctx, c.page, c.filter)
+		requireOK(t, err)
+		if got := ids(rows); rows == nil || !slices.Equal(got, c.want) || total != c.total {
+			t.Fatalf("%s: rows %v of %d, want %v of %d", c.name, got, total, c.want, c.total)
+		}
+	}
+
+	// A filtered row is the same record that the unfiltered page serves,
+	// supersession records included.
+	filtered, _, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 200}, byRecorder)
+	requireOK(t, err)
+	for _, row := range filtered {
+		if row.OriginTaskID != recorder.ID || row.Origin != core.DecisionOriginImplementation {
+			t.Fatalf("%s: origin %s task %q, want implementation by %s", row.ID, row.Origin, row.OriginTaskID, recorder.ID)
+		}
+		single, err := st.GetDecision(ctx, row.ID)
+		requireOK(t, err)
+		if !reflect.DeepEqual(row, single) {
+			t.Fatalf("%s: filtered page row %+v, single read %+v", row.ID, row, single)
+		}
+	}
+
+	// The zero filter still serves every decision of the workspace.
+	_, total, err := st.ListDecisionPage(ctx, store.PageQuery{Limit: 1}, store.DecisionPageFilter{})
+	requireOK(t, err)
+	if total != 105 {
+		t.Fatalf("unfiltered total = %d, want 105", total)
+	}
+	if _, total, err = st.ListDecisionPage(away, store.PageQuery{Limit: 1}, store.DecisionPageFilter{}); err != nil || total != 3 {
+		t.Fatalf("second workspace unfiltered total = %d, err %v, want 3", total, err)
+	}
+	for _, page := range []store.PageQuery{{Limit: 0}, {Limit: 1, Offset: -1}} {
+		if rows, total, err := st.ListDecisionPage(ctx, page, byRecorder); err == nil || rows != nil || total != 0 {
+			t.Fatalf("page %+v: rows %v of %d, err %v, want a refusal", page, ids(rows), total, err)
+		}
+	}
 }
 
 // runCorpusWindowDrift pins the drift reads that a requirement page and a
