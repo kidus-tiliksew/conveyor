@@ -30,6 +30,17 @@ func TestRiskSummaryLine(t *testing.T) {
 	if got, want := riskSummaryLine(short), "Risk tier: high from reviewer (mode enforce): merge gate; needs 2 agent reviews and 2 human approvals; 1 approvals recorded; 1 more needed, including a trusted author's"; got != want {
 		t.Fatalf("line=%q\nwant %q", got, want)
 	}
+	// The tier's verification scope is stated in effect under enforce and as
+	// a would-be scope under record.
+	scoped := &core.TaskRisk{Mode: riskpolicy.ModeEnforce, Tier: riskpolicy.TierHigh, Source: core.RiskSourcePathRule, Reason: "billing", RequiredAgentReviews: 2, RequiredHumanApprovals: 0,
+		RequiredVerificationScope: riskpolicy.ScopeFull, CalculatedVerificationScope: riskpolicy.ScopeFull}
+	if got := riskSummaryLine(scoped); !strings.HasSuffix(got, "; verification scope full") {
+		t.Fatalf("enforce scope line=%q", got)
+	}
+	scoped.Mode, scoped.RequiredVerificationScope = riskpolicy.ModeRecord, ""
+	if got := riskSummaryLine(scoped); !strings.HasSuffix(got, "; verification scope full if enforced") {
+		t.Fatalf("record scope line=%q", got)
+	}
 }
 
 // TestRiskAgentSourceAndOrders: conveyor task show labels a risk agent rating

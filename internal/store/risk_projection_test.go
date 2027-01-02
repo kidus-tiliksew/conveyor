@@ -128,3 +128,37 @@ func TestPrepareRiskRaiseIsStrict(t *testing.T) {
 		t.Fatalf("raise=%+v err=%v", raised, err)
 	}
 }
+
+// The task risk read names the verification scope the highest rating's tier
+// asks for. Only enforce puts it in effect, and a later rise only widens it.
+func TestProjectTaskRiskVerificationScope(t *testing.T) {
+	tiers := riskpolicy.DefaultTable()
+	tiers.Low.VerificationScope, tiers.High.VerificationScope = riskpolicy.ScopeNarrow, riskpolicy.ScopeFull
+	enforce := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: tiers}
+	record := riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tiers}
+	low := []core.RiskRating{{Seq: 1, Source: core.RiskSourcePathRule, Tier: riskpolicy.TierLow, HeadSHA: "h1"}}
+	medium := append(append([]core.RiskRating{}, low...), core.RiskRating{Seq: 2, Source: core.RiskSourceReviewer, Tier: riskpolicy.TierMedium, HeadSHA: "h1"})
+	high := append(append([]core.RiskRating{}, medium...), core.RiskRating{Seq: 3, Source: core.RiskSourcePathRule, Tier: riskpolicy.TierHigh, HeadSHA: "h2"})
+	for _, tc := range []struct {
+		name       string
+		policy     riskpolicy.Policy
+		ratings    []core.RiskRating
+		required   riskpolicy.VerificationScope
+		calculated riskpolicy.VerificationScope
+	}{
+		{"enforce low", enforce, low, riskpolicy.ScopeNarrow, riskpolicy.ScopeNarrow},
+		{"enforce medium keeps the lower scope", enforce, medium, riskpolicy.ScopeNarrow, riskpolicy.ScopeNarrow},
+		{"enforce high widens", enforce, high, riskpolicy.ScopeFull, riskpolicy.ScopeFull},
+		{"record only calculates", record, high, "", riskpolicy.ScopeFull},
+	} {
+		task := core.Task{ID: "risk-scope", SetupContract: config.PolicyContract{Risk: &tc.policy}}
+		got := ProjectTaskRisk(task, tc.ratings, 1)
+		if got.RequiredVerificationScope != tc.required || got.CalculatedVerificationScope != tc.calculated {
+			t.Fatalf("%s: required %q calculated %q, want %q %q", tc.name, got.RequiredVerificationScope, got.CalculatedVerificationScope, tc.required, tc.calculated)
+		}
+	}
+	legacy := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
+	if got := ProjectTaskRisk(core.Task{ID: "legacy", SetupContract: config.PolicyContract{Risk: &legacy}}, high, 1); got.RequiredVerificationScope != "" || got.CalculatedVerificationScope != "" {
+		t.Fatalf("a table without scopes gained one: %+v", got)
+	}
+}

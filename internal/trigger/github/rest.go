@@ -1278,16 +1278,28 @@ func (c *restClient) readComparedFiles(ctx context.Context, repo, baseSHA, headS
 	if len(*comparison.Files) >= compareFileLimit {
 		return nil, false, nil
 	}
-	files = make(map[string]comparedFile, len(*comparison.Files))
-	for _, file := range *comparison.Files {
+	files, err = indexComparedFiles(*comparison.Files)
+	if err != nil {
+		return nil, false, fmt.Errorf("compare head %s: %w", headSHA, err)
+	}
+	return files, true, nil
+}
+
+// indexComparedFiles checks every changed file of one comparison and indexes
+// it by name. A repeated or unsafe name, a rename without its old name, or a
+// count left out is an error, because a reader that guessed could hide a
+// change.
+func indexComparedFiles(list []comparedFile) (map[string]comparedFile, error) {
+	files := make(map[string]comparedFile, len(list))
+	for _, file := range list {
 		_, repeated := files[file.Filename]
 		if repeated || !repositoryPath(file.Filename) || (file.PreviousFilename != "" && !repositoryPath(file.PreviousFilename)) ||
 			(file.Status == "renamed" && file.PreviousFilename == "") || file.Additions == nil || file.Deletions == nil || file.Changes == nil {
-			return nil, false, fmt.Errorf("compare head %s: %w", headSHA, forgeResponseError("malformed or repeated changed file"))
+			return nil, forgeResponseError("malformed or repeated changed file")
 		}
 		files[file.Filename] = file
 	}
-	return files, true, nil
+	return files, nil
 }
 
 // repositoryPath reports whether name is a clean repository-relative path.

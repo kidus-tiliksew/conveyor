@@ -8098,6 +8098,7 @@ const recordedRisk: NonNullable<ActivityItem['risk']> = {
   required_human_approvals: 0,
   calculated_agent_reviews: 2,
   calculated_human_approvals: 1,
+  calculated_verification_scope: 'full',
   recorded_approvals: 0,
   author_approval_needed: false,
   ratings: [],
@@ -8118,7 +8119,7 @@ test('task facts and review seats show the recorded risk tier', async ({ page })
   await expect(fact.locator('[data-task-risk-details]')).toHaveCount(0)
   const chip = fact.getByRole('button')
   await expect(chip).toHaveAccessibleName(
-    `Risk tier Medium. From a reviewer. Recorded only. ${recordedRisk.reason} Needs 2 agent reviews and no human approval.`,
+    `Risk tier Medium. From a reviewer. Recorded only. ${recordedRisk.reason} Needs 2 agent reviews and no human approval. Full verification if enforced.`,
   )
   await chip.hover()
   const details = fact.locator('[data-task-risk-details]')
@@ -8127,9 +8128,12 @@ test('task facts and review seats show the recorded risk tier', async ({ page })
     'From a reviewer\nRecorded only',
     recordedRisk.reason ?? '',
     'Needs 2 agent reviews and no human approval',
+    'Full verification if enforced',
   ])
   await expect(details.locator('[data-task-risk-reason]')).toHaveText(recordedRisk.reason ?? '')
   await expect(details.locator('[data-task-risk-needs]')).toHaveText('Needs 2 agent reviews and no human approval')
+  // Record shows the tier's scope as what enforce would ask for.
+  await expect(details.locator('[data-task-risk-scope]')).toHaveText('Full verification if enforced')
   await expect(details.locator('[data-task-risk-approvals]')).toHaveCount(0)
   await page.mouse.move(0, 0)
   await expect(details).toHaveCount(0)
@@ -8143,6 +8147,40 @@ test('task facts and review seats show the recorded risk tier', async ({ page })
     'title',
     'The verdict transaction gains a write on every store.',
   )
+})
+
+// The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to capture the
+// risk tier details with the tier's verification scope at 375 and 1280 px.
+// CI leaves it unset, so the test skips.
+test('visual check: risk tier details show the verification scope', async ({ page }) => {
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!shots, 'set CONVEYOR_SCREENSHOT_DIR to capture the visual check')
+  const taskId = 'risk-scope-shot'
+  const enforced = {
+    ...recordedRisk,
+    mode: 'enforce' as const,
+    tier: 'high' as const,
+    required_verification_scope: 'full' as const,
+  }
+  let current: NonNullable<ActivityItem['risk']> = enforced
+  await page.route(`**/v1/tasks/${taskId}/activity*`, (route) =>
+    route.fulfill({ json: riskPanelItem(taskId, current) }),
+  )
+  for (const [name, risk] of [
+    ['enforce', enforced],
+    ['record', recordedRisk],
+  ] as const) {
+    current = risk
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(`/w/demo/tasks/${taskId}/full`)
+      const fact = page.locator('[data-task-risk]')
+      await fact.getByRole('button').hover()
+      await expect(fact.locator('[data-task-risk-scope]')).toBeVisible()
+      await page.evaluate(() => document.fonts.ready)
+      await page.screenshot({ path: `${shots}/task-risk-scope-${name}-${width}.png` })
+    }
+  }
 })
 
 // The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory

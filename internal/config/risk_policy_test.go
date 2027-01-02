@@ -462,3 +462,60 @@ func TestStoredRiskPolicyWithoutModeIsNotRewritten(t *testing.T) {
 		})
 	}
 }
+
+// A tier's verification scope survives the workspace document, its save, the
+// freeze into a task contract, and the stored contract. A table that narrows
+// the scope at a higher tier, or names an unknown scope, is refused.
+func TestRiskPolicyVerificationScopeRoundTrip(t *testing.T) {
+	parse := func(t *testing.T, risk string) (*Config, error) {
+		t.Helper()
+		cfg, err := normalizeDeployment(validConfig(), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		document, err := yaml.Marshal(cfg.PolicyDocument())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ParseWorkspaceDocument(append(document, []byte(risk)...), validConfig(), "risk")
+	}
+	parsed, err := parse(t, "risk_policy:\n  mode: enforce\n  tiers:\n    low: {agent_reviews: 1, human_approvals: 0, verification_scope: narrow}\n    medium: {agent_reviews: 1, human_approvals: 1}\n    high: {agent_reviews: 2, human_approvals: 2, verification_scope: full}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := parsed.RiskPolicyValue()
+	if err != nil || policy.Tiers.Low.VerificationScope != riskpolicy.ScopeNarrow || policy.Tiers.Medium.VerificationScope != "" || policy.Tiers.High.VerificationScope != riskpolicy.ScopeFull {
+		t.Fatalf("parsed policy=%+v err=%v", policy, err)
+	}
+	stored, err := MarshalPolicyDocument(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reparsed, err := ParseWorkspaceDocument(stored, validConfig(), "stored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := reparsed.RiskPolicyValue(); again == nil || *again != *policy {
+		t.Fatalf("stored policy reparsed as %+v, want %+v", again, policy)
+	}
+	frozen := reparsed.FreezePolicy()
+	data, err := json.Marshal(frozen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored PolicyContract
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Risk == nil || *restored.Risk != *policy {
+		t.Fatalf("frozen contract restored %+v, want %+v", restored.Risk, policy)
+	}
+	for name, risk := range map[string]string{
+		"narrower higher tier": "risk_policy:\n  mode: enforce\n  tiers:\n    low: {agent_reviews: 1, human_approvals: 0, verification_scope: full}\n    medium: {agent_reviews: 1, human_approvals: 1, verification_scope: standard}\n    high: {agent_reviews: 2, human_approvals: 2}\n",
+		"unknown scope":        "risk_policy:\n  mode: enforce\n  tiers:\n    low: {agent_reviews: 1, human_approvals: 0, verification_scope: wide}\n    medium: {agent_reviews: 1, human_approvals: 1}\n    high: {agent_reviews: 2, human_approvals: 2}\n",
+	} {
+		if _, err := parse(t, risk); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+}

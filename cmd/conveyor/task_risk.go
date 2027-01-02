@@ -38,6 +38,14 @@ func riskSummaryLine(risk *core.TaskRisk) string {
 	if risk.Mode == riskpolicy.ModeEnforce && risk.AuthorWaiverNeeded {
 		counts += "; a non-author must waive the trusted author's approval"
 	}
+	// The tier's verification scope is in effect only under enforce. Record
+	// shows the scope the tier would ask for.
+	switch {
+	case risk.RequiredVerificationScope != "":
+		counts += fmt.Sprintf("; verification scope %s", risk.RequiredVerificationScope)
+	case risk.CalculatedVerificationScope != "":
+		counts += fmt.Sprintf("; verification scope %s if enforced", risk.CalculatedVerificationScope)
+	}
 	if risk.Tier == "" {
 		return fmt.Sprintf("Risk tier: not rated yet (mode %s); %s", risk.Mode, counts)
 	}

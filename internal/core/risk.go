@@ -371,8 +371,14 @@ type TaskRisk struct {
 	RequiredHumanApprovals   int             `json:"required_human_approvals"`
 	CalculatedAgentReviews   int             `json:"calculated_agent_reviews"`
 	CalculatedHumanApprovals int             `json:"calculated_human_approvals"`
-	RecordedApprovals        int             `json:"recorded_approvals"`
-	AuthorApprovalNeeded     bool            `json:"author_approval_needed"`
+	// RequiredVerificationScope is the verification scope the tier puts in
+	// effect, set only under enforce, and CalculatedVerificationScope is the
+	// scope the tier asks for in any rating mode. Both are empty when the
+	// frozen tier table states no scope.
+	RequiredVerificationScope   riskpolicy.VerificationScope `json:"required_verification_scope,omitempty"`
+	CalculatedVerificationScope riskpolicy.VerificationScope `json:"calculated_verification_scope,omitempty"`
+	RecordedApprovals           int                          `json:"recorded_approvals"`
+	AuthorApprovalNeeded        bool                         `json:"author_approval_needed"`
 	// The approval fields below are set for an enforcing task from its
 	// approvals of the reviewed head (req-risk-based-review REQ-8, REQ-9,
 	// AC-11.1, AC-11.2): the approvals still needed, whether an untrusted

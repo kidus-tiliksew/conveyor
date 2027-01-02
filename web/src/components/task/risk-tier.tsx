@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { RiskRating, RiskSource, RiskTier, TaskRisk } from '../../lib/types'
+import type { RiskRating, RiskSource, RiskTier, TaskRisk, VerificationScope } from '../../lib/types'
 import { Badge } from '../ui/badge'
 import { Disclosure } from '../ui/disclosure'
 
@@ -39,6 +39,21 @@ function count(value: number, singular: string, plural: string): string {
 // effect, the counts that decide the task's review and merge.
 export function riskNeedsText(risk: TaskRisk): string {
   return `Needs ${count(risk.required_agent_reviews, 'agent review', 'agent reviews')} and ${count(risk.required_human_approvals, 'human approval', 'human approvals')}`
+}
+
+const scopeLabels: Record<VerificationScope, string> = { narrow: 'Narrow', standard: 'Standard', full: 'Full' }
+
+// "Full verification" states the scope the tier puts in effect under enforce.
+// Under record it states the scope the tier would ask for. It is null when the
+// tier table states no scope.
+export function riskScopeText(risk: TaskRisk): string | null {
+  if (risk.required_verification_scope) {
+    return `${scopeLabels[risk.required_verification_scope] ?? risk.required_verification_scope} verification`
+  }
+  if (risk.calculated_verification_scope) {
+    return `${scopeLabels[risk.calculated_verification_scope] ?? risk.calculated_verification_scope} verification if enforced`
+  }
+  return null
 }
 
 // "1 of 2 human approvals recorded. 1 more needed, including a trusted
@@ -109,12 +124,21 @@ export function RiskTierValue({ risk }: { risk: TaskRisk }) {
   const source = riskSourceText(risk.source)
   const recorded = risk.mode === 'record' ? 'Recorded only' : undefined
   const needs = riskNeedsText(risk)
+  const scope = riskScopeText(risk)
   const approvals = riskApprovalText(risk)
   return (
     <span className="inline-flex min-w-0" data-task-risk>
       <RiskTierDisclosure
         tier={risk.tier}
-        label={sentences([`Risk tier ${riskTierLabel(risk.tier)}`, source, recorded, risk.reason, needs, approvals])}
+        label={sentences([
+          `Risk tier ${riskTierLabel(risk.tier)}`,
+          source,
+          recorded,
+          risk.reason,
+          needs,
+          scope,
+          approvals,
+        ])}
         content={
           <span className="flex min-w-0 flex-col gap-1" data-task-risk-details>
             {(source || recorded) && (
@@ -131,6 +155,11 @@ export function RiskTierValue({ risk }: { risk: TaskRisk }) {
             <span className="whitespace-normal text-muted" data-task-risk-needs>
               {needs}
             </span>
+            {scope && (
+              <span className="whitespace-normal text-muted" data-task-risk-scope>
+                {scope}
+              </span>
+            )}
             <RiskApprovals risk={risk} />
           </span>
         }

@@ -24,13 +24,20 @@ import (
 // context; otherwise the seat pages both text parts with
 // read_review_material. The comparison and text are read by the review
 // order's reader, never from a later head.
+//
+// RepositoryGuidance is the repository's risk guidance at the subject's base
+// commit, labeled as operator policy, for both subject kinds. HeadFacts holds
+// a head's line count, changed requirements and decisions, and matching
+// approved kits, and is nil for a plan.
 type RiskContract struct {
-	Subject      core.RiskOrderSubject  `json:"subject"`
-	Plan         *core.SpecVersion      `json:"plan,omitempty"`
-	ChangedPaths []string               `json:"changed_paths"`
-	MatchedRules []riskpolicy.RuleMatch `json:"matched_rules"`
-	Mode         riskpolicy.Mode        `json:"mode"`
-	Tiers        riskpolicy.Table       `json:"tiers"`
+	Subject            core.RiskOrderSubject  `json:"subject"`
+	Plan               *core.SpecVersion      `json:"plan,omitempty"`
+	ChangedPaths       []string               `json:"changed_paths"`
+	MatchedRules       []riskpolicy.RuleMatch `json:"matched_rules"`
+	Mode               riskpolicy.Mode        `json:"mode"`
+	Tiers              riskpolicy.Table       `json:"tiers"`
+	RepositoryGuidance RepositoryGuidance     `json:"repository_guidance"`
+	HeadFacts          *HeadRiskFacts         `json:"head_facts,omitempty"`
 }
 
 // ErrRiskOrderSubjectUnavailable refuses a risk order contract whose subject
@@ -79,8 +86,10 @@ func (s *Service) riskSubject(ctx context.Context, task core.Task, order core.Wo
 			return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: plan version %d of task %s is not recorded", ErrRiskOrderSubjectUnavailable, risk.Subject.PlanVersion, task.ID)
 		}
 		contract.Plan = &plan
+		contract.RepositoryGuidance, _ = s.riskEvidence(ctx, task, *risk, &plan)
 		return contract, dispatch.ReviewComparison{}, nil
 	case riskpolicy.RiskSubjectHead:
+		contract.RepositoryGuidance, contract.HeadFacts = s.riskEvidence(ctx, task, *risk, nil)
 		return contract, dispatch.ReviewComparison{Source: dispatch.ReviewComparisonSourceGitHub, BaselineSHA: risk.Subject.BaseSHA, HeadSHA: risk.Subject.HeadSHA, Scope: config.RefreshReviewFull}, nil
 	}
 	return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: risk order %s names no valid subject", ErrRiskOrderSubjectUnavailable, order.ID)

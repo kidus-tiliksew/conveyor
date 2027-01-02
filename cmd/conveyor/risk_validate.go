@@ -115,28 +115,37 @@ func validateLocalRisk(ctx context.Context, input string) (riskValidateReceipt, 
 		return fail(err)
 	}
 	files := strings.Split(string(tracked), "\x00")
+	// Every glob must match a tracked file, because a glob that matches none
+	// is usually a typo that silently protects or excludes nothing.
+	checkGlob := func(path, glob string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		matcher, err := governedpath.Compile(glob)
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			if matcher.Match(file) {
+				return nil
+			}
+		}
+		receipt.Diagnostics = append(receipt.Diagnostics, riskValidateDiagnostic{
+			Path:    path,
+			Message: fmt.Sprintf("matches no tracked file: %s", glob),
+		})
+		return nil
+	}
 	for ruleIndex, rule := range parsed.Rules {
 		for globIndex, glob := range rule.Paths {
-			if err := ctx.Err(); err != nil {
+			if err := checkGlob(fmt.Sprintf("rules[%d].paths[%d]", ruleIndex, globIndex), glob); err != nil {
 				return fail(err)
 			}
-			matcher, err := governedpath.Compile(glob)
-			if err != nil {
-				return fail(err)
-			}
-			matched := false
-			for _, file := range files {
-				if matcher.Match(file) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				receipt.Diagnostics = append(receipt.Diagnostics, riskValidateDiagnostic{
-					Path:    fmt.Sprintf("rules[%d].paths[%d]", ruleIndex, globIndex),
-					Message: fmt.Sprintf("matches no tracked file: %s", glob),
-				})
-			}
+		}
+	}
+	for globIndex, glob := range parsed.GeneratedPaths {
+		if err := checkGlob(fmt.Sprintf("generated_paths[%d]", globIndex), glob); err != nil {
+			return fail(err)
 		}
 	}
 	if len(receipt.Diagnostics) > 0 {

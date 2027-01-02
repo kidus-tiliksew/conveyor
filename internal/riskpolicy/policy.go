@@ -71,12 +71,56 @@ func MaxTier(a, b Tier) Tier {
 	return a
 }
 
-// Requirement is one tier's row: the agent reviews and human approvals it
-// requires (req-risk-based-review REQ-1).
+// VerificationScope is how much of a change verification covers. Scopes
+// order narrow, standard, full. The empty scope states nothing and never
+// narrows another requirement.
+type VerificationScope string
+
+const (
+	ScopeNarrow   VerificationScope = "narrow"
+	ScopeStandard VerificationScope = "standard"
+	ScopeFull     VerificationScope = "full"
+)
+
+// Rank orders scopes: narrow 1, standard 2, full 3. The empty or an unknown
+// scope ranks 0.
+func (s VerificationScope) Rank() int {
+	switch s {
+	case ScopeNarrow:
+		return 1
+	case ScopeStandard:
+		return 2
+	case ScopeFull:
+		return 3
+	}
+	return 0
+}
+
+// Valid reports whether s is one of the three closed scopes.
+func (s VerificationScope) Valid() bool { return s.Rank() > 0 }
+
+// MaxVerificationScope returns the widest of scopes. An empty or unknown
+// scope never wins over a valid one, so an unset contribution cannot narrow
+// what another rule requires. Every consumer that combines scopes, such as
+// target-branch rules with a tier, uses this one ordering.
+func MaxVerificationScope(scopes ...VerificationScope) VerificationScope {
+	var widest VerificationScope
+	for _, scope := range scopes {
+		if scope.Rank() > widest.Rank() {
+			widest = scope
+		}
+	}
+	return widest
+}
+
+// Requirement is one tier's row: the agent reviews, human approvals, and
+// verification scope it requires. An empty VerificationScope states none, so
+// a policy saved before scopes existed keeps its meaning.
 type Requirement struct {
-	AgentReviews    int  `json:"agent_reviews" yaml:"agent_reviews"`
-	HumanApprovals  int  `json:"human_approvals" yaml:"human_approvals"`
-	AutoApprovePlan bool `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
+	AgentReviews      int               `json:"agent_reviews" yaml:"agent_reviews"`
+	HumanApprovals    int               `json:"human_approvals" yaml:"human_approvals"`
+	AutoApprovePlan   bool              `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
+	VerificationScope VerificationScope `json:"verification_scope,omitempty" yaml:"verification_scope,omitempty"`
 }
 
 // Table holds one requirement row per tier.
@@ -122,8 +166,14 @@ func (t Table) Validate() error {
 		if row.HumanApprovals < 0 {
 			return fmt.Errorf("risk_policy.tiers.%s.human_approvals must be zero or more", name)
 		}
+		if row.VerificationScope != "" && !row.VerificationScope.Valid() {
+			return fmt.Errorf("risk_policy.tiers.%s.verification_scope must be narrow, standard, or full", name)
+		}
 		if i == 0 {
 			continue
+		}
+		if row.VerificationScope != "" && row.VerificationScope.Rank() < t.ScopeFor(Tiers[i-1]).Rank() {
+			return fmt.Errorf("risk_policy.tiers.%s.verification_scope must not be narrower than a lower tier's", name)
 		}
 		lower := rows[i-1]
 		if row.AgentReviews < lower.AgentReviews {
@@ -137,6 +187,22 @@ func (t Table) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ScopeFor returns the widest verification scope stated by tier's row or any
+// lower row, so a tier rise never narrows verification even when a higher row
+// leaves its scope unset. An unknown tier reads as high.
+func (t Table) ScopeFor(tier Tier) VerificationScope {
+	rows := []Requirement{t.Low, t.Medium, t.High}
+	rank := tier.Rank()
+	if rank == 0 {
+		rank = TierHigh.Rank()
+	}
+	var scope VerificationScope
+	for _, row := range rows[:rank] {
+		scope = MaxVerificationScope(scope, row.VerificationScope)
+	}
+	return scope
 }
 
 // MaxHumanApprovals returns the largest human approval count in the table.
@@ -187,9 +253,10 @@ type SettingsTable struct {
 
 // SettingsRow is one explicit tier row as written.
 type SettingsRow struct {
-	AgentReviews    *int  `json:"agent_reviews" yaml:"agent_reviews"`
-	HumanApprovals  *int  `json:"human_approvals" yaml:"human_approvals"`
-	AutoApprovePlan *bool `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
+	AgentReviews      *int               `json:"agent_reviews" yaml:"agent_reviews"`
+	HumanApprovals    *int               `json:"human_approvals" yaml:"human_approvals"`
+	AutoApprovePlan   *bool              `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
+	VerificationScope *VerificationScope `json:"verification_scope,omitempty" yaml:"verification_scope,omitempty"`
 }
 
 // Resolve validates the settings and returns the policy they state. Mode off
@@ -226,10 +293,17 @@ func (s Settings) Resolve() (Policy, error) {
 			return Policy{}, fmt.Errorf("risk_policy.tiers.%s.human_approvals is required", entry.tier)
 		}
 		autoApprove := entry.row.AutoApprovePlan != nil && *entry.row.AutoApprovePlan
+		var scope VerificationScope
+		if entry.row.VerificationScope != nil {
+			if scope = *entry.row.VerificationScope; !scope.Valid() {
+				return Policy{}, fmt.Errorf("risk_policy.tiers.%s.verification_scope must be narrow, standard, or full", entry.tier)
+			}
+		}
 		*entry.out = Requirement{
-			AgentReviews:    *entry.row.AgentReviews,
-			HumanApprovals:  *entry.row.HumanApprovals,
-			AutoApprovePlan: autoApprove,
+			AgentReviews:      *entry.row.AgentReviews,
+			HumanApprovals:    *entry.row.HumanApprovals,
+			AutoApprovePlan:   autoApprove,
+			VerificationScope: scope,
 		}
 	}
 	if err := table.Validate(); err != nil {
@@ -247,6 +321,10 @@ func SettingsFor(p Policy) *Settings {
 		if r.AutoApprovePlan {
 			auto := true
 			sr.AutoApprovePlan = &auto
+		}
+		if r.VerificationScope != "" {
+			scope := r.VerificationScope
+			sr.VerificationScope = &scope
 		}
 		return sr
 	}
@@ -280,10 +358,16 @@ func (s *Settings) Clone() *Settings {
 		if r == nil {
 			return nil
 		}
+		var scope *VerificationScope
+		if r.VerificationScope != nil {
+			next := *r.VerificationScope
+			scope = &next
+		}
 		return &SettingsRow{
-			AgentReviews:    cloneInt(r.AgentReviews),
-			HumanApprovals:  cloneInt(r.HumanApprovals),
-			AutoApprovePlan: cloneBool(r.AutoApprovePlan),
+			AgentReviews:      cloneInt(r.AgentReviews),
+			HumanApprovals:    cloneInt(r.HumanApprovals),
+			AutoApprovePlan:   cloneBool(r.AutoApprovePlan),
+			VerificationScope: scope,
 		}
 	}
 	clone.Tiers = &SettingsTable{Low: cloneRow(s.Tiers.Low), Medium: cloneRow(s.Tiers.Medium), High: cloneRow(s.Tiers.High)}

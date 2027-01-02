@@ -22,9 +22,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 )
 
 // ReadyLabel dispatches an issue into the factory (DEC-8).
@@ -1091,7 +1093,7 @@ func compareChangedPaths(ctx context.Context, repo, base, head string, run ghRun
 	if strings.TrimSpace(head) == "" || strings.TrimSpace(base) == "" {
 		return nil, fmt.Errorf("compare head %q: base and head SHA are required", head)
 	}
-	raw, err := run(ctx, "api", "repos/"+repo+"/compare/"+url.PathEscape(base)+"..."+url.PathEscape(head)+"?per_page=100&page=1")
+	raw, err := runCompare(ctx, run, compareEndpoint(repo, base, head))
 	if err != nil {
 		return nil, fmt.Errorf("compare head %s: %w", head, forgeCallError(err))
 	}
@@ -1119,6 +1121,126 @@ func compareChangedPaths(ctx context.Context, repo, base, head string, run ghRun
 		paths = append(paths, name)
 	}
 	return paths, nil
+}
+
+// compareEndpoint is the one comparison request that both the changed-path
+// and the changed-file readers make, so one operation can share its answer.
+func compareEndpoint(repo, base, head string) string {
+	return "repos/" + repo + "/compare/" + url.PathEscape(base) + "..." + url.PathEscape(head) + "?per_page=100&page=1"
+}
+
+type compareCacheKey struct{}
+
+// compareCache keeps the comparison answers of one operation, so reading a
+// commit pair's paths and then its files costs one GitHub request. A commit
+// pair's comparison never changes, and the cache lives only as long as the
+// operation's context.
+type compareCache struct {
+	mu  sync.Mutex
+	raw map[string][]byte
+}
+
+func (c *compareCache) get(endpoint string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	raw, ok := c.raw[endpoint]
+	return raw, ok
+}
+
+func (c *compareCache) put(endpoint string, raw []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.raw[endpoint] = raw
+}
+
+// WithCompareCache returns a context whose comparison reads share one answer
+// per commit pair. A context that already has a cache keeps it.
+func WithCompareCache(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(compareCacheKey{}).(*compareCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, compareCacheKey{}, &compareCache{raw: map[string][]byte{}})
+}
+
+// runCompare makes a comparison request, or answers it from the operation's
+// cache. Only a successful answer is kept.
+func runCompare(ctx context.Context, run ghRunner, endpoint string) ([]byte, error) {
+	cache, _ := ctx.Value(compareCacheKey{}).(*compareCache)
+	if cache != nil {
+		if raw, ok := cache.get(endpoint); ok {
+			return raw, nil
+		}
+	}
+	raw, err := run(ctx, "api", endpoint)
+	if err == nil && cache != nil {
+		cache.put(endpoint, raw)
+	}
+	return raw, err
+}
+
+// CompareChangedFiles reads every changed file of base...head with its old
+// name and line counts, through the endpoint CompareChangedPaths calls. A list
+// that reaches GitHub's file limit, a file without its counts, or a rename
+// without its old name is an error, so a caller never reads a missing count
+// as zero. The counts come from GitHub's per-file totals, which it states
+// even when it leaves a large patch out.
+func CompareChangedFiles(ctx context.Context, repo, base, head string) ([]riskpolicy.FileLines, error) {
+	return compareChangedFiles(ctx, repo, base, head, gh)
+}
+
+func compareChangedFiles(ctx context.Context, repo, base, head string, run ghRunner) ([]riskpolicy.FileLines, error) {
+	if strings.TrimSpace(head) == "" || strings.TrimSpace(base) == "" {
+		return nil, fmt.Errorf("compare head %q: base and head SHA are required", head)
+	}
+	raw, err := runCompare(ctx, run, compareEndpoint(repo, base, head))
+	if err != nil {
+		return nil, fmt.Errorf("compare head %s: %w", head, forgeCallError(err))
+	}
+	return parseChangedFiles(raw, head)
+}
+
+// CachedChangedFiles reads the changed files of base...head from a
+// comparison that this operation already fetched, and makes no request.
+// found is false when the operation has no such comparison.
+func CachedChangedFiles(ctx context.Context, repo, base, head string) (files []riskpolicy.FileLines, found bool, err error) {
+	cache, _ := ctx.Value(compareCacheKey{}).(*compareCache)
+	if cache == nil || strings.TrimSpace(base) == "" || strings.TrimSpace(head) == "" {
+		return nil, false, nil
+	}
+	raw, ok := cache.get(compareEndpoint(repo, base, head))
+	if !ok {
+		return nil, false, nil
+	}
+	files, err = parseChangedFiles(raw, head)
+	return files, true, err
+}
+
+func parseChangedFiles(raw []byte, head string) ([]riskpolicy.FileLines, error) {
+	var comparison struct {
+		Files *[]comparedFile `json:"files"`
+	}
+	if json.Unmarshal(raw, &comparison) != nil || comparison.Files == nil {
+		return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("missing or malformed files array"))
+	}
+	if len(*comparison.Files) >= compareFileLimit {
+		return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("files count %d reaches GitHub's %d-file limit; completeness cannot be established", len(*comparison.Files), compareFileLimit))
+	}
+	if _, err := indexComparedFiles(*comparison.Files); err != nil {
+		return nil, fmt.Errorf("compare head %s: %w", head, err)
+	}
+	files := make([]riskpolicy.FileLines, 0, len(*comparison.Files))
+	for _, file := range *comparison.Files {
+		if strings.Contains(file.Filename, "\\") || strings.Contains(file.PreviousFilename, "\\") {
+			return nil, fmt.Errorf("compare head %s: %w", head, forgeResponseError("invalid repository-relative filename"))
+		}
+		additions, deletions := *file.Additions, *file.Deletions
+		entry := riskpolicy.FileLines{Path: file.Filename, Additions: &additions, Deletions: &deletions}
+		if file.PreviousFilename != file.Filename {
+			entry.PreviousPath = file.PreviousFilename
+		}
+		files = append(files, entry)
+	}
+	return files, nil
 }
 
 // CompareAncestryResult is the part of GitHub's comparison of base with head
