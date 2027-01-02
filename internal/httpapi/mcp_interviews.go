@@ -22,9 +22,9 @@ func isMCPInterviewTool(name string) bool {
 	return name == mcpInterviewCreate || name == mcpInterviewList || name == mcpInterviewGet || name == mcpInterviewSave
 }
 
-// mcpInterviewReadNote ends the description of each read that takes
-// interview_id.
-const mcpInterviewReadNote = " interview_id limits the read to active requirements, designs, and decisions for that requirement interview. It needs permission to propose documents. A Companion connection must send it."
+// mcpScopedReadNote ends the description of each document or decision read
+// that takes interview_id or a Companion's live claim.
+const mcpScopedReadNote = " interview_id limits the read to active requirements, designs, and decisions for that requirement interview. It needs permission to propose documents. A Companion connection sends interview_id, or the work_order_id and session_id of its own live claim, and never both. On either route it reads only active requirements, designs, and decisions."
 
 // mcpInterviewPromptNote ends the description of each tool that returns a whole
 // interview.

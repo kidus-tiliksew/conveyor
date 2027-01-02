@@ -415,9 +415,12 @@ func TestInterviewAccess(t *testing.T) {
 	h.want(http.StatusUnauthorized, lost, http.MethodGet, path, "")
 }
 
-// An interview reads active documents and decisions only, for every caller.
-func TestInterviewDocumentReads(t *testing.T) {
-	h := newMCPForumHarness(t)
+// activeCorpusFixture stores an active, a pending, an archived, and a foreign
+// requirement, a newer proposal of the active one, and an active and a pending
+// decision. It returns the two decision IDs.
+func (h *forumHarness) activeCorpusFixture() (string, string) {
+	t := h.t
+	t.Helper()
 	alpha := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
 	const marker = "Needle"
 	requirement := func(ctx string, id string, confirm bool) {
@@ -448,8 +451,13 @@ func TestInterviewDocumentReads(t *testing.T) {
 		}
 		return proposed.ID
 	}
-	active, pending := decision("Use one store.", true), decision("Use two stores.", false)
+	return decision("Use one store.", true), decision("Use two stores.", false)
+}
 
+// An interview reads active documents and decisions only, for every caller.
+func TestInterviewDocumentReads(t *testing.T) {
+	h := newMCPForumHarness(t)
+	active, pending := h.activeCorpusFixture()
 	id := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
 	_, companion := h.interviewCompanion("Reader", "run_interviews")
 	path := interviewsPath + "/" + id
@@ -517,7 +525,7 @@ func TestInterviewDocumentReads(t *testing.T) {
 		h.want(http.StatusBadRequest, token, http.MethodGet, path+"/documents?include_archived=true", "")
 	}
 	// Without an interview a Companion reads nothing, and a person reads as before.
-	h.mcpRefused(companion, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"}, "interview_id is required for a Companion connection")
+	h.mcpRefused(companion, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"}, errMCPCompanionReadScope.Error())
 	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"})
 }
 
@@ -628,4 +636,288 @@ func withProof(r *http.Request, session string) {
 	r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: session})
 	r.Header.Set("X-Conveyor-CSRF", "1")
 	r.Header.Set("Origin", oauthTestIssuer)
+}
+
+// companionClaimReader is a Companion connection with claim_work and a live
+// implement claim of its own.
+func (h *forumHarness) companionClaimReader(name, session string) (string, string, core.WorkOrder) {
+	h.t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "capabilities": []string{"claim_work"}, "allowed_stages": []string{"implement"}})
+	record, token := h.createCompanion(h.operator(), "alpha", string(body))
+	order := h.queuedOrder(core.StageImplement, "")
+	h.mcpOK(token, "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": session, "client_token": session + "-token", "agent": name, "model": name})
+	return record["id"].(string), token, order
+}
+
+// A Companion connection with a live claim reads the same active documents
+// and decisions as an interview does, with the claim instead of an
+// interview. Each call checks the claim again, and a read that names no
+// single route, or a claim that is not the connection's own live claim,
+// reads nothing.
+//
+// case: req-companion-connections REQ-6
+func TestCompanionClaimDocumentReads(t *testing.T) {
+	h := newMCPForumHarness(t)
+	active, pending := h.activeCorpusFixture()
+	companionID, worker, order := h.companionClaimReader("Worker", "worker-session")
+	with := func(fields map[string]any) map[string]any {
+		fields["workspace_id"], fields["work_order_id"], fields["session_id"] = "alpha", order.ID, "worker-session"
+		return fields
+	}
+	ids := func(page map[string]any, field string) string {
+		var out []string
+		for _, item := range page["items"].([]any) {
+			out = append(out, fmt.Sprint(item.(map[string]any)[field]))
+		}
+		return strings.Join(out, ",")
+	}
+	omitted := with(map[string]any{"kind": "requirement"})
+	delete(omitted, "workspace_id")
+	for step, got := range map[string]string{
+		"list":              ids(h.mcpOK(worker, "list_documents", with(map[string]any{"kind": "requirement"})), "id"),
+		"omitted workspace": ids(h.mcpOK(worker, "list_documents", omitted), "id"),
+		"read":              ids(h.mcpOK(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active"})), "id"),
+		"version":           ids(h.mcpOK(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 1})), "id"),
+		"local_id":          ids(h.mcpOK(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "local_id": "REQ-1"})), "id"),
+		"search":            ids(h.mcpOK(worker, "search_documents", with(map[string]any{"query": "needle"})), "document_id"),
+	} {
+		if got != "req-active" {
+			t.Errorf("%s = %q", step, got)
+		}
+	}
+	outline := h.mcpOK(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "outline": true}))
+	sections := outline["items"].([]any)[0].(map[string]any)["outline"].([]any)
+	section := h.mcpOK(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 1, "section_id": sections[0].(map[string]any)["section_id"]}))
+	if len(section["items"].([]any)) != 1 {
+		t.Fatalf("section read = %v", section)
+	}
+	if got := ids(h.mcpOK(worker, "list_decisions", with(map[string]any{})), "id"); got != active {
+		t.Errorf("decisions = %q, want %s", got, active)
+	}
+	h.mcpOK(worker, "get_decision", with(map[string]any{"decision_id": active}))
+	h.mcpRefused(worker, "get_decision", with(map[string]any{"decision_id": pending}), store.ErrNotFound.Error())
+	// A pending, archived, foreign, and absent document answer alike.
+	for _, hidden := range []string{"req-pending", "req-archived", "req-foreign", "req-absent"} {
+		h.mcpRefused(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": hidden}), store.ErrNotFound.Error())
+		search := h.mcpOK(worker, "search_documents", with(map[string]any{"query": "needle", "document_ids": []string{hidden}}))
+		if !reflect.DeepEqual(search["skipped_documents"], []any{map[string]any{"document_id": hidden, "reason": "not_found"}}) || len(search["items"].([]any)) != 0 {
+			t.Errorf("search of %s = %v", hidden, search)
+		}
+	}
+	// A proposed version is not active authority.
+	h.mcpRefused(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 2}), store.ErrNotFound.Error())
+	h.mcpRefused(worker, "get_document", with(map[string]any{"kind": "requirement", "document_id": "req-active", "version": 2, "outline": true}), store.ErrNotFound.Error())
+	for tool, fields := range map[string]map[string]any{
+		"list_documents":   {"kind": "requirement", "include_archived": true},
+		"search_documents": {"query": "needle", "version": 1},
+		"list_decisions":   {"include_history": true},
+		"get_decision":     {"decision_id": pending, "include_history": true},
+		"get_document":     {"kind": "reference", "document_id": "x"},
+	} {
+		h.mcpRefused(worker, tool, with(fields), "a Companion claim")
+	}
+
+	// A read names exactly one route, and never falls back to another.
+	interviewID := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	_, both := h.interviewCompanion("Both", "claim_work", "run_interviews")
+	for label, args := range map[string]map[string]any{
+		"no route":      {"workspace_id": "alpha", "kind": "requirement"},
+		"order only":    {"workspace_id": "alpha", "kind": "requirement", "work_order_id": order.ID},
+		"session only":  {"workspace_id": "alpha", "kind": "requirement", "session_id": "worker-session"},
+		"both routes":   with(map[string]any{"kind": "requirement", "interview_id": interviewID}),
+		"interview too": {"workspace_id": "alpha", "kind": "requirement", "interview_id": interviewID, "session_id": "worker-session"},
+	} {
+		for name, token := range map[string]string{"claim only": worker, "both grants": both} {
+			if answer := h.mcpCall(token, "list_documents", args); !answer.isError || answer.text != errMCPCompanionReadScope.Error() {
+				t.Errorf("%s %s = %q", label, name, answer.text)
+			}
+		}
+	}
+	// Each route needs its own grant.
+	_, reader := h.interviewCompanion("Reader", "run_interviews")
+	h.mcpRefused(reader, "list_documents", with(map[string]any{"kind": "requirement"}), errMCPCompanionToolRefused.Error())
+	h.mcpRefused(worker, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "interview_id": interviewID}, errMCPCompanionToolRefused.Error())
+	// A foreign workspace is refused before any lookup.
+	h.mcpRefused(worker, "list_documents", map[string]any{"workspace_id": "beta", "kind": "requirement", "work_order_id": order.ID, "session_id": "worker-session"}, "workspace_not_found")
+
+	// The claim must be the connection's own live claim.
+	owner := h.users[core.WorkspaceRoleOperator]
+	personOrder := h.claim(owner, "", "person-session")
+	_, sibling, siblingOrder := h.companionClaimReader("Sibling", "sibling-session")
+	for label, args := range map[string]map[string]any{
+		"wrong session":           {"work_order_id": order.ID, "session_id": "guess"},
+		"missing order":           {"work_order_id": "missing", "session_id": "worker-session"},
+		"owner's own claim":       {"work_order_id": personOrder.ID, "session_id": "person-session"},
+		"sibling connection":      {"work_order_id": siblingOrder.ID, "session_id": "sibling-session"},
+		"unclaimed queued order":  {"work_order_id": h.queuedOrder(core.StageImplement, "").ID, "session_id": "worker-session"},
+		"foreign workspace claim": {"work_order_id": h.claimIn("beta", h.betaUser, "", "beta-session").ID, "session_id": "beta-session"},
+	} {
+		args["workspace_id"] = "alpha"
+		for _, tool := range []string{"list_documents", "get_document", "search_documents", "list_decisions", "get_decision"} {
+			fields := map[string]any{"kind": "requirement", "document_id": "req-active", "query": "needle", "decision_id": active}
+			switch tool {
+			case "list_documents":
+				delete(fields, "document_id")
+				delete(fields, "query")
+				delete(fields, "decision_id")
+			case "get_document":
+				delete(fields, "query")
+				delete(fields, "decision_id")
+			case "search_documents":
+				fields = map[string]any{"query": "needle"}
+			case "list_decisions":
+				fields = map[string]any{}
+			case "get_decision":
+				fields = map[string]any{"decision_id": active}
+			}
+			for key, value := range args {
+				fields[key] = value
+			}
+			if text := h.mcpRefused(worker, tool, fields, errMCPCompanionClaimRefused.Error()); strings.Contains(text, "req-active") {
+				t.Fatalf("%s %s disclosed a document: %s", label, tool, text)
+			}
+		}
+	}
+	h.mcpOK(sibling, "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement", "work_order_id": siblingOrder.ID, "session_id": "sibling-session"})
+
+	// A later page of a snapshot is served only while every item on it is
+	// still active authority.
+	operatorCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(owner), Role: core.ActorUser}), "alpha")
+	_, version, err := h.st.CreateRequirement(operatorCtx, core.Requirement{ID: "req-zeta", Slug: "req-zeta", Title: "req-zeta"}, core.RequirementVersion{Content: "# req-zeta\n\nNeedle text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship."}}})
+	requireOKHTTP(t, err)
+	_, _, err = h.st.ConfirmRequirementVersion(operatorCtx, "req-zeta", version.Version)
+	requireOKHTTP(t, err)
+	first := h.mcpOK(worker, "list_documents", with(map[string]any{"kind": "requirement", "limit": 1}))
+	if ids(first, "id") != "req-active" || first["snapshot"] == nil {
+		t.Fatalf("first page = %v", first)
+	}
+	h.mcpOK(worker, "list_documents", with(map[string]any{"kind": "requirement", "limit": 1, "offset": 1, "snapshot": first["snapshot"]}))
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/requirements/req-zeta/archive?workspace_id=alpha", `{"reason":"Old"}`)
+	h.mcpRefused(worker, "list_documents", with(map[string]any{"kind": "requirement", "limit": 1, "offset": 1, "snapshot": first["snapshot"]}), "snapshot unavailable: restart read")
+	// The first page is still active, and the snapshot is bound to its claim.
+	h.mcpOK(worker, "list_documents", with(map[string]any{"kind": "requirement", "limit": 1, "offset": 0, "snapshot": first["snapshot"]}))
+
+	// Removing the stage, the capability, or the claim ends the reads at once.
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+companionID, `{"allowed_stages":["review"]}`)
+	h.mcpRefused(worker, "list_decisions", with(map[string]any{}), errMCPCompanionClaimRefused.Error())
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+companionID, `{"allowed_stages":["implement"],"capabilities":["forum_participate"]}`)
+	h.mcpRefused(worker, "list_decisions", with(map[string]any{}), errMCPCompanionToolRefused.Error())
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+companionID, `{"capabilities":["claim_work"]}`)
+	h.mcpOK(worker, "list_decisions", with(map[string]any{}))
+	h.mcpOK(worker, "release_work_order", with(map[string]any{"reason": "The Companion finished reading and released the order."}))
+	h.mcpRefused(worker, "list_decisions", with(map[string]any{}), errMCPCompanionClaimRefused.Error())
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+companionID+"/revoke", "")
+	if answer := h.mcpCall(worker, "list_decisions", with(map[string]any{})); answer.status != http.StatusUnauthorized {
+		t.Fatalf("revoked token = %d", answer.status)
+	}
+	// A person reads as before, with or without claim fields.
+	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_documents", map[string]any{"workspace_id": "alpha", "kind": "requirement"})
+	h.mcpOK(h.tokens[core.WorkspaceRoleViewer], "list_decisions", map[string]any{"workspace_id": "alpha", "include_history": true, "work_order_id": "x", "session_id": "y"})
+}
+
+// A later snapshot page of an active-only list restarts once a listed
+// document has a newer confirmed version, on the interview route and on the
+// Companion claim route alike. The document stays active, so only the
+// version check keeps the page from naming the replaced version as current.
+//
+// case: req-companion-connections REQ-6
+func TestActiveCorpusSnapshotPageRestartsAfterNewConfirmation(t *testing.T) {
+	h := newMCPForumHarness(t)
+	operatorCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	for _, id := range []string{"req-one", "req-two"} {
+		_, version, err := h.st.CreateRequirement(operatorCtx, core.Requirement{ID: id, Slug: id, Title: id}, core.RequirementVersion{Content: "# " + id + "\n\nFirst text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship."}}})
+		requireOKHTTP(t, err)
+		_, _, err = h.st.ConfirmRequirementVersion(operatorCtx, id, version.Version)
+		requireOKHTTP(t, err)
+	}
+	interviewID := h.want(http.StatusCreated, h.operator(), http.MethodPost, interviewsPath, interviewRequest(t, map[string]any{"state": interviewStateMap(t)}))["id"].(string)
+	_, interviewer := h.interviewCompanion("Interviewer", "run_interviews")
+	_, worker, order := h.companionClaimReader("Worker", "worker-session")
+	type route struct {
+		name, token string
+		args        func(map[string]any) map[string]any
+		snapshot    any
+	}
+	routes := []*route{
+		{name: "interview", token: interviewer, args: func(fields map[string]any) map[string]any {
+			fields["workspace_id"], fields["interview_id"] = "alpha", interviewID
+			return fields
+		}},
+		{name: "claim", token: worker, args: func(fields map[string]any) map[string]any {
+			fields["workspace_id"], fields["work_order_id"], fields["session_id"] = "alpha", order.ID, "worker-session"
+			return fields
+		}},
+	}
+	page := func(r *route, offset int) map[string]any {
+		return r.args(map[string]any{"kind": "requirement", "limit": 1, "offset": offset, "snapshot": r.snapshot})
+	}
+	for _, r := range routes {
+		first := h.mcpOK(r.token, "list_documents", r.args(map[string]any{"kind": "requirement", "limit": 1}))
+		if first["snapshot"] == nil || first["total"].(float64) != 2 {
+			t.Fatalf("%s first page = %v", r.name, first)
+		}
+		r.snapshot = first["snapshot"]
+		second := h.mcpOK(r.token, "list_documents", page(r, 1))
+		if item := second["items"].([]any)[0].(map[string]any); item["id"] != "req-two" || item["current_version"].(float64) != 1 {
+			t.Fatalf("%s second page before the confirmation = %v", r.name, second)
+		}
+	}
+	proposed, err := h.st.ProposeRequirementVersion(operatorCtx, core.RequirementVersion{RequirementID: "req-two", Content: "# req-two\n\nSecond text", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Orders ship later."}}})
+	requireOKHTTP(t, err)
+	_, _, err = h.st.ConfirmRequirementVersion(operatorCtx, "req-two", proposed.Version)
+	requireOKHTTP(t, err)
+	for _, r := range routes {
+		h.mcpRefused(r.token, "list_documents", page(r, 1), "snapshot unavailable: restart read")
+		// The unchanged first page still serves, and a fresh read names the
+		// new version.
+		h.mcpOK(r.token, "list_documents", page(r, 0))
+		fresh := h.mcpOK(r.token, "list_documents", r.args(map[string]any{"kind": "requirement", "query": "req-two"}))
+		if item := fresh["items"].([]any)[0].(map[string]any); item["current_version"].(float64) != float64(proposed.Version) {
+			t.Fatalf("%s fresh read = %v", r.name, fresh)
+		}
+	}
+}
+
+// A local_id on the Companion claim route that leads to an archived
+// replacement reads as missing. It never asks for the archive opt-in, which
+// that route refuses. A person's read keeps asking for the opt-in.
+//
+// case: req-companion-connections REQ-6
+func TestCompanionClaimLocalIDHidesArchivedReplacement(t *testing.T) {
+	h := newMCPForumHarness(t)
+	body := func(fields map[string]any) string {
+		encoded, _ := json.Marshal(fields)
+		return string(encoded)
+	}
+	const requirements = "/v1/requirements"
+	create := func(id, content string, fields map[string]any) {
+		t.Helper()
+		request := map[string]any{"id": id, "title": "Area " + id, "content": content}
+		for key, value := range fields {
+			request[key] = value
+		}
+		h.want(http.StatusCreated, h.operator(), http.MethodPost, requirements+"?workspace_id=alpha", body(request))
+	}
+	confirm := func(id, version string) {
+		t.Helper()
+		h.want(http.StatusOK, h.operator(), http.MethodPost, requirements+"/"+id+"/versions/"+version+"/confirm?workspace_id=alpha", "")
+	}
+	create("req-area", metadataLegacyContent, nil)
+	confirm("req-area", "1")
+	create("req-part", metadataStoryContent, map[string]any{"format": "story", "parent_id": "req-area"})
+	confirm("req-part", "1")
+	h.want(http.StatusCreated, h.operator(), http.MethodPost, requirements+"/req-area/versions?workspace_id=alpha", body(map[string]any{"content": metadataStoryContent, "format": "story",
+		"legacy_replacements": []any{map[string]any{"source_id": "REQ-1", "target_requirement_id": "req-area"}, map[string]any{"source_id": "REQ-2", "target_requirement_id": "req-part"}, map[string]any{"source_id": "AC-2.1", "target_requirement_id": "req-part", "target_criterion_id": "AC-1.1"}}}))
+	confirm("req-area", "2")
+	_, worker, order := h.companionClaimReader("Worker", "worker-session")
+	lookup := map[string]any{"workspace_id": "alpha", "kind": "requirement", "document_id": "req-area", "local_id": "REQ-2", "work_order_id": order.ID, "session_id": "worker-session"}
+	if got := h.mcpOK(worker, "get_document", lookup); got["items"].([]any)[0].(map[string]any)["resolution"].(map[string]any)["target_requirement_id"] != "req-part" {
+		t.Fatalf("active replacement = %v", got)
+	}
+	h.want(http.StatusOK, h.operator(), http.MethodPost, requirements+"/req-part/archive?workspace_id=alpha", `{"reason":"Old"}`)
+	if text := h.mcpRefused(worker, "get_document", lookup, store.ErrNotFound.Error()); strings.Contains(text, "include_archived") || strings.Contains(text, "req-part") {
+		t.Fatalf("the claim route asked for the archive opt-in: %q", text)
+	}
+	person := map[string]any{"workspace_id": "alpha", "kind": "requirement", "document_id": "req-area", "local_id": "REQ-2"}
+	h.mcpRefused(h.tokens[core.WorkspaceRoleViewer], "get_document", person, "include_archived")
 }

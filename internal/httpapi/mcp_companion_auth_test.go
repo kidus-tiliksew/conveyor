@@ -205,20 +205,32 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 			t.Fatalf("capability row %q names no listed tool", name)
 		}
 	}
+	// Each scoped read has two routes. The arguments choose one, and a read
+	// that names both or neither is an argument error.
+	interviewRoute := map[string]any{"interview_id": "int_x"}
+	claimRoute := map[string]any{"work_order_id": "o", "session_id": "s"}
 	allowed := map[string]core.Capability{}
+	viaInterview := map[string]core.Capability{}
 	for name, access := range mcpCompanionToolPolicy {
 		if !listed[name] {
 			t.Fatalf("Companion policy row %q names no listed tool", name)
 		}
 		switch access {
-		case mcpCompanionNever, mcpCompanionForum, mcpCompanionClaim, mcpCompanionInterview:
+		case mcpCompanionNever, mcpCompanionForum, mcpCompanionClaim, mcpCompanionInterview, mcpCompanionScopedRead, mcpCompanionVerification:
 		default:
 			t.Fatalf("Companion policy row %q has value %q", name, access)
 		}
-		if capability, ok := mcpCompanionToolCapability(name); ok {
+		capability, err := mcpCompanionToolCapability(name, claimRoute)
+		if err == nil {
 			allowed[name] = capability
+		} else if !errors.Is(err, errMCPCompanionToolRefused) {
+			t.Fatalf("%s claim route: %v", name, err)
+		}
+		if capability, err := mcpCompanionToolCapability(name, interviewRoute); err == nil {
+			viaInterview[name] = capability
 		}
 	}
+	reads := []string{"list_documents", "get_document", "search_documents", "list_decisions", "get_decision"}
 	want := map[string]core.Capability{}
 	for _, name := range []string{"list_subforums", "list_forum_threads", "get_forum_thread", "create_forum_thread", "create_forum_comment"} {
 		want[name] = core.CapabilityForumParticipate
@@ -226,11 +238,36 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 	for _, name := range []string{"claim_work_order", "renew_work_order", "release_work_order", "get_work_order", "refresh_work_order_context", "read_review_material", "read_artifact", "report_progress", "report_usage", "upload_transcript", "upload_implementer_evidence", "submit_plan", "request_plan_revision", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating"} {
 		want[name] = core.CapabilityClaimWork
 	}
-	for _, name := range []string{"create_interview", "list_interviews", "get_interview", "save_interview", "list_documents", "get_document", "search_documents", "list_decisions", "get_decision"} {
-		want[name] = core.CapabilityRunInterviews
+	for _, name := range verificationTools {
+		want[name] = core.CapabilityClaimWork
+	}
+	for _, name := range reads {
+		want[name] = core.CapabilityClaimWork
+	}
+	wantInterview := map[string]core.Capability{}
+	for name, capability := range want {
+		if !slices.Contains(reads, name) {
+			wantInterview[name] = capability
+		}
+	}
+	for _, name := range append([]string{"create_interview", "list_interviews", "get_interview", "save_interview"}, reads...) {
+		if !slices.Contains(reads, name) {
+			want[name] = core.CapabilityRunInterviews
+		}
+		wantInterview[name] = core.CapabilityRunInterviews
 	}
 	if fmt.Sprint(allowed) != fmt.Sprint(want) {
-		t.Fatalf("Companion tool set = %v, want %v", allowed, want)
+		t.Fatalf("Companion tool set on the claim route = %v, want %v", allowed, want)
+	}
+	if fmt.Sprint(viaInterview) != fmt.Sprint(wantInterview) {
+		t.Fatalf("Companion tool set on the interview route = %v, want %v", viaInterview, wantInterview)
+	}
+	for _, name := range reads {
+		for _, args := range []map[string]any{{}, {"work_order_id": "o"}, {"session_id": "s"}, {"interview_id": "i", "work_order_id": "o", "session_id": "s"}, {"interview_id": "i", "session_id": "s"}} {
+			if capability, err := mcpCompanionToolCapability(name, args); err == nil || errors.Is(err, errMCPCompanionToolRefused) {
+				t.Fatalf("%s with %v admitted %q err=%v, want an argument error", name, args, capability, err)
+			}
+		}
 	}
 	// Negative controls: an unmapped tool, a zero row, and an unknown row
 	// are refused.
@@ -239,8 +276,8 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 	defer delete(mcpCompanionToolPolicy, "control_zero")
 	defer delete(mcpCompanionToolPolicy, "control_unknown")
 	for _, name := range []string{"control_unmapped", "control_zero", "control_unknown", "propose_decision", "submit_spec"} {
-		if capability, ok := mcpCompanionToolCapability(name); ok {
-			t.Fatalf("%s admitted with %q", name, capability)
+		if capability, err := mcpCompanionToolCapability(name, claimRoute); !errors.Is(err, errMCPCompanionToolRefused) {
+			t.Fatalf("%s admitted with %q err=%v", name, capability, err)
 		}
 	}
 }
@@ -378,8 +415,8 @@ func TestMCPCompanionToolTableEveryGrant(t *testing.T) {
 					args["thread_id"], args["body"] = threadID, "Table reply"
 				}
 			}
-			capability, inSet := mcpCompanionToolCapability(name)
-			permitted := inSet && slices.Contains(held, string(capability))
+			capability, capabilityErr := mcpCompanionToolCapability(name, args)
+			permitted := capabilityErr == nil && slices.Contains(held, string(capability))
 			before := take()
 			answer := h.mcpCall(token, name, args)
 			if answer.status != http.StatusOK || answer.rpcError != nil {
@@ -777,10 +814,15 @@ func TestMCPCompanionClaimAdmission(t *testing.T) {
 	}
 	verify := h.queuedOrder(core.StageVerify, "")
 	h.mcpOK(planner, "claim_work_order", claimArgs(verify, "planner-verify"))
+	// A verification tool needs the claim's client token too.
 	for _, name := range verificationTools {
-		h.mcpRefused(planner, name, map[string]any{"workspace_id": "alpha", "work_order_id": verify.ID, "session_id": "planner-verify"}, errMCPCompanionToolRefused.Error())
+		h.mcpRefused(planner, name, map[string]any{"workspace_id": "alpha", "work_order_id": verify.ID, "session_id": "planner-verify"}, "verification access refused")
 	}
-	h.mcpOK(planner, "release_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": verify.ID, "session_id": "planner-verify", "reason": "The Companion cannot verify, so it releases the order."})
+	h.mcpOK(planner, "release_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": verify.ID, "session_id": "planner-verify", "reason": "The Companion released the order before it verified anything."})
+	// A released claim runs no verification tool.
+	for _, name := range verificationTools {
+		h.mcpRefused(planner, name, claimArgs(verify, "planner-verify"), "verification access refused")
+	}
 
 	// A renewal is judged again against the live connection.
 	implement := h.queuedOrder(core.StageImplement, "")

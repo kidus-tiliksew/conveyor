@@ -2393,36 +2393,311 @@ func TestVerificationEvidenceBindingRefusals(t *testing.T) {
 	}
 }
 
-// TestVerificationRefusesCompanionAttributedClaim proves that no
-// verification claim check admits a claim that stores a Companion
-// attribution: the owning person, who shares the claim's run:<owner>
-// claimant and knows its session and client token, is refused on the live
-// claim, and the Companion itself is refused by its tool set
-// (component-mcp-protocol v48 invariants 8 and 43).
-func TestVerificationRefusesCompanionAttributedClaim(t *testing.T) {
+// companionVerifyFixture is one Companion connection's live verify claim over
+// /mcp, with the served fixture requirement pinned.
+type companionVerifyFixture struct {
+	h       *forumHarness
+	id      string
+	token   string
+	order   core.WorkOrder
+	session string
+	secret  string
+}
+
+func newCompanionVerifyFixture(t *testing.T, stages string) *companionVerifyFixture {
+	t.Helper()
 	h := newMCPForumHarness(t)
-	record, verifier := h.createCompanion(h.operator(), "alpha", `{"name":"Verifier","capabilities":["claim_work"],"allowed_stages":["verify"]}`)
+	record, token := h.createCompanion(h.operator(), "alpha", `{"name":"Verifier","capabilities":["claim_work"],"allowed_stages":`+stages+`}`)
 	order := h.queuedOrder(core.StageVerify, "")
 	owner := h.users[core.WorkspaceRoleOperator]
 	claimed, err := storetest.For(h.st).ClaimWorkOrder(store.WithWorkspace(h.system, "alpha"), order.ID, core.WorkOrderClaim{
-		ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner, CompanionID: record["id"].(string),
+		Requirements: verificationHTTPRequirements(), ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner, CompanionID: record["id"].(string),
 		SessionID: "verify-session", ClientToken: "verify-token", Lease: time.Hour, ExecutionTimeout: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claimed.CompanionID != record["id"] {
-		t.Fatalf("claim attribution = %q", claimed.CompanionID)
+	return &companionVerifyFixture{h: h, id: record["id"].(string), token: token, order: claimed, session: "verify-session", secret: "verify-token"}
+}
+
+// args is input with the claim fields of the fixture's own claim.
+func (f *companionVerifyFixture) args(input any) map[string]any {
+	f.h.t.Helper()
+	args := map[string]any{}
+	if err := json.Unmarshal(core.JSONPayload(input), &args); err != nil {
+		f.h.t.Fatal(err)
 	}
-	args := map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": "verify-session", "client_token": "verify-token", "request_key": "prepare"}
+	args["workspace_id"], args["work_order_id"], args["session_id"], args["client_token"] = "alpha", f.order.ID, f.session, f.secret
+	return args
+}
+
+// ok calls a verification tool as the Companion and decodes its result.
+func (f *companionVerifyFixture) ok(name string, input any, out any) {
+	f.h.t.Helper()
+	answer := f.h.mcpCall(f.token, name, f.args(input))
+	if answer.status != http.StatusOK || answer.isError || answer.rpcError != nil {
+		f.h.t.Fatalf("%s: status=%d isError=%v text=%q", name, answer.status, answer.isError, answer.text)
+	}
+	if out != nil {
+		if err := json.Unmarshal([]byte(answer.text), out); err != nil {
+			f.h.t.Fatalf("%s result %q: %v", name, answer.text, err)
+		}
+	}
+}
+
+// companionActorID is the recorded actor of the fixture's connection.
+func (f *companionVerifyFixture) companionActorID() string {
+	return core.CompanionActor(f.id, f.h.users[core.WorkspaceRoleOperator], "").ID
+}
+
+// A Companion connection with a live verify claim runs every verification
+// tool as itself, through submission, and its acts are recorded as the
+// connection. After the submission its claim reads nothing, and a person
+// never uses its claim.
+//
+// case: req-companion-connections REQ-6
+func TestVerificationCompanionClaimRunsEveryTool(t *testing.T) {
+	f := newCompanionVerifyFixture(t, `["verify"]`)
+	h := f.h
+	var schemas map[string]any
+	f.ok("get_evidence_schemas", map[string]any{}, &schemas)
+	if len(schemas) == 0 {
+		t.Fatal("get_evidence_schemas returned no schema")
+	}
+	// The schema list needs the claim too.
+	h.mcpRefused(f.token, "get_evidence_schemas", map[string]any{"workspace_id": "alpha"}, "verification access refused")
+
+	var prepared store.VerificationSnapshot
+	f.ok("prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "companion"}, &prepared)
+	vc := prepared.Contexts[0]
+	if vc.CreatedBy != f.companionActorID() {
+		t.Fatalf("context created by %q, want %q", vc.CreatedBy, f.companionActorID())
+	}
+	contract := verification.Exercise{ID: "mutate", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "reconciliation_required", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}}
+	var registered store.VerificationReceipt
+	f.ok("register_verification_obligation", workorder.VerificationObligationRequest{ContextID: vc.ID, ObligationID: "mutate", Description: "Fixture action", Sources: []workorder.VerificationSource{{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}}, Contract: contract}, &registered)
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "mutate", ContractDigest: registered.Digest}
+	coverage := store.VerificationCoverage{ObligationIDs: []string{"mutate"}, Justification: "Fixture source is covered", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Declared fixture action", Subjects: []core.VerificationSubject{subject}}}}
+	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}
+	var started store.VerificationReceipt
+	f.ok("start_verification_attempt", workorder.VerificationStartRequest{EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "companion-run", Subject: subject, Environment: environment, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage}, &started)
+	run := started.ID
+	var op store.VerificationReceipt
+	f.ok("prepare_verification_operation", workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "logical-action", StepID: "step", Target: "fixture", InputDigest: fmt.Sprintf("%x", sha256.Sum256([]byte("{}")))}, &op)
+	var dispatched store.VerificationReceipt
+	f.ok("prepare_verification_operation", workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "dispatching", OperationID: op.ID, Source: "runner", CapturedAt: time.Now().UTC()}, &dispatched)
+	if !dispatched.DispatchAuthorized {
+		t.Fatal("the Companion's dispatch was not authorized")
+	}
+	index := 0
+	f.ok("upload_verification_artifact", workorder.VerificationArtifactRequest{ContextID: vc.ID, RunID: run, UploadID: "companion-upload", Index: &index, Content: []byte("observed")}, nil)
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	evidence := core.VerificationEvidence{ID: "observation", Type: "state_observation", SchemaVersion: 1, SubmissionKey: "companion", CapturedAt: at, ReceivedAt: at, CapturedBy: core.VerificationCaptureActor{Identity: "fixture", Kind: "tool", Version: "1", Attribution: "self_reported"}, WorkspaceID: "alpha", TaskID: f.order.TaskID, WorkOrderID: f.order.ID, WorkOrderAttemptID: f.order.AttemptID, ContextID: vc.ID, RunID: run, Subject: subject, Revisions: vc.Revisions, GoverningPins: vc.GoverningPins, SafeInputs: map[string]json.RawMessage{}, Environment: environment, Payload: core.JSONPayload(core.StateObservationPayload{Target: "fixture", Method: "read", CapturedAt: at, Value: core.JSONPayload("observed")})}
+	f.ok("submit_verification_evidence", workorder.VerificationEvidenceRequest{ContextID: vc.ID, RunID: run, SubmissionKey: "companion", Evidence: []json.RawMessage{core.JSONPayload(evidence)}}, nil)
+	f.ok("report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: vc.ID, RunID: run, State: "failed", Explanation: "Provider acknowledgement lost"}, nil)
+	f.ok("reconcile_verification_operation", workorder.VerificationReconcileRequest{ContextID: vc.ID, OperationID: op.ID, Outcome: "applied", Source: "provider inspection", CapturedAt: time.Now().UTC()}, nil)
+	var read store.VerificationSnapshot
+	f.ok("get_verification_context", workorder.VerificationContextRequest{ContextID: vc.ID}, &read)
+	if len(read.Evidence) != 1 || read.Evidence[0].Envelope.SubmittedBy != f.companionActorID() {
+		t.Fatalf("evidence = %+v, want one item submitted by %q", read.Evidence, f.companionActorID())
+	}
+	var record store.VerificationEvidenceRecord
+	f.ok("read_verification_evidence", workorder.VerificationReadRequest{ContextID: vc.ID, EvidenceID: "observation"}, &record)
+	if record.Envelope.SubmittedBy != f.companionActorID() {
+		t.Fatalf("read evidence submitted by %q", record.Envelope.SubmittedBy)
+	}
+	f.ok("get_verification_publication", workorder.VerificationContextRequest{ContextID: vc.ID}, nil)
+
+	// A person, the owner included, never uses the connection's claim, even
+	// with its session and client token.
+	owner := h.users[core.WorkspaceRoleOperator]
 	request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	request = request.WithContext(withCredentialActor(request.Context(), core.AuthenticatedCredential{ID: "owner-pat", OwnerUserID: owner, Kind: core.CredentialUser, Scope: core.CredentialScopeUser}))
-	if _, err := h.server.callMCPTool(request, "prepare_verification", args); err == nil || !strings.Contains(err.Error(), "verification access refused") {
+	if _, err := h.server.callMCPTool(request, "get_verification_context", f.args(workorder.VerificationContextRequest{ContextID: vc.ID})); !errors.Is(err, store.ErrVerificationAccess) {
 		t.Fatalf("owner on a Companion's verify claim = %v", err)
 	}
-	h.mcpRefused(verifier, "prepare_verification", args, errMCPCompanionToolRefused.Error())
-	if got := h.order(order.ID); got.State != core.WorkOrderClaimed || got.SessionID != "verify-session" {
-		t.Fatalf("the refused calls changed the order: %+v", got)
+
+	// The submission seals a context with no kit as the connection, and the
+	// task moves on to review.
+	sealCtx := store.WithActor(store.WithWorkspace(t.Context(), "alpha"), store.Actor{ID: f.companionActorID(), Role: core.ActorCompanion, CompanionID: f.id, OwnerUserID: owner})
+	access := store.VerificationAccess{TaskID: f.order.TaskID, WorkOrderID: f.order.ID, WorkOrderAttemptID: f.order.AttemptID, ClientToken: f.secret, Claim: core.WorkOrderClaimIdentity{ClaimantID: f.order.ClaimantID, SessionID: f.session}}
+	empty := store.VerificationContext{Revisions: vc.Revisions, GoverningPins: vc.GoverningPins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": f.order.HeadSHA, "state": "no_manifest"})}}
+	pins := []verification.Pin{}
+	for _, pin := range vc.GoverningPins {
+		pins = append(pins, verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version})
+	}
+	created, err := h.st.ApplyVerification(sealCtx, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "companion-empty", Access: access, Context: &empty,
+		Selection: &store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: pins, Kits: []verification.KitReceipt{}}, Subjects: []store.VerificationSubjectContract{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notApplicable := store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No executable check applies", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "not_applicable", Explanation: "No executable check applies to this fixture", Subjects: []core.VerificationSubject{}}}}
+	f.ok("submit_verification", workorder.VerificationSubmitRequest{ContextID: created.ID, Outcome: "succeeded", Coverage: notApplicable}, nil)
+	if task := h.task(f.order.TaskID); task.NextStage != core.StageReview {
+		t.Fatalf("task after the Companion's submission = %s", task.NextStage)
+	}
+	// Every verification act, the seal included, is recorded as the
+	// connection and never as its owner.
+	sealed := false
+	events, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), f.order.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if !strings.HasPrefix(event.Kind, "verification.") {
+			continue
+		}
+		sealed = sealed || event.Kind == "verification.context.seal"
+		if event.ActorID != f.companionActorID() || event.ActorRole != core.ActorCompanion {
+			t.Fatalf("%s recorded as %s %s", event.Kind, event.ActorRole, event.ActorID)
+		}
+	}
+	if !sealed {
+		t.Fatal("no seal event was recorded")
+	}
+	// A submitted claim is no longer live: a repeat submission and a read
+	// are refused, and the person retry path stays closed to the connection.
+	for _, name := range []string{"submit_verification", "get_verification_context", "get_evidence_schemas"} {
+		h.mcpRefused(f.token, name, f.args(workorder.VerificationSubmitRequest{ContextID: created.ID, Outcome: "succeeded", Coverage: notApplicable}), "verification access refused")
+	}
+}
+
+// A Companion connection's verification call is refused with the one access
+// answer, and changes nothing, whenever the claim it names is not its own
+// live claim at a stage it may verify or review.
+//
+// case: req-companion-connections AC-2.3
+func TestVerificationCompanionClaimRefusals(t *testing.T) {
+	f := newCompanionVerifyFixture(t, `["verify","implement"]`)
+	h := f.h
+	refused := func(label, token string, args map[string]any) {
+		t.Helper()
+		before := h.order(f.order.ID)
+		answer := h.mcpCall(token, "prepare_verification", args)
+		if answer.status != http.StatusOK || !answer.isError || (answer.text != "verification access refused" && answer.text != errMCPCompanionToolRefused.Error()) {
+			t.Fatalf("%s: status=%d isError=%v text=%q", label, answer.status, answer.isError, answer.text)
+		}
+		if after := h.order(f.order.ID); after.State != before.State || after.LeaseExpiresAt != before.LeaseExpiresAt || after.SessionID != before.SessionID {
+			t.Fatalf("%s changed the order", label)
+		}
+		snapshots, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), f.order.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range snapshots {
+			if strings.HasPrefix(event.Kind, "verification.") {
+				t.Fatalf("%s recorded %s", label, event.Kind)
+			}
+		}
+	}
+	with := func(change func(map[string]any)) map[string]any {
+		args := f.args(workorder.VerificationPrepareRequest{RequestKey: "refused"})
+		change(args)
+		return args
+	}
+	refused("wrong client token", f.token, with(func(a map[string]any) { a["client_token"] = "guess" }))
+	refused("no client token", f.token, with(func(a map[string]any) { delete(a, "client_token") }))
+	refused("wrong session", f.token, with(func(a map[string]any) { a["session_id"] = "other" }))
+	refused("missing order", f.token, with(func(a map[string]any) { a["work_order_id"] = "missing" }))
+	// A second connection of the same owner never uses the first one's claim.
+	_, sibling := h.createCompanion(h.operator(), "alpha", `{"name":"Sibling","capabilities":["claim_work"],"allowed_stages":["verify"]}`)
+	refused("sibling connection", sibling, with(func(map[string]any) {}))
+	// A person's own verify claim is never a Companion's.
+	person := h.queuedOrder(core.StageVerify, "")
+	owner := h.users[core.WorkspaceRoleOperator]
+	if _, err := storetest.For(h.st).ClaimWorkOrder(store.WithWorkspace(h.system, "alpha"), person.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner, SessionID: "person-session", ClientToken: "person-token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	refused("person claim", f.token, map[string]any{"workspace_id": "alpha", "work_order_id": person.ID, "session_id": "person-session", "client_token": "person-token", "request_key": "person"})
+	// A foreign workspace is refused before any lookup.
+	h.mcpRefused(f.token, "prepare_verification", with(func(a map[string]any) { a["workspace_id"] = "beta" }), "workspace_not_found")
+	// An implement claim runs no verification tool.
+	implement := h.queuedOrder(core.StageImplement, "")
+	h.mcpOK(f.token, "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": implement.ID, "session_id": "implement-session", "client_token": "implement-token", "agent": "v", "model": "v"})
+	for _, name := range verificationTools {
+		h.mcpRefused(f.token, name, map[string]any{"workspace_id": "alpha", "work_order_id": implement.ID, "session_id": "implement-session", "client_token": "implement-token", "context_id": "x"}, "verification access refused")
+	}
+	// Removing the verify stage, then claim_work, closes the tools at once.
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+f.id, `{"allowed_stages":["implement"]}`)
+	refused("stage removed", f.token, with(func(map[string]any) {}))
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+f.id, `{"allowed_stages":["verify"],"capabilities":["forum_participate"]}`)
+	refused("capability removed", f.token, with(func(map[string]any) {}))
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+f.id, `{"capabilities":["claim_work"]}`)
+	f.ok("prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "restored"}, nil)
+	// A lease that ran out ends the claim.
+	expired := h.order(f.order.ID)
+	expired.LeaseExpiresAt = time.Now().Add(-time.Minute)
+	if err := storetest.For(h.st).UpdateWorkOrder(store.WithWorkspace(h.system, "alpha"), expired); err != nil {
+		t.Fatal(err)
+	}
+	if answer := h.mcpCall(f.token, "get_verification_context", f.args(map[string]any{"context_id": "x"})); !answer.isError || answer.text != "verification access refused" {
+		t.Fatalf("expired lease: %q", answer.text)
+	}
+	// Revoking the connection refuses its token.
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+f.id+"/revoke", "")
+	if answer := h.mcpCall(f.token, "prepare_verification", with(func(map[string]any) {})); answer.status != http.StatusUnauthorized {
+		t.Fatalf("revoked token = %d", answer.status)
+	}
+}
+
+// A Companion connection's review claim reads only the sealed evidence of
+// its own task, and runs no verification act.
+//
+// case: req-companion-connections REQ-6
+func TestVerificationCompanionReviewReadsSealedEvidence(t *testing.T) {
+	f := newCompanionVerifyFixture(t, `["verify"]`)
+	h := f.h
+	owner := h.users[core.WorkspaceRoleOperator]
+	var unsealed store.VerificationSnapshot
+	f.ok("prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "unsealed"}, &unsealed)
+	companionCtx := store.WithActor(store.WithWorkspace(t.Context(), "alpha"), store.Actor{ID: f.companionActorID(), Role: core.ActorCompanion, CompanionID: f.id, OwnerUserID: owner})
+	access := store.VerificationAccess{TaskID: f.order.TaskID, WorkOrderID: f.order.ID, WorkOrderAttemptID: f.order.AttemptID, ClientToken: f.secret, Claim: core.WorkOrderClaimIdentity{ClaimantID: f.order.ClaimantID, SessionID: f.session}}
+	sealed := storetest.SealEmptyVerificationFixture(t, companionCtx, h.st, access, unsealed.Contexts[0], "REQ-1")
+
+	reviewRecord, reviewer := h.createCompanion(h.operator(), "alpha", `{"name":"Reviewer","capabilities":["claim_work"],"allowed_stages":["review"]}`)
+	job := core.Job{ID: f.order.TaskID + "-review-1", TaskID: f.order.TaskID, Stage: core.StageReview, State: core.JobPending}
+	review := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: f.order.TaskID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: 1, HeadSHA: f.order.HeadSHA, State: core.WorkOrderQueued, CreatedAt: time.Now().UTC()}
+	alpha := store.WithWorkspace(h.system, "alpha")
+	if err := storetest.CreateReviewRound(alpha, h.st, f.order.TaskID, []core.Job{job}, []core.WorkOrder{review}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storetest.ClaimWorkOrder(alpha, h.st, review.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner, CompanionID: reviewRecord["id"].(string), SessionID: "review-session", ClientToken: "review-token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(fields map[string]any) map[string]any {
+		fields["workspace_id"], fields["work_order_id"], fields["session_id"], fields["client_token"] = "alpha", review.ID, "review-session", "review-token"
+		return fields
+	}
+	for _, name := range []string{"get_verification_context", "get_verification_publication"} {
+		h.mcpOK(reviewer, name, claim(map[string]any{"context_id": sealed.ID}))
+		h.mcpRefused(reviewer, name, claim(map[string]any{"context_id": unsealed.Contexts[0].ID}), "verification access refused")
+	}
+	h.mcpOK(reviewer, "get_evidence_schemas", claim(map[string]any{}))
+	for _, name := range verificationTools {
+		if workorder.CompanionVerificationStageAllows(name, core.StageReview) {
+			continue
+		}
+		h.mcpRefused(reviewer, name, claim(map[string]any{"context_id": sealed.ID, "request_key": "review"}), "verification access refused")
+	}
+	// A review claim's stage grant is checked on every call.
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+reviewRecord["id"].(string), `{"allowed_stages":["verify"]}`)
+	h.mcpRefused(reviewer, "get_verification_context", claim(map[string]any{"context_id": sealed.ID}), "verification access refused")
+}
+
+// The stage rule of a Companion connection's verification tools: reads need
+// a verify or review claim, and every other tool needs a verify claim.
+func TestCompanionVerificationStageAllows(t *testing.T) {
+	reads := map[string]bool{"get_verification_context": true, "get_verification_publication": true, "read_verification_evidence": true, "get_evidence_schemas": true}
+	for _, name := range verificationTools {
+		for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageVerify, core.StageReview, core.StageRisk} {
+			want := stage == core.StageVerify || (stage == core.StageReview && reads[name])
+			if got := workorder.CompanionVerificationStageAllows(name, stage); got != want {
+				t.Errorf("%s at %s = %v, want %v", name, stage, got, want)
+			}
+		}
+	}
+	if workorder.CompanionVerificationStageAllows("propose_verification_kit", core.StageVerify) {
+		t.Error("a tool outside the verification set was allowed")
 	}
 }
 

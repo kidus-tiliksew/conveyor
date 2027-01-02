@@ -128,6 +128,13 @@ func (s *Server) mcpRequirementResolution(ctx context.Context, a, p map[string]a
 	if err != nil {
 		return nil, mcpReadFailure(err)
 	}
+	// An active-only read never follows a replacement to text that is not
+	// active authority, so it cannot reveal a retired or proposed criterion.
+	// It answers first, because that read refuses the archive opt-in that the
+	// next answer asks for.
+	if activeCorpusScope(ctx, a) && !resolution.ActiveAuthority {
+		return nil, store.ErrNotFound
+	}
 	if resolution.Archived && !readBool(a, "include_archived") {
 		return nil, fmt.Errorf("archived replacement requirement %s: explicit include_archived required", resolution.TargetRequirementID)
 	}

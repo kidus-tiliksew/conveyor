@@ -197,14 +197,24 @@ func (s *Service) verificationAccess(ctx context.Context, id, session, token str
 		if store.AuthorizeVerificationUserRead(ctx, membership, a) != nil {
 			return refuse()
 		}
-	} else if o.CompanionID != "" || store.VerifyVerificationClaim(ctx, a, task, o, write, time.Now().UTC()) != nil {
-		// No verification tool admits a Companion connection, and a person
-		// never uses a Companion's claim, so a claim that stores a Companion
-		// attribution passes no verification claim check
-		// (component-mcp-protocol v48 invariants 8 and 43).
+	} else if store.VerifyVerificationClaim(ctx, a, task, o, write, time.Now().UTC()) != nil {
+		// The shared check matches the caller to the stored attribution, so a
+		// person never uses a Companion connection's claim and a connection
+		// uses only its own.
 		return refuse()
 	}
 	return backend, a, o, nil
+}
+
+// CompanionVerificationStageAllows reports whether a Companion connection's
+// claim at stage may run operation. The four reads need a verify or review
+// claim, and every other verification tool needs a verify claim.
+func CompanionVerificationStageAllows(operation string, stage core.Stage) bool {
+	switch operation {
+	case "get_verification_context", "get_verification_publication", "read_verification_evidence", "get_evidence_schemas":
+		return stage == core.StageVerify || stage == core.StageReview
+	}
+	return VerificationRequestType(operation) != nil && stage == core.StageVerify
 }
 
 // verificationCheckpointReplayAccess names the exact claim retained by a
@@ -216,7 +226,9 @@ func (s *Service) verificationCheckpointReplayAccess(ctx context.Context, id, se
 	}
 	backend, ok := s.Store.(store.VerificationStore)
 	ws, wsOK := store.WorkspaceFromContext(ctx)
-	if !ok || !wsOK || session == "" || token == "" {
+	// A Companion connection's claim ends at its release: it never replays a
+	// retained checkpoint.
+	if !ok || !wsOK || session == "" || token == "" || store.ActorFromContext(ctx).Role == core.ActorCompanion {
 		return refuse()
 	}
 	o, err := s.Store.GetWorkOrder(ctx, id)
@@ -236,8 +248,7 @@ func (s *Service) verificationCheckpointReplayAccess(ctx context.Context, id, se
 		if events[i].Kind != "work_order.claimed" || events[i].JobID != o.JobID || json.Unmarshal(events[i].Payload, &claimed) != nil || claimed.ID != o.ID || claimed.AttemptID != o.LastAttemptID || claimed.SessionID != session {
 			continue
 		}
-		// A checkpoint replay of a Companion connection's claim is refused
-		// as its live claim is (component-mcp-protocol v48 invariant 8).
+		// A person never replays a Companion connection's claim.
 		if claimed.CompanionID != "" || o.CompanionID != "" {
 			return refuse()
 		}
@@ -261,20 +272,28 @@ func (s *Service) Verification(ctx context.Context, id, session, token, operatio
 	var a store.VerificationAccess
 	var o core.WorkOrder
 	var err error
+	// A Companion connection reaches every tool, the schema list included,
+	// only through its own live claim.
+	companion := store.ActorFromContext(ctx).Role == core.ActorCompanion
 	// authenticated is set only when VerifyVerificationClaim or a member read
 	// succeeded; the retained-checkpoint replay authenticates its token later
-	// in the store (component-verification-service "Correctable refusals").
+	// in the store.
 	authenticated := false
-	if operation != "get_evidence_schemas" {
-		backend, a, o, err = s.verificationAccess(ctx, id, session, token, write && operation != "submit_verification")
+	if operation != "get_evidence_schemas" || companion {
+		backend, a, o, err = s.verificationAccess(ctx, id, session, token, write && operation != "submit_verification" && operation != "get_evidence_schemas")
 		authenticated = err == nil
-		if err != nil && operation == "submit_verification" {
+		if err != nil && operation == "submit_verification" && !companion {
 			backend, a, o, err = s.verificationCheckpointReplayAccess(ctx, id, session, token)
 		}
 		if err != nil {
 			return nil, err
 		}
-
+		// The claim check admits a submission as a read, so that a person can
+		// retry one. A Companion connection runs every act that is not a read
+		// only on a verify order, and reads only on a verify or review order.
+		if companion && !CompanionVerificationStageAllows(operation, o.Stage) {
+			return nil, store.ErrVerificationAccess
+		}
 	}
 	if err := core.ValidateVerificationWire(raw, reflect.TypeOf(request)); err != nil {
 		return nil, s.verificationShapeRefusal(ctx, authenticated && s.verificationShapeContext(ctx, backend, a, operation, write, raw), token, err, verificationRuleJSON)

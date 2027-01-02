@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,6 +19,9 @@ var verificationTools = []string{"prepare_verification_operation", "reconcile_ve
 
 // verificationClaimReadCredentials states the read-tool credential rule.
 const verificationClaimReadCredentials = "A verify or review claim reads with its session_id and the client_token it passed to claim_work_order; both are required for a claim-bound read. A workspace member reads with neither."
+
+// verificationCompanionCredentials states what a Companion connection sends.
+const verificationCompanionCredentials = "A Companion connection sends the work_order_id, session_id, and client_token of its own live claim on every call, get_evidence_schemas included. A read needs a verify or review claim, and every other call needs a verify claim."
 
 func verificationRead(operation string) bool {
 	return operation == "get_verification_context" || operation == "get_evidence_schemas" || operation == "read_verification_evidence" || operation == "get_verification_publication"
@@ -39,7 +43,7 @@ func verificationMCPTools() []map[string]any {
 			required = append(required, "session_id", "client_token")
 		}
 		schema["required"] = required
-		description := "Claim-bound verification evidence. Results support independent review and never confer acceptance or operator approval."
+		description := "Claim-bound verification evidence. Results support independent review and never confer acceptance or operator approval. " + verificationCompanionCredentials
 		if verificationRead(name) && name != "get_evidence_schemas" {
 			// component-verification-service: the fields stay optional because a
 			// workspace member reads with neither; a claim read needs both.
@@ -74,6 +78,9 @@ func verificationMCPTools() []map[string]any {
 
 func (s *Server) callVerificationMCP(r *http.Request, name string, args map[string]any) (any, error) {
 	get := func(key string) string { v, _ := args[key].(string); return v }
+	if connection, ok := mcpCompanionFromContext(r.Context()); ok {
+		return s.callCompanionVerificationMCP(r, connection, name, args)
+	}
 	if get("workspace_id") == "" {
 		return nil, store.ErrVerificationAccess
 	}
@@ -93,6 +100,34 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 		}
 	}
 
+	return s.runVerificationMCP(ctx, name, args)
+}
+
+// callCompanionVerificationMCP admits a Companion connection's verification
+// call. The connection's own workspace stands for an omitted workspace_id,
+// and admission has refused any other. Every tool, the schema list included,
+// needs the order, session, and client token of the connection's own live
+// claim, checked here on every call before the service reads anything. The
+// service then repeats the claim check with the token under the order lock.
+// A person's membership is never read.
+func (s *Server) callCompanionVerificationMCP(r *http.Request, connection store.CompanionConnection, name string, args map[string]any) (any, error) {
+	get := func(key string) string { v, _ := args[key].(string); return v }
+	if get("work_order_id") == "" || get("session_id") == "" || get("client_token") == "" {
+		return nil, store.ErrVerificationAccess
+	}
+	ctx := store.WithWorkspace(r.Context(), connection.WorkspaceID)
+	if _, err := s.mcpCompanionLiveClaim(ctx, connection, get("work_order_id"), get("session_id")); err != nil {
+		if errors.Is(err, store.ErrBackendOperation) {
+			return nil, err
+		}
+		return nil, store.ErrVerificationAccess
+	}
+	return s.runVerificationMCP(ctx, name, args)
+}
+
+// runVerificationMCP runs one admitted verification call in the service.
+func (s *Server) runVerificationMCP(ctx context.Context, name string, args map[string]any) (any, error) {
+	get := func(key string) string { v, _ := args[key].(string); return v }
 	payload := map[string]any{}
 	for k, v := range args {
 		switch k {

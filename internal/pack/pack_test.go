@@ -345,8 +345,8 @@ func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 	for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
 		contract := RenderGovernanceContract(stage, references, GovernanceDeliveryMCP)
 		for _, required := range []string{"`search_documents`", "`get_document`", "`outline: true`", "`section_id`", "`next_byte_offset`", "`version`", "`work_order_id`", "`session_id`", "- DEC-1: Statement one spans lines.",
-			"Use list_decisions to find decisions.", "Use get_decision with an ID for the full record.", "Pass include_history: true for a superseded decision.", "A Companion connection cannot call either tool.",
-			"Pass the listed `version` and this order's `work_order_id` and `session_id` on every such call. Conveyor uses your live claim to record your consultation when you read design text. A person with workspace read access can still read if either or both claim fields are missing. Conveyor does not record that consultation. A Companion connection cannot call `search_documents` or `get_document`."} {
+			"Use list_decisions to find decisions.", "Use get_decision with an ID for the full record.", "Pass include_history: true for a superseded decision.", "A Companion connection passes this order's work_order_id and session_id, and it reads only active decisions.",
+			"Pass the listed `version` and this order's `work_order_id` and `session_id` on every such call. Conveyor uses your live claim to record your consultation when you read design text. A person with workspace read access can still read if either or both claim fields are missing. Conveyor does not record that consultation. A Companion connection must pass both claim fields, omits `version` from `search_documents`, and reads only current confirmed versions."} {
 			if !strings.Contains(contract, required) {
 				t.Fatalf("%s contract missing %q: %s", stage, required, contract)
 			}

@@ -350,12 +350,34 @@ func (s *Server) admitInterviewRead(ctx context.Context, name string, args map[s
 			return interviewArgumentError(field + " cannot be combined with interview_id")
 		}
 	}
+	return s.admitActiveCorpusRead(ctx, name, args, activeCorpusInterview)
+}
+
+// activeCorpusRoute names a read route that covers only active authority, for
+// the refusals that the route's caller corrects.
+type activeCorpusRoute struct {
+	subject string
+	search  string
+}
+
+var (
+	activeCorpusInterview = activeCorpusRoute{subject: "an interview", search: "interview_id in a search"}
+	activeCorpusClaim     = activeCorpusRoute{subject: "a Companion claim read", search: "a Companion claim search"}
+)
+
+// admitActiveCorpusRead holds a read to active requirements, designs and
+// decisions before the read looks anything up: no archive or history opt-in,
+// no informative reference, no search of another version, and, for one
+// document, only its current confirmed version. Anything else reads as
+// missing or is refused. The interview and the Companion claim routes share
+// it, so both read the same active authority.
+func (s *Server) admitActiveCorpusRead(ctx context.Context, name string, args map[string]any, route activeCorpusRoute) error {
 	if readBool(args, "include_archived") || readBool(args, "include_history") || readString(args, "kind") == "reference" {
-		return interviewArgumentError("an interview reads only active requirements, designs and decisions")
+		return interviewArgumentError(route.subject + " reads only active requirements, designs and decisions")
 	}
 	_, versioned := args["version"]
 	if name == "search_documents" && versioned {
-		return interviewArgumentError("version cannot be combined with interview_id in a search")
+		return interviewArgumentError("version cannot be combined with " + route.search)
 	}
 	if name != "get_document" {
 		return nil
@@ -372,6 +394,21 @@ func (s *Server) admitInterviewRead(ctx context.Context, name string, args map[s
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+// activeCorpusScopeKey marks a read context that admitActiveCorpusRead
+// admitted for a Companion claim.
+type activeCorpusScopeKey struct{}
+
+func withActiveCorpusScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, activeCorpusScopeKey{}, true)
+}
+
+// activeCorpusScope reports whether a read covers only active authority: it
+// names an interview, or a Companion claim admitted it.
+func activeCorpusScope(ctx context.Context, args map[string]any) bool {
+	marked, _ := ctx.Value(activeCorpusScopeKey{}).(bool)
+	return marked || readString(args, "interview_id") != ""
 }
 
 // interviewReadArgs copies the allowed query fields of a request.

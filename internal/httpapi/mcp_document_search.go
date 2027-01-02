@@ -75,8 +75,8 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 		named[id] = false
 	}
 	kinds := []string{"requirement", "system_design", "reference"}
-	forInterview := readString(args, "interview_id") != ""
-	if forInterview {
+	activeOnly := activeCorpusScope(ctx, args)
+	if activeOnly {
 		kinds = kinds[:2]
 	}
 	if kind := readString(args, "kind"); kind != "" {
@@ -143,7 +143,7 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 			skipped = append(skipped, mcpDocumentSearchSkipped{DocumentID: id, Reason: searchSkipNotFound})
 		}
 	}
-	if forInterview {
+	if activeOnly {
 		// The reason would tell the caller about a document it cannot read.
 		for i := range skipped {
 			skipped[i] = mcpDocumentSearchSkipped{DocumentID: skipped[i].DocumentID, Reason: searchSkipNotFound}

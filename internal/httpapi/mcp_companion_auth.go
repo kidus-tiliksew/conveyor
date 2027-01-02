@@ -7,20 +7,18 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// Companion connections on /mcp (component-mcp-protocol v48 invariants 4, 5,
-// 8, and 43; component-companions v4 invariants 1, 3, and 5;
-// req-companion-connections AC-2.2 to AC-2.4; req-security-boundaries
-// AC-1.7). A Companion connection token is verified on every request and
-// becomes the typed Companion actor. It never becomes a person's
-// credential, never reads its owner's workspace binding, and reaches only
-// the tools of mcpCompanionToolPolicy whose capability its live connection
-// holds, in its own workspace.
+// Companion connections on /mcp. A Companion connection token is verified on
+// every request and becomes the typed Companion actor. It never becomes a
+// person's credential, never reads its owner's workspace binding, and reaches
+// only the tools of mcpCompanionToolPolicy whose capability its live
+// connection holds, in its own workspace.
 
 // mcpCompanionAccess is one row of the Companion tool set. The zero value
 // is not a row: a tool whose row is missing or zero is refused.
@@ -31,40 +29,46 @@ const (
 	mcpCompanionNever mcpCompanionAccess = "never"
 	mcpCompanionForum mcpCompanionAccess = mcpCompanionAccess(core.CapabilityForumParticipate)
 	mcpCompanionClaim mcpCompanionAccess = mcpCompanionAccess(core.CapabilityClaimWork)
-	// mcpCompanionInterview opens the interview tools, and the reads that name an
-	// interview of the workspace.
+	// mcpCompanionInterview opens the interview tools.
 	mcpCompanionInterview mcpCompanionAccess = mcpCompanionAccess(core.CapabilityRunInterviews)
+	// mcpCompanionScopedRead opens an active document or decision read on one
+	// of two routes, and the call's arguments choose the route: interview_id
+	// needs run_interviews, and the work_order_id and session_id of the
+	// connection's own live claim need claim_work.
+	mcpCompanionScopedRead mcpCompanionAccess = "scoped_read"
+	// mcpCompanionVerification opens a verification tool to the connection's
+	// own live verify or review claim, with claim_work.
+	mcpCompanionVerification mcpCompanionAccess = "verification"
 )
 
-// mcpCompanionToolPolicy is the Companion tool set of
-// component-mcp-protocol invariant 43, with every other listed tool marked
-// never. request_changes opens no tool.
+// mcpCompanionToolPolicy is the Companion tool set, with every other listed
+// tool marked never. request_changes opens no tool.
 var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
-	"get_verification_context":         mcpCompanionNever,
-	"prepare_verification_operation":   mcpCompanionNever,
-	"reconcile_verification_operation": mcpCompanionNever,
-	"submit_verification":              mcpCompanionNever,
-	"prepare_verification":             mcpCompanionNever,
-	"register_verification_obligation": mcpCompanionNever,
-	"start_verification_attempt":       mcpCompanionNever,
-	"report_verification_outcome":      mcpCompanionNever,
-	"get_evidence_schemas":             mcpCompanionNever,
-	"submit_verification_evidence":     mcpCompanionNever,
-	"upload_verification_artifact":     mcpCompanionNever,
-	"read_verification_evidence":       mcpCompanionNever,
-	"get_verification_publication":     mcpCompanionNever,
+	"get_verification_context":         mcpCompanionVerification,
+	"prepare_verification_operation":   mcpCompanionVerification,
+	"reconcile_verification_operation": mcpCompanionVerification,
+	"submit_verification":              mcpCompanionVerification,
+	"prepare_verification":             mcpCompanionVerification,
+	"register_verification_obligation": mcpCompanionVerification,
+	"start_verification_attempt":       mcpCompanionVerification,
+	"report_verification_outcome":      mcpCompanionVerification,
+	"get_evidence_schemas":             mcpCompanionVerification,
+	"submit_verification_evidence":     mcpCompanionVerification,
+	"upload_verification_artifact":     mcpCompanionVerification,
+	"read_verification_evidence":       mcpCompanionVerification,
+	"get_verification_publication":     mcpCompanionVerification,
 
-	"get_decision":          mcpCompanionInterview,
+	"get_decision":          mcpCompanionScopedRead,
 	"list_environments":     mcpCompanionNever,
 	"list_feedback_reports": mcpCompanionNever,
 	"list_crates":           mcpCompanionNever,
 	"get_crate":             mcpCompanionNever,
 	"get_lineage":           mcpCompanionNever,
-	"list_decisions":        mcpCompanionInterview,
+	"list_decisions":        mcpCompanionScopedRead,
 	"list_document_events":  mcpCompanionNever,
-	"get_document":          mcpCompanionInterview,
-	"search_documents":      mcpCompanionInterview,
-	"list_documents":        mcpCompanionInterview,
+	"get_document":          mcpCompanionScopedRead,
+	"search_documents":      mcpCompanionScopedRead,
+	"list_documents":        mcpCompanionScopedRead,
 	"get_task_context":      mcpCompanionNever,
 	"list_task_events":      mcpCompanionNever,
 	"get_task":              mcpCompanionNever,
@@ -121,17 +125,79 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 }
 
 // errMCPCompanionToolRefused is the one in-band answer for a tool outside
-// the connection's tool set (component-mcp-protocol invariant 43).
+// the connection's tool set.
 var errMCPCompanionToolRefused = errors.New("not available to this Companion connection")
 
+// errMCPCompanionReadScope is the answer for a Companion document or decision
+// read that names no route, or both: the read never falls back to another
+// route, so a mixed or incomplete call reads nothing.
+var errMCPCompanionReadScope = errors.New("a Companion connection sends interview_id, or the work_order_id and session_id of its own live claim, and never both")
+
 // mcpCompanionToolCapability returns the capability a Companion needs for
-// the tool, or false when no Companion may call it.
-func mcpCompanionToolCapability(name string) (core.Capability, bool) {
+// the tool called with args. A tool outside the tool set answers
+// errMCPCompanionToolRefused, and a scoped read that names no single route
+// answers an argument error.
+func mcpCompanionToolCapability(name string, args map[string]any) (core.Capability, error) {
 	switch access := mcpCompanionToolPolicy[name]; access {
 	case mcpCompanionForum, mcpCompanionClaim, mcpCompanionInterview:
-		return core.Capability(access), true
+		return core.Capability(access), nil
+	case mcpCompanionVerification:
+		return core.CapabilityClaimWork, nil
+	case mcpCompanionScopedRead:
+		_, interview := args["interview_id"]
+		_, order := args["work_order_id"]
+		_, session := args["session_id"]
+		switch {
+		case interview && !order && !session:
+			return core.CapabilityRunInterviews, nil
+		case !interview && order && session:
+			return core.CapabilityClaimWork, nil
+		}
+		return "", invalidToolArgument(errMCPCompanionReadScope)
 	}
-	return "", false
+	return "", errMCPCompanionToolRefused
+}
+
+// mcpCompanionClaimScopedRead reports whether a Companion read takes the
+// claim route. Admission has already refused a read that names both routes.
+func mcpCompanionClaimScopedRead(args map[string]any) bool {
+	_, interview := args["interview_id"]
+	return !interview
+}
+
+// errMCPCompanionClaimRefused is the one answer when a Companion's call names
+// no live claim of its own that its connection may use. It is the same for a
+// missing, foreign, ended, or ungranted claim, so it discloses nothing about
+// an order.
+var errMCPCompanionClaimRefused = errors.New("this call requires the work_order_id and session_id of this Companion connection's own live claim")
+
+// mcpCompanionLiveClaim returns the caller's own live order, or
+// errMCPCompanionClaimRefused. It runs on every call and every page, and it
+// trusts nothing from an earlier call. The connection was verified by this
+// request's authentication, which refuses a revoked or rotated token and an
+// owner who is no longer an active operator. This check adds the rest: the
+// connection still holds claim_work, the order is in the connection's
+// workspace, the stored claim names this connection, its owner, and this
+// session, the claim is live, and the connection may still work the order's
+// stage. It never borrows the owner's permissions.
+func (s *Server) mcpCompanionLiveClaim(ctx context.Context, connection store.CompanionConnection, workOrderID, sessionID string) (core.WorkOrder, error) {
+	workspace, ok := store.WorkspaceFromContext(ctx)
+	if !ok || workspace != connection.WorkspaceID || !connection.Active() || !slices.Contains(connection.Capabilities, core.CapabilityClaimWork) ||
+		strings.TrimSpace(workOrderID) == "" || strings.TrimSpace(sessionID) == "" {
+		return core.WorkOrder{}, errMCPCompanionClaimRefused
+	}
+	order, err := s.claimantSessionOrder(ctx, workOrderID, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrBackendOperation) {
+			return core.WorkOrder{}, err
+		}
+		return core.WorkOrder{}, errMCPCompanionClaimRefused
+	}
+	if order.CompanionID != connection.ID || order.ClaimantID != core.TaskRunClaimantID(connection.OwnerUserID) || order.SessionID != sessionID ||
+		!liveWorkOrderClaim(order, time.Now()) || !store.CompanionStageAllows(connection.AllowedStages, order.Stage) {
+		return core.WorkOrder{}, errMCPCompanionClaimRefused
+	}
+	return order, nil
 }
 
 // mcpCompanionFromContext returns the Companion connection that
@@ -170,8 +236,7 @@ func (s *Server) authenticateMCPCompanion(w http.ResponseWriter, r *http.Request
 	return r.WithContext(ctx), true
 }
 
-// admitMCPCompanionTool runs the Companion check of
-// component-mcp-protocol invariants 5 and 43 before the tool reads an
+// admitMCPCompanionTool runs the Companion check before the tool reads an
 // argument, resolves an order, or writes: the call resolves to the
 // connection's workspace, a different workspace_id answers
 // workspace_not_found, and then the tool must be in the tool set with its
@@ -184,8 +249,16 @@ func admitMCPCompanionTool(ctx context.Context, connection store.CompanionConnec
 			return ctx, errWorkspaceNotVisible
 		}
 	}
-	capability, allowed := mcpCompanionToolCapability(name)
-	if !allowed || !slices.Contains(connection.Capabilities, capability) {
+	capability, err := mcpCompanionToolCapability(name, args)
+	if err != nil {
+		// A connection that holds neither route of a scoped read gets the
+		// tool-set answer, as for any tool outside its set.
+		if mcpCompanionToolPolicy[name] == mcpCompanionScopedRead && !slices.Contains(connection.Capabilities, core.CapabilityClaimWork) && !slices.Contains(connection.Capabilities, core.CapabilityRunInterviews) {
+			return ctx, errMCPCompanionToolRefused
+		}
+		return ctx, err
+	}
+	if !slices.Contains(connection.Capabilities, capability) {
 		return ctx, errMCPCompanionToolRefused
 	}
 	return store.WithWorkspace(ctx, connection.WorkspaceID), nil
