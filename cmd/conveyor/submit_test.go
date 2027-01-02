@@ -433,13 +433,17 @@ func TestSubmitNotesFlags(t *testing.T) {
 	if err := os.WriteFile(file, []byte("\n# Handoff\n\n- Done criteria mapped.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	invalid := filepath.Join(directory, "invalid.md")
+	if err := os.WriteFile(invalid, []byte("bad \xff byte"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	long := filepath.Join(directory, "long.md")
 	if err := os.WriteFile(long, []byte(strings.Repeat("n", store.MaxSubmissionNotesBytes+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name              string
-		notesSet          bool
+		notesSet, fileSet bool
 		notes, file, want string
 		preview           bool
 		wantErr           string
@@ -447,14 +451,19 @@ func TestSubmitNotesFlags(t *testing.T) {
 		{name: "none"},
 		{name: "flag", notesSet: true, notes: "  Inline notes.  ", want: "Inline notes."},
 		{name: "empty flag", notesSet: true, notes: "   "},
-		{name: "file", file: file, want: "# Handoff\n\n- Done criteria mapped."},
-		{name: "both", notesSet: true, notes: "a", file: file, wantErr: "--notes and --notes-file cannot be combined"},
+		{name: "file", fileSet: true, file: file, want: "# Handoff\n\n- Done criteria mapped."},
+		{name: "both", notesSet: true, notes: "a", fileSet: true, file: file, wantErr: "--notes and --notes-file cannot be combined"},
+		{name: "both with empty path", notesSet: true, notes: "a", fileSet: true, wantErr: "--notes and --notes-file cannot be combined"},
+		{name: "empty path", fileSet: true, wantErr: "--notes-file requires a file path"},
+		{name: "blank path", fileSet: true, file: "  ", wantErr: "--notes-file requires a file path"},
 		{name: "preview", notesSet: true, notes: "a", preview: true, wantErr: "--governance-preview cannot be combined with --notes"},
-		{name: "missing file", file: filepath.Join(directory, "absent.md"), wantErr: "read submission notes"},
-		{name: "long file", file: long, wantErr: "submission_notes is 32769 bytes; the limit is 32768 bytes"},
+		{name: "preview with empty path", fileSet: true, preview: true, wantErr: "--governance-preview cannot be combined with --notes"},
+		{name: "missing file", fileSet: true, file: filepath.Join(directory, "absent.md"), wantErr: "read submission notes"},
+		{name: "long file", fileSet: true, file: long, wantErr: "submission_notes is 32769 bytes; the limit is 32768 bytes"},
+		{name: "invalid file bytes", fileSet: true, file: invalid, wantErr: "valid UTF-8"},
 		{name: "control", notesSet: true, notes: "nul \x00", wantErr: "control characters"},
 	} {
-		got, err := submitNotesFromFlags(test.notesSet, test.notes, test.file, test.preview)
+		got, err := submitNotesFromFlags(test.notesSet, test.notes, test.fileSet, test.file, test.preview)
 		if test.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("%s: err=%v, want %q", test.name, err, test.wantErr)
@@ -473,6 +482,10 @@ func TestSubmitNotesFlags(t *testing.T) {
 		{[]string{"one", "--governance-preview", "--notes", "a"}, "--governance-preview cannot be combined with --notes"},
 		{[]string{"one", "--notes-file", filepath.Join(directory, "absent.md")}, "read submission notes"},
 		{[]string{"one", "--notes-file", long}, "the limit is 32768 bytes"},
+		{[]string{"one", "--notes-file="}, "--notes-file requires a file path"},
+		{[]string{"one", "--notes-file", ""}, "--notes-file requires a file path"},
+		{[]string{"one", "--notes", "a", "--notes-file="}, "--notes and --notes-file cannot be combined"},
+		{[]string{"one", "--governance-preview", "--notes-file="}, "--governance-preview cannot be combined with --notes"},
 	} {
 		// No server is reachable here: a refusal that reached a client,
 		// credential, or network step would fail differently.

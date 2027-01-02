@@ -47,7 +47,7 @@ func submitCmd() *cobra.Command {
 		}
 		// Notes are read and checked before any credential, template, push,
 		// or pull-request effect, so a bad flag leaves the branch untouched.
-		notes, err := submitNotesFromFlags(cmd.Flags().Changed("notes"), notesFlag, notesFile, governancePreview)
+		notes, err := submitNotesFromFlags(cmd.Flags().Changed("notes"), notesFlag, cmd.Flags().Changed("notes-file"), notesFile, governancePreview)
 		if err != nil {
 			return err
 		}
@@ -97,11 +97,13 @@ func submitCmd() *cobra.Command {
 
 // submitNotesFromFlags returns the submission notes that --notes or
 // --notes-file supplies, normalized by the server's own rule so the command
-// refuses the same notes the server would. Both flags together, notes with
-// --governance-preview, and an unreadable file are refused. No flag returns
-// empty notes, and the request then carries no submission_notes field.
-func submitNotesFromFlags(notesSet bool, notes, notesFile string, preview bool) (string, error) {
-	fileSet := strings.TrimSpace(notesFile) != ""
+// refuses the same notes the server would. Each flag counts when it is given,
+// even with an empty value, so an unset shell variable in --notes-file cannot
+// turn into a submission without notes. Both flags together, notes with
+// --governance-preview, an empty file path, and an unreadable file are
+// refused. No flag returns empty notes, and the request then carries no
+// submission_notes field.
+func submitNotesFromFlags(notesSet bool, notes string, fileSet bool, notesFile string, preview bool) (string, error) {
 	if notesSet && fileSet {
 		return "", fmt.Errorf("--notes and --notes-file cannot be combined; choose one")
 	}
@@ -112,6 +114,9 @@ func submitNotesFromFlags(notesSet bool, notes, notesFile string, preview bool) 
 		return "", fmt.Errorf("--governance-preview cannot be combined with --notes or --notes-file")
 	}
 	if fileSet {
+		if strings.TrimSpace(notesFile) == "" {
+			return "", fmt.Errorf("--notes-file requires a file path")
+		}
 		raw, err := os.ReadFile(notesFile)
 		if err != nil {
 			return "", fmt.Errorf("read submission notes: %w", err)

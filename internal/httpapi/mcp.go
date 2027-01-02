@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -131,6 +133,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if call.Name == "submit_for_review" || call.Name == "create_task" {
 			if err := mcpExactReviewSeatsArguments(request.Params, call.Arguments); err != nil {
 				response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}
+				break
+			}
+		}
+		if call.Name == "submit_for_review" {
+			if err := mcpSubmissionNotesLiteral(request.Params, call.Arguments); err != nil {
+				response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, invalidToolArgument(err))
 				break
 			}
 		}
@@ -1394,6 +1402,80 @@ func submissionNotesArg(args map[string]any) (string, bool, error) {
 		return "", true, err
 	}
 	return normalized, true, nil
+}
+
+// mcpSubmissionNotesLiteral checks the raw submission_notes literal of a
+// submit_for_review call before the decoded notes are used. The JSON decoder
+// turns invalid UTF-8 bytes and unpaired surrogate escapes into U+FFFD, so
+// the decoded text alone would pass the notes check and store altered
+// notes. An absent argument needs no check.
+func mcpSubmissionNotesLiteral(params json.RawMessage, arguments map[string]any) error {
+	if _, present := arguments["submission_notes"]; !present {
+		return nil
+	}
+	var raw struct {
+		Arguments map[string]json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &raw); err != nil {
+		return err
+	}
+	return submissionNotesLiteralRefusal(raw.Arguments["submission_notes"])
+}
+
+// submissionNotesLiteralRefusal refuses a JSON string literal of
+// submission_notes whose bytes are not valid UTF-8 or that holds an unpaired
+// surrogate escape. Both would decode to U+FFFD instead of the sent text. A
+// U+FFFD that the client sent, as text or as the escape \ufffd, stays valid.
+// A literal that is not a JSON string is left to the type check.
+func submissionNotesLiteralRefusal(literal json.RawMessage) error {
+	literal = bytes.TrimSpace(literal)
+	if len(literal) == 0 || literal[0] != '"' {
+		return nil
+	}
+	if !utf8.Valid(literal) || hasUnpairedSurrogateEscape(literal) {
+		cause := errors.New("submission_notes must be valid UTF-8 text")
+		return core.RefuseInput(cause, "submission_notes_invalid", cause.Error(), core.RefusalUnchangedChange, "Send submission_notes as plain UTF-8 text.")
+	}
+	return nil
+}
+
+// hasUnpairedSurrogateEscape reports a \uD800-\uDFFF escape in a JSON string
+// literal that is not a high surrogate followed at once by a low surrogate.
+func hasUnpairedSurrogateEscape(literal []byte) bool {
+	escape := func(at int) (rune, bool) {
+		if at+6 > len(literal) || literal[at] != '\\' || literal[at+1] != 'u' {
+			return 0, false
+		}
+		value, err := strconv.ParseUint(string(literal[at+2:at+6]), 16, 16)
+		if err != nil {
+			return 0, false
+		}
+		return rune(value), true
+	}
+	for i := 0; i < len(literal); i++ {
+		if literal[i] != '\\' {
+			continue
+		}
+		r, ok := escape(i)
+		if !ok {
+			// Any other escape is two bytes long, so the escaped byte is skipped.
+			i++
+			continue
+		}
+		switch {
+		case r >= 0xDC00 && r <= 0xDFFF:
+			return true
+		case r >= 0xD800 && r <= 0xDBFF:
+			low, lowOK := escape(i + 6)
+			if !lowOK || low < 0xDC00 || low > 0xDFFF {
+				return true
+			}
+			i += 11
+		default:
+			i += 5
+		}
+	}
+	return false
 }
 
 func disputeEscalationArgs(args map[string]any) (bool, string, error) {

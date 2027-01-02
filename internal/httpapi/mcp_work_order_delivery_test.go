@@ -1827,3 +1827,93 @@ func TestSubmitForReviewSubmissionNotesTransports(t *testing.T) {
 		}
 	}
 }
+
+// rawNotesCall sends a submit_for_review body whose submission_notes literal
+// is written byte for byte, so invalid bytes reach the server unchanged.
+// It returns the HTTP status and body.
+func rawNotesCall(t *testing.T, h *implementerEvidenceHarness, order evidenceOrder, mcp bool, literal []byte) (int, string) {
+	t.Helper()
+	fields := fmt.Sprintf(`"session_id":%q,"head_sha":%q,"workspace_id":"demo","work_order_id":%q,"submission_notes":`, order.session, evidenceHead, order.id)
+	var body []byte
+	path := "/v1/work-orders/" + order.id + "/submit-for-review"
+	if mcp {
+		body = append([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"submit_for_review","arguments":{`+fields), literal...)
+		body = append(body, []byte(`}}}`)...)
+		path = "/mcp"
+	} else {
+		body = append([]byte(`{`+fields), literal...)
+		body = append(body, '}')
+	}
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+evidenceOwner)
+	request.Header.Set("X-Workspace-ID", "demo")
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	return response.Code, response.Body.String()
+}
+
+// Invalid UTF-8 bytes and unpaired surrogate escapes inside the JSON
+// submission_notes string decode to U+FFFD, so both transports check the raw
+// literal first. A refused call leaves the order claimed and writes no
+// event. A U+FFFD that the client sent, as text or as an escape, is stored
+// unchanged.
+func TestSubmitForReviewRefusesRawInvalidNotes(t *testing.T) {
+	h := newImplementerEvidenceHarness(t)
+	for _, mcp := range []bool{true, false} {
+		transport := map[bool]string{true: "MCP", false: "REST"}[mcp]
+		refused := h.implement(t)
+		before, err := h.st.ListEvents(h.ctx, refused.task)
+		requireOKHTTP(t, err)
+		for name, literal := range map[string][]byte{
+			"invalid byte":    []byte("\"bad \xff byte\""),
+			"truncated rune":  []byte("\"cut \xe2\x82 rune\""),
+			"lone high":       []byte(`"high \ud800 alone"`),
+			"lone low":        []byte(`"low \udc00 alone"`),
+			"reversed pair":   []byte(`"\udc00\ud800"`),
+			"high then ascii": []byte(`"\ud83dx"`),
+		} {
+			code, body := rawNotesCall(t, h, refused, mcp, literal)
+			if !strings.Contains(body, "submission_notes_invalid") || (!mcp && (code < 400 || code >= 500)) {
+				t.Fatalf("%s %s: status=%d body=%s", transport, name, code, body)
+			}
+		}
+		after, err := h.st.ListEvents(h.ctx, refused.task)
+		requireOKHTTP(t, err)
+		stored, err := h.st.GetWorkOrder(h.ctx, refused.id)
+		requireOKHTTP(t, err)
+		if len(after) != len(before) || stored.State != core.WorkOrderClaimed || stored.HeadSHA != "" {
+			t.Fatalf("%s refused notes wrote %d events, order %s at %q", transport, len(after)-len(before), stored.State, stored.HeadSHA)
+		}
+
+		accepted := h.implement(t)
+		want := "kept \ufffd and \ufffd and \U0001F600"
+		if code, body := rawNotesCall(t, h, accepted, mcp, []byte(`"kept �`+` and \ufffd and \ud83d\ude00"`)); (!mcp && code != http.StatusOK) || strings.Contains(body, "submission_notes_invalid") || strings.Contains(body, `"isError":true`) {
+			t.Fatalf("%s valid notes: status=%d body=%s", transport, code, body)
+		}
+		if got, present := submittedNotes(t, h, accepted); !present || got != want {
+			t.Fatalf("%s valid notes=%q present=%t, want %q", transport, got, present, want)
+		}
+	}
+}
+
+// TestHasUnpairedSurrogateEscape checks the escape scan on its own, with
+// escaped backslashes that look like escapes but are not.
+func TestHasUnpairedSurrogateEscape(t *testing.T) {
+	for literal, want := range map[string]bool{
+		`"plain"`:                false,
+		`"\ud83d\ude00"`:         false,
+		`"\ufffd"`:               false,
+		`"\\ud800"`:              false,
+		`"\\\ud800"`:             true,
+		`"\ud800"`:               true,
+		`"\udfff"`:               true,
+		`"\ud800\u0041"`:         true,
+		`"\ud800\\udc00"`:        true,
+		`"\n\t\"\/\u00e9\ud800"`: true,
+		`"ok\u00e9"`:             false,
+	} {
+		if got := hasUnpairedSurrogateEscape([]byte(literal)); got != want {
+			t.Fatalf("hasUnpairedSurrogateEscape(%s)=%t, want %t", literal, got, want)
+		}
+	}
+}

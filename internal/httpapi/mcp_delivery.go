@@ -98,6 +98,12 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 	// A present submission_notes passes unchanged to the shared parser, which
 	// refuses a non-string value and oversized or malformed notes.
 	if request.SubmissionNotes != nil {
+		// The raw bytes are checked before decoding, which would turn
+		// invalid UTF-8 into U+FFFD and hide it from the notes check.
+		if err := submissionNotesLiteralRefusal(request.SubmissionNotes); err != nil {
+			writeWorkOrderToolError(w, r, invalidToolArgument(err))
+			return
+		}
 		value, err := submitReviewSeatsValue(request.SubmissionNotes)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
