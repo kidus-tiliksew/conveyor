@@ -94,6 +94,61 @@ func runListPages(t *testing.T, x Fixture) {
 		}
 	})
 
+	// A caller that already read the whole ledger selects a window from that
+	// copy, so the copy must yield exactly the page, boundary, continuation,
+	// and omitted payload lengths that the backend window read returns.
+	t.Run("ledger window matches backend window", func(t *testing.T) {
+		ledgerTask := core.Task{ID: "list-pages-" + core.NewTaskID(), Workspace: x.Workspace, Repo: "conveyor", Branch: "list-pages-" + core.NewTaskID(), State: core.TaskRunning, CreatedAt: now}
+		requireOK(t, st.CreateTask(ctx, ledgerTask))
+		large := `{"text":"` + strings.Repeat("L", 600) + `"}`
+		for i := range 9 {
+			kind, payload := "ledger.shown", `{"step":`+fmt.Sprint(i)+`}`
+			switch {
+			case i%3 == 1:
+				kind = "ledger.hidden"
+			case i%4 == 0:
+				payload = large
+			}
+			// Two events share each instant so the ID breaks the tie.
+			requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: ledgerTask.ID, Kind: kind, ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now.Add(time.Duration(i/2) * time.Second), Payload: json.RawMessage(payload)}))
+		}
+		ledger, err := st.ListEvents(ctx, ledgerTask.ID)
+		requireOK(t, err)
+		shown := []string{"ledger.shown"}
+		queries := []store.TaskEventWindowQuery{
+			{TaskID: ledgerTask.ID, Kinds: shown, Descending: true, Limit: 3, MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: 100},
+			{TaskID: ledgerTask.ID, Kinds: shown, Descending: true, Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: 100},
+			{TaskID: ledgerTask.ID, Limit: 4, MaxBytes: store.TaskEventWindowMaxBytes},
+			{TaskID: ledgerTask.ID, Kind: "ledger.hidden", Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes},
+			{TaskID: ledgerTask.ID, Descending: true, Limit: 50, MaxBytes: 1000},
+		}
+		for i, query := range queries {
+			want, err := st.ReadTaskEventWindow(ctx, query)
+			requireOK(t, err)
+			got, err := store.SelectTaskEventWindow(query, ledger)
+			requireOK(t, err)
+			requireSameTaskEventWindow(t, fmt.Sprintf("query %d", i), got, want)
+			if !want.More || len(want.Events) == 0 {
+				continue
+			}
+			// The captured boundary continues through the backend exactly as a
+			// boundary the backend captured itself.
+			next := query
+			next.Boundary = &got.Boundary
+			if query.Descending {
+				next.Before = &store.TaskEventPosition{At: got.Events[0].At, ID: got.Events[0].ID}
+			} else {
+				last := got.Events[len(got.Events)-1]
+				next.After = &store.TaskEventPosition{At: last.At, ID: last.ID}
+			}
+			want, err = st.ReadTaskEventWindow(ctx, next)
+			requireOK(t, err)
+			got, err = store.SelectTaskEventWindow(next, ledger)
+			requireOK(t, err)
+			requireSameTaskEventWindow(t, fmt.Sprintf("query %d continuation", i), got, want)
+		}
+	})
+
 	t.Run("compact window and revision", func(t *testing.T) {
 		reviser, ok := st.(store.EventPageReviser)
 		if !ok {
@@ -1131,4 +1186,20 @@ func SeedHistoryLinks(t *testing.T, st store.Backend, home string, anchors int) 
 		requireOK(t, err)
 	}
 	return id("anchor", anchors)
+}
+
+func requireSameTaskEventWindow(t *testing.T, label string, got, want store.TaskEventWindow) {
+	t.Helper()
+	if got.Boundary != want.Boundary || got.More != want.More || !reflect.DeepEqual(eventIDs(got.Events), eventIDs(want.Events)) {
+		t.Fatalf("%s: ledger window boundary=%+v more=%v ids=%v, backend boundary=%+v more=%v ids=%v", label, got.Boundary, got.More, eventIDs(got.Events), want.Boundary, want.More, eventIDs(want.Events))
+	}
+	if len(got.OmittedPayloadBytes)+len(want.OmittedPayloadBytes) > 0 && !reflect.DeepEqual(got.OmittedPayloadBytes, want.OmittedPayloadBytes) {
+		t.Fatalf("%s: ledger omitted %v, backend omitted %v", label, got.OmittedPayloadBytes, want.OmittedPayloadBytes)
+	}
+	for i := range want.Events {
+		g, w := got.Events[i], want.Events[i]
+		if g.Kind != w.Kind || g.ActorID != w.ActorID || g.ActorRole != w.ActorRole || g.JobID != w.JobID || !g.At.Equal(w.At) || string(g.Payload) != string(w.Payload) {
+			t.Fatalf("%s: event %d differs: ledger %+v, backend %+v", label, w.ID, g, w)
+		}
+	}
 }
