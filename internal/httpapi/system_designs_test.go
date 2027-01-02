@@ -1251,6 +1251,15 @@ func TestDecisionScopeChangeHTTP(t *testing.T) {
 	if got := call("denied", http.MethodPost, scopePath, body); got.Code == http.StatusOK {
 		t.Fatalf("a non-member changed the links: %s", got.Body)
 	}
+	// A person's token beside a work order's client token acts for the agent.
+	claimed := httptest.NewRequest(http.MethodPost, scopePath+"?workspace_id=demo", strings.NewReader(body))
+	claimed.Header.Set("Authorization", "Bearer reader")
+	claimed.Header.Set("X-Conveyor-Client-Token", "held")
+	refused := httptest.NewRecorder()
+	handler.ServeHTTP(refused, claimed)
+	if refused.Code != http.StatusForbidden || !strings.Contains(refused.Body.String(), "person_required") {
+		t.Fatalf("a claim-bearing request status=%d body=%s", refused.Code, refused.Body)
+	}
 	unchanged("a refused caller")
 	if got := call("reader", http.MethodPost, "/v1/decisions/DEC-404/scope", body); got.Code != http.StatusNotFound {
 		t.Fatalf("missing decision status=%d body=%s", got.Code, got.Body)

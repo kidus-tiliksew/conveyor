@@ -22,7 +22,7 @@ const (
 	decisionScopeClaimText     = "Conveyor changed nothing. An agent that holds a work order cannot change what a decision governs. Ask a person to change it."
 	decisionScopeFileText      = "Conveyor changed nothing. The file must hold one JSON object with only a requirement_ids list and a governs list."
 	decisionScopeReadFileText  = "Conveyor changed nothing. Conveyor cannot read the file. Check the path and try again."
-	decisionScopeUncertainText = "Conveyor cannot confirm the change. Run the same command again. A repeat with the same file changes nothing more."
+	decisionScopeUncertainText = "Conveyor cannot confirm the change. Check the decision's current links before you run the command again, because someone else can have changed them since."
 
 	// decisionScopeFileLimit matches the server's limit for the request body.
 	decisionScopeFileLimit = 1 << 20
@@ -46,9 +46,15 @@ this workspace, and each repository must belong to it.
 The decision keeps its text, status, owner, and history. Conveyor records who
 changed the links, with the old links and the new links.
 
-Only a person who can confirm decisions can change the links. An agent that
-holds a work order cannot. When the command cannot confirm the change, run it
-again with the same file. A repeat with the same links changes nothing more.`
+Only a person who can confirm decisions can change the links. The command
+sends nothing when CONVEYOR_WORK_ORDER_ID, CONVEYOR_SESSION_ID or
+CONVEYOR_CLIENT_TOKEN is set, and the server refuses a request that carries a
+work order's client token.
+
+A repeat records nothing only while the decision still holds the same links.
+When the command cannot confirm the change, check the decision's current links
+first. Someone else can have changed them since, and a repeat would replace
+their change.`
 
 // decisionScopeFile is the link set as the file and the request state it. The
 // pointers tell a missing or null list from an empty one.

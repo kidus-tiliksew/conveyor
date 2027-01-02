@@ -617,6 +617,12 @@ type decisionScopeRepository struct {
 // from the credential.
 func (s *Server) setDecisionScope(w http.ResponseWriter, r *http.Request) {
 	const act = "set decision scope: "
+	// A client token asks to act for an agent's work order, and only a person
+	// outside a claim can change what a decision governs.
+	if len(r.Header.Values("X-Conveyor-Client-Token")) > 0 {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "person_required", "message": "A work-order session cannot change what a decision governs. Ask a person to change it."})
+		return
+	}
 	var request decisionScopeRequest
 	if err := decodeStrictBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		if errors.Is(err, errBodyTooLarge) {

@@ -266,11 +266,14 @@ governs without replacing the decision. Send the whole new link set with
   replacement chain stay as they were. No supersession flag opens.
 - Conveyor records a `decision.scope_updated` event. It names the person and
   holds the old links and the new links.
-- A repeat with the same links changes nothing and records nothing. After a
-  lost answer, run the same command again.
+- A repeat with the same links changes nothing and records nothing. The
+  request has no version check, so a repeat after someone else's change
+  replaces it. After a lost answer, read the decision's current links before
+  you send the file again.
 - Only a person's sign-in or personal access token can make the change. A
-  Companion token, an environment key, an agent that holds a work order, and
-  every MCP tool are refused.
+  Companion token, an environment key, and every MCP tool are refused. The
+  server refuses a request that carries a work order's client token, and the
+  command sends nothing while a work order's variables are set.
 
 Every decision shows who wrote it (`author_kind`) and who owns it now
 (`owner_kind`), each `human` or `factory`. A person who can confirm documents

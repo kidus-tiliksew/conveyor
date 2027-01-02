@@ -435,8 +435,9 @@ with the whole set in the file. It calls `POST /v1/decisions/{id}/scope` and
 prints the saved links. An empty list clears that kind of link.
 A change requires `confirm_documents`. The command sends nothing when
 `CONVEYOR_WORK_ORDER_ID`, `CONVEYOR_SESSION_ID`, or `CONVEYOR_CLIENT_TOKEN` is
-set. When it cannot confirm the change, run it again with the same file. A
-repeat with the same links changes nothing more.
+set. When it cannot confirm the change, check the decision's current links
+before you run it again. A repeat records nothing only while the links still
+match the file, and otherwise it replaces whatever someone else set.
 [Decisions](document-corpus.md#decisions) gives the file format and the rules.
 
 ## inbox
