@@ -283,7 +283,7 @@ func TestVerificationEvidenceUploadAndTaskActivityUseExplicitRole(t *testing.T) 
 
 	internalRole := httptest.NewRecorder()
 	server.Handler().ServeHTTP(internalRole, artifactUploadRequest(t, task.ID, core.ArtifactRoleGeneratedAudit, "audit.txt", "text/plain", []byte("not operator-generated")))
-	if internalRole.Code != http.StatusBadRequest || !strings.Contains(internalRole.Body.String(), "task_context or verification_evidence") {
+	if internalRole.Code != http.StatusBadRequest || !strings.Contains(internalRole.Body.String(), "task_context, verification_evidence, or planning_context") {
 		t.Fatalf("internal role status=%d body=%s", internalRole.Code, internalRole.Body)
 	}
 

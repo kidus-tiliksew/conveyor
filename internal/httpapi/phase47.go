@@ -375,13 +375,23 @@ func (s *Server) getLifecycleDiagram(w http.ResponseWriter, _ *http.Request) {
 }
 
 // listArtifacts serves GET /v1/artifacts, oldest first. A file with several
-// owners is one row per link (DEC-197 rule 5; component-http-api).
+// owners is one row per link. The task_id and crate_id filters keep only the
+// links of that task or crate, and both together keep the links of either.
 func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	artifacts, total, err := s.Store.ListArtifactPage(r.Context(), page.query())
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	crateID := strings.TrimSpace(r.URL.Query().Get("crate_id"))
+	var artifacts []core.Artifact
+	var total int
+	var err error
+	if taskID != "" || crateID != "" {
+		artifacts, total, err = s.listOwnedArtifactPage(r, page, taskID, crateID)
+	} else {
+		artifacts, total, err = s.Store.ListArtifactPage(r.Context(), page.query())
+	}
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return
@@ -394,6 +404,27 @@ func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	}
 	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, artifacts)
+}
+
+// listOwnedArtifactPage reads the links of one task or crate, which are
+// bounded by that owner, and cuts the requested page from them.
+func (s *Server) listOwnedArtifactPage(r *http.Request, page listPage, taskID, crateID string) ([]core.Artifact, int, error) {
+	owners := store.ArtifactOwners{}
+	if taskID != "" {
+		owners.TaskIDs = []string{taskID}
+	}
+	if crateID != "" {
+		owners.CrateIDs = []string{crateID}
+	}
+	links, err := s.Store.ListArtifactsForOwners(r.Context(), owners)
+	if err != nil {
+		return nil, 0, err
+	}
+	query := page.query()
+	total := len(links)
+	start := min(query.Offset, total)
+	end := min(start+query.Limit, total)
+	return links[start:end], total, nil
 }
 
 func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
@@ -412,11 +443,33 @@ func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	role := core.ArtifactRole(strings.TrimSpace(r.FormValue("role")))
+	crateID := strings.TrimSpace(r.FormValue("crate_id"))
+	if role == "" && crateID != "" {
+		role = core.ArtifactRolePlanningContext
+	}
 	if role == "" {
 		role = core.ArtifactRoleTaskContext
 	}
-	if role != core.ArtifactRoleTaskContext && role != core.ArtifactRoleVerificationEvidence {
-		http.Error(w, "artifact role must be task_context or verification_evidence", http.StatusBadRequest)
+	if role != core.ArtifactRoleTaskContext && role != core.ArtifactRoleVerificationEvidence && role != core.ArtifactRolePlanningContext {
+		http.Error(w, "artifact role must be task_context, verification_evidence, or planning_context", http.StatusBadRequest)
+		return
+	}
+	// The route admits people who may create tasks, because a planning file
+	// needs only that. Task context and review evidence still need the gate
+	// operator capability that the route asked for before planning files.
+	if role != core.ArtifactRolePlanningContext {
+		allowed, capErr := s.callerCapability(r.Context(), core.CapabilityOperateGates)
+		if capErr != nil {
+			writeStoreFailure(w, r, capErr)
+			return
+		}
+		if !allowed {
+			http.Error(w, "forbidden: uploading task context or review evidence needs the operate_gates capability", http.StatusForbidden)
+			return
+		}
+	}
+	if expected := strings.ToLower(strings.TrimSpace(r.FormValue("sha256"))); expected != "" && expected != fmt.Sprintf("%x", sum) {
+		http.Error(w, "the file's SHA-256 digest does not match the sha256 field, so nothing was stored", http.StatusBadRequest)
 		return
 	}
 	artifact := core.Artifact{
@@ -428,9 +481,17 @@ func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 		// by construction.
 		RequirementID:     strings.TrimSpace(r.FormValue("requirement_id")),
 		PlanningSessionID: strings.TrimSpace(r.FormValue("planning_session_id")),
+		CrateID:           crateID,
 		CreatedAt:         time.Now().UTC(),
 	}
-	artifact, err = s.Store.CreateArtifact(r.Context(), artifact, content)
+	if name := strings.TrimSpace(r.FormValue("name")); name != "" {
+		artifact.Name = safeName(name)
+	}
+	if role == core.ArtifactRolePlanningContext {
+		artifact, err = s.Store.AttachPlanningArtifact(r.Context(), artifact, content)
+	} else {
+		artifact, err = s.Store.CreateArtifact(r.Context(), artifact, content)
+	}
 	if err != nil {
 		writeClassifiedStoreError(w, r, err, refuseArtifactUpload)
 		return
@@ -490,14 +551,26 @@ func readMultipartArtifact(w http.ResponseWriter, r *http.Request) (multipartArt
 }
 
 func safeFilename(header *multipart.FileHeader) string {
-	name := strings.TrimSpace(header.Filename)
+	return safeName(header.Filename)
+}
+
+// safeName keeps only the last path element of a client-supplied file name.
+func safeName(name string) string {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return "artifact"
 	}
 	name = strings.ReplaceAll(name, "\\", "/")
 	parts := strings.Split(name, "/")
-	return parts[len(parts)-1]
+	if last := parts[len(parts)-1]; last != "" {
+		return last
+	}
+	return "artifact"
 }
+
+// artifactDownloadPolicy is the Content-Security-Policy of every artifact
+// download.
+const artifactDownloadPolicy = "sandbox; default-src 'none'"
 
 // downloadArtifact serves GET /v1/artifacts/{id}. A file reserved for
 // verification answers exactly as a missing file does, so the answer never
@@ -512,6 +585,12 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", artifact.ContentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", artifact.Name))
+	// An uploaded HTML mockup opened from this origin must not run its
+	// scripts with the dashboard's cookies. The sandbox policy gives the
+	// page a unique origin with no script, and nosniff keeps a browser from
+	// treating another type as HTML.
+	w.Header().Set("Content-Security-Policy", artifactDownloadPolicy)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", fmt.Sprint(len(content)))
 	_, _ = w.Write(content)
 }

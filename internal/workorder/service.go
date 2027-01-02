@@ -159,9 +159,17 @@ type Context struct {
 	// a task that is no report's fix task has neither field, and both stay
 	// outside the context-freshness snapshot (component-feedback-reports
 	// invariant 34; req-production-feedback AC-10.5; DEC-149(3)).
-	FixReports          []reports.FixReportEntry  `json:"fix_reports,omitempty"`
-	FixReportsTruncated *bool                     `json:"fix_reports_truncated,omitempty"`
-	FindingLedger       []core.FindingLedgerEntry `json:"finding_ledger,omitempty"`
+	FixReports []reports.FixReportEntry `json:"fix_reports,omitempty"`
+	// PlanningArtifacts lists the metadata of the planning files that a
+	// person attached to the task or to its crate before work started, at
+	// most store.MaxPlanningArtifacts, task files first. They are
+	// informative background, apart from lineage artifacts and review
+	// evidence, and stay outside the context-freshness snapshot.
+	// PlanningArtifactsTruncated is true when more exist.
+	PlanningArtifacts          []PlanningArtifactReference `json:"planning_artifacts,omitempty"`
+	PlanningArtifactsTruncated bool                        `json:"planning_artifacts_truncated,omitempty"`
+	FixReportsTruncated        *bool                       `json:"fix_reports_truncated,omitempty"`
+	FindingLedger              []core.FindingLedgerEntry   `json:"finding_ledger,omitempty"`
 	// DecisionMode is the task's effective mode at the time of this read. Only a
 	// plan or implementation order carries it.
 	DecisionMode core.DecisionMode `json:"decision_mode,omitempty"`
@@ -1324,13 +1332,20 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	if err != nil {
 		return Context{}, err
 	}
+	// Planning files of the task and its crate are read before the crate
+	// leaves the task row, because the crate link names the crate.
+	planning, planningMore, err := planningArtifactsForOrder(ctx, s.Store, order, task)
+	if err != nil {
+		return Context{}, err
+	}
 	task.Crate = nil
 	// The review role file has no room for the fix_reports note under the
 	// review order's size bound, so only a review order that carries the
 	// field receives it here (feature-production-feedback-fixes FX-4).
 	role = withFixReportsReviewNote(role, order.Stage, fixReports)
 	result := Context{Order: order, Task: task, AuthoritySource: authoritySource, RolePrompt: role, ServedRequirements: servedRequirements, GovernanceSnapshot: governance, PlanRevision: planRevision, Crate: crate,
-		FixReports: fixReports, FixReportsTruncated: fixReportsTruncated}
+		FixReports: fixReports, FixReportsTruncated: fixReportsTruncated,
+		PlanningArtifacts: planningArtifactReferences(order.ID, planning), PlanningArtifactsTruncated: planningMore}
 	result.ProgressReportIntervalSeconds = config.ProgressReportIntervalSeconds(cfg)
 	// The order shows the task's current stale context, or the difference its
 	// first delivery claim saw, and the role prompt names it for the agent.
@@ -1850,6 +1865,15 @@ func (s *Service) ReadArtifact(ctx context.Context, id, session, artifactID stri
 		}
 	}
 	if authorized == nil {
+		// A planning file of the order's task or crate is readable from the
+		// same bounded list the order shows, read after the content read.
+		planning, planningErr := s.planningArtifactForRead(ctx, latest, artifactID)
+		if planningErr != nil {
+			return ArtifactContent{}, planningErr
+		}
+		authorized = planning
+	}
+	if authorized == nil {
 		return ArtifactContent{}, fmt.Errorf("artifact not found for work order")
 	}
 	snapshot, err := s.freshnessSnapshot(ctx, latest, lineage.Snapshot)
@@ -1889,6 +1913,29 @@ func (s *Service) ReadArtifact(ctx context.Context, id, session, artifactID stri
 	}
 	result.ContextFreshness = core.BoundContextFreshness(result.ContextFreshness)
 	return result, nil
+}
+
+// planningArtifactForRead returns the planning file with the ID when the
+// order lists it, and nil when it does not.
+func (s *Service) planningArtifactForRead(ctx context.Context, order core.WorkOrder, artifactID string) (*core.Artifact, error) {
+	if !planningArtifactStage(order.Stage) {
+		return nil, nil
+	}
+	task, err := s.Store.GetTask(ctx, order.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	planning, _, err := planningArtifactsForOrder(ctx, s.Store, order, task)
+	if err != nil {
+		return nil, err
+	}
+	for _, artifact := range planning {
+		if artifact.ID == artifactID {
+			copy := artifact
+			return &copy, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *Service) lineageForOrder(ctx context.Context, order core.WorkOrder) (lineagecontext.Result, error) {

@@ -77,20 +77,20 @@ func (s *Store) ListArtifactPage(ctx context.Context, page store.PageQuery) ([]c
 	return readDocumentWindow(ctx, s, page, documentWindow{
 		selection: artifactListColumns + ` FROM ` + artifactListTables, table: artifactListTables,
 		where: artifactListFence,
-		order: artifactListOrder + `,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'')`,
+		order: artifactListOrder + `,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'')`,
 		args:  []any{ws, snapAt, snapAt, snapID},
 	}, scanArtifactListRow)
 }
 
 // The parts of the complete listing, which the paged read shares.
 const (
-	artifactListColumns = `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'')`
+	artifactListColumns = `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'')`
 	artifactListTables  = `artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id`
 	artifactListFence   = ` WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?))`
 	artifactListOrder   = `a.created_at,a.id,l.role`
 )
 
-// artifactFullListQuery builds the single complete listing: ten metadata and
+// artifactFullListQuery builds the single complete listing: eleven metadata and
 // association columns, every physical link as a row, artifacts bounded by the
 // inclusive (created_at,id) fence. Args follow placeholder order: artifact
 // workspace, fence time twice, fence ID.
@@ -155,7 +155,7 @@ func (s *Store) artifactHydrationQuery(workspace string, ids []string) (string, 
 		clauses = append(clauses, "BINARY a.id=BINARY ?")
 		args = append(args, id)
 	}
-	return `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM artifacts a LEFT JOIN (SELECT workspace_id,artifact_id,role,task_id,requirement_id,planning_session_id FROM artifact_links WHERE ` + selector + `) l ON l.workspace_id=a.workspace_id AND BINARY l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (` + strings.Join(clauses, " OR ") + `) ORDER BY a.created_at,a.id,l.role`, args
+	return `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'') FROM artifacts a LEFT JOIN (SELECT workspace_id,artifact_id,role,task_id,requirement_id,planning_session_id,crate_id FROM artifact_links WHERE ` + selector + `) l ON l.workspace_id=a.workspace_id AND BINARY l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (` + strings.Join(clauses, " OR ") + `) ORDER BY a.created_at,a.id,l.role`, args
 }
 
 // artifactEquality renders the original value comparison. exact keeps the
@@ -212,6 +212,9 @@ func (s *Store) ListArtifactsForOwners(ctx context.Context, owners store.Artifac
 	for _, id := range store.ArtifactOwnerIDs(owners.SessionIDs) {
 		preds = append(preds, ownerPredicate{column: "planning_session_id", id: id})
 	}
+	for _, id := range store.ArtifactOwnerIDs(owners.CrateIDs) {
+		preds = append(preds, ownerPredicate{column: "crate_id", id: id})
+	}
 	if len(preds) == 0 {
 		return []core.Artifact{}, nil
 	}
@@ -259,7 +262,7 @@ func (s *Store) artifactOwnerChunkQuery(workspace string, chunk []ownerPredicate
 			args = append(args, pred.id)
 		}
 	}
-	return `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM artifact_links l JOIN artifacts a ON a.workspace_id=l.workspace_id AND a.id=l.artifact_id WHERE l.workspace_id=? AND (` + strings.Join(clauses, " OR ") + `) ORDER BY a.created_at,a.id,l.role`, args
+	return `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'') FROM artifact_links l JOIN artifacts a ON a.workspace_id=l.workspace_id AND a.id=l.artifact_id WHERE l.workspace_id=? AND (` + strings.Join(clauses, " OR ") + `) ORDER BY a.created_at,a.id,l.role`, args
 }
 
 type ownerPredicate struct {
@@ -268,7 +271,7 @@ type ownerPredicate struct {
 
 func scanArtifactListRow(rows *documentResultSet) (core.Artifact, error) {
 	var artifact core.Artifact
-	err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID)
+	err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID, &artifact.CrateID)
 	return artifact, err
 }
 
@@ -283,4 +286,56 @@ func scanArtifactListRows(rows *documentResultSet) ([]core.Artifact, error) {
 		result = append(result, artifact)
 	}
 	return result, rows.Err()
+}
+
+// AttachPlanningArtifact writes a planning file in one transaction. A task
+// target takes the task-operation lock that a claim takes, so no claim
+// commits between the pre-claim check and the write. A crate target takes
+// the crate state claim that a join and a close take.
+func (s *Store) AttachPlanningArtifact(ctx context.Context, a core.Artifact, content []byte) (core.Artifact, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AttachPlanningArtifact")
+	a, err := store.PreparePlanningArtifact(a, content)
+	if err != nil {
+		return core.Artifact{}, err
+	}
+	a, err = prepareArtifact(ctx, a, content)
+	if err != nil {
+		return core.Artifact{}, err
+	}
+	write := func(tx *sql.Tx) error {
+		if err := insertArtifactTx(ctx, tx, a, content); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT name,content_type,size_bytes,created_at FROM artifacts WHERE workspace_id=? AND id=?`, a.Workspace, a.ID).Scan(&a.Name, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
+	}
+	if a.TaskID != "" {
+		err = s.taskTx(ctx, a.TaskID, func(tx *sql.Tx) error {
+			task, err := lockedTaskRow(ctx, tx, a.TaskID)
+			if errors.Is(err, store.ErrNotFound) {
+				return store.RefusePlanningArtifactTarget("task", a.TaskID)
+			}
+			if err != nil {
+				return err
+			}
+			orders, err := s.listOrders(ctx, tx, []string{task.ID})
+			if err != nil {
+				return err
+			}
+			if err := store.CheckPlanningArtifactTask(task, orders); err != nil {
+				return err
+			}
+			return write(tx)
+		})
+	} else {
+		err = s.withTx(ctx, func(tx *sql.Tx) error {
+			if _, err := lockJoinableCrateTx(ctx, tx, a.Workspace, a.CrateID); err != nil {
+				return store.PlanningArtifactCrateRefusal(a.CrateID, err)
+			}
+			return write(tx)
+		})
+	}
+	if err != nil {
+		return core.Artifact{}, err
+	}
+	return a, nil
 }

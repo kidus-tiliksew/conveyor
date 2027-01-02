@@ -1344,11 +1344,17 @@ const (
 	// ArtifactRoleTypedVerificationEvidence stores typed evidence bytes (component-verification-evidence) without granting
 	// model input eligibility or satisfying the legacy visual-only gate.
 	ArtifactRoleTypedVerificationEvidence ArtifactRole = "typed_verification_evidence"
+	// ArtifactRolePlanningContext is a planning file that a person attached to
+	// an open task or crate before work started: a test suite, an HTML
+	// mockup, a Markdown note, or an image. Workers read it as informative
+	// background, so it is never model input and never review evidence.
+	ArtifactRolePlanningContext ArtifactRole = "planning_context"
 )
 
 func (r ArtifactRole) Valid() bool {
 	return r == ArtifactRoleTaskContext || r == ArtifactRoleGeneratedAudit ||
-		r == ArtifactRoleGeneratedOutput || r == ArtifactRoleVerificationEvidence || r == ArtifactRoleTypedVerificationEvidence
+		r == ArtifactRoleGeneratedOutput || r == ArtifactRoleVerificationEvidence || r == ArtifactRoleTypedVerificationEvidence ||
+		r == ArtifactRolePlanningContext
 }
 
 func (r ArtifactRole) ModelInputEligible() bool {
@@ -1413,23 +1419,40 @@ type Artifact struct {
 	RequirementID string `json:"requirement_id,omitempty"`
 	// PlanningSessionID owns files uploaded while a planning conversation is
 	// still active, including sessions that do not yet have requirement context.
-	PlanningSessionID string    `json:"planning_session_id,omitempty"`
-	DownloadURL       string    `json:"download_url,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
+	PlanningSessionID string `json:"planning_session_id,omitempty"`
+	// CrateID owns a planning file attached to a crate. Every member task's
+	// work order lists it as background.
+	CrateID     string    `json:"crate_id,omitempty"`
+	DownloadURL string    `json:"download_url,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // ValidateAttachmentTarget keeps the attachment owner exclusive, mirroring the
 // artifact_links CHECK. An artifact may float unattached at workspace scope,
-// but it never claims two owners.
+// but it never claims two owners. A planning file has exactly one owner, a
+// task or a crate, and only a planning file attaches to a crate.
 func (a Artifact) ValidateAttachmentTarget() error {
 	targets := 0
-	for _, id := range []string{a.TaskID, a.RequirementID, a.PlanningSessionID} {
+	for _, id := range []string{a.TaskID, a.RequirementID, a.PlanningSessionID, a.CrateID} {
 		if id != "" {
 			targets++
 		}
 	}
+	if targets > 1 && a.CrateID != "" {
+		return fmt.Errorf("artifact attaches to one of a task, requirement, planning session, or crate, not %d of them", targets)
+	}
 	if targets > 1 {
 		return fmt.Errorf("artifact attaches to one of a task, requirement, or planning session, not %d of them", targets)
+	}
+	if a.Role == ArtifactRolePlanningContext {
+		if a.TaskID == "" && a.CrateID == "" {
+			return fmt.Errorf("a planning file attaches to one task or one crate")
+		}
+		if a.RequirementID != "" || a.PlanningSessionID != "" {
+			return fmt.Errorf("a planning file attaches to one task or one crate")
+		}
+	} else if a.CrateID != "" {
+		return fmt.Errorf("only a planning file attaches to a crate")
 	}
 	return nil
 }

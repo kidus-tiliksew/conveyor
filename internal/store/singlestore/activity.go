@@ -133,7 +133,7 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 	if err != nil {
 		return err
 	}
-	for _, p := range []struct{ table, id string }{{"tasks", a.TaskID}, {"requirements", a.RequirementID}, {"planning_sessions", a.PlanningSessionID}} {
+	for _, p := range []struct{ table, id string }{{"tasks", a.TaskID}, {"requirements", a.RequirementID}, {"planning_sessions", a.PlanningSessionID}, {"crates", a.CrateID}} {
 		if p.id == "" {
 			continue
 		}
@@ -178,20 +178,20 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 			return err
 		}
 	}
-	if a.TaskID == "" && a.RequirementID == "" && a.PlanningSessionID == "" {
+	if a.TaskID == "" && a.RequirementID == "" && a.PlanningSessionID == "" && a.CrateID == "" {
 		return nil
 	}
 	if a.Role == core.ArtifactRoleVerificationEvidence {
 		return insertEvidenceLinkTx(ctx, tx, a)
 	}
 	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifact_links WHERE workspace_id=? AND artifact_id=? AND COALESCE(task_id,'')=? AND COALESCE(requirement_id,'')=? AND COALESCE(planning_session_id,'')=? AND role=?)`, a.Workspace, a.ID, a.TaskID, a.RequirementID, a.PlanningSessionID, a.Role).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifact_links WHERE workspace_id=? AND artifact_id=? AND COALESCE(task_id,'')=? AND COALESCE(requirement_id,'')=? AND COALESCE(planning_session_id,'')=? AND COALESCE(crate_id,'')=? AND role=?)`, a.Workspace, a.ID, a.TaskID, a.RequirementID, a.PlanningSessionID, a.CrateID, a.Role).Scan(&exists); err != nil {
 		return err
 	}
 	if exists {
 		return nil
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,role) VALUES(?,?,?,?,?,?)`, a.Workspace, a.ID, nullString(a.TaskID), nullString(a.RequirementID), nullString(a.PlanningSessionID), a.Role)
+	_, err = tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,crate_id,role) VALUES(?,?,?,?,?,?,?)`, a.Workspace, a.ID, nullString(a.TaskID), nullString(a.RequirementID), nullString(a.PlanningSessionID), nullString(a.CrateID), a.Role)
 	return err
 }
 
@@ -254,6 +254,9 @@ func (s *Store) CreateArtifact(ctx context.Context, a core.Artifact, content []b
 	if a.Role == core.ArtifactRoleTypedVerificationEvidence {
 		return core.Artifact{}, store.ErrVerificationAccess
 	}
+	if a.Role == core.ArtifactRolePlanningContext {
+		return core.Artifact{}, store.RefusePlanningArtifactPath()
+	}
 	a, err := prepareArtifact(ctx, a, content)
 	if err != nil {
 		return core.Artifact{}, err
@@ -306,7 +309,7 @@ func (s *Store) GetArtifact(ctx context.Context, id string) (core.Artifact, []by
 	ctx = dbmetrics.WithReadLabel(ctx, "GetArtifact")
 	var artifact core.Artifact
 	var content []byte
-	err := documentRow(ctx, s.db, `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.content,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND `+s.artifactLinkIDMatch("l", "a.id", false)+` WHERE a.workspace_id=? AND a.id=? ORDER BY (l.role='typed_verification_evidence') DESC,l.role LIMIT 1`, documentWorkspace(ctx), id).Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &content, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID)
+	err := documentRow(ctx, s.db, `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.content,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,''),COALESCE(l.crate_id,'') FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND `+s.artifactLinkIDMatch("l", "a.id", false)+` WHERE a.workspace_id=? AND a.id=? ORDER BY (l.role='typed_verification_evidence') DESC,l.role LIMIT 1`, documentWorkspace(ctx), id).Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &content, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID, &artifact.CrateID)
 	if err != nil {
 		return core.Artifact{}, nil, notFound(err, "artifact %s", id)
 	}

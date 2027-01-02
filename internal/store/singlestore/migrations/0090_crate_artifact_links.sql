@@ -1,0 +1,11 @@
+-- A person who may create tasks can attach planning files, such as test
+-- suites, HTML mockups, Markdown notes, and images, to an open task or an open
+-- crate before work starts. A crate link names the crate in the nullable
+-- artifact_links.crate_id column, and the planning_context role marks every
+-- such link. migrate.go adds the column before this file is recorded.
+-- SingleStore DDL commits implicitly and has no ADD COLUMN IF NOT EXISTS, so
+-- the add lives in Go behind an information_schema check, and an interrupted
+-- startup runs it again. SingleStore has no CHECK or foreign key, so the Go
+-- writers keep at most one owner per link and name only a crate of the link's
+-- workspace. No existing link changes, so there is no backfill.
+SELECT 1;
