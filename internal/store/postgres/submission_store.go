@@ -345,7 +345,7 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 				return err
 			}
 		}
-		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview)
+		lifecycleErr, err = s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, request.ReviewSeats, request.Governance, request.SubmissionNotes, core.WorkOrderCmdSubmitForReview)
 		if err != nil || lifecycleErr != nil {
 			return err
 		}

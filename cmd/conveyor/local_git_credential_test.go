@@ -615,7 +615,7 @@ func TestB96AmbientSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := c.submitTaskWithOptions(t.Context(), "b96-ambient", "order", "session", worktree, nil, false, nil, nil)
+	result, err := c.submitTaskWithOptions(t.Context(), "b96-ambient", "order", "session", worktree, nil, false, nil, nil, "")
 	calls := git.calls(t)
 	if err != nil || result["pr_url"] != "https://github.com/acme/app/pull/96" {
 		t.Fatalf("ambient submit = %v, %v", result, err)
