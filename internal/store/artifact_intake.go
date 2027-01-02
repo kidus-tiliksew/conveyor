@@ -45,7 +45,10 @@ func (m *memory) stageTaskCreationLocked() *memory {
 	staged := &memory{tasks: maps.Clone(m.tasks), crates: maps.Clone(m.crates), dependencies: maps.Clone(m.dependencies), events: cloneStartOverSlices(m.events), lineage: m.lineage.clone(), artifacts: maps.Clone(m.artifacts), requirements: m.requirements, systemDesigns: m.systemDesigns, planningSessions: m.planningSessions, repositoryInstalls: cloneStartOverSlices(m.repositoryInstalls), specs: cloneStartOverSlices(m.specs), interventions: cloneStartOverSlices(m.interventions), nextEventID: m.nextEventID, nextReviewID: m.nextReviewID,
 		// An intake plan filed for approval creates its risk order in the
 		// same act (req-risk-based-review AC-4.7).
-		jobs: cloneStartOverSlices(m.jobs), workOrders: maps.Clone(m.workOrders), riskOrders: maps.Clone(m.riskOrders), riskRatings: m.riskRatings, taskActivity: maps.Clone(m.taskActivity)}
+		jobs: cloneStartOverSlices(m.jobs), workOrders: maps.Clone(m.workOrders), riskOrders: maps.Clone(m.riskOrders), riskRatings: m.riskRatings, taskActivity: maps.Clone(m.taskActivity),
+		// Saved versions change with the events an act records. The act reads
+		// decisions and design text to save cited decisions and writes neither.
+		staleContext: m.staleContext.clone(), decisions: m.decisions, systemDesignVersions: m.systemDesignVersions}
 	stageNotices(staged)
 	for k, a := range staged.artifacts {
 		a.links = slices.Clone(a.links)
@@ -60,6 +63,7 @@ func (m *memory) publishTaskCreationLocked(staged *memory) {
 	m.tasks, m.crates, m.dependencies, m.events, m.lineage, m.artifacts, m.repositoryInstalls, m.nextEventID = staged.tasks, staged.crates, staged.dependencies, staged.events, staged.lineage, staged.artifacts, staged.repositoryInstalls, staged.nextEventID
 	m.specs, m.interventions, m.nextReviewID = staged.specs, staged.interventions, staged.nextReviewID
 	m.jobs, m.workOrders, m.riskOrders, m.taskActivity = staged.jobs, staged.workOrders, staged.riskOrders, staged.taskActivity
+	m.staleContext = staged.staleContext
 	m.publishStaged(staged)
 }
 

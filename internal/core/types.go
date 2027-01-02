@@ -772,15 +772,21 @@ type WorkOrder struct {
 	Claimable             bool           `json:"claimable"`
 	ClaimRefusalReason    string         `json:"claim_refusal_reason,omitempty"`
 	RecoveryRefusal       string         `json:"recovery_refusal,omitempty"`
-	BlockingTaskIDs       []string       `json:"blocking_task_ids,omitempty"`
-	Assignee              *TaskAssignee  `json:"assignee,omitempty"`
-	UnsatisfiableTaskIDs  []string       `json:"unsatisfiable_task_ids,omitempty"`
-	ClaimantID            string         `json:"claimed_by,omitempty"`
-	SessionID             string         `json:"session_id,omitempty"`
-	AttemptID             string         `json:"attempt_id,omitempty"`
-	ClientTokenHash       string         `json:"-"`
-	Agent                 string         `json:"agent,omitempty"`
-	Model                 string         `json:"model,omitempty"`
+	// StaleContext is the current difference of a task that no
+	// implementation, verification, or review claim has taken yet, and
+	// StaleContextAtClaim is the difference that the first such claim saw
+	// under the warn policy. Reads set them. No store keeps them on the order.
+	StaleContext         *StaleContext      `json:"stale_context,omitempty"`
+	StaleContextAtClaim  *StaleContextClaim `json:"stale_context_at_claim,omitempty"`
+	BlockingTaskIDs      []string           `json:"blocking_task_ids,omitempty"`
+	Assignee             *TaskAssignee      `json:"assignee,omitempty"`
+	UnsatisfiableTaskIDs []string           `json:"unsatisfiable_task_ids,omitempty"`
+	ClaimantID           string             `json:"claimed_by,omitempty"`
+	SessionID            string             `json:"session_id,omitempty"`
+	AttemptID            string             `json:"attempt_id,omitempty"`
+	ClientTokenHash      string             `json:"-"`
+	Agent                string             `json:"agent,omitempty"`
+	Model                string             `json:"model,omitempty"`
 	// CompanionID, OwnerUserID, and AgentHandle are the claim attribution of
 	// the current claim when a Companion connection made it. A claim by a
 	// person leaves all three empty, so its order serializes exactly as

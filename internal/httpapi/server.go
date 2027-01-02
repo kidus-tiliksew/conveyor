@@ -479,6 +479,10 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/workspaces/{workspace_id}/config", s.getWorkspaceConfig)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/workspaces/{workspace_id}/changes", s.streamWorkspaceChanges)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Put("/workspaces/{workspace_id}/config", s.putWorkspaceConfig)
+		// The stale-context policy belongs to the workspace alone: no task
+		// freezes it and no crate changes it.
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/workspaces/{workspace_id}/stale-context-policy", s.getStaleContextPolicy)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Put("/workspaces/{workspace_id}/stale-context-policy", s.putStaleContextPolicy)
 		// Archive is an ordinary workspace act. The list and the restore form
 		// their own class, because the workspace they name answers as missing
 		// on every other route.
@@ -724,6 +728,7 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/setup", s.changeTaskSetup)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/policy", s.changeTaskPolicy)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/plan", s.attachTaskPlan)
+			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/ack-stale", s.acknowledgeStaleContext)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/dependencies", s.addTaskDependency)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Delete("/tasks/{id}/dependencies/{dependency_id}", s.removeTaskDependency)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/review-round/retry", s.retryReviewRound)
@@ -2332,6 +2337,11 @@ type reviewItem struct {
 	// Risk is the task's risk tier and requirements; absent while the
 	// task's frozen risk mode is off (req-risk-based-review REQ-11, AC-11.2).
 	Risk *core.TaskRisk `json:"risk,omitempty"`
+	// StaleContext and StaleContextAtClaim are set on the task detail read
+	// only: each change of the task's stale context, or the difference its
+	// first delivery claim saw.
+	StaleContext        *core.StaleContext      `json:"stale_context,omitempty"`
+	StaleContextAtClaim *core.StaleContextClaim `json:"stale_context_at_claim,omitempty"`
 }
 
 type activityItem struct {
@@ -2345,6 +2355,20 @@ type activityItem struct {
 	ReviewRecovery            *store.ReviewRecoveryState            `json:"review_recovery,omitempty"`
 	InterruptedReviewRecovery *store.InterruptedReviewRecoveryState `json:"interrupted_review_recovery,omitempty"`
 	Stalled                   *store.StalledState                   `json:"stalled,omitempty"`
+	StaleContext              *activityStale                        `json:"stale_context,omitempty"`
+}
+
+// activityStale is the bounded board form of a task's stale context: its
+// revision, the policy, and how many saved versions changed. The task read
+// carries each change.
+type activityStale struct {
+	Revision    string                  `json:"revision"`
+	Policy      core.StaleContextPolicy `json:"policy"`
+	ChangeCount int                     `json:"change_count"`
+}
+
+func activityStaleOf(stale core.StaleContext) *activityStale {
+	return &activityStale{Revision: stale.Revision, Policy: stale.Policy, ChangeCount: len(stale.Changes)}
 }
 
 // activityTask is the bounded board/navigation projection. Task bodies,
@@ -2555,6 +2579,10 @@ func (s *Server) boardActivityRows(ctx context.Context, tasks []core.Task, revie
 	if err != nil {
 		return nil, nil, store.ActivityInputs{}, err
 	}
+	staleByTask, err := s.staleContextByTask(ctx, tasks)
+	if err != nil {
+		return nil, nil, store.ActivityInputs{}, err
+	}
 	items = make([]activityItem, 0, len(tasks))
 	fullItems = make([]activityItem, 0, len(tasks))
 	for _, task := range tasks {
@@ -2579,6 +2607,9 @@ func (s *Server) boardActivityRows(ctx context.Context, tasks []core.Task, revie
 			ReviewRecovery:            marker.ReviewRecovery,
 			InterruptedReviewRecovery: marker.InterruptedReviewRecovery,
 			Stalled:                   marker.Stalled,
+		}
+		if stale, ok := staleByTask[task.ID]; ok {
+			item.StaleContext = activityStaleOf(stale)
 		}
 		fullItems = append(fullItems, item)
 		if !since.delta || store.ActivityMarkerAfter(marker, since.frontier) {
@@ -3085,6 +3116,13 @@ func parseTaskFilter(values url.Values) (store.TaskFilter, error) {
 		// Public surfaces).
 		Crate: strings.TrimSpace(values.Get("crate")),
 	}
+	// stale selects open tasks whose saved document or decision versions
+	// changed before any delivery claim.
+	stale, staleErr := parseStaleFilter(values.Get("stale"))
+	if staleErr != nil {
+		return filter, staleErr
+	}
+	filter.Stale = stale
 	for _, state := range parseTaskFilterList(values["state"]) {
 		candidate := core.TaskState(state)
 		valid := false
@@ -3523,7 +3561,13 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	stale, staleAtClaim, err := s.taskStaleContext(r.Context(), task.ID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	item := reviewItem{
+		StaleContext: stale, StaleContextAtClaim: staleAtClaim,
 		Task: task, Jobs: jobs, Events: shownEvents, Interventions: interventions,
 		CheckoutCommand: checkoutCommand, CheckoutAvailable: checkoutAvailable, CheckoutGuidance: checkoutGuidance,
 		NeedsAttention:            action.Actor == nextaction.ActorOperator,
@@ -3542,7 +3586,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		// The plan acts come from the task and orders this read already
 		// holds, with the predicates the two acts apply
 		// (component-plan-state invariant 6; DEC-61).
-		PlanActs: planActsPointer(store.PlanActsFor(task, workOrders)),
+		PlanActs: planActsPointer(store.PlanActsForStale(task, workOrders, stale != nil)),
 		Risk:     risk,
 	}
 	if !bounded {

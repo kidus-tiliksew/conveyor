@@ -1033,7 +1033,7 @@ func (s *Store) taskStatePredicate(column string, states []string, exclude bool)
 }
 
 // Predicates execute before LIMIT/OFFSET. All values remain bound arguments.
-func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, []any) {
+func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, []any, error) {
 	q := "workspace_id=?"
 	args := []any{documentWorkspace(ctx)}
 	addIn := func(column string, values []string) {
@@ -1071,6 +1071,18 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 	}
 	if f.NoCrate {
 		q += " AND crate_id IS NULL"
+	}
+	// stale narrows to the tasks the shared comparison finds stale, before
+	// paging and totals, behind the same store contract as the other stores.
+	if f.Stale {
+		ids, err := s.staleTaskIDs(ctx, documentWorkspace(ctx))
+		if err != nil {
+			return "", nil, err
+		}
+		if len(ids) == 0 {
+			q += " AND 1=0"
+		}
+		addIn("id", ids)
 	}
 	// Open selects the inbox's candidates: no merged or closed task and no
 	// blueprint anchor (component-http-api, Activity and attention reads).
@@ -1136,7 +1148,7 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		}
 		args = append(args, pair.added, pair.removed)
 	}
-	return q, args
+	return q, args, nil
 }
 
 // ListTasks reads every workspace row with its body and frozen policy, for the
@@ -1174,7 +1186,10 @@ func (s *Store) listTaskRows(ctx context.Context, q store.TaskOperationsQuery) (
 	return s.listTaskRowsSelecting(ctx, taskListColumns, q)
 }
 func (s *Store) listTaskRowsSelecting(ctx context.Context, columns string, q store.TaskOperationsQuery) ([]core.Task, error) {
-	predicate, args := s.taskPredicate(ctx, q.TaskFilter)
+	predicate, args, err := s.taskPredicate(ctx, q.TaskFilter)
+	if err != nil {
+		return nil, err
+	}
 	query := `SELECT ` + columns + ` FROM tasks WHERE ` + predicate + ` ORDER BY created_at DESC,id ASC`
 	if q.Limit > 0 {
 		query += ` LIMIT ? OFFSET ?`
@@ -1227,7 +1242,10 @@ func (s *Store) ListTaskPage(ctx context.Context, q store.TaskOperationsQuery) (
 	if err := q.Validate(); err != nil {
 		return store.TaskPage{}, err
 	}
-	predicate, args := s.taskPredicate(ctx, q.TaskFilter)
+	predicate, args, err := s.taskPredicate(ctx, q.TaskFilter)
+	if err != nil {
+		return store.TaskPage{}, err
+	}
 	var total int
 	if err := documentRow(ctx, s.db, `SELECT COUNT(*) FROM tasks WHERE `+predicate, args...).Scan(&total); err != nil {
 		return store.TaskPage{}, err
