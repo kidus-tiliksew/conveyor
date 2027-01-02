@@ -53,7 +53,10 @@ export function ChoiceSegments<T extends string | null>({
       role="radiogroup"
       aria-label={label}
       aria-disabled={disabled || undefined}
-      className={cn('grid auto-cols-fr grid-flow-col gap-0.5 rounded-lg bg-raised p-0.5', className)}
+      className={cn(
+        'grid auto-cols-fr grid-flow-col gap-0.5 rounded-lg bg-surface p-0.5 [[data-theme=dark]_&]:bg-background',
+        className,
+      )}
     >
       {options.map((option) => {
         const checked = option.value === value
@@ -62,7 +65,9 @@ export function ChoiceSegments<T extends string | null>({
             key={String(option.value)}
             className={cn(
               'relative flex min-h-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-2.5 text-center text-sm font-medium transition-colors pointer-coarse:min-h-10 has-focus-visible:outline-2 has-focus-visible:outline-offset-1 has-focus-visible:outline-primary',
-              checked ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground',
+              checked
+                ? 'bg-card text-foreground shadow-sm ring-1 ring-edge [[data-theme=dark]_&]:bg-raised'
+                : 'text-muted hover:text-foreground',
               disabled && 'cursor-not-allowed opacity-60',
             )}
           >
@@ -200,8 +205,12 @@ const defaultRiskTiers: RiskTierTable = {
   high: { agent_reviews: 2, human_approvals: 2 },
 }
 
-const numberClass = 'w-20 text-right tabular-nums'
-const durationClass = 'w-24'
+// Every number and duration field has one width, with its value on the right.
+// The hidden stepper of a number field leaves no gap beside the value.
+const fieldClass =
+  'w-24 text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none'
+const numberClass = fieldClass
+const durationClass = fieldClass
 
 /**
  * The Policy tab: one column of cards, one row per setting. Every control
@@ -229,7 +238,7 @@ export function PolicyTab({
   const update = (change: Partial<WorkspaceConfigDocument>) => setDraft({ ...draft, ...change })
   const fieldErrors = (field: string) => errors.filter((error) => error.field === field)
   return (
-    <div className="max-w-2xl space-y-4">
+    <div className="space-y-4">
       {decisionMode}
       <ApprovalCard workspace={workspace} draft={draft} update={update} />
       <ReviewCard draft={draft} update={update} fieldErrors={fieldErrors} />
@@ -326,32 +335,35 @@ function ApprovalCard({
   ]
   const grid = 'grid grid-cols-[minmax(0,1fr)_4rem_5rem] items-center gap-x-2 sm:grid-cols-[minmax(0,1fr)_7rem_7rem]'
   return (
-    <SettingsCard title="New tasks wait for">
-      <div className={cn(grid, 'pb-2 text-xs')}>
-        <span />
+    <Card>
+      {/* The column labels share the title's line and the switches' columns. */}
+      <div className={cn(grid, 'border-b border-border px-4 py-3')}>
+        <CardTitle>New tasks wait for</CardTitle>
         {columns.map((column) => (
           <span
             key={column.label}
-            className={cn('text-center', column.active ? 'font-medium text-foreground' : 'text-faint')}
+            className={cn('text-center text-xs', column.active ? 'font-medium text-foreground' : 'text-faint')}
           >
             {column.label}
           </span>
         ))}
       </div>
-      {rows.map((row) => (
-        <div key={row.label} className={cn(grid, 'py-3 last:pb-0')}>
-          <div className="min-w-0">
-            <p className="text-sm text-foreground">{row.label}</p>
-            {row.detail && <p className="text-xs text-faint">{row.detail}</p>}
+      <CardContent className="divide-y divide-border">
+        {rows.map((row) => (
+          <div key={row.label} className={cn(grid, 'py-3 first:pt-0 last:pb-0')}>
+            <div className="min-w-0">
+              <p className="text-sm text-foreground">{row.label}</p>
+              {row.detail && <p className="text-xs text-faint">{row.detail}</p>}
+            </div>
+            {row.cells.map(([checked, onChange], index) => (
+              <span key={columns[index].label} className="flex justify-center">
+                <Switch aria-label={`${row.label} in ${columns[index].name}`} checked={checked} onChange={onChange} />
+              </span>
+            ))}
           </div>
-          {row.cells.map(([checked, onChange], index) => (
-            <span key={columns[index].label} className="flex justify-center">
-              <Switch aria-label={`${row.label} in ${columns[index].name}`} checked={checked} onChange={onChange} />
-            </span>
-          ))}
-        </div>
-      ))}
-    </SettingsCard>
+        ))}
+      </CardContent>
+    </Card>
   )
 }
 

@@ -238,6 +238,7 @@ test('a save after an unrelated edit keeps the served default plan state and sen
 // change that its save sends. Every other key keeps the value the previous
 // save sent, and an off switch that the server omits is sent without its key.
 test('each Policy control saves its own key and value and changes nothing else', async ({ page }) => {
+  test.setTimeout(90_000)
   type Doc = Record<string, unknown>
   // One section of the document, such as execution or review.
   const part = (doc: Doc, key: string) => doc[key] as Doc
@@ -359,6 +360,8 @@ test('each Policy control saves its own key and value and changes nothing else',
     await act()
     await page.getByRole('button', { name: 'Save changes' }).click()
     await expect.poll(() => saved().length, { message: name }).toBe(index + 1)
+    // The next act waits for this save's reply, which replaces the draft.
+    await expect(page.getByText(`Recorded config.updated event 42 · version ${index + 2}`)).toBeVisible()
     expected = change(expected)
     expect(saved().at(-1), name).toEqual(expected)
     expect(JSON.stringify(saved().at(-1)), name).not.toContain('spec_approval')
