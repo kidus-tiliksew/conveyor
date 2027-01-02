@@ -294,11 +294,15 @@ integration (CI) jobs as a gate's review evidence. For each such gate:
 1. Commit, push the task branch, and open its pull request so the designated
    jobs run on the exact head you will submit.
 2. Wait for every designated job to finish on that head.
-3. Before `submit_for_review`, record each job's run URL, attempt, conclusion,
-   and head SHA in `report_progress` and in the pull request body. Also record
-   every failed attempt on that head.
+3. Before `submit_for_review`, record the CI run URL and head SHA in
+   `report_progress` and in the submission notes. Also record every failed
+   attempt on that head in the submission notes.
 4. Then run `conveyor submit <task-id>`. It reuses the open pull request and
    submits the same head.
+
+Do not copy a CI job table into the pull request body. Reviewers read each
+job's conclusion in the GitHub checks of the pull request at the reviewed
+head.
 
 Do not rerun a CI-designated gate locally to satisfy review. Local runs remain
 for focused checks while iterating, for diagnosing a CI failure, and for gates
@@ -307,7 +311,7 @@ own evidence rules.
 
 A designated job that is missing, cancelled, or failed on the submitted head
 leaves its gate unsatisfied. A passing rerun attempt on the same head satisfies
-the gate only when the pull request body lists the failed attempts. A new
+the gate only when the submission notes list the failed attempts. A new
 commit needs its own green run. CI evidence is review evidence, not a task
 gate. It changes neither task gate nor the frozen merge policy. Separately,
 with the merge gate off the runtime reads the approved head's check status
@@ -315,20 +319,44 @@ before an automatic merge. With the merge gate on, the operator decides.
 
 ### Map evidence before submission
 
+Submission notes are your handoff to the reviewers of the head. Send them with
+`conveyor submit <task-id> --notes <text>` or `--notes-file <path>`, or with
+`submission_notes` on `submit_for_review`. Reviewers read them in
+`get_work_order`. Conveyor stores them with the submission and does not put
+them in the pull request.
+
 Before `conveyor submit`, check the evidence for the head you will submit:
 
 - Map every approved-plan done criterion and every served acceptance
-  criterion to its evidence in the pull request body. A criterion without
+  criterion to its evidence in the submission notes. A criterion without
   evidence is unfinished work; complete it or report it as a blocker before
   submitting.
 - Record evidence for each done criterion and each acceptance criterion in
-  the pull request body or the submission summary, in a form a reviewer on
-  another machine can read: inline results, a CI run, or an artifact
-  reference. An absolute local path is not evidence, because each reviewer
-  runs in its own session or sandbox.
-- For a local check that the contract names, paste the command, the head SHA
-  it ran at, and its result summary inline.
-- Write the evidence before or after the factory region of the pull request
+  the submission notes, in a form a reviewer on another machine can read:
+  inline results, a CI run, or an artifact reference. An absolute local path
+  is not evidence, because each reviewer runs in its own session or sandbox.
+- For a local check that the contract names, write the command, the head SHA
+  it ran at, and its result summary in the submission notes.
+- Name the served requirement statements by their IDs in the submission
+  notes, as the work-order contract asks.
+
+### Write a short pull request description
+
+The pull request description is for a person. Keep it short:
+
+- Open it with a plain-English summary of what changed and why
+  (req-readable-agent-text AC-2.5).
+- Add a short Verification section. Give screenshots or links for visual
+  checks and a brief summary of the checks that ran.
+- Do not copy CI job tables, done-criteria matrices, requirement citation
+  lists, review-bot rate-limit notes, round-by-round fix logs, or AI tool
+  attribution footers into it. These items go in the submission notes, or
+  nowhere.
+- When the repository declares `.conveyor/docs.yaml`, add its documentation
+  exemption line, such as `docs: none`, for each affected document that the
+  change does not update. When the repository has no `.conveyor/docs.yaml`,
+  write no exemption line.
+- Write your text before or after the factory region of the pull request
   body, which runs from `<!-- conveyor:task-link -->` to
   `<!-- conveyor:lifecycle-end -->`. Submission regenerates that region and
   keeps the text before and after it (`component-git-delivery`).
@@ -340,12 +368,12 @@ before `conveyor submit`:
 
 1. Push the head. Open its pull request so the bots run.
 2. Wait for each bot to finish on that head, even if CI passes first.
-   If a bot reports a rate limit on that head, record it in the pull request body.
+   If a bot reports a rate limit on that head, record it in the submission notes.
    Name the bot and the head SHA. Link to the bot's notice.
    Skip the wait only for that bot. Never wait out its rate-limit cooldown.
    Wait for every other bot, even after CI passes.
 3. Address or answer every finding, including any the rate-limited bot posted.
-   Record each outcome in the pull request body.
+   Record each outcome in the submission notes.
    A fix creates a new head. Repeat these steps for the new head.
 4. Run `conveyor submit <task-id>` once all required CI checks pass on that head.
    It reuses the open pull request.
