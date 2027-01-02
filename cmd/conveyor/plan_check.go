@@ -480,8 +480,18 @@ func (c *planChecker) checkDecision(item PlanItem) {
 	}
 	// The links are judged by the factory's normalization. Its first check is
 	// the text check above, so a failed text check is not reported twice.
-	if _, linkErr := planDecisionRecord(item); err == nil && linkErr != nil {
+	record, linkErr := planDecisionRecord(item)
+	switch {
+	case err == nil && linkErr != nil:
 		c.fail(item.ID, planRuleContent, "%v", linkErr)
+	case linkErr == nil:
+		// A linked ID that names another kind of draft item is no
+		// requirement, and the factory refuses a link to it.
+		for _, id := range record.RequirementIDs {
+			if cited := c.draft.Item(id); len(cited) > 0 && cited[0].Kind != PlanKindRequirement {
+				c.fail(item.ID, planRuleContent, "requirement_ids names %s, which is a %s item of this draft, not a requirement", id, cited[0].Layer)
+			}
+		}
 	}
 	if !c.citesRequirement(item.Decision.Statement + "\n" + item.Decision.Context) {
 		c.fail(item.ID, "AC-1.5", "statement and context cite no requirement by document ID with a REQ or AC identifier")

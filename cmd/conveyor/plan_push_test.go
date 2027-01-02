@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -3124,6 +3125,30 @@ func TestPlanPushDecisionLinks(t *testing.T) {
 		})
 	}
 
+	// A linked ID that a draft System Design holds is no requirement. Plan
+	// check refuses it, and the push pre-check also asks the server for it,
+	// so no decision of the layer posts.
+	t.Run("draft design with the linked ID", func(t *testing.T) {
+		f, root := newPlanLinkedDecisionFactory(t, "requirement_ids: [component-demo]\n")
+		writePlanFile(t, root, "decisions/a-first.yaml", planLinkedDecision)
+		writePlanFile(t, root, "system-designs/component-demo.md", "---\nmode: create\ntitle: Component demo\ncategory: Component design\n---\n# Component demo\n\nKeeps drafts local, as req-seeded REQ-1 requires.\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n")
+		out := expectPlanRefusal(t, f, root, PlanLayerDecisions, "draft:dec/linked: LP-3:", "requirement_ids names component-demo, which is a system-designs item of this draft, not a requirement")
+		if f.postCount() != 0 {
+			t.Fatalf("the refused layer posted %d item(s)\n%s", f.postCount(), out)
+		}
+		p := &planPusher{api: newPlanAPI(), draft: readPlanFixture(t, root), opts: planPushOptions{Layer: PlanLayerDecisions}, out: io.Discard, simulated: map[string]string{}}
+		if _, err := p.prepare(t.Context(), planLayerRank(PlanLayerDecisions)); err != nil {
+			t.Fatal(err)
+		}
+		var refusals []string
+		for _, refusal := range p.refusals {
+			refusals = append(refusals, refusal.String())
+		}
+		if !slices.Contains(refusals, "draft:dec/linked: AC-3.2: cites requirement component-demo, which the server does not hold") || f.postCount() != 0 {
+			t.Fatalf("pre-check refusals = %q, posts %d", refusals, f.postCount())
+		}
+	})
+
 	t.Run("earlier draft item", func(t *testing.T) {
 		f, root := newPlanLinkedDecisionFactory(t, "requirement_ids: [req-demo]\n")
 		writePlanFile(t, root, "requirements/req-demo.md", planFixtureRequirement)
@@ -3212,5 +3237,79 @@ func TestPlanPushDecisionLinkRecovery(t *testing.T) {
 				t.Fatal("an unchanged retry posted again")
 			}
 		})
+	}
+}
+
+// A linked decision's summary is its statement cut to the summary limit. Push
+// derives the sent summary from the statement after draft-local IDs become
+// server IDs, so a cut never splits an ID. The local request and digest keep
+// the summary of the local statement, and recovery compares the sent one.
+func TestPlanPushDecisionSummaryAfterDraftIDs(t *testing.T) {
+	lead := "Follow the local check, as req-seeded REQ-1 requires. "
+	statement := lead + strings.Repeat("x", 223-len(lead)) + " draft:dec/use-cli keeps every check in the CLI."
+	if index := strings.Index(statement, "draft:dec/use-cli"); index != 224 {
+		t.Fatalf("the draft-local ID starts at byte %d, want 224", index)
+	}
+	f, root := newPlanLinkedDecisionFactory(t, "")
+	writePlanFile(t, root, "decisions/linked.yaml", fmt.Sprintf("statement: %q\ncontext: req-seeded AC-1.1 needs it.\nalternatives_rejected: None.\nrequirement_ids: [req-seeded]\n", statement))
+	writePlanFile(t, root, "decisions/use-cli.yaml", planLinkedDecision)
+	// A draft decision named by the cut ID shows a summary that names the
+	// wrong decision, not only one that fails.
+	writePlanFile(t, root, "decisions/use.yaml", planLinkedDecision)
+
+	local, err := BuildPlanItemRequest(readPlanFixture(t, root).Item("draft:dec/linked")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := core.DecisionSummary(statement); local.Body["summary"] != want || !strings.HasSuffix(want, "draft:dec/use…") {
+		t.Fatalf("local summary = %q, want %q ending in the cut ID", local.Body["summary"], want)
+	}
+
+	sentSummary := func(body map[string]any) string {
+		t.Helper()
+		sent, _ := body["statement"].(string)
+		summary, _ := body["summary"].(string)
+		if strings.Contains(sent, "draft:") || strings.Contains(summary, "draft:") || summary != core.DecisionSummary(sent) {
+			t.Fatalf("sent statement %q with summary %q", sent, summary)
+		}
+		return summary
+	}
+	dryOut, err := pushPlan(t, root, PlanLayerDecisions, "--dry-run")
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, dryOut)
+	}
+	predicted := planDryRunPayloads(t, dryOut)["draft:dec/linked"]
+	sentSummary(predicted)
+	chosen, _ := predicted["id"].(string)
+
+	// The answer to the linked decision's post is lost, and a retry adopts
+	// the decision that the factory holds.
+	f.beforeDecisionPost = func(id string) {
+		if id == chosen {
+			f.dropAnswer["/v1/decisions"] = true
+		}
+	}
+	out, err := pushPlan(t, root, PlanLayerDecisions)
+	if err == nil || !strings.Contains(out, "draft:dec/linked: the post got no factory answer") {
+		t.Fatalf("push with a lost answer: %v\n%s", err, out)
+	}
+	var linked []planFakePost
+	for _, post := range f.postsTo("/v1/decisions") {
+		if post.Body["id"] == chosen {
+			linked = append(linked, post)
+		}
+	}
+	if len(linked) != 1 || !reflect.DeepEqual(linked[0].Body, predicted) {
+		t.Fatalf("dry run printed %v, push sent %+v", predicted, linked)
+	}
+	if held := f.decisions[chosen]; held.Summary != sentSummary(linked[0].Body) {
+		t.Fatalf("held summary %q", held.Summary)
+	}
+	f.beforeDecisionPost = nil
+	posts := f.postCount()
+	out = mustPushPlan(t, root, PlanLayerDecisions)
+	expectPlanLine(t, out, "recovered draft:dec/linked:", chosen)
+	if f.postCount() != posts {
+		t.Fatalf("recovery posted again\n%s", out)
 	}
 }

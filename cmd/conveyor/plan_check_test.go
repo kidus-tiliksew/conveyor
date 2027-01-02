@@ -1266,6 +1266,7 @@ func TestPlanCheckDecisionLinks(t *testing.T) {
 		{"character class glob", "governs:\n  - repository: conveyor\n    paths: [\"cmd/[ab]\"]\n", item + "LP-3: ", `governed path glob "cmd/[ab]" uses unsupported character-class syntax`},
 		{"stated empty requirement list", "requirement_ids: []\n", item + "LP-3: ", "a decision must name at least one requirement or code path that it governs"},
 		{"stated empty governs list", "governs: []\n", item + "LP-3: ", "a decision must name at least one requirement or code path that it governs"},
+		{"links a draft design", "requirement_ids: [feature-demo]\n", item + "LP-3: ", "requirement_ids names feature-demo, which is a system-designs item of this draft, not a requirement"},
 		{"null requirement list", "requirement_ids:\n", shape, "requirement_ids must be a list of requirement document IDs"},
 		{"scalar requirement list", "requirement_ids: req-demo\n", shape, "requirement_ids must be a list of requirement document IDs"},
 		{"nested requirement entry", "requirement_ids: [{id: req-demo}]\n", shape, "each requirement_ids entry must be one requirement document ID"},

@@ -229,8 +229,15 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 		return err
 	}
 	draftIDs := map[string]bool{}
+	// draftRequirements holds the draft's requirement items, which the
+	// earlier-layer check covers. Another draft item with a cited
+	// requirement's ID is no requirement, so the server must hold that ID.
+	draftRequirements := map[string]bool{}
 	for _, other := range p.draft.Items {
 		draftIDs[other.ID] = true
+		if other.Kind == PlanKindRequirement {
+			draftRequirements[other.ID] = true
+		}
 	}
 
 	var citedRequirements []string
@@ -243,7 +250,7 @@ func (p *planPusher) checkCitations(ctx context.Context, item PlanItem) error {
 	citedRequirements = append(citedRequirements, planDecisionLinkedRequirements(item)...)
 	citedRequirements = append(citedRequirements, planHeldTokens(text, planSortedKeys(requirements))...)
 	for _, id := range planUnique(citedRequirements) {
-		if draftIDs[id] {
+		if draftRequirements[id] {
 			continue
 		}
 		requirement, held := requirements[id]
