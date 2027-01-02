@@ -345,6 +345,12 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		if errors.As(err, &crateClosed) {
 			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "crate_closed", Message: crateClosed.Error()}
 		}
+		// A task from a second repository cannot join a crate with a branch.
+		// The store recorded no task.
+		var crateRepository *store.CrateRepositoryConflictError
+		if errors.As(err, &crateRepository) {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: crateRepositoryConflictCode, Message: crateRepository.Error()}
+		}
 		if branchErr := taskIntakeBranchCreateError(err); branchErr != nil {
 			return taskCreateResult{}, branchErr
 		}

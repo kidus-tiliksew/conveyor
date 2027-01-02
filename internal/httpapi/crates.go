@@ -696,6 +696,11 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 	return false
 }
 
+// crateRepositoryConflictCode answers a write that would leave a crate with a
+// branch holding tasks from two repositories. The store changed nothing, and
+// the message names the crate, the repositories, and a valid next step.
+const crateRepositoryConflictCode = "crate_repository_conflict"
+
 // writeCrateError maps the crate refusals to the codes component-crates
 // lists. Any other failure answers 500 through writeStoreFailure, also one that
 // the store could take on a second try, because the caller cannot know that
@@ -704,6 +709,7 @@ func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var field *store.CrateFieldError
 	var notFound *store.CrateNotFoundError
 	var closed *store.CrateClosedError
+	var repository *store.CrateRepositoryConflictError
 	var reference *store.TaskContextReferenceError
 	var archived *store.RequirementArchivedError
 	switch {
@@ -717,6 +723,8 @@ func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "crate_not_found", "crate_id": notFound.ID, "message": notFound.Error()})
 	case errors.As(err, &closed):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "crate_closed", "crate_id": closed.ID, "message": closed.Error()})
+	case errors.As(err, &repository):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": crateRepositoryConflictCode, "crate_id": repository.CrateID, "message": repository.Error()})
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "task_not_found", "message": "The task was not found."})
 	default:

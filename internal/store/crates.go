@@ -332,13 +332,111 @@ type CrateFieldError struct {
 
 func (e *CrateFieldError) Error() string { return e.Field + ": " + e.Message }
 
+// CrateRepositoryConflictError refuses a write that would leave a crate with
+// a branch holding tasks from more than one repository. A crate branch
+// collects pull requests for one repository only. Repositories holds the two
+// distinct repository names the check compared, sorted. Joining is true when
+// a task from Repo would join the crate, and false when the crate would take
+// a branch.
+type CrateRepositoryConflictError struct {
+	CrateID      string
+	Branch       string
+	Repositories []string
+	Repo         string
+	Joining      bool
+}
+
+func (e *CrateRepositoryConflictError) Error() string {
+	if e.Joining {
+		held := ""
+		for _, name := range e.Repositories {
+			if name != e.Repo {
+				held = name
+				break
+			}
+		}
+		return fmt.Sprintf("crate %s has branch %s and holds tasks from repository %s, so a task from repository %s cannot join it. "+
+			"A crate with a branch holds tasks from one repository only. Conveyor changed nothing. "+
+			"Use a crate without a branch or a crate for repository %s, or remove the branch of crate %s first.",
+			e.CrateID, e.Branch, held, e.Repo, e.Repo, e.CrateID)
+	}
+	first, second := "", ""
+	if len(e.Repositories) > 1 {
+		first, second = e.Repositories[0], e.Repositories[1]
+	}
+	return fmt.Sprintf("crate %s holds tasks from repositories %s and %s, so it cannot take branch %s. "+
+		"A crate with a branch holds tasks from one repository only. Conveyor changed nothing. "+
+		"Move tasks out of the crate until one repository remains, or keep the crate without a branch.",
+		e.CrateID, first, second, e.Branch)
+}
+
+// CheckCrateBranchRepositories refuses a branch for a crate whose members
+// come from more than one repository. memberRepos is what the store read
+// under its crate lock: at most two distinct repository names of the crate's
+// tasks in every state. A nil branch, which is no branch or a branch
+// removal, always passes, so a crate that already mixes repositories can
+// still lose its branch and its tasks can still leave.
+func CheckCrateBranchRepositories(crateID string, branch *string, memberRepos []string) error {
+	if branch == nil || *branch == "" {
+		return nil
+	}
+	if repos := distinctCrateRepositories(memberRepos, nil); len(repos) > 1 {
+		return &CrateRepositoryConflictError{CrateID: crateID, Branch: *branch, Repositories: repos}
+	}
+	return nil
+}
+
+// CheckCrateJoinRepository refuses a task from repo joining a crate with a
+// branch whose members come from another repository. memberRepos is what
+// the store read under its crate lock: at most two distinct repository names
+// of the crate's other tasks in every state. An empty crate accepts any first
+// repository, and a crate without a branch accepts every repository.
+func CheckCrateJoinRepository(crateID string, branch *string, memberRepos []string, repo string) error {
+	if branch == nil || *branch == "" {
+		return nil
+	}
+	if repos := distinctCrateRepositories(memberRepos, &repo); len(repos) > 1 {
+		return &CrateRepositoryConflictError{CrateID: crateID, Branch: *branch, Repositories: repos, Repo: repo, Joining: true}
+	}
+	return nil
+}
+
+// distinctCrateRepositories returns at most two distinct names, sorted. It
+// stops at the first mismatch, because two names already prove a conflict.
+func distinctCrateRepositories(memberRepos []string, incoming *string) []string {
+	var repos []string
+	add := func(name string) bool {
+		if !slices.Contains(repos, name) {
+			repos = append(repos, name)
+		}
+		return len(repos) > 1
+	}
+	if incoming != nil && add(*incoming) {
+		slices.Sort(repos)
+		return repos
+	}
+	for _, name := range memberRepos {
+		if add(name) {
+			break
+		}
+	}
+	slices.Sort(repos)
+	return repos
+}
+
+// CrateRepositoryLimit is the number of distinct member repository names a
+// store reads for the single repository check. Two names prove a conflict,
+// so no store reads more.
+const CrateRepositoryLimit = 2
+
 // CrateRefusal reports whether err is a crate refusal the routes answer with
 // a 4xx code.
 func CrateRefusal(err error) bool {
 	var notFound *CrateNotFoundError
 	var closed *CrateClosedError
 	var field *CrateFieldError
-	return errors.As(err, &notFound) || errors.As(err, &closed) || errors.As(err, &field)
+	var repository *CrateRepositoryConflictError
+	return errors.As(err, &notFound) || errors.As(err, &closed) || errors.As(err, &field) || errors.As(err, &repository)
 }
 
 // NormalizeJoinCrateID trims the crate a membership act joins and refuses a

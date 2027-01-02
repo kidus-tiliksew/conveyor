@@ -318,7 +318,8 @@ section directs the session.
    workspace default applies. `plan_approval` is the legacy alias of
    `plan_state`; write `plan_state` in a new item.
 5. Add an execution plan file `tasks/<name>.plan.md` beside a task item only
-   for a plan the operator approves with that item. Set the item's
+   when [Choose a plan or a short description](#choose-a-plan-or-a-short-description)
+   calls for one, and only for a plan the operator approves with that item. Set the item's
    `plan_base_commit` to the full commit ID the plan was read against. An
    item with a plan file states no `plan_state`. Ask for its approval as
    [Approve plan files](#approve-plan-files) describes. Push files the plan as
@@ -579,13 +580,111 @@ draft path and its task. Never instruct it to run `conveyor plan approve`,
 confirm, or dismiss; it never records an approval, confirmation, or dismissal
 (AC-4.6).
 
+### Record settled choices in Conveyor
+
+A choice that lives only in chat or in local notes is lost when the session
+ends. Before you finish, record each settled choice in Conveyor
+(`req-local-planning` REQ-7).
+
+1. Make a list of every choice that the person settled in this session.
+2. Give each choice one home:
+   - a requirement for what people need,
+   - a decision (DEC-n) for a lasting rule,
+   - a revision of an existing System Design where a revision is permitted, or
+   - the execution plan or description of a task.
+3. Write each choice into its draft item. Keep a lasting rule out of `notes/`
+   and out of chat-only summaries. Notes are never pushed.
+4. Use only the draft flow above. Run `conveyor plan check`, then push each
+   ready layer in order: requirements, decisions, designs, then tasks.
+5. Report each item that cannot go yet, and the reason. Examples are a layer
+   that waits for a confirmation and a plan file that waits for an approval.
+6. Never take an approval from a file, a push result, or the decision mode.
+   Only the person's own reply approves, confirms, or dismisses.
+
+An interview keeps its own rules. It ends at a saved draft on the server, and
+it never pushes (see [Run a requirements interview](#run-a-requirements-interview)).
+
+### Choose a plan or a short description
+
+The decision mode of the task tells you how much technical detail to fix at
+filing (`req-local-planning` REQ-7; DEC-335).
+
+1. Find the mode that applies. A task's own mode comes first, then its crate's
+   mode, then the workspace mode. Run
+   `conveyor task decision-mode <task-id>`,
+   `conveyor crate decision-mode <crate-id>`, or
+   `conveyor workspace decision-mode <workspace-id>`. Each command shows the
+   mode in effect and its source. For a task that is not filed yet, use its
+   crate's mode, or the workspace mode when it has no crate.
+2. Apply the rule of that mode:
+
+| Mode | What you file |
+| --- | --- |
+| `ask` | An execution plan that holds the implementation choices the person settled. |
+| `auto` | A plan for settled architecture and other fixed limits. Leave routine details to the worker. |
+| `product_only` | A short description of the outcome and the checks a person can observe. Ask no technical question. |
+
+3. In every mode, keep a fixed technical detail in a plan, not in a long task
+   description.
+4. When the person settled no technical detail, attach no plan. Do not invent
+   one.
+5. The mode never overrides the person. Keep the person's explicit
+   instructions, the safety stops, the approval defaults of each mode, and the
+   risk policy.
+
+A person who may decide gates can supply a plan outside a work order, for
+example through `conveyor plan push`. The server then decides if the plan waits
+for an approval or starts ready. Read the task's plan state after the push and
+report it. Do not promise either result. A session that holds a work order
+never attaches or approves a plan. A plan-stage order submits its plan with
+`submit_plan`, and a person approves it at the plan gate.
+
+Examples:
+
+- Ask: the person chose a new table and its index. The plan names both.
+  The description states the outcome.
+- Auto: the person fixed one rule, that the queue stays on the event log. The
+  plan states that limit. The worker chooses the file layout.
+- Product-only: the person wants a shorter form on phones. The description
+  states the result and how a person checks it. No plan is attached.
+
 ### Finish the draft
+
+Check what Conveyor holds before you delete anything. A draft is the only
+copy of an item that did not land. Keep the draft until every check passes.
+
+1. Compare your list of items and settled choices with
+   `conveyor plan status <draft-dir>` and with reads from the server. Read each
+   document with `get_document` or `get_decision`, or with the matching
+   `GET /v1/` route.
+2. For each item, match the ID, the version, the content, and the status. Match
+   each reference document and artifact that the draft names.
+3. For each task item, read each field from the source in this table:
+
+| What to match | Where to read it |
+| --- | --- |
+| ID, title, description, state, and plan state | `get_task`, or `GET /v1/tasks/{id}` |
+| Requirement links | `get_task_context`, or `context.requirements` in `GET /v1/tasks/{id}` |
+| Crate | `crate` in `GET /v1/tasks/{id}`, or `list_tasks` with `crate_id` |
+| Dependencies | `dependencies` in `GET /v1/tasks/{id}`. The field is left out when the task has none. |
+| Plan text | `content` in `GET /v1/tasks/{id}/spec`. The route answers 404 when the task has no plan. |
+
+`get_task` does not return the plan text, the requirement links, the
+dependencies, or the crate. Use the other reads in the table for them.
+
+4. Tell a pending proposal apart from a confirmed version. A pending proposal
+   is not finished.
+5. When an item is missing, stale, or blocked, keep the draft. Also keep it
+   when a read fails or you cannot check a field. Report each gap to the
+   person. Fix the item and push again. Push finds the items that it sent
+   before and never makes a second copy.
+6. Do not use `conveyor plan drop` to clean up. It dismisses proposals.
 
 When every requirement, decision, and design revision is confirmed and
 every task item is created, report the confirmed document versions and the
 created task IDs. Name each confirmed criterion that has no check, and the
-scenario drafted for it. Then remove the draft directory, so later changes go through
-factory revisions (AC-4.8).
+scenario drafted for it. Only then remove the draft directory, so later changes
+go through factory revisions (AC-4.8; `req-local-planning` AC-7.1).
 
 ## Requirements (normative intent)
 
