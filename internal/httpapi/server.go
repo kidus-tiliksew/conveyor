@@ -2321,6 +2321,11 @@ type reviewItem struct {
 	// Risk is the task's risk tier and requirements; absent while the
 	// task's frozen risk mode is off (req-risk-based-review REQ-11, AC-11.2).
 	Risk *core.TaskRisk `json:"risk,omitempty"`
+	// StaleContext and StaleContextAtClaim are set on the task detail read
+	// only: each change of the task's stale context, or the difference its
+	// first delivery claim saw.
+	StaleContext        *core.StaleContext      `json:"stale_context,omitempty"`
+	StaleContextAtClaim *core.StaleContextClaim `json:"stale_context_at_claim,omitempty"`
 }
 
 type activityItem struct {
@@ -3535,7 +3540,13 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	stale, staleAtClaim, err := s.taskStaleContext(r.Context(), task.ID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	item := reviewItem{
+		StaleContext: stale, StaleContextAtClaim: staleAtClaim,
 		Task: task, Jobs: jobs, Events: shownEvents, Interventions: interventions,
 		CheckoutCommand: checkoutCommand, CheckoutAvailable: checkoutAvailable, CheckoutGuidance: checkoutGuidance,
 		NeedsAttention:            action.Actor == nextaction.ActorOperator,

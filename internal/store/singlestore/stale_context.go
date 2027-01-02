@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
@@ -22,6 +24,14 @@ type staleQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// staleTablesMissing reports a read of a table that the stale-context
+// migration creates on a schema from before it. A statement error does not
+// end a SingleStore transaction, so the caller reads it as nothing saved.
+func staleTablesMissing(err error) bool {
+	var driver *mysql.MySQLError
+	return errors.As(err, &driver) && driver.Number == 1146
 }
 
 func staleInList(values []string) (string, []any) {
@@ -239,7 +249,11 @@ func applyStaleContextEventTx(ctx context.Context, q staleQueryer, workspaceID s
 		return err
 	}
 	var delivered int
-	if err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_stale_context WHERE workspace_id=? AND task_id=?`, workspaceID, event.TaskID).Scan(&delivered); err != nil || delivered > 0 {
+	err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_stale_context WHERE workspace_id=? AND task_id=?`, workspaceID, event.TaskID).Scan(&delivered)
+	if staleTablesMissing(err) {
+		return nil
+	}
+	if err != nil || delivered > 0 {
 		return err
 	}
 	at := event.At
@@ -331,6 +345,9 @@ func staleContextClaimRefusalTx(ctx context.Context, q staleQueryer, workspaceID
 		return nil
 	}
 	setting, err := stalePolicyTx(ctx, q, workspaceID)
+	if staleTablesMissing(err) {
+		return nil
+	}
 	if err != nil || setting.Policy != core.StaleContextBlock {
 		return err
 	}
@@ -477,6 +494,7 @@ func (s *Store) GetStaleContextPolicy(ctx context.Context) (core.StaleContextPol
 }
 
 func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleContextPolicy) (core.StaleContextPolicySetting, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetStaleContextPolicy")
 	actor, err := store.RequireActor(ctx)
 	if err != nil {
 		return core.StaleContextPolicySetting{}, err
@@ -513,6 +531,7 @@ func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleCont
 }
 
 func (s *Store) AcknowledgeStaleContext(ctx context.Context, taskID, revision string) (core.StaleContextAcknowledgement, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AcknowledgeStaleContext")
 	if _, err := store.RequireActor(ctx); err != nil {
 		return core.StaleContextAcknowledgement{}, err
 	}

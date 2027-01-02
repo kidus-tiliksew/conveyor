@@ -1425,7 +1425,14 @@ func legacyTaskActivity(s *Server, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	compact := nextaction.CompactFrom(action)
+	// The detail read now also names the task's stale context.
+	stale, staleAtClaim, err := s.taskStaleContext(r.Context(), task.ID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	item := reviewItem{
+		StaleContext: stale, StaleContextAtClaim: staleAtClaim,
 		Task: task, Jobs: jobs, Events: events, Interventions: interventions,
 		CheckoutCommand: checkoutCommand, CheckoutAvailable: checkoutAvailable, CheckoutGuidance: checkoutGuidance,
 		NeedsAttention:            action.Actor == nextaction.ActorOperator,

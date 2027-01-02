@@ -1,7 +1,8 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { acknowledgeStaleContext, fetchTaskStaleContext } from '../../lib/api'
+import { acknowledgeStaleContext } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
+import { taskDetailQueryKey } from '../../lib/query-keys'
 import type { ActivityItem, StaleContextChange } from '../../lib/types'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { Badge } from '../ui/badge'
@@ -22,28 +23,9 @@ export function describeStaleChange(change: StaleContextChange) {
   return `${label} ${change.id} moved from version ${change.pinned_version ?? 0} to version ${change.current_version ?? 0}.`
 }
 
-function useTaskStaleContext(item: ActivityItem) {
-  const { workspace } = useWorkspaceSelection()
-  // A new task state, order, or event gives the read a new key, so a claim,
-  // an acknowledgement, or a plan attach reads it again.
-  return useQuery({
-    queryKey: [
-      'task-stale',
-      workspace,
-      item.task.id,
-      item.task.state,
-      item.work_orders?.length ?? 0,
-      item.events?.length ?? 0,
-    ],
-    queryFn: ({ signal }) => fetchTaskStaleContext(workspace, item.task.id, signal),
-    staleTime: 5_000,
-  })
-}
-
 // The badge beside the task status while the task is stale.
 export function StaleContextBadge({ item }: { item: ActivityItem }) {
-  const { data } = useTaskStaleContext(item)
-  if (!data?.stale_context) return null
+  if (!item.stale_context) return null
   return <Badge variant="attention">Stale context</Badge>
 }
 
@@ -54,22 +36,21 @@ export function StaleContextNotice({ item }: { item: ActivityItem }) {
   const { workspace } = useWorkspaceSelection()
   const canOperate = useWorkspaceCapability('operate_gates')
   const queryClient = useQueryClient()
-  const { data } = useTaskStaleContext(item)
   const [open, setOpen] = useState(false)
-  const stale = data?.stale_context
+  const stale = item.stale_context
   const mutation = useMutation({
     mutationFn: (revision: string) => acknowledgeStaleContext(workspace, item.task.id, revision),
     onSuccess: () => setOpen(false),
     // A success and a refused older revision both read the task again, so the
     // notice shows what the server holds now.
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ['task-stale', workspace, item.task.id] })
+      void queryClient.invalidateQueries({ queryKey: taskDetailQueryKey(workspace, item.task.id) })
       void queryClient.invalidateQueries({ queryKey: ['activity'] })
       void queryClient.invalidateQueries({ queryKey: ['task'] })
     },
   })
   if (!stale) {
-    const claim = data?.stale_context_at_claim
+    const claim = item.stale_context_at_claim
     if (!claim) return null
     return (
       <section aria-label="Changes at claim" className="my-3 rounded-md border border-border p-3 text-sm">

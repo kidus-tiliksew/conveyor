@@ -44,9 +44,8 @@ async function serve(page: Page, state: StaleServer, capabilities = ['operate_ga
         Object.fromEntries(boardLaneNames.map((name) => [name, name === 'implement' ? [row] : []])),
       )
     }
-    if (path === `/v1/tasks/${taskId}`)
-      return route.fulfill({ json: { ...item.task, ...(state.stale ? { stale_context: stale } : {}) } })
-    if (path === `/v1/tasks/${taskId}/activity`) return route.fulfill({ json: item })
+    if (path === `/v1/tasks/${taskId}/activity`)
+      return route.fulfill({ json: { ...item, ...(state.stale ? { stale_context: stale } : {}) } })
     if (path === `/v1/tasks/${taskId}/next-action`)
       return route.fulfill({
         json: {

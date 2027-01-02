@@ -96,7 +96,7 @@ func (s *Store) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLea
 		stale := false
 		if task.PlanState == core.PlanCompleted {
 			changes, err := staleChangesTx(ctx, tx, documentWorkspace(ctx), []string{task.ID})
-			if err != nil {
+			if err != nil && !staleTablesMissing(err) {
 				return err
 			}
 			stale = len(changes[task.ID]) > 0

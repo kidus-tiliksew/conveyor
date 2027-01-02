@@ -1853,6 +1853,10 @@ export interface WorkspaceConfigReceipt extends VersionedWorkspaceConfig {
  */
 export interface ActivityItem {
   task: Task
+  // The task detail read names each change of the task's stale context, or
+  // the difference its first delivery claim saw.
+  stale_context?: StaleContext
+  stale_context_at_claim?: StaleContextClaim
   jobs: Job[]
   events: TaskEventView[]
   event_page?: TaskEventPage

@@ -47,9 +47,7 @@ import type {
   RequirementMetadata,
   RequirementVersion,
   RequirementView,
-  StaleContext,
   StaleContextChange,
-  StaleContextClaim,
   Task,
   TaskAuditKind,
   TaskAuditResponse,
@@ -2802,15 +2800,6 @@ export async function redispatchTask(workspace: string, taskId: string) {
   })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   return response.json() as Promise<Task>
-}
-
-// The task read carries each change of its stale context, which the bounded
-// board and detail rows only count.
-export function fetchTaskStaleContext(workspace: string, taskId: string, signal?: AbortSignal) {
-  return getJSON<{ stale_context?: StaleContext; stale_context_at_claim?: StaleContextClaim }>(
-    workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}`, workspace),
-    signal,
-  )
 }
 
 // A person clears stale context by accepting the revision they read. The

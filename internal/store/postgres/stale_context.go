@@ -174,9 +174,14 @@ func applyStaleContextEventTx(ctx context.Context, q db.DBTX, event core.Event, 
 	if !ok {
 		return nil
 	}
+	// A schema from before the stale-context migration has no tables to
+	// write, so an older fixture or a start before the upgrade saves nothing.
+	// The check rides on the task read, because a failed statement would end
+	// the caller's transaction.
 	var workspaceID, body string
-	err := q.QueryRow(ctx, `SELECT workspace_id,body FROM tasks WHERE id=$1`, event.TaskID).Scan(&workspaceID, &body)
-	if errors.Is(err, pgx.ErrNoRows) {
+	var present bool
+	err := q.QueryRow(ctx, `SELECT workspace_id,body,to_regclass('task_stale_context_pins') IS NOT NULL FROM tasks WHERE id=$1`, event.TaskID).Scan(&workspaceID, &body, &present)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !present) {
 		return nil
 	}
 	if err != nil {
@@ -275,6 +280,9 @@ func staleContextClaimRefusalTx(ctx context.Context, q db.DBTX, workspaceID stri
 	if !core.StaleContextDeliveryStage(order.Stage) {
 		return nil
 	}
+	if present, err := staleTablesPresentTx(ctx, q); err != nil || !present {
+		return err
+	}
 	setting, err := stalePolicyTx(ctx, q, workspaceID)
 	if err != nil || setting.Policy != core.StaleContextBlock {
 		return err
@@ -287,6 +295,14 @@ func staleContextClaimRefusalTx(ctx context.Context, q db.DBTX, workspaceID stri
 		return store.StaleContextBlockedRefusal(order, *stale)
 	}
 	return nil
+}
+
+// staleTablesPresentTx reports whether the stale-context migration has run on
+// this schema. A claim or a plan attach on an older schema checks nothing.
+func staleTablesPresentTx(ctx context.Context, q db.DBTX) (bool, error) {
+	var present bool
+	err := q.QueryRow(ctx, `SELECT to_regclass('task_stale_context_pins') IS NOT NULL`).Scan(&present)
+	return present, err
 }
 
 // backfillStaleContext replays the events of every open task into the new
@@ -407,6 +423,7 @@ func (s *Store) GetStaleContextPolicy(ctx context.Context) (core.StaleContextPol
 }
 
 func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleContextPolicy) (core.StaleContextPolicySetting, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetStaleContextPolicy")
 	actor, err := store.RequireActor(ctx)
 	if err != nil {
 		return core.StaleContextPolicySetting{}, err
@@ -449,6 +466,7 @@ func (s *Store) SetStaleContextPolicy(ctx context.Context, policy core.StaleCont
 }
 
 func (s *Store) AcknowledgeStaleContext(ctx context.Context, taskID, revision string) (core.StaleContextAcknowledgement, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AcknowledgeStaleContext")
 	if _, err := store.RequireActor(ctx); err != nil {
 		return core.StaleContextAcknowledgement{}, err
 	}
