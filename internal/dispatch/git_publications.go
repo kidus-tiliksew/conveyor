@@ -72,65 +72,87 @@ var (
 
 // TaskPullRequestTitle puts the kind of change at the start of a pull request
 // title. A conventional type at the start of summary, such as "fix(web):",
-// names the kind and becomes the tag, so the title never carries the type
-// twice or a class tag that contradicts it. Without one, the type in the task
-// title names the kind, and then the task class. A summary that already has a
+// names the kind. Without one, the type in the task title names the kind, and
+// then the task class. The crate and release tags come before all of them.
+// Whichever tag wins, the title text drops every conventional type at its
+// start, so the title never states a type twice. A summary that already has a
 // tag keeps it, so a repeated submission changes nothing. The result is one
 // line that fits GitHub's title limit.
 func TaskPullRequestTitle(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
-	tag, fromSummary := pullRequestTitleKind(task, repoBase, crate, summary)
+	tag := pullRequestTitleKind(task, repoBase, crate, summary)
 	if tag == "" {
 		return boundPullRequestTitle("", summary)
 	}
-	if fromSummary {
-		summary = stripConventionalType(summary)
-	}
-	return boundPullRequestTitle("["+tag+"] ", summary)
+	return boundPullRequestTitle("["+tag+"] ", pullRequestTitleText(task, summary))
 }
 
-// pullRequestTitleKind returns the tag to add, or nothing, and whether the
-// tag is the conventional type that opens summary. The first case that
+// pullRequestTitleKind returns the tag to add, or nothing. The first case that
 // matches wins.
-func pullRequestTitleKind(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) (string, bool) {
+func pullRequestTitleKind(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
 	own := pullRequestTitleType.FindStringSubmatch(summary)
 	stored := pullRequestTitleType.FindStringSubmatch(task.Title)
 	switch {
 	case strings.TrimSpace(summary) == "", pullRequestTitleTag.MatchString(summary):
-		return "", false
+		return ""
 	case crate.Linked, crateBranchIntoBase(task, repoBase) && !crate.TargetsCrateBranch:
-		return "CRATE", false
+		return "CRATE"
 	case crate.LookupFailed:
 		// The task may be the crate's consolidation task. A tag is never
 		// replaced, so a guess here would keep the wrong tag for good. The
 		// next submission reads the crate again.
-		return "", false
+		return ""
 	case task.Branch == "develop" && task.BaseBranch == "master":
-		return "DEVELOP>MASTER", false
+		return "DEVELOP>MASTER"
 	case own != nil:
-		return strings.ToUpper(own[1]), true
+		return strings.ToUpper(own[1])
 	case stored != nil:
-		return strings.ToUpper(stored[1]), false
+		return strings.ToUpper(stored[1])
 	default:
-		return pullRequestClassTags[task.Class], false
+		return pullRequestClassTags[task.Class]
 	}
 }
 
-// stripConventionalType removes the conventional type that opens summary,
-// because the tag now states it. When nothing follows the colon, the scope is
-// the rest of the title, and without a scope summary stays whole, so the
-// title never becomes a bare tag.
-func stripConventionalType(summary string) string {
-	match := pullRequestTitleType.FindStringSubmatchIndex(summary)
-	if match == nil {
-		return summary
+// pullRequestTitleText is the text that follows a new tag. It is summary
+// without the conventional types at its start. When no words are left, the
+// last scope names the change, and then the task title without its types.
+// The last choice is the task ID, so the text never repeats a type and never
+// leaves a bare tag that a later pass would tag again.
+func pullRequestTitleText(task core.Task, summary string) string {
+	if text, scope := stripConventionalTypes(summary); text != "" {
+		return text
+	} else if scope != "" {
+		return scope
 	}
-	if rest := strings.TrimLeftFunc(summary[match[1]:], isTitleSpace); strings.TrimFunc(rest, isTitleSpace) != "" {
-		return rest
+	if text, scope := stripConventionalTypes(task.Title); text != "" {
+		return text
+	} else if scope != "" {
+		return scope
 	}
-	if match[4] >= 0 {
-		return summary[match[4]:match[5]]
+	return strings.TrimSpace("Conveyor task " + task.ID)
+}
+
+// stripConventionalTypes removes each conventional type at the start of text,
+// such as both types of "fix: fix(web): remove flakes", with the spaces after
+// each one. Text that does not open with a type stays as it is, because a
+// type after a space names no kind either. It returns the words that follow,
+// which are empty when only types and spaces were left, and the scope of the
+// last type that had one.
+func stripConventionalTypes(text string) (string, string) {
+	scope := ""
+	for {
+		match := pullRequestTitleType.FindStringSubmatchIndex(text)
+		if match == nil {
+			break
+		}
+		if match[4] >= 0 {
+			scope = strings.TrimFunc(text[match[4]:match[5]], isTitleSpace)
+		}
+		text = strings.TrimLeftFunc(text[match[1]:], isTitleSpace)
 	}
-	return summary
+	if strings.TrimFunc(text, isTitleSpace) == "" {
+		return "", scope
+	}
+	return text, scope
 }
 
 // isTitleSpace is a space or a line break, which the title joins into one

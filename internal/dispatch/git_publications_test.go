@@ -882,7 +882,7 @@ func TestTaskPRTitleKinds(t *testing.T) {
 		{name: "linked crate branch", title: "Ship June", class: "chore", head: "crate/june", crate: linked, want: "[CRATE] Ship June"},
 		{name: "linked release branches", title: "Ship June", class: "chore", head: "develop", base: "master", repoBase: "master", crate: linked, want: "[CRATE] Ship June"},
 		{name: "linked into the crate branch", title: "Ship June", class: "chore", head: "train/june", base: "crate/june", crate: PullRequestCrateFacts{Linked: true, TargetsCrateBranch: true}, want: "[CRATE] Ship June"},
-		{name: "linked typed title", title: "fix: june", class: "bug", head: "train/june", crate: linked, want: "[CRATE] fix: june"},
+		{name: "linked typed title", title: "fix: june", class: "bug", head: "train/june", crate: linked, want: "[CRATE] june"},
 
 		// The branch name counts only for a merge into the configured base.
 		{name: "crate branch into main", title: "Ship June", class: "chore", head: "crate/june", want: "[CRATE] Ship June"},
@@ -903,8 +903,9 @@ func TestTaskPRTitleKinds(t *testing.T) {
 
 		// Only the exact branch pair is a release.
 		{name: "release", title: "Release 4", class: "chore", head: "develop", base: "master", want: "[DEVELOP>MASTER] Release 4"},
-		{name: "release before type", title: "fix: release", class: "bug", head: "develop", base: "master", want: "[DEVELOP>MASTER] fix: release"},
-		{name: "crate before the author's type", title: "Ship June", class: "chore", head: "crate/june", summary: "feat(crates): june", want: "[CRATE] feat(crates): june"},
+		{name: "release before type", title: "fix: release", class: "bug", head: "develop", base: "master", want: "[DEVELOP>MASTER] release"},
+		{name: "crate before the author's type", title: "Ship June", class: "chore", head: "crate/june", summary: "feat(crates): june", want: "[CRATE] june"},
+		{name: "release with only a scope", title: "fix(deploy):", class: "bug", head: "develop", base: "master", want: "[DEVELOP>MASTER] deploy"},
 		{name: "develop into main", title: "Release 4", class: "chore", head: "develop", base: "main", want: "[CHORE] Release 4"},
 		{name: "other branch into master", title: "Release 4", class: "chore", head: "develop-2", base: "master", want: "[CHORE] Release 4"},
 
@@ -928,8 +929,15 @@ func TestTaskPRTitleKinds(t *testing.T) {
 		{name: "several spaces and a break after the colon", title: "fix(web):  \n remove flakes", class: "bug", want: "[FIX] remove flakes"},
 		{name: "only a scope after the type", title: "fix(web):", class: "bug", want: "[FIX] web"},
 		{name: "only a scope and spaces", title: "fix(web):  ", class: "bug", want: "[FIX] web"},
-		{name: "nothing after the type", title: "fix:", class: "chore", want: "[FIX] fix:"},
-		{name: "nothing after the breaking mark", title: "feat!: ", class: "chore", want: "[FEAT] feat!: "},
+		{name: "two types", title: "fix: fix(web): remove flakes", class: "bug", want: "[FIX] remove flakes"},
+		{name: "two different types", title: "feat: fix: remove flakes", class: "bug", want: "[FEAT] remove flakes"},
+		{name: "two types and only a scope", title: "fix: fix(web):", class: "bug", want: "[FIX] web"},
+		{name: "type word without a colon stays", title: "fix:  fix(web) the build", class: "bug", want: "[FIX] fix(web) the build"},
+		{name: "nothing after the type", title: "fix:", class: "chore", want: "[FIX] Conveyor task task-1"},
+		{name: "nothing after the breaking mark", title: "feat!: ", class: "chore", want: "[FEAT] Conveyor task task-1"},
+		{name: "author's empty type, task title words", title: "Repair login", class: "chore", summary: "fix:", want: "[FIX] Repair login"},
+		{name: "author's empty type, typed task title", title: "feat(export): add export", class: "chore", summary: "fix: ", want: "[FIX] add export"},
+		{name: "author's empty type, scoped task title", title: "docs(guide):", class: "chore", summary: "fix:", want: "[FIX] guide"},
 
 		// The author's own type wins over the task's type and class.
 		{name: "author's own type", title: "Add export", class: "feature", summary: "fix: my words", want: "[FIX] my words"},
@@ -953,7 +961,7 @@ func TestTaskPRTitleKinds(t *testing.T) {
 		{name: "no class", title: "Bump tools", want: "Bump tools"},
 		{name: "unknown class", title: "Bump tools", class: "epic", want: "Bump tools"},
 	} {
-		task := core.Task{Title: tc.title, Class: tc.class, Branch: "conveyor/task-1", BaseBranch: "main"}
+		task := core.Task{ID: "task-1", Title: tc.title, Class: tc.class, Branch: "conveyor/task-1", BaseBranch: "main"}
 		repoBase, summary := "main", tc.title
 		if tc.head != "" {
 			task.Branch = tc.head
