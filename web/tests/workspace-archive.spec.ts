@@ -283,8 +283,8 @@ test('Archive section and confirmation', async ({ browser, baseURL }) => {
       if (role === 'maintainer') {
         await expect(page.locator('main').getByRole('heading')).toHaveText([
           'Workspace',
-          'Decision mode',
           'alpha',
+          'Decision mode',
           'Proposed checks',
           'Verification kits',
           'Environments',
