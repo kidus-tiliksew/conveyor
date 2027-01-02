@@ -199,6 +199,8 @@ func TestCrateCommandsReportRouteRefusals(t *testing.T) {
 		reply  string
 	}{
 		{"closed crate", []string{"add", "261118-aaaaaa", "crate-261118-abcdef"}, http.StatusConflict, `{"error":"crate_closed","crate_id":"crate-261118-abcdef","message":"crate crate-261118-abcdef is closed, so no task can join it"}`},
+		{"second repository join", []string{"add", "261118-aaaaaa", "crate-261118-abcdef"}, http.StatusConflict, `{"error":"crate_repository_conflict","crate_id":"crate-261118-abcdef","message":"crate crate-261118-abcdef has branch feature/wave and holds tasks from repository api, so a task from repository ui cannot join it."}`},
+		{"branch on a mixed crate", []string{"edit", "crate-261118-abcdef", "--branch", "feature/wave"}, http.StatusConflict, `{"error":"crate_repository_conflict","crate_id":"crate-261118-abcdef","message":"crate crate-261118-abcdef holds tasks from repositories api and ui, so it cannot take branch feature/wave."}`},
 		{"missing crate", []string{"show", "crate-000000-000000"}, http.StatusNotFound, `{"error":"crate_not_found","crate_id":"crate-000000-000000","message":"crate crate-000000-000000 was not found"}`},
 		{"empty name", []string{"create", "--name", " "}, http.StatusBadRequest, `{"error":"invalid_crate","field":"name","message":"name must not be empty"}`},
 		{"no capability", []string{"close", "crate-261118-abcdef"}, http.StatusForbidden, `{"error":"forbidden"}`},

@@ -120,6 +120,11 @@ Method:
   or a repository review bot, read their findings on the pull request at the
   reviewed head. Judge each finding against the change and the outcome the
   implementer noted in the pull request body.
+  Check the pull request body for a bot's rate limit on the reviewed head.
+  Accept that record in place of that bot's review only.
+  Do not request changes just because that bot's review is absent.
+  The record does not cover another bot or another head.
+  All posted findings and required CI checks still apply.
 - Enforce Non-goals verbatim: changes outside them are scope creep even
   when useful.
 - Judge the work against the pinned confirmed documents and the statement of

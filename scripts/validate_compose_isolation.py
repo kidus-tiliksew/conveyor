@@ -5,9 +5,11 @@ Checks (component-verification-strategy, "Validation resource ownership and
 recovery"): the default topology cannot address development PostgreSQL;
 each managed invocation renders its own project, labels, and port; the
 container has finite memory and tmpfs budgets that match the helper defaults;
-and Make recipes never use `compose down`, `--remove-orphans`, or prune.
+every published test database port binds a loopback host address; and Make
+recipes never use `compose down`, `--remove-orphans`, or prune.
 """
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -105,6 +107,27 @@ def check_test_topology(config: dict, context: str, invocation: str, port: str,
     published = {str(entry.get("published")) for entry in service.get("ports", [])}
     if port not in published:
         fail(f"{context}: port {port!r} was not rendered")
+    for entry in service.get("ports", []):
+        check_loopback_binding(entry, context)
+
+
+def check_loopback_binding(entry: dict, context: str) -> None:
+    # A published test database with a wildcard or missing host address is
+    # reachable from other machines, so every mapping must name loopback.
+    host = entry.get("host_ip")
+    mapping = f"published port {entry.get('published')!r}"
+    if not isinstance(host, str) or not host.strip():
+        fail(f"{context}: {mapping} has no host address; bind it to 127.0.0.1")
+    literal = host.strip()
+    # Only one balanced bracket pair may wrap an IPv6 address.
+    if literal.startswith("[") and literal.endswith("]"):
+        literal = literal[1:-1]
+    try:
+        address = ipaddress.ip_address(literal)
+    except ValueError:
+        fail(f"{context}: {mapping} host address {host!r} is not an IP address")
+    if not address.is_loopback:
+        fail(f"{context}: {mapping} binds {host!r}, which is not a loopback address")
 
 
 def check_make_lifecycle() -> None:

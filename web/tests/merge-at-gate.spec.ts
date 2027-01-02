@@ -6,8 +6,10 @@ import { callerIdentity } from './helpers/caller-identity'
 // The merge approval gate after the pull request head moved past the reviewed
 // head (req-review-gates-evidence AC-4.7; DEC-185(3)). The card says that
 // Conveyor reviews the new commits and brings the card back, and a merge the
-// server refuses on a moved head shows the same remedy. With
-// CONVEYOR_SCREENSHOT_DIR set, the second test captures the task page, the
+// server refuses on a moved head shows the same remedy. An enforcing task
+// whose caller cannot complete the approvals shows the server's reason in
+// place of the merge, beside the approval count. With
+// CONVEYOR_SCREENSHOT_DIR set, the last test captures the task page, the
 // refusal, and the Inbox detail at 375 px and at 1280 px.
 
 const staleSummary = 'New commits need review. Conveyor will review them and bring this card back when they pass.'
@@ -33,11 +35,105 @@ function choice(task: string, id: string, label: string, path: string) {
   }
 }
 
+// An enforcing task's approvals of its reviewed head, as the task read serves
+// them, for each caller of the approval table. Two of two approvals are
+// required and one is recorded. A refusal is the server's answer for a caller
+// whose approval cannot count, and it replaces both the merge and the approve
+// choice. A case without a refusal is a caller whose approval completes the
+// count, so the server offers both acts.
+type ApprovalCase = {
+  risk: Record<string, unknown>
+  refusal?: string
+}
+
+function enforcedRisk(flags: Record<string, boolean>) {
+  return {
+    mode: 'enforce',
+    tier: 'high',
+    source: 'risk_agent',
+    reason: 'The change edits the merge path.',
+    head,
+    required_agent_reviews: 1,
+    required_human_approvals: 2,
+    calculated_agent_reviews: 1,
+    calculated_human_approvals: 2,
+    recorded_approvals: 1,
+    remaining_approvals: 1,
+    approvals_satisfied: false,
+    author_approval_needed: false,
+    non_author_approval_needed: false,
+    author_waiver_needed: false,
+    untrusted_author: false,
+    approval_head: head,
+    ratings: [],
+    ...flags,
+  }
+}
+
+// Every author is trusted and a non-author approved. The caller is that
+// non-author, whose approval already counts, so a trusted author must still
+// approve.
+const authorNeededRefusal =
+  "Your approval of this head is already recorded. The merge still needs 1 more approval, including a trusted author's approval."
+// One author is not trusted, so no author's approval counts. The caller is the
+// trusted coauthor, and only a non-author's waiver meets the trusted author
+// condition.
+const waiverNeededRefusal =
+  "Your approval does not count, because you are an author and another author is not trusted. The merge still needs 1 more approval, and a waiver of the trusted author's approval by a person who is not an author."
+
+const approvalCases: Record<string, ApprovalCase> = {
+  'gate-author-needed': { risk: enforcedRisk({ author_approval_needed: true }), refusal: authorNeededRefusal },
+  'gate-waiver-needed': {
+    risk: enforcedRisk({ author_waiver_needed: true, untrusted_author: true }),
+    refusal: waiverNeededRefusal,
+  },
+  // The caller is a trusted author who has not approved, so the approval
+  // completes the count and meets the author condition.
+  'gate-author-permitted': { risk: enforcedRisk({ author_approval_needed: true }) },
+}
+
 // The server's statement at merge_approval: a STALE peek refuses the merge
 // and names the factory's remedy; a MERGEABLE peek offers it.
 function gateAction(task: string, stale: boolean) {
   const approve = choice(task, 'approve', 'Approve only', '/v1/tasks/{id}/review')
   const changes = choice(task, 'request_changes', 'Request changes…', '/v1/tasks/{id}/request-changes')
+  const approval = approvalCases[task]
+  if (approval?.refusal) {
+    const refused = (id: string) => ({ choice: id, code: 'approval_not_possible', text: approval.refusal })
+    return {
+      kind: 'merge_approval',
+      label: 'Approve merge',
+      actor: 'operator',
+      judgment: true,
+      summary: 'The reviewed branch is waiting for merge approval.',
+      question: '',
+      deadline: null,
+      choices: [changes],
+      details: { refusals: [refused('merge'), refused('approve')] },
+    }
+  }
+  if (approval)
+    return {
+      kind: 'merge_approval',
+      label: 'Approve merge',
+      actor: 'operator',
+      judgment: true,
+      summary: 'The reviewed branch is waiting for merge approval.',
+      question: '',
+      deadline: null,
+      choices: [
+        {
+          ...choice(task, 'merge', 'Merge', '/v1/tasks/{id}/merge'),
+          effect: 'Records your approval and merges the reviewed head. Your approval completes the required approvals.',
+        },
+        {
+          ...approve,
+          effect: 'Records your approval and approves the merge. Your approval completes the required approvals.',
+        },
+        changes,
+      ],
+      details: {},
+    }
   return {
     kind: 'merge_approval',
     label: 'Approve merge',
@@ -59,7 +155,12 @@ function gateDetail(task: string, stale: boolean) {
     human: 2,
     title: 'Refresh the merge card',
   })
-  return { ...item, merge_readiness: { state: stale ? 'STALE' : 'MERGEABLE', head_sha: head, number: 4242 } }
+  const approval = approvalCases[task]
+  return {
+    ...item,
+    ...(approval && { risk: approval.risk }),
+    merge_readiness: { state: stale ? 'STALE' : 'MERGEABLE', head_sha: head, number: 4242 },
+  }
 }
 
 // serve answers the task detail, the next action, the Inbox, and the merge
@@ -184,6 +285,37 @@ test('a moved head names the factory review on the card and in the merge refusal
     await expect(dialog.getByText(shown, { exact: true })).toBeVisible()
     if (shown !== skippedAnswer) await expect(dialog.getByText(skippedAnswer)).toHaveCount(0)
     await expect(page.getByText('moved past the reviewed head')).toHaveCount(0)
+  }
+})
+
+test('an enforced gate replaces the merge with the reason no approval can complete it', async ({ page }) => {
+  await serve(page, () => ({}))
+  const authorNeeded = "1 of 2 human approvals recorded. 1 more needed, including a trusted author's."
+  const waiverNeeded =
+    "1 of 2 human approvals recorded. 1 more needed. A person who is not an author must waive the trusted author's approval."
+  for (const [task, approvals, refusal] of [
+    ['gate-author-needed', authorNeeded, authorNeededRefusal],
+    ['gate-waiver-needed', waiverNeeded, waiverNeededRefusal],
+    ['gate-author-permitted', authorNeeded, undefined],
+  ] as [string, string, string | undefined][]) {
+    await page.goto(`/w/demo/tasks/${task}/full`)
+    const gate = humanGate(page)
+    await expect(gate.getByRole('button', { name: 'Request changes…' })).toBeVisible()
+    // The count waits for the task read, so it shows once the served risk loaded.
+    await expect(gate.locator('[data-approval-count]'), task).toHaveText(approvals)
+    if (refusal) {
+      await expect(gate.locator('[data-approval-refusal]'), task).toHaveText(refusal)
+      await expect(gate.getByRole('button', { name: 'Merge', exact: true }), task).toHaveCount(0)
+      await expect(gate.getByRole('button', { name: 'Approve only' }), task).toHaveCount(0)
+      await expect(page.getByRole('dialog', { name: 'Confirm merge' }), task).toHaveCount(0)
+    } else {
+      await expect(gate.locator('[data-approval-refusal]'), task).toHaveCount(0)
+      await expect(gate.getByRole('button', { name: 'Merge', exact: true }), task).toBeEnabled()
+      await expect(gate.getByRole('button', { name: 'Approve only' }), task).toBeEnabled()
+    }
+    // A waiver is a condition, never an approval, so the recorded count stays
+    // at one of two in every case.
+    await expect(gate.getByText('2 of 2 human approvals recorded')).toHaveCount(0)
   }
 })
 

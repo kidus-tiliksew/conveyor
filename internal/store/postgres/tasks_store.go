@@ -62,10 +62,10 @@ func (s *Store) createTaskTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 			return err
 		}
 	}
-	// The named crate is read FOR SHARE before the dependency-edges lock
-	// and any existing-task lock, so a concurrent close waits or is seen
-	// and a closed crate never gains a task (component-crates invariants 6
-	// and 7; req-crates AC-2.1).
+	// The named crate is locked before the dependency-edges lock and any
+	// existing-task lock, so a concurrent close waits or is seen and a closed
+	// crate never gains a task (component-crates invariants 6 and 7). The
+	// same lock holds the single repository check of a crate with a branch.
 	consolidated, err := lockIntakeCrateTx(ctx, tx, task)
 	if err != nil {
 		return err

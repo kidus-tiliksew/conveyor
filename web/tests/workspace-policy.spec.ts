@@ -18,6 +18,14 @@ const document = {
   monitor: { enabled: false, repositories: [], poll_interval: '1m', startup_window: '24h' },
 }
 
+// The workspace decision mode as the server serves it when nobody set one.
+const askMode = {
+  mode: null,
+  effective_mode: 'ask',
+  source: 'default',
+  task_defaults: { plan_state: 'needed', merge_approval: true },
+}
+
 async function mockAPIs(page: Page, reject = false, served: typeof document = document) {
   let submitted: Record<string, unknown> | undefined
   const workerRequests: string[] = []
@@ -45,6 +53,7 @@ async function mockAPIs(page: Page, reject = false, served: typeof document = do
       }
       return route.fulfill({ json: { document: served, version: 1 } })
     }
+    if (path === '/v1/workspaces/demo/decision-mode') return route.fulfill({ json: askMode })
     // The server serves no worker routes (DEC-97(1)); a read here is a regression.
     if (path.startsWith('/v1/workers')) {
       workerRequests.push(path)
@@ -84,16 +93,35 @@ test('the workspace page opens on General for every address and never writes the
   }
 })
 
-test('workspace edits policy only and sends no retired execution detail', async ({ page }) => {
+test('the Policy tab shows its cards in order in one column and sends no retired execution detail', async ({
+  page,
+}) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
 
   await expect(page.getByRole('tab', { name: 'Policy' })).toBeVisible()
+  // The decision mode card belongs to the Policy tab alone.
+  await expect(page.getByRole('region', { name: 'Decision mode' })).toHaveCount(0)
   await openPolicyTab(page)
   await expect(page.getByRole('tab', { name: /Harness|Execution/ })).toHaveCount(0)
-  await expect(page.getByText('Pipeline policy')).toBeVisible()
-  await expect(page.getByLabel('Review seats')).toHaveValue('2')
-  await page.getByLabel('Review seats').fill('3')
+  const panel = page.getByRole('tabpanel')
+  const titles = ['Decision mode', 'New tasks wait for', 'Review', 'Risk review', 'Time limits']
+  await expect(panel.getByRole('heading')).toHaveText(titles)
+  await expect(panel.getByText('Agents report progress every')).toBeVisible()
+  await expect(page.getByText('Pipeline policy')).toHaveCount(0)
+  for (const width of [320, 375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    // One column: every card starts at the same left edge.
+    const lefts = await panel
+      .locator(':scope > div > div')
+      .evaluateAll((cards) => cards.map((card) => Math.round(card.getBoundingClientRect().left)))
+    expect(lefts).toHaveLength(titles.length + 1)
+    expect(new Set(lefts).size).toBe(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await expect(page.getByLabel('Reviewers per round')).toHaveValue('2')
+  await page.getByLabel('Reviewers per round').fill('3')
   await page.getByLabel('Review stage timeout').fill('90m')
   await page.getByRole('button', { name: 'Save changes' }).click()
 
@@ -108,15 +136,16 @@ test('workspace edits policy only and sends no retired execution detail', async 
 })
 
 // req-review-gates-evidence AC-2.9: off by default and sent only once turned on.
-test('distinct seat models is off by default and submits when enabled', async ({ page }) => {
+test('each reviewer uses a different model is off by default and submits when enabled', async ({ page }) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  const distinct = page.getByRole('switch', { name: 'Distinct seat models' })
+  const distinct = page.getByRole('switch', { name: 'Each reviewer uses a different model' })
   await expect(distinct).not.toBeChecked()
+  await expect(distinct).toHaveAccessibleDescription('Names are self-reported and never verified.')
   await distinct.click()
-  await page.getByLabel('Review seats').fill('3')
+  await page.getByLabel('Reviewers per round').fill('3')
   await expect(distinct).toBeChecked()
   await page.getByRole('button', { name: 'Save changes' }).click()
 
@@ -125,10 +154,12 @@ test('distinct seat models is off by default and submits when enabled', async ({
 })
 
 // component-web-dashboard invariant 33; req-task-plan-state AC-2.1, AC-3.5;
-// DEC-125(7): the Default plan state select shows the served value, save
-// writes execution.default_plan_state and never execution.spec_approval, and
-// no plan approval switch remains.
-test('the default plan state select shows the served value and saves only default_plan_state', async ({ page }) => {
+// DEC-125(7): the Ask and Auto plan approval switch shows the served default
+// plan state, and a save writes execution.default_plan_state and never
+// execution.spec_approval.
+test('the Ask and Auto plan approval switch shows the served plan state and saves only default_plan_state', async ({
+  page,
+}) => {
   const submitted = await mockAPIs(page, false, {
     ...document,
     execution: { ...document.execution, default_plan_state: 'not_required' },
@@ -136,14 +167,14 @@ test('the default plan state select shows the served value and saves only defaul
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  await expect(page.getByRole('switch', { name: 'Plan approval', exact: true })).toHaveCount(0)
+  const plan = page.getByRole('switch', { name: 'Plan approval in Ask and Auto' })
+  await expect(plan).not.toBeChecked()
+  await expect(page.getByRole('combobox', { name: 'Default plan state' })).toHaveCount(0)
   await expect(page.getByText('Pause for plan approval')).toHaveCount(0)
-  const select = page.getByRole('combobox', { name: 'Default plan state' })
-  await expect(select).toHaveValue('not_required')
-  await expect(select.locator('option')).toHaveText(['Planning needed', 'No plan required'])
   await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
 
-  await select.selectOption('needed')
+  await plan.click()
+  await expect(plan).toBeChecked()
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
   const execution = (submitted()?.document as { execution: Record<string, unknown> } | undefined)?.execution ?? {}
@@ -158,8 +189,8 @@ test('each Product-only approval is off by default and saves apart from the ordi
   const saved = await mockReviewScopeAPIs(page, document)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  const plan = page.getByRole('switch', { name: 'Plan approval in Product-only mode' })
-  const merge = page.getByRole('switch', { name: 'Merge approval in Product-only mode' })
+  const plan = page.getByRole('switch', { name: 'Plan approval in Product-only' })
+  const merge = page.getByRole('switch', { name: 'Merge approval in Product-only' })
   const save = async (count: number) => {
     await page.getByRole('button', { name: 'Save changes' }).click()
     await expect.poll(() => saved().length).toBe(count)
@@ -194,13 +225,147 @@ test('a save after an unrelated edit keeps the served default plan state and sen
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  await expect(page.getByRole('combobox', { name: 'Default plan state' })).toHaveValue('needed')
-  await page.getByLabel('Review seats').fill('3')
+  await expect(page.getByRole('switch', { name: 'Plan approval in Ask and Auto' })).toBeChecked()
+  await page.getByLabel('Reviewers per round').fill('3')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
   const execution = (submitted()?.document as { execution: Record<string, unknown> } | undefined)?.execution ?? {}
   expect(execution.default_plan_state).toBe('needed')
   expect(execution).not.toHaveProperty('spec_approval')
+})
+
+// Each control of the Policy tab, one at a time: the act, then the exact
+// change that its save sends. Every other key keeps the value the previous
+// save sent, and an off switch that the server omits is sent without its key.
+test('each Policy control saves its own key and value and changes nothing else', async ({ page }) => {
+  test.setTimeout(90_000)
+  type Doc = Record<string, unknown>
+  // One section of the document, such as execution or review.
+  const part = (doc: Doc, key: string) => doc[key] as Doc
+  const saved = await mockReviewScopeAPIs(page, document)
+  await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
+  const flip = (name: string) => () => page.getByRole('switch', { name, exact: true }).click()
+  const fill = (name: string, value: string) => () => page.getByLabel(name, { exact: true }).fill(value)
+  const radio = (group: string, name: string) => () =>
+    page.getByRole('radiogroup', { name: group }).getByRole('radio', { name }).check()
+  const withExecution = (change: Doc) => (doc: Doc) => ({ ...doc, execution: { ...part(doc, 'execution'), ...change } })
+  const without = (section: string, key: string) => (doc: Doc) => {
+    const { [key]: _omitted, ...rest } = part(doc, section)
+    return { ...doc, [section]: rest }
+  }
+  const tiers = {
+    low: { agent_reviews: 1, human_approvals: 0 },
+    medium: { agent_reviews: 1, human_approvals: 1 },
+    high: { agent_reviews: 2, human_approvals: 2 },
+  }
+  const steps: Array<[string, () => Promise<unknown>, (doc: Doc) => Doc]> = [
+    ['plan approval off', flip('Plan approval in Ask and Auto'), withExecution({ default_plan_state: 'not_required' })],
+    ['plan approval on', flip('Plan approval in Ask and Auto'), withExecution({ default_plan_state: 'needed' })],
+    [
+      'Product-only plan on',
+      flip('Plan approval in Product-only'),
+      withExecution({ product_only_plan_approval: true }),
+    ],
+    [
+      'Product-only plan off',
+      flip('Plan approval in Product-only'),
+      without('execution', 'product_only_plan_approval'),
+    ],
+    ['merge approval off', flip('Merge approval in Ask and Auto'), withExecution({ merge_approval: false })],
+    [
+      'Product-only merge on',
+      flip('Merge approval in Product-only'),
+      withExecution({ product_only_merge_approval: true }),
+    ],
+    [
+      'reviewers',
+      fill('Reviewers per round', '3'),
+      (doc) => ({ ...doc, review: { ...part(doc, 'review'), seats: [{}, {}, {}] } }),
+    ],
+    [
+      'distinct on',
+      flip('Each reviewer uses a different model'),
+      (doc) => ({ ...doc, review: { ...part(doc, 'review'), distinct_models: true } }),
+    ],
+    ['distinct off', flip('Each reviewer uses a different model'), without('review', 'distinct_models')],
+    [
+      'fail fast on',
+      flip('End the round at the first rejection'),
+      (doc) => ({ ...doc, review: { ...part(doc, 'review'), fail_fast: true } }),
+    ],
+    [
+      'fail fast off',
+      flip('End the round at the first rejection'),
+      (doc) => ({ ...doc, review: { ...part(doc, 'review'), fail_fast: false } }),
+    ],
+    ['rounds', fill('Rounds before a person steps in', '5'), (doc) => ({ ...doc, max_bounces: 5 })],
+    [
+      'later full',
+      radio('After requested changes, review', 'Everything'),
+      (doc) => ({ ...doc, later_round_review: 'full' }),
+    ],
+    [
+      'later delta',
+      radio('After requested changes, review', 'New changes'),
+      (doc) => ({ ...doc, later_round_review: 'delta' }),
+    ],
+    [
+      'refresh full',
+      radio('If the branch moves after approval, review', 'Everything'),
+      (doc) => ({ ...doc, refresh_review: 'full' }),
+    ],
+    ['polish on', flip('Minor fixes skip another review'), (doc) => ({ ...doc, advisory_polish_skip_review: true })],
+    ['polish lines', fill('Largest minor fix in lines', '50'), (doc) => ({ ...doc, advisory_polish_max_lines: 50 })],
+    ['polish off', flip('Minor fixes skip another review'), (doc) => ({ ...doc, advisory_polish_skip_review: false })],
+    ['risk enforce', radio('Risk mode', 'Enforce'), (doc) => ({ ...doc, risk_policy: { mode: 'enforce', tiers } })],
+    [
+      'risk count',
+      fill('Medium agent reviews', '2'),
+      (doc) => ({
+        ...doc,
+        risk_policy: { mode: 'enforce', tiers: { ...tiers, medium: { agent_reviews: 2, human_approvals: 1 } } },
+      }),
+    ],
+    [
+      'risk off',
+      radio('Risk mode', 'Off'),
+      (doc) => ({ ...doc, risk_policy: { ...part(doc, 'risk_policy'), mode: 'off' } }),
+    ],
+    [
+      'planning',
+      fill('Plan stage timeout', '45m'),
+      (doc) => ({ ...doc, stage_timeouts: { ...part(doc, 'stage_timeouts'), spec: '45m' } }),
+    ],
+    [
+      'implementation',
+      fill('Implementation stage timeout', '5h'),
+      (doc) => ({ ...doc, stage_timeouts: { ...part(doc, 'stage_timeouts'), implement: '5h' } }),
+    ],
+    [
+      'review',
+      fill('Review stage timeout', '2h'),
+      (doc) => ({ ...doc, stage_timeouts: { ...part(doc, 'stage_timeouts'), review: '2h' } }),
+    ],
+    ['progress', fill('Progress report interval', '15m'), withExecution({ progress_report_interval: '15m' })],
+  ]
+  // The configuration read fills these defaults, so the first save sends them.
+  let expected: Doc = {
+    ...structuredClone(document),
+    review: { ...document.review, fail_fast: false },
+    later_round_review: 'delta',
+    refresh_review: 'delta',
+  }
+  for (const [index, [name, act, change]] of steps.entries()) {
+    await act()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect.poll(() => saved().length, { message: name }).toBe(index + 1)
+    // The next act waits for this save's reply, which replaces the draft.
+    await expect(page.getByText(`Recorded config.updated event 42 · version ${index + 2}`)).toBeVisible()
+    expected = change(expected)
+    expect(saved().at(-1), name).toEqual(expected)
+    expect(JSON.stringify(saved().at(-1)), name).not.toContain('spec_approval')
+  }
 })
 
 test('workspace surfaces named policy rejections verbatim', async ({ page }) => {
@@ -241,6 +406,7 @@ async function mockReviewScopeAPIs(
       }
       return route.fulfill({ json: { document: current, version } })
     }
+    if (path === '/v1/workspaces/demo/decision-mode') return route.fulfill({ json: askMode })
     if (path === '/v1/workspace')
       return route.fulfill({ json: { workspace: 'demo', max_bounces: 3, database: 'postgres', repos: [] } })
     // The operator's General tab reads the Companion connections and roster.
@@ -256,21 +422,24 @@ test('changed review scope settings save and read back after a reload', async ({
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  await page.getByRole('combobox', { name: 'Later review rounds' }).selectOption('delta')
-  await page.getByRole('combobox', { name: 'Refresh review' }).selectOption('full')
+  const later = page.getByRole('radiogroup', { name: 'After requested changes, review' })
+  const refresh = page.getByRole('radiogroup', { name: 'If the branch moves after approval, review' })
+  await later.getByRole('radio', { name: 'Everything' }).check()
+  await refresh.getByRole('radio', { name: 'Everything' }).check()
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
   expect(saved()).toHaveLength(1)
-  expect(saved()[0]).toMatchObject({ later_round_review: 'delta', refresh_review: 'full' })
+  expect(saved()[0]).toMatchObject({ later_round_review: 'full', refresh_review: 'full' })
 
   await page.reload()
   await openPolicyTab(page)
-  await expect(page.getByRole('combobox', { name: 'Later review rounds' })).toHaveValue('delta')
-  await expect(page.getByRole('combobox', { name: 'Refresh review' })).toHaveValue('full')
+  await expect(later.getByRole('radio', { name: 'Everything' })).toBeChecked()
+  await expect(refresh.getByRole('radio', { name: 'Everything' })).toBeChecked()
+  await expect(refresh.getByRole('radio', { name: 'New changes' })).not.toBeChecked()
   await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
 })
 
-test('later review rounds defaults to delta, clarifies post-bounce vs post-approval, and omits unwired polish skip switch', async ({
+test('both review scopes default to New changes, and the largest minor fix shows only while its switch is on', async ({
   page,
 }) => {
   const withoutLaterRound = { ...document }
@@ -279,9 +448,20 @@ test('later review rounds defaults to delta, clarifies post-bounce vs post-appro
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  await expect(page.getByRole('combobox', { name: 'Later review rounds' })).toHaveValue('delta')
-  await expect(page.getByText(/Post-bounce:/)).toBeVisible()
-  await expect(page.getByText(/Post-approval head move:/)).toBeVisible()
+  for (const name of ['After requested changes, review', 'If the branch moves after approval, review']) {
+    const group = page.getByRole('radiogroup', { name })
+    await expect(group.getByRole('radio', { name: 'New changes' })).toBeChecked()
+    await expect(group.getByRole('radio', { name: 'Everything' })).not.toBeChecked()
+  }
+  const polish = page.getByRole('switch', { name: 'Minor fixes skip another review' })
+  const largest = page.getByRole('spinbutton', { name: 'Largest minor fix in lines' })
+  await expect(polish).toHaveAccessibleDescription('Applies when the approved round has only P3 and P4 findings.')
+  await expect(polish).not.toBeChecked()
+  await expect(largest).toHaveCount(0)
+  await polish.click()
+  await expect(largest).toHaveValue('200')
+  await polish.click()
+  await expect(largest).toHaveCount(0)
   await expect(page.getByRole('switch', { name: 'Skip refresh review on polish' })).toHaveCount(0)
 })
 
@@ -297,7 +477,7 @@ test('the progress report interval shows the served value and saves under its ke
 
   const interval = page.getByRole('textbox', { name: 'Progress report interval' })
   await expect(interval).toHaveValue('10m')
-  await expect(interval).toHaveAccessibleDescription(/Use 0 to turn the interval off\./)
+  await expect(interval).toHaveAccessibleDescription('1m to 60m, or 0 for off. Current tasks too.')
   await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
 
   await interval.fill('5m')
@@ -330,8 +510,7 @@ test('a refused progress report interval shows as a field error on the Policy ta
   const interval = page.getByRole('textbox', { name: 'Progress report interval' })
   await interval.fill('2h')
   await page.getByRole('button', { name: 'Save changes' }).click()
-  const control = interval.locator('xpath=ancestor::div[1]')
-  await expect(control.getByRole('alert')).toHaveText(message)
+  await expect(page.getByRole('tabpanel').getByRole('alert')).toHaveText(message)
   expect(saved().at(-1)).toMatchObject({ execution: { progress_report_interval: '2h' } })
   await expect(interval).toHaveAttribute('aria-invalid', 'true')
   await expect(page.getByRole('tab', { name: /Policy/ })).toHaveAttribute('aria-selected', 'true')
@@ -343,13 +522,19 @@ test('turning the risk policy on saves the chosen mode and every edited tier val
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  const mode = page.getByLabel('Risk mode')
-  await expect(mode).toHaveValue('off')
-  await mode.selectOption('enforce')
-  await expect(page.getByText('its tier sets the reviews and approvals it needs')).toBeVisible()
+  const mode = page.getByRole('radiogroup', { name: 'Risk mode' })
+  const table = page.getByRole('table', { name: 'Risk tier requirements' })
+  const notYet = page.getByText('These numbers do not change reviews or merges yet.')
+  await expect(mode.getByRole('radio', { name: 'Off' })).toBeChecked()
+  await expect(table).toHaveCount(0)
+  await mode.getByRole('radio', { name: 'Enforce' }).check()
+  await expect(table.getByRole('columnheader')).toHaveText(['Tier', 'Reviewers', 'Approvals'])
+  await expect(table.getByRole('rowheader')).toHaveText(['Low', 'Medium', 'High'])
+  await expect(notYet).toHaveCount(0)
   await page.getByLabel('Medium agent reviews').fill('2')
   await page.getByLabel('High human approvals').fill('3')
-  await mode.selectOption('record')
+  await mode.getByRole('radio', { name: 'Record' }).check()
+  await expect(notYet).toBeVisible()
   await page.getByRole('button', { name: 'Save changes' }).click()
 
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
@@ -578,7 +763,7 @@ test('saved repository rows show their install task and file one from the row', 
   // Unsaved edits on this tab and on another tab change no row control.
   await page.getByLabel('Work-order queue timeout').fill('12h')
   await openPolicyTab(page)
-  await page.getByLabel('Review seats').fill('3')
+  await page.getByLabel('Reviewers per round').fill('3')
   await openGeneralTab(page)
   await expectRows()
 
@@ -689,7 +874,7 @@ test('a new repository row offers an unchecked install opt-in that a save sends 
     if (checked) {
       await optIn.check()
       await openPolicyTab(page)
-      await page.getByLabel('Review seats').fill('3')
+      await page.getByLabel('Reviewers per round').fill('3')
       await openGeneralTab(page)
       await expect(row.getByLabel('Name', { exact: true })).toHaveValue(name)
       await expect(optIn).toBeChecked()
@@ -757,7 +942,7 @@ test('repository install refusals, reads, and read-only rows keep the row and th
   ])
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  await page.getByLabel('Review seats').fill('3')
+  await page.getByLabel('Reviewers per round').fill('3')
   await openGeneralTab(page)
   const [web, cli, docs, site, tools] = [0, 1, 2, 3, 4].map((index) => repositoryRow(page, index))
 

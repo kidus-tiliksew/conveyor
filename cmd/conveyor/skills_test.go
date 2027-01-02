@@ -1750,6 +1750,141 @@ func TestTaskFilingGuidancePutsTechnicalWorkInThePlan(t *testing.T) {
 	}
 }
 
+// Planning and filing guidance teaches an agent to record settled choices in
+// Conveyor, to check what landed before it deletes a local draft, and to choose
+// a plan or a short description by decision mode. The rule must reach agents
+// through a fresh install and a refresh, not only through the repository copy,
+// and it must keep every approval with the person.
+func TestPlanningGuidanceShipsPersistenceAndModeRules(t *testing.T) {
+	t.Parallel()
+	// get_task leaves out the plan text, the requirement links, the
+	// dependencies, and the crate, so the check names a read that returns each
+	// one and keeps the local copy while any check fails.
+	readBack := []string{
+		"| ID, title, description, state, and plan state | `get_task`, or `GET /v1/tasks/{id}` |",
+		"| Requirement links | `get_task_context`, or `context.requirements` in `GET /v1/tasks/{id}` |",
+		"| Crate | `crate` in `GET /v1/tasks/{id}`, or `list_tasks` with `crate_id` |",
+		"| Dependencies | `dependencies` in `GET /v1/tasks/{id}`. The field is left out when the task has none. |",
+		"| Plan text | `content` in `GET /v1/tasks/{id}/spec`. The route answers 404 when the task has no plan. |",
+		"`get_task` does not return the plan text, the requirement links, the dependencies, or the crate.",
+		"when a read fails or you cannot check a field.",
+	}
+	modeRule := []string{
+		"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+		"`conveyor task decision-mode <task-id>`",
+		"`conveyor crate decision-mode <crate-id>`",
+		"`conveyor workspace decision-mode <workspace-id>`",
+		"| `ask` | An execution plan that holds the implementation choices the person settled. |",
+		"| `auto` | A plan for settled architecture and other fixed limits. Leave routine details to the worker. |",
+		"| `product_only` | A short description of the outcome and the checks a person can observe. Ask no technical question. |",
+		"When the person settled no technical detail, attach no plan. Do not invent one.",
+		"Keep the person's explicit instructions, the safety stops, the approval defaults of each mode, and the risk policy.",
+		"Read the task's plan state after",
+		"Do not promise either result.",
+		"A session that holds a work order never attaches or approves a plan.",
+		"- Ask: the person chose a new table and its index.",
+		"- Auto: the person fixed one rule, that the queue stays on the event log.",
+		"- Product-only: the person wants a shorter form on phones.",
+	}
+	rules := map[string][]string{
+		"docs/playbooks/conveyor-planning.md": append([]string{
+			"### Record settled choices in Conveyor",
+			"a revision of an existing System Design where a revision is permitted, or",
+			"Keep a lasting rule out of `notes/` and out of chat-only summaries.",
+			"Never take an approval from a file, a push result, or the decision mode.",
+			"An interview keeps its own rules. It ends at a saved draft on the server, and it never pushes",
+			"### Finish the draft Check what Conveyor holds before you delete anything.",
+			"`conveyor plan status <draft-dir>` and with reads from the server.",
+			"For each task item, read each field from the source in this table:",
+			"Tell a pending proposal apart from a confirmed version.",
+			"Keep the draft until every check passes.",
+			"When an item is missing, stale, or blocked, keep the draft. Also keep it when a read fails or you cannot check a field. Report each gap to the person.",
+			"never makes a second copy.",
+			"Do not use `conveyor plan drop` to clean up.",
+			"Only then remove the draft directory",
+		}, append(readBack, modeRule...)...),
+		"docs/playbooks/conveyor-task-filing.md": append([]string{
+			"## Choose a plan or a short description",
+			"Check that every planned task landed before you finish or delete a local list",
+			"Keep the list until every check passes.",
+			"When a task is missing or differs, keep the list and report the gap to the person. Also keep it when a read fails or you cannot check a field.",
+			"A crate with a branch holds tasks from one repository only.",
+		}, append(readBack, modeRule...)...),
+		".claude/skills/conveyor-plan/SKILL.md": {
+			"Record every settled choice in Conveyor before you finish",
+			"Never take an approval from a file, a push result, or the decision mode.",
+			"run the completeness check in the playbook section \"Finish the draft\"",
+			"`get_task` does not return a task's plan text, requirement links, dependencies, or crate",
+			"Keep the draft until every check passes.",
+			"When an item is missing, stale, or blocked, or a read fails, keep the draft and report the gap.",
+			"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+			"In Ask mode, attach a plan that holds the choices the person settled.",
+			"In Auto mode, attach a plan for settled architecture and fixed limits only.",
+			"In Product-only mode, file a short outcome with checks a person can observe, and ask no technical question.",
+			"When nothing technical is settled, attach no plan.",
+		},
+		".claude/skills/conveyor-file-tasks/SKILL.md": {
+			"A task's own mode comes first, then its crate's mode, then the workspace mode.",
+			"In Ask mode, attach a plan that holds the choices the person settled.",
+			"In Auto mode, attach a plan for settled architecture and fixed limits only.",
+			"In Product-only mode, file a short outcome with checks a person can observe, and ask no technical question.",
+			"When nothing technical is settled, attach no plan.",
+			"promise no result.",
+			"because `get_task` does not return a task's plan text, requirement links, dependencies, or crate.",
+			"Keep the local list until every check passes.",
+			"When a task is missing or differs, or a read fails, keep the list and report the gap.",
+		},
+	}
+	check := func(label, text string, fragments []string) {
+		t.Helper()
+		for _, fragment := range fragments {
+			if !strings.Contains(text, fragment) {
+				t.Errorf("%s lacks %q", label, fragment)
+			}
+		}
+		// The guidance must never hand an approval to a mode or a tool result.
+		for _, forbidden := range []string{"the mode approves", "approve the plan yourself", "plans always start ready"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s carries %q", label, forbidden)
+			}
+		}
+	}
+	for source, fragments := range rules {
+		copies := guidanceCopies(t, source)
+		if len(copies) < 2 {
+			t.Fatalf("%s has no embedded copy", source)
+		}
+		for _, copied := range copies {
+			check(copied.label, copied.text, fragments)
+		}
+	}
+
+	// A fresh install and a refresh both write the same rules.
+	base := t.TempDir()
+	root := filepath.Join(base, ".claude", "skills")
+	installed := map[string]string{
+		"docs/playbooks/conveyor-planning.md":         "conveyor-plan/conveyor-planning.md",
+		"docs/playbooks/conveyor-task-filing.md":      "conveyor-file-tasks/conveyor-task-filing.md",
+		".claude/skills/conveyor-plan/SKILL.md":       "conveyor-plan/SKILL.md",
+		".claude/skills/conveyor-file-tasks/SKILL.md": "conveyor-file-tasks/SKILL.md",
+	}
+	for _, version := range []string{"v1.2.3", "v1.2.4"} {
+		if _, err := installEmbeddedSkills(base, root, version); err != nil {
+			t.Fatal(err)
+		}
+		for source, relative := range installed {
+			content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relative)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(content, []byte("version="+version)) {
+				t.Fatalf("%s %s was not written by %s", version, relative, version)
+			}
+			check(version+" installed "+relative, wordsOutsideBlockquotes(string(content)), rules[source])
+		}
+	}
+}
+
 // A server without a role override serves the prompts that its binary embeds,
 // so both changed prompts must ship exactly as the repository holds them.
 func TestEmbeddedPlanningAndSpecRolesMatchRepositorySources(t *testing.T) {
@@ -3211,10 +3346,8 @@ func TestExecutionPlaybooksShipOutOfBandGateRules(t *testing.T) {
 	}
 }
 
-// The execution loop maps evidence a reviewer elsewhere can read, answers
-// repository review bots, merges the base as a merge commit, releases a seat
-// that cannot finish, and checks out verification orders
-// (component-cli-onboarding; DEC-10; DEC-11).
+// Installed copies must preserve the evidence and handoff rules, including
+// the wait for a slow bot when another bot reports a rate limit.
 func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -3227,8 +3360,17 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 		"conveyor-work/conveyor-work.md": {
 			"Map every approved-plan done criterion and every served acceptance criterion to its evidence in the pull request body",
 			"Record evidence for each done criterion and each acceptance criterion in the pull request body or the submission summary, in a form a reviewer on another machine can read: inline results, a CI run, or an artifact reference. An absolute local path is not evidence, because each reviewer runs in its own session or sandbox.",
-			"When the repository runs automated pull-request reviewers",
-			"Address or answer each finding, and record each outcome in the pull request body",
+			"Wait for each bot to finish on that head, even if CI passes first.",
+			"If a bot reports a rate limit on that head, record it in the pull request body.",
+			"Name the bot and the head SHA. Link to the bot's notice.",
+			"Skip the wait only for that bot. Never wait out its rate-limit cooldown.",
+			"Wait for every other bot, even after CI passes.",
+			"Address or answer every finding, including any the rate-limited bot posted.",
+			"Record each outcome in the pull request body.",
+			"Run `conveyor submit <task-id>` once all required CI checks pass on that head.",
+			"A reviewer accepts a recorded rate limit only for the named bot on the reviewed head.",
+			"The reviewer does not ask for changes just because that bot's review is absent.",
+			"All posted findings and required CI checks still apply.",
 			"Never push to the task branch after submission outside a successor order",
 			"merge `origin/<base>` into the task branch as a merge commit",
 			"A merge-conflict order directs the same merge",
@@ -3246,6 +3388,8 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 	}
 	forbidden := map[string][]string{
 		"conveyor-work/conveyor-work.md": {
+			"only while the required CI checks run",
+			"A missing bot review is never a reason to request changes.",
 			"internal/core.DefaultWorkOrderClaimLease",
 			"## Coordinate a bounded queue without changing its policy",
 			"Duplicate reply:",
@@ -3269,6 +3413,19 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 				}
 			}
 		}
+	}
+	// The source playbook and the embedded playbook carry the same review-bot
+	// rule, so a reader of either copy stops waiting at a rate limit.
+	source, err := os.ReadFile(filepath.Join("..", "..", "docs", "playbooks", "conveyor-work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedded, err := os.ReadFile(filepath.Join("skills_assets", "conveyor-work", "conveyor-work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(source) != string(embedded) {
+		t.Error("docs/playbooks/conveyor-work.md and the embedded conveyor-work.md differ")
 	}
 }
 

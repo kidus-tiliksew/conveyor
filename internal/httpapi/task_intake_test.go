@@ -195,6 +195,44 @@ func TestTaskIntakeUsesRepoBaseWhenCrateHasNoBranch(t *testing.T) {
 	}
 }
 
+// TestTaskIntakeRefusesSecondRepositoryInBranchedCrate: JSON, multipart, and
+// consolidation intake of a task from a second repository into a crate with a
+// branch answer 409 crate_repository_conflict and record no task. The same
+// repository and a crate without a branch still take the task.
+func TestTaskIntakeRefusesSecondRepositoryInBranchedCrate(t *testing.T) {
+	f := newCrateFixture(t)
+	branched := f.createCrate(t, f.editor, map[string]any{"name": "API only", "branch": "crate/api-intake"})
+	open := f.createCrate(t, f.editor, map[string]any{"name": "Any repository"})
+	f.taskInRepo(t, "api", branched.ID)
+	f.taskInRepo(t, "api", open.ID)
+	before := f.recorded(t)
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+	}{
+		{"json", map[string]any{"body": "Second repository.", "repo": "ui", "crate_id": branched.ID}},
+		{"consolidation", map[string]any{"body": "Second repository consolidation.", "repo": "ui", "crate_id": branched.ID, "consolidation": true}},
+	} {
+		refused := f.postTaskJSON(t, f.editor, tc.fields)
+		if refused.status != http.StatusConflict || refused.code() != "crate_repository_conflict" || !strings.Contains(refused.body, branched.ID) {
+			t.Fatalf("%s intake status=%d body=%s", tc.name, refused.status, refused.body)
+		}
+	}
+	multipart := f.postTaskMultipart(t, f.editor, map[string]any{"body": "Second repository upload.", "repo": "ui", "crate_id": branched.ID}, "second-repository")
+	if multipart.status != http.StatusConflict || multipart.code() != "crate_repository_conflict" {
+		t.Fatalf("multipart intake status=%d body=%s", multipart.status, multipart.body)
+	}
+	if after := f.recorded(t); after != before {
+		t.Fatalf("refused intake recorded state:\nbefore %s\nafter  %s", before, after)
+	}
+	if same := f.postTaskJSON(t, f.editor, map[string]any{"body": "Same repository.", "repo": "api", "crate_id": branched.ID}); same.status != http.StatusCreated || same.task.TaskCrateID() != branched.ID {
+		t.Fatalf("same repository intake status=%d body=%s", same.status, same.body)
+	}
+	if mixed := f.postTaskJSON(t, f.editor, map[string]any{"body": "Crate without a branch.", "repo": "ui", "crate_id": open.ID}); mixed.status != http.StatusCreated || mixed.task.TaskCrateID() != open.ID {
+		t.Fatalf("intake into a crate without a branch status=%d body=%s", mixed.status, mixed.body)
+	}
+}
+
 // A settings save without a base branch reads back main, and a task filed for
 // that repository without a base branch has main too.
 func TestTaskIntakeUsesMainAfterSaveWithoutBase(t *testing.T) {
@@ -276,11 +314,12 @@ func TestCrateBranchEditRetargetsMember(t *testing.T) {
 		}
 		return task
 	}
-	apiOnBase := member("api", "main", core.TaskQueued)
+	// A crate with a branch holds tasks from one repository, so every member
+	// is a ui task. The ui base branch is trunk, so a member on main keeps it.
 	uiOnBase := member("ui", "trunk", core.TaskQueued)
 	uiOnMain := member("ui", "main", core.TaskQueued)
 	now := time.Now().UTC()
-	claimed := member("api", "main", core.TaskRunning)
+	claimed := member("ui", "trunk", core.TaskRunning)
 	job := core.Job{ID: claimed.ID + "-implement-1", TaskID: claimed.ID, Stage: core.StageImplement, State: core.JobPending}
 	if _, err := storetest.CreateStageWorkOrder(f.ctx, f.store, job, core.WorkOrder{
 		ID: job.ID, JobID: job.ID, TaskID: claimed.ID, Stage: core.StageImplement,
@@ -309,7 +348,6 @@ func TestCrateBranchEditRetargetsMember(t *testing.T) {
 		task core.Task
 		base string
 	}{
-		{apiOnBase, "feature/other"},
 		{uiOnBase, "feature/other"},
 		{uiOnMain, "main"},
 		{claimed, "feature/other"},

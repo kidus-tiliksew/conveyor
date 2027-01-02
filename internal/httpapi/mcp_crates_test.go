@@ -660,6 +660,8 @@ func TestMCPCreateTaskCrate(t *testing.T) {
 		t.Fatalf("close status=%d body=%s", status, raw)
 	}
 	foreign := f.createCrate(t, f.foreign, map[string]any{"name": "Beta"})
+	branched := f.createCrate(t, f.editor, map[string]any{"name": "API only", "branch": "crate/mcp-api-only"})
+	f.taskInRepo(t, "api", branched.ID)
 
 	args := map[string]any{"workspace_id": "alpha", "body": "Crate intake over MCP.", "repo": "api", "crate_id": crate.ID, "requirement_ids": []any{named}, "idempotency_key": "mcp-crate-1"}
 	created := f.callMCP(t, f.editor, "create_task", args)
@@ -696,14 +698,16 @@ func TestMCPCreateTaskCrate(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		crateID any
+		repo    string
 		want    string
 	}{
-		{"closed", closed.ID, "crate_closed"},
-		{"missing", "crate-000000-000000", "crate_not_found"},
-		{"other workspace", foreign.ID, "crate_not_found"},
-		{"not a string", 7, "invalid_crate"},
+		{"closed", closed.ID, "api", "crate_closed"},
+		{"missing", "crate-000000-000000", "api", "crate_not_found"},
+		{"other workspace", foreign.ID, "api", "crate_not_found"},
+		{"not a string", 7, "api", "invalid_crate"},
+		{"second repository", branched.ID, "ui", "crate_repository_conflict"},
 	} {
-		refused := f.callMCP(t, f.editor, "create_task", map[string]any{"workspace_id": "alpha", "body": "Refused " + tc.name + ".", "repo": "api", "crate_id": tc.crateID, "idempotency_key": "mcp-crate-refused-" + strings.ReplaceAll(tc.name, " ", "-")})
+		refused := f.callMCP(t, f.editor, "create_task", map[string]any{"workspace_id": "alpha", "body": "Refused " + tc.name + ".", "repo": tc.repo, "crate_id": tc.crateID, "idempotency_key": "mcp-crate-refused-" + strings.ReplaceAll(tc.name, " ", "-")})
 		if !strings.Contains(refused.errText, tc.want) {
 			t.Fatalf("%s crate: error %q, want %q", tc.name, refused.errText, tc.want)
 		}

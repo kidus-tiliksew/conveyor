@@ -823,6 +823,10 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
   page,
   context,
 }, testInfo) => {
+  // The held and failed reads below, and the dismissal rows at the end that
+  // each open their own page over fresh mocked state, a few seconds each,
+  // together need more than the default 30 seconds.
+  test.setTimeout(240_000)
   const fixture = proposalFixture()
   fixture.documents = {
     '/v1/requirements/req-attention': versionView('requirement', 'req-attention', 2, 3),
@@ -846,6 +850,81 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
   await page.goto('/w/demo/inbox')
   await expect(decisionRows(page)).toHaveCount(5)
   const footer = () => decisionDetail(page).locator('[data-decision-footer]')
+
+  // A proposal's text shows only from a read that succeeded since the person
+  // selected it. Text cached from an earlier selection never shows while the
+  // read waits or after it fails, so nobody confirms a version from stale text.
+  // Each row names the proposal's row, its read, its preview region, text that
+  // only the first read served, and text that only the retried read serves.
+  const retried = (served: Record<string, unknown>, from: string, to: string) =>
+    JSON.parse(JSON.stringify(served).replaceAll(from, to)) as Record<string, unknown>
+  for (const row of [
+    {
+      title: 'Operator attention',
+      read: '/v1/requirements/req-attention',
+      region: 'Proposed changes',
+      first: 'Proposed rule text.',
+      fresh: 'Retried rule text.',
+    },
+    {
+      title: 'Dashboard architecture',
+      read: '/v1/system-designs/design-dashboard',
+      region: 'Proposed changes',
+      first: 'Proposed rule text.',
+      fresh: 'Retried rule text.',
+    },
+    {
+      title: 'All FunnelFlux repositories',
+      read: '/v1/decisions/DEC-16',
+      region: 'Proposed decision',
+      first: 'Each repository ships its own kit.',
+      fresh: 'Retried context for every repository.',
+    },
+  ]) {
+    const documents = fixture.documents!
+    const served = documents[row.read] as Record<string, unknown>
+    const preview = decisionDetail(page).getByRole('region', { name: row.region })
+    await select(page, row.title)
+    await expect(preview, row.title).toContainText(row.first)
+    await expect(preview).toHaveAttribute('aria-busy', 'false')
+
+    // Another selection, then back to the same proposal while its read waits.
+    await select(page, 'Other requirement')
+    let release = () => {}
+    harness.holdDocuments = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    documents[row.read] = 503
+    const reads = harness.documentRequests.length
+    try {
+      await decisionRows(page).filter({ hasText: row.title }).click()
+      await expect
+        .poll(() =>
+          harness.documentRequests.slice(reads).some((request) => new URL(request.url()).pathname === row.read),
+        )
+        .toBe(true)
+      await expect(preview, row.title).toHaveAttribute('aria-busy', 'true')
+      await expect(preview).not.toContainText(row.first)
+      await expect(preview.locator('[data-comparison-base]')).toHaveCount(0)
+      await expect(preview.getByText('One shared kit was rejected')).toHaveCount(0)
+    } finally {
+      harness.holdDocuments = undefined
+      release()
+    }
+    // The read fails, and the failure still shows none of the cached text.
+    await expect(preview.getByRole('button', { name: 'Retry' }), row.title).toBeVisible()
+    await expect(preview).toHaveAttribute('aria-busy', 'false')
+    await expect(preview).not.toContainText(row.first)
+    await expect(preview.locator('[data-comparison-base]')).toHaveCount(0)
+    await expect(preview.getByText('One shared kit was rejected')).toHaveCount(0)
+
+    // A retry that succeeds shows the new answer and none of the earlier one.
+    documents[row.read] = retried(served, row.first, row.fresh)
+    await preview.getByRole('button', { name: 'Retry' }).click()
+    await expect(preview, row.title).toContainText(row.fresh)
+    await expect(preview).not.toContainText(row.first)
+    documents[row.read] = served
+  }
 
   const requirement = await select(page, 'Operator attention')
   await expect(requirement.locator('[data-proposal-version]')).toHaveText('v3')
@@ -921,9 +1000,6 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
     'dismiss /v1/requirements/req-other/versions/1/dismiss',
   ])
 
-  // Each row below opens its own page over fresh mocked state, a few seconds
-  // each, so together they need more than the default 30 seconds.
-  test.setTimeout(240_000)
   for (const row of dismissalRows) await test.step(row.name, () => runDismissalRow(context, row))
 })
 
@@ -1155,9 +1231,26 @@ class DismissalStage {
   async check(via: 'click' | 'c' = 'click') {
     const reads = this.harness.documentRequests.length
     const acts = this.sent()
-    if (via === 'c') await this.page.keyboard.press('c')
-    else await this.confirm.click()
-    await expect.poll(() => this.harness.documentRequests.length, 'Confirm reads the document').toBe(reads + 1)
+    // The answer to this read opens a dialog that reads the document again.
+    // The read stays held until it is counted, so those later reads cannot
+    // reach the count first on a slow runner. A caller that holds the read
+    // itself keeps its own hold.
+    const heldByCaller = this.harness.holdDocuments !== undefined
+    let release = () => {}
+    if (!heldByCaller)
+      this.harness.holdDocuments = new Promise<void>((resolve) => {
+        release = resolve
+      })
+    try {
+      if (via === 'c') await this.page.keyboard.press('c')
+      else await this.confirm.click()
+      await expect.poll(() => this.harness.documentRequests.length, 'Confirm reads the document').toBe(reads + 1)
+    } finally {
+      if (!heldByCaller) {
+        this.harness.holdDocuments = undefined
+        release()
+      }
+    }
     expect(this.sent().slice(0, acts.length)).toEqual(acts)
     const request = this.harness.documentRequests[reads]
     const url = new URL(request.url())

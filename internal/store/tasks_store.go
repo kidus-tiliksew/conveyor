@@ -830,6 +830,10 @@ func (m *memory) createTaskWithContextLocked(ctx context.Context, t core.Task, d
 		if err := m.crateJoinableLocked(t.Workspace, crateID); err != nil {
 			return err
 		}
+		crate := m.crates[memoryScopedKey{workspace: t.Workspace, id: crateID}]
+		if err := CheckCrateJoinRepository(crateID, crate.Branch, m.crateRepositoriesLocked(t.Workspace, crateID), t.Repo); err != nil {
+			return err
+		}
 		t.Crate = &core.TaskCrate{ID: crateID}
 	}
 	intakeBranch := TaskIntakeBranchFromContext(ctx)
