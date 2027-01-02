@@ -153,13 +153,9 @@ test('each reviewer uses a different model is off by default and submits when en
   expect(submitted()?.document).toMatchObject({ review: { seats: [{}, {}, {}], distinct_models: true } })
 })
 
-// component-web-dashboard invariant 33; req-task-plan-state AC-2.1, AC-3.5;
-// DEC-125(7): the Ask and Auto plan approval switch shows the served default
-// plan state, and a save writes execution.default_plan_state and never
-// execution.spec_approval.
-test('the Ask and Auto plan approval switch shows the served plan state and saves only default_plan_state', async ({
-  page,
-}) => {
+// The Ask plan approval switch shows the served default plan state, and a save
+// writes execution.default_plan_state and never execution.spec_approval.
+test('the Ask plan approval switch shows the served plan state and saves only default_plan_state', async ({ page }) => {
   const submitted = await mockAPIs(page, false, {
     ...document,
     execution: { ...document.execution, default_plan_state: 'not_required' },
@@ -167,7 +163,7 @@ test('the Ask and Auto plan approval switch shows the served plan state and save
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
 
-  const plan = page.getByRole('switch', { name: 'Plan approval in Ask and Auto' })
+  const plan = page.getByRole('switch', { name: 'Plan approval in Ask', exact: true })
   await expect(plan).not.toBeChecked()
   await expect(page.getByRole('combobox', { name: 'Default plan state' })).toHaveCount(0)
   await expect(page.getByText('Pause for plan approval')).toHaveCount(0)
@@ -183,40 +179,86 @@ test('the Ask and Auto plan approval switch shows the served plan state and save
   expect(JSON.stringify(submitted())).not.toContain('spec_approval')
 })
 
-test('each Product-only approval is off by default and saves apart from the ordinary defaults', async ({
+// Auto and Product-only each have two switches that start off. Each one saves
+// only its own key, a reverted switch leaves a clean draft, a reload reads the
+// save back, and a refused save changes no other mode.
+test('each Auto and Product-only approval is off by default and saves apart from every other mode', async ({
   page,
 }, testInfo) => {
   const saved = await mockReviewScopeAPIs(page, document)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  const plan = page.getByRole('switch', { name: 'Plan approval in Product-only' })
-  const merge = page.getByRole('switch', { name: 'Merge approval in Product-only' })
+  const toggle = (name: string) => page.getByRole('switch', { name, exact: true })
   const save = async (count: number) => {
     await page.getByRole('button', { name: 'Save changes' }).click()
     await expect.poll(() => saved().length).toBe(count)
     return (saved()[count - 1] as { execution: Record<string, unknown> }).execution
   }
-  await expect(plan).not.toBeChecked()
-  await expect(merge).not.toBeChecked()
+  // The card draws one column for each mode, and the served mode stands out.
+  const columns = page.getByRole('heading', { name: 'New tasks wait for' }).locator('xpath=..').locator('span')
+  await expect(columns).toHaveText(['Ask', 'Auto', 'Product-only'])
+  await expect(columns.nth(0)).toHaveClass(/text-foreground/)
+  for (const index of [1, 2]) await expect(columns.nth(index)).toHaveClass(/text-faint/)
+  await expect(page.getByRole('switch', { name: /^(Plan|Merge) approval in / })).toHaveCount(6)
+  for (const name of ['Plan approval in Ask', 'Merge approval in Ask']) await expect(toggle(name)).toBeChecked()
   // The Playwright report carries both images for the reviewer.
   for (const width of [375, 1280]) {
     await page.setViewportSize({ width, height: 900 })
-    await merge.scrollIntoViewIfNeeded()
+    await toggle('Merge approval in Product-only').scrollIntoViewIfNeeded()
     const dir = process.env.CONVEYOR_VISUAL_CHECK_DIR
-    const name = `product-only-approvals-${width}.png`
+    const name = `mode-approvals-${width}.png`
     const body = await page.screenshot({ animations: 'disabled', path: dir ? `${dir}/${name}` : undefined })
     await testInfo.attach(name, { body, contentType: 'image/png' })
   }
-  await merge.click()
-  expect(await save(1)).toEqual({ ...document.execution, product_only_merge_approval: true })
+  let count = 0
+  for (const [mode, prefix] of [
+    ['Auto', 'auto'],
+    ['Product-only', 'product_only'],
+  ]) {
+    const plan = toggle(`Plan approval in ${mode}`)
+    const merge = toggle(`Merge approval in ${mode}`)
+    await expect(plan).not.toBeChecked()
+    await expect(merge).not.toBeChecked()
+    // Turning a switch on and off again leaves nothing to save.
+    await plan.click()
+    await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible()
+    await plan.click()
+    await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
 
-  await page.reload()
+    await merge.click()
+    expect(await save(++count), mode).toEqual({ ...document.execution, [`${prefix}_merge_approval`]: true })
+    await page.reload()
+    await openPolicyTab(page)
+    await expect(merge).toBeChecked()
+    await expect(plan).not.toBeChecked()
+    await plan.click()
+    await merge.click()
+    expect(await save(++count), mode).toEqual({ ...document.execution, [`${prefix}_plan_approval`]: true })
+    await plan.click()
+    expect(await save(++count), mode).toEqual(document.execution)
+  }
+})
+
+// A refused save of one mode's switch keeps the edit in the draft and sends
+// every other mode's value unchanged.
+test('a refused approval save keeps the draft and changes no other mode', async ({ page }) => {
+  const saved = await mockReviewScopeAPIs(page, document, {
+    field: 'execution.auto_plan_approval',
+    message: 'execution.auto_plan_approval cannot be saved',
+  })
+  await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  await expect(merge).toBeChecked()
-  await expect(plan).not.toBeChecked()
+  const plan = page.getByRole('switch', { name: 'Plan approval in Auto', exact: true })
   await plan.click()
-  await merge.click()
-  expect(await save(2)).toEqual({ ...document.execution, product_only_plan_approval: true })
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect.poll(() => saved().length).toBe(1)
+  expect((saved()[0] as { execution: unknown }).execution).toEqual({ ...document.execution, auto_plan_approval: true })
+  await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible()
+  await expect(plan).toBeChecked()
+  for (const name of ['Plan approval in Ask', 'Merge approval in Ask'])
+    await expect(page.getByRole('switch', { name, exact: true })).toBeChecked()
+  for (const name of ['Merge approval in Auto', 'Plan approval in Product-only', 'Merge approval in Product-only'])
+    await expect(page.getByRole('switch', { name, exact: true })).not.toBeChecked()
 })
 
 test('a save after an unrelated edit keeps the served default plan state and sends no spec_approval', async ({
@@ -225,7 +267,7 @@ test('a save after an unrelated edit keeps the served default plan state and sen
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
   await openPolicyTab(page)
-  await expect(page.getByRole('switch', { name: 'Plan approval in Ask and Auto' })).toBeChecked()
+  await expect(page.getByRole('switch', { name: 'Plan approval in Ask', exact: true })).toBeChecked()
   await page.getByLabel('Reviewers per round').fill('3')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
@@ -260,8 +302,10 @@ test('each Policy control saves its own key and value and changes nothing else',
     high: { agent_reviews: 2, human_approvals: 2 },
   }
   const steps: Array<[string, () => Promise<unknown>, (doc: Doc) => Doc]> = [
-    ['plan approval off', flip('Plan approval in Ask and Auto'), withExecution({ default_plan_state: 'not_required' })],
-    ['plan approval on', flip('Plan approval in Ask and Auto'), withExecution({ default_plan_state: 'needed' })],
+    ['plan approval off', flip('Plan approval in Ask'), withExecution({ default_plan_state: 'not_required' })],
+    ['plan approval on', flip('Plan approval in Ask'), withExecution({ default_plan_state: 'needed' })],
+    ['Auto plan on', flip('Plan approval in Auto'), withExecution({ auto_plan_approval: true })],
+    ['Auto plan off', flip('Plan approval in Auto'), without('execution', 'auto_plan_approval')],
     [
       'Product-only plan on',
       flip('Plan approval in Product-only'),
@@ -272,7 +316,8 @@ test('each Policy control saves its own key and value and changes nothing else',
       flip('Plan approval in Product-only'),
       without('execution', 'product_only_plan_approval'),
     ],
-    ['merge approval off', flip('Merge approval in Ask and Auto'), withExecution({ merge_approval: false })],
+    ['merge approval off', flip('Merge approval in Ask'), withExecution({ merge_approval: false })],
+    ['Auto merge on', flip('Merge approval in Auto'), withExecution({ auto_merge_approval: true })],
     [
       'Product-only merge on',
       flip('Merge approval in Product-only'),

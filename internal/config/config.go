@@ -417,10 +417,14 @@ type ExecutionPolicy struct {
 	DefaultPlanState string `yaml:"default_plan_state,omitempty" json:"default_plan_state,omitempty"`
 	SpecApproval     *bool  `yaml:"spec_approval,omitempty" json:"spec_approval,omitempty"`
 	MergeApproval    bool   `yaml:"merge_approval" json:"merge_approval"`
-	// Product-only mode turns the routine plan and merge approvals off for new
-	// tasks. Each of these keys turns one back on. They are apart from the two
-	// defaults above because a stored default does not show whether a person
-	// chose it.
+	// The two defaults above are Ask mode's. Auto and Product-only turn the
+	// routine plan and merge approvals off for new tasks, and each of these
+	// keys turns one back on for its mode alone. An absent key means off, never
+	// the Ask value, so an edit to one mode never moves another. They are apart
+	// from the Ask defaults because a stored default does not show whether a
+	// person chose it.
+	AutoPlanApproval         bool `yaml:"auto_plan_approval,omitempty" json:"auto_plan_approval,omitempty"`
+	AutoMergeApproval        bool `yaml:"auto_merge_approval,omitempty" json:"auto_merge_approval,omitempty"`
 	ProductOnlyPlanApproval  bool `yaml:"product_only_plan_approval,omitempty" json:"product_only_plan_approval,omitempty"`
 	ProductOnlyMergeApproval bool `yaml:"product_only_merge_approval,omitempty" json:"product_only_merge_approval,omitempty"`
 	ImplementConcurrency     int  `yaml:"implement_concurrency" json:"implement_concurrency"`
@@ -2226,7 +2230,8 @@ func (e ExecutionPolicy) mergeDefaultApplies() bool {
 	}
 	probe := e
 	probe.DefaultPlanState, probe.SpecApproval = "", nil
-	// A choice for Product-only mode says nothing about the ordinary default.
+	// A choice for Auto or Product-only mode says nothing about Ask's default.
+	probe.AutoPlanApproval, probe.AutoMergeApproval = false, false
 	probe.ProductOnlyPlanApproval, probe.ProductOnlyMergeApproval = false, false
 	return probe == (ExecutionPolicy{})
 }

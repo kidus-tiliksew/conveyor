@@ -43,10 +43,12 @@ review:
   distinct_models: false         # refuse a seat claim that repeats a round's model name
 
 execution:
-  default_plan_state: needed     # plan state of a task filed with none: needed or not_required
+  default_plan_state: needed     # Ask mode: plan state of a task filed with none: needed or not_required
                                  # spec_approval supplies the default only when this is absent;
                                  # both keys with different meanings are rejected
-  merge_approval: true           # workspace default for the merge gate
+  merge_approval: true           # Ask mode: default for the merge gate
+  auto_plan_approval: false           # in Auto mode, new tasks need a plan and its approval
+  auto_merge_approval: false          # in Auto mode, new tasks wait at the merge gate
   product_only_plan_approval: false   # in Product-only mode, new tasks need a plan and its approval
   product_only_merge_approval: false  # in Product-only mode, new tasks wait at the merge gate
   verify_stage: false            # workspace default for the kit verify stage
@@ -67,6 +69,20 @@ monitor:
   startup_window: 24h
   merge_deferral_bound: 10m
 ```
+
+Each decision mode has its own plan and merge approval settings for new tasks.
+`default_plan_state` and `merge_approval` are Ask's, and Ask asks for both
+unless you turn them off. The `auto_*` keys belong to Auto, and the
+`product_only_*` keys belong to Product-only. Both modes start with both
+approvals off, and an absent key is off. Changing one mode's keys leaves the
+other modes alone. Tasks that exist keep the approvals they were filed with.
+Safety stops and a risk policy under `enforce` apply in every mode.
+
+Before this release, Auto used Ask's `default_plan_state` and
+`merge_approval`. After the upgrade, new Auto tasks skip both approvals. If
+you relied on Ask's values in Auto, set `auto_plan_approval` and
+`auto_merge_approval` to `true`, or turn them on in the Auto column of the
+dashboard's Policy tab.
 
 `planning_models` optionally lists the planning models the dashboard may
 select. The `workspace:` and `repos:` entries are optional; leave them out to

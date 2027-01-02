@@ -347,8 +347,15 @@ workspace.
 
 | Mode | Plan state | Merge approval |
 | --- | --- | --- |
-| Ask, Auto | `execution.default_plan_state` | `execution.merge_approval` |
+| Ask | `execution.default_plan_state`, `needed` when unset | `execution.merge_approval` |
+| Auto | `not_required`, or `needed` with `execution.auto_plan_approval` | off, or on with `execution.auto_merge_approval` |
 | Product-only | `not_required`, or `needed` with `execution.product_only_plan_approval` | off, or on with `execution.product_only_merge_approval` |
+
+- Each mode reads only its own keys, so a change to one mode's keys changes no
+  other mode. An absent Auto or Product-only key is off.
+- Before this release, Auto took Ask's values. To keep both approvals in Auto
+  after the upgrade, turn on `execution.auto_plan_approval` and
+  `execution.auto_merge_approval`.
 
 - A value that the request states always applies. This includes a legacy
   `level`, and a filed plan still waits for a person.

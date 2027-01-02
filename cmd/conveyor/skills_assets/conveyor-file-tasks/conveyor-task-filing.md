@@ -238,10 +238,19 @@ existing task's plan state or frozen merge policy.
 Settle these values before filing, not after. State a task's `plan_state` or
 `merge_approval` only on the operator's direct instruction; otherwise omit it
 so the workspace default applies. Before the first `create_task` of a task or
-a set, read the workspace's effective defaults: the
-`execution.default_plan_state` and `execution.merge_approval` values of the
-workspace configuration, which `conveyor config export` prints. When the
-filer cannot read them, ask the operator for them. An omitted value takes the
+a set, read the defaults of the mode that the tasks will run in:
+
+1. Read the effective decision mode with `conveyor workspace decision-mode
+   <workspace>`, or with `conveyor crate decision-mode <crate>` for a task in
+   a crate.
+2. Read that mode's keys in the output of `conveyor config export`. Ask uses
+   `execution.default_plan_state` and `execution.merge_approval`. Auto uses
+   `execution.auto_plan_approval` and `execution.auto_merge_approval`.
+   Product-only uses `execution.product_only_plan_approval` and
+   `execution.product_only_merge_approval`.
+3. Treat an absent Auto or Product-only key as off.
+
+When the filer cannot read them, ask the operator for them. An omitted value takes the
 workspace default, and a value you supply applies, `false` included
 (DEC-116(5)). A null or non-boolean gate is refused with
 `invalid_agent_gate_override`. When the operator wants a value other than the

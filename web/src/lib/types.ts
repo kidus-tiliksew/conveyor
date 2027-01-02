@@ -1536,12 +1536,14 @@ export interface RepositoryInstallResult {
 export type WorkspaceReviewSeat = Record<string, never>
 
 export interface ExecutionPolicy {
-  // New tasks' plan state when intake names none (component-runtime
-  // invariant 39; req-task-plan-state AC-2.1).
+  // Ask mode's plan state and merge approval for new tasks when intake names
+  // none.
   default_plan_state: Extract<PlanState, 'needed' | 'not_required'>
   merge_approval: boolean
-  // Each keeps one approval on for new tasks in Product-only mode. Absent
-  // reads as off.
+  // Each keeps one approval on for new tasks in Auto or Product-only mode
+  // alone. Absent reads as off, never as Ask's value.
+  auto_plan_approval?: boolean
+  auto_merge_approval?: boolean
   product_only_plan_approval?: boolean
   product_only_merge_approval?: boolean
   // Absent on older documents; absent reads as off (DEC-43).

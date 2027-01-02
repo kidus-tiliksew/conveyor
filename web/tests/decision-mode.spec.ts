@@ -110,12 +110,12 @@ const activity: CompleteActivity = {
 
 type Choices = Record<DecisionModeLevel, DecisionMode | null>
 
-// Product-only leaves both approvals off. The workspace of this file asks for
-// both in every other mode.
+// The workspace of this file asks for both approvals in Ask and keeps the
+// Auto and Product-only defaults, which leave both off.
 function defaultsOf(mode: DecisionMode): TaskApprovalDefaults {
-  return mode === 'product_only'
-    ? { plan_state: 'not_required', merge_approval: false }
-    : { plan_state: 'needed', merge_approval: true }
+  return mode === 'ask'
+    ? { plan_state: 'needed', merge_approval: true }
+    : { plan_state: 'not_required', merge_approval: false }
 }
 
 function decision(id: string, fields: Partial<Decision>): Decision {
@@ -504,9 +504,13 @@ test('a workspace manager changes the mode in the Policy tab, apart from the set
   expect(state.writes).toEqual([
     { path: '/v1/workspaces/demo/decision-mode', body: { mode: 'product_only' }, proof: '1' },
   ])
-  // The mode's column of the approval grid has the stronger text.
-  await expect(page.getByText('Product-only', { exact: true }).last()).toHaveClass(/text-foreground/)
-  await expect(page.getByText('Ask, Auto', { exact: true })).toHaveClass(/text-faint/)
+  // The mode's column of the approval grid has the stronger text, and the
+  // other two columns stay faint.
+  const columns = page.getByRole('heading', { name: 'New tasks wait for' }).locator('xpath=..').locator('span')
+  await expect(columns).toHaveText(['Ask', 'Auto', 'Product-only'])
+  await expect(columns.nth(2)).toHaveClass(/text-foreground/)
+  await expect(columns.nth(2)).toHaveAttribute('aria-current', 'true')
+  for (const index of [0, 1]) await expect(columns.nth(index)).toHaveClass(/text-faint/)
 })
 
 test('a member who can confirm decisions but not manage the workspace changes the mode below the summary', async ({
