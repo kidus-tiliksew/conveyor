@@ -136,11 +136,17 @@ type PlanRiskMove struct {
 // approved version still counts when its order completes later (AC-4.3).
 // recorded is true when the same act records a new plan version: a version
 // recorded while the task already waits at plan awaiting approval enters that
-// state too, and replaces the earlier version.
+// state too, and replaces the earlier version. A ready version that replaces
+// a waiting one cancels the waiting version's open order.
 func PlanRiskMoveFor(from, to core.PlanState, cause core.PlanStateCause, recorded bool) PlanRiskMove {
 	switch {
 	case to == core.PlanAwaitingApproval && (from != to || recorded):
 		return PlanRiskMove{Create: true, Cancel: PlanRiskReplacedReason}
+	case to == core.PlanCompleted && from == core.PlanAwaitingApproval && recorded:
+		// A ready version replaced the waiting one. The ready version needs
+		// no rating before work starts, as a plan approved at filing needs
+		// none, so only the replaced version's open order ends.
+		return PlanRiskMove{Cancel: PlanRiskReplacedReason}
 	case from == to:
 		return PlanRiskMove{}
 	case from == core.PlanAwaitingApproval && to != core.PlanCompleted:
@@ -197,6 +203,12 @@ func PlanRiskWorkOrderID(orders []core.RiskOrder, version int) string {
 		}
 	}
 	return ""
+}
+
+// CommandRecordsPlan reports whether a lifecycle command's act also records a
+// new plan version: a submitted plan, or an attached one.
+func CommandRecordsPlan(command taskops.Command) bool {
+	return command.PlanVersion != nil || (command.PlanState != nil && command.PlanState.Recorded)
 }
 
 // ValidateTaskCommandPlanVersion refuses a lifecycle command that carries a

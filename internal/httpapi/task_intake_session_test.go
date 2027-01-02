@@ -1320,6 +1320,7 @@ func TestCreateTaskRequestPolicyFieldsAreClassified(t *testing.T) {
 		"RequirementIDs":           "context",
 		"SystemDesignIDs":          "context",
 		"CrateID":                  "crate membership, not policy: the creating transaction validates it (component-crates invariant 7)",
+		"claimMarker":              "request origin, not input: set from the claim header, query, or body fields so a work-order session's plan waits",
 	}
 	fields := reflect.TypeFor[createTaskReq]()
 	seen := map[string]bool{}

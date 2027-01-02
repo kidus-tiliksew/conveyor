@@ -28,8 +28,13 @@ type TaskCreatedEvent struct {
 	// PlanState is the plan state the task was created with, and PlanVersion
 	// the plan version an intake plan became; an older payload carries
 	// neither (component-task-lifecycle invariant 22).
-	PlanState      core.PlanState `json:"plan_state,omitempty"`
-	PlanVersion    int            `json:"plan_version,omitempty"`
+	PlanState   core.PlanState `json:"plan_state,omitempty"`
+	PlanVersion int            `json:"plan_version,omitempty"`
+	// PlanIntent is the approval choice the filer stated with the plan. A
+	// retry compares it, not the state it resolved to, because an omitted
+	// choice resolves from the filer's permission at filing. An older payload
+	// carries none.
+	PlanIntent     core.IntakePlanIntent `json:"plan_intent,omitempty"`
 	PolicyContract struct {
 		VerifyStage bool `json:"verify_stage"`
 	} `json:"policy_contract"`
@@ -77,6 +82,7 @@ func TaskCreatedPayload(ctx context.Context, task core.Task) json.RawMessage {
 	payload.PolicyContract.VerifyStage = task.SetupContract.VerifyStage
 	if task.IntakePlan != nil {
 		payload.PlanVersion = core.IntakePlanVersion
+		payload.PlanIntent = task.IntakePlan.Intent
 	}
 	if task.Assignee != nil {
 		payload.Assignee = &core.TaskAssignee{UserID: task.Assignee.UserID}

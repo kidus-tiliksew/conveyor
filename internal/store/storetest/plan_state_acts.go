@@ -199,7 +199,7 @@ func (task planActAtomicTask) policyRequest(requestID, reason string) store.Setu
 }
 
 func (task planActAtomicTask) attachRequest(requestID, reason string) store.AttachPlanRequest {
-	return store.AttachPlanRequest{TaskID: task.id, RequestID: requestID, Reason: reason, Plan: planActAtomicPlan}
+	return store.AttachPlanRequest{Pause: true, TaskID: task.id, RequestID: requestID, Reason: reason, Plan: planActAtomicPlan}
 }
 
 // act runs the task's act on st and returns the whole result as JSON with the
@@ -467,7 +467,7 @@ func (s planActAtomicSuite) refusal(t *testing.T, kind string) {
 	task, control, other := seed(true), seed(false), s.seed(t, "A")
 	before := s.snapshot(t, task.id, other.id)
 	_, _, err := s.act(s.ctx, s.st, task, core.NewTaskID(), planActAtomicReason)
-	if !errors.Is(err, store.ErrSetupChangeConflict) || !strings.Contains(err.Error(), "claimed implement order") {
+	if !errors.Is(err, store.ErrSetupChangeConflict) || (!strings.Contains(err.Error(), "claimed implement order") && !strings.Contains(err.Error(), "has been claimed")) {
 		t.Fatalf("the act on a claimed implementation answered %v, want the claim refusal", err)
 	}
 	requirePlanActAtomicUnchanged(t, "a refused act", before, s.snapshot(t, task.id, other.id))

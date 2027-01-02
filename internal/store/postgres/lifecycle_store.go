@@ -349,8 +349,8 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				return err
 			}
 		}
-		if planMove != nil || command.PlanVersion != nil {
-			if err := applyPlanRiskMoveTx(ctx, tx, q, id, core.PlanState(before.PlanState), command.PlanState.Cause, command.PlanVersion != nil, time.Now().UTC()); err != nil {
+		if recorded := store.CommandRecordsPlan(command); planMove != nil || recorded {
+			if err := applyPlanRiskMoveTx(ctx, tx, q, id, core.PlanState(before.PlanState), command.PlanState.Cause, recorded, time.Now().UTC()); err != nil {
 				return err
 			}
 		}

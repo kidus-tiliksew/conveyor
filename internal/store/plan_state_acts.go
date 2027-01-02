@@ -35,11 +35,12 @@ func PlanActsFor(task core.Task, orders []core.WorkOrder) PlanActs {
 }
 
 // PlanActsForStale is PlanActsFor for a task whose stale flag the read already
-// holds, so the attach act matches what the attach route accepts.
+// holds. Any open task whose delivery work was never claimed takes a plan,
+// stale or not, so the flag no longer changes the attach act.
 func PlanActsForStale(task core.Task, orders []core.WorkOrder, stale bool) PlanActs {
 	_, needed := PlanPlanStateChange(task, orders, core.PlanNeeded)
 	_, notRequired := PlanPlanStateChange(task, orders, core.PlanNotRequired)
-	_, attach := PlanAttachStalePlan(task, orders, stale)
+	_, attach := PlanAttachPlan(task, orders, true)
 	return PlanActs{SetNeeded: needed == nil, SetNotRequired: notRequired == nil, Attach: attach == nil}
 }
 
@@ -60,6 +61,8 @@ type PlanStateEffects struct {
 	Command       core.TaskCommand `json:"command,omitempty"`
 	NextStage     core.Stage       `json:"next_stage,omitempty"`
 	RecoveryStage core.Stage       `json:"recovery_stage,omitempty"`
+	// Recorded is true when the act also records a new plan version.
+	Recorded bool `json:"recorded,omitempty"`
 }
 
 // TaskCommand is the lifecycle command an act issues, carrying its plan-state
@@ -69,7 +72,7 @@ func (e PlanStateEffects) TaskCommand() *taskops.Command {
 		return nil
 	}
 	return &taskops.Command{Kind: e.Command, NextStage: e.NextStage, RecoveryStage: e.RecoveryStage, ProjectStages: true,
-		PlanState: &taskops.PlanStateMove{To: e.To, Cause: e.Cause}}
+		PlanState: &taskops.PlanStateMove{To: e.To, Cause: e.Cause, Recorded: e.Recorded}}
 }
 
 // MoveEvent is the task.plan_state_changed event of a move of the state
@@ -189,39 +192,52 @@ func PlanPlanStateChange(task core.Task, orders []core.WorkOrder, to core.PlanSt
 	return effects, nil
 }
 
-// PlanAttachPlan applies component-plan-state invariant 5's predicate and
-// effects. The act is accepted only while the plan state is not_required or
-// needed, the next stage is triage, spec, or implement, the task is not
-// terminal, and no implement order is claimed. After triage it enters the
-// plan_approval gate with gate.spec, so the task must stand where that
-// command applies; before triage finishes, triage's proceed enters the gate
-// (req-task-plan-state AC-3.2; DEC-125(6)).
-func PlanAttachPlan(task core.Task, orders []core.WorkOrder) (PlanStateEffects, error) {
-	return PlanAttachStalePlan(task, orders, false)
-}
-
-// PlanAttachStalePlan is PlanAttachPlan for a task whose stale flag the
-// backend read in the same transaction. A stale task with a completed plan
-// also takes a replacement plan, which is the one way besides updating its
-// saved versions that a person clears the flag. Every other predicate and
-// effect stays as PlanAttachPlan states it.
-func PlanAttachStalePlan(task core.Task, orders []core.WorkOrder, stale bool) (PlanStateEffects, error) {
-	effects := PlanStateEffects{From: task.PlanState, To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanAttached, CancelWorkOrderIDs: []string{}}
+// PlanAttachPlan decides whether a person may attach or replace a plan and
+// what the act does. A plan is accepted on any open task whose implement,
+// verify, and review work has never been claimed, whatever its plan state. A
+// claim that was released or expired still counts, so a retry never reopens
+// the act. A ready plan completes planning and routes the task to implement;
+// a paused plan waits at the plan approval gate. Before triage finishes, only
+// the plan state moves and triage's proceed takes the step it selects. A
+// parked task keeps its blocker and moves its plan state alone.
+func PlanAttachPlan(task core.Task, orders []core.WorkOrder, ready bool) (PlanStateEffects, error) {
+	to := core.PlanAwaitingApproval
+	if ready {
+		to = core.PlanCompleted
+	}
+	effects := PlanStateEffects{From: task.PlanState, To: to, Cause: core.PlanCausePlanAttached, Recorded: true, CancelWorkOrderIDs: []string{}}
 	if core.TaskTerminal(task.State) {
 		return effects, planActRefusal("terminal task %s cannot take a plan", task.ID)
 	}
-	replacement := stale && task.PlanState == core.PlanCompleted
-	if task.PlanState != core.PlanNotRequired && task.PlanState != core.PlanNeeded && !replacement {
-		return effects, planActRefusal("task %s plan_state %s cannot take a plan; it must be %s or %s", task.ID, task.PlanState, core.PlanNotRequired, core.PlanNeeded)
+	if task.State == core.TaskApproved {
+		return effects, planActRefusal("approved task %s cannot take a plan", task.ID)
 	}
-	if task.NextStage != core.StageTriage && task.NextStage != core.StageSpec && task.NextStage != core.StageImplement {
+	if order, started := TaskWorkStarted(orders); started {
+		return effects, planActRefusal("task %s cannot take a plan because its %s work order %s has been claimed", task.ID, order.Stage, order.ID)
+	}
+	atGate := atPlanApprovalGate(task)
+	if !atGate && task.NextStage != core.StageTriage && task.NextStage != core.StageSpec && task.NextStage != core.StageImplement {
 		return effects, planActRefusal("task %s next stage %q cannot take a plan; it must be triage, spec, or implement", task.ID, task.NextStage)
 	}
-	if id := claimedImplementOrder(orders); id != "" {
-		return effects, planActRefusal("task %s has a claimed implement order %s", task.ID, id)
+	if task.State == core.TaskAwaiting && !atGate {
+		return effects, planActRefusal("task %s waits at the %s gate and cannot take a plan", task.ID, task.GateKind)
 	}
 	effects.CancelWorkOrderIDs = append(openStageOrderIDs(orders, core.StageImplement, false), openStageOrderIDs(orders, core.StageSpec, true)...)
-	if task.NextStage == core.StageTriage {
+	if task.State == core.TaskParked || task.NextStage == core.StageTriage {
+		return effects, nil
+	}
+	if ready {
+		// A ready plan routes to implement. A fresh implement order then
+		// replaces any unclaimed one the act cancelled.
+		if _, err := core.TransitionPlanReroute(task.State, task.GateKind); err != nil {
+			return effects, planActRefusal("task %s cannot be rerouted from %s: %v", task.ID, task.State, err)
+		}
+		effects.Command, effects.NextStage = core.TaskPlanReroute, core.StageImplement
+		return effects, nil
+	}
+	if atGate {
+		// The task already waits at the plan approval gate, which now
+		// decides the new version.
 		return effects, nil
 	}
 	if _, err := core.TransitionTask(task.State, core.TaskGateSpec); err != nil {
@@ -274,6 +290,11 @@ type AttachPlanRequest struct {
 	Reason     string
 	Plan       string
 	BaseCommit string
+	// Pause keeps the new version waiting at plan approval. Otherwise the
+	// plan starts ready in planning completed.
+	Pause bool
+	// ReviewSeats is the optional minimum review seat count of the version.
+	ReviewSeats *int
 	// Actor is the authenticated actor, set by the backend from the context.
 	Actor Actor
 }
@@ -304,6 +325,9 @@ func PrepareAttachPlanRequest(request AttachPlanRequest) (AttachPlanRequest, err
 	if request.BaseCommit != "" && !core.ValidPlanBaseCommit(request.BaseCommit) {
 		return request, Refusef("base_commit must be a full commit ID of 40 lowercase hex characters")
 	}
+	if request.ReviewSeats != nil && (*request.ReviewSeats < 1 || *request.ReviewSeats > MaxReviewSeatCount) {
+		return request, Refusef("review_seats must be an integer from 1 to %d", MaxReviewSeatCount)
+	}
 	if request.Reason == "" {
 		return request, Refusef("nonblank reason is required")
 	}
@@ -322,12 +346,16 @@ func AttachPlanIdentity(request AttachPlanRequest) any {
 		Plan       string `json:"plan"`
 		BaseCommit string `json:"base_commit"`
 		Actor      Actor  `json:"actor"`
-	}{PlanActAttachPlan, request.TaskID, request.RequestID, request.Reason, request.Plan, request.BaseCommit, request.Actor}
+		// The two later fields are omitted at their defaults, so a replay
+		// record written before they existed keeps matching its retry.
+		Pause       bool `json:"pause,omitempty"`
+		ReviewSeats *int `json:"review_seats,omitempty"`
+	}{PlanActAttachPlan, request.TaskID, request.RequestID, request.Reason, request.Plan, request.BaseCommit, request.Actor, request.Pause, request.ReviewSeats}
 }
 
 // AttachedPlanSpecVersion is the plan version an attach records: the next
-// version, origin operator, and the stated base commit, unapproved
-// (component-plan-state invariant 5).
+// version, origin operator, the stated base commit and review seat count,
+// and approval at the same instant unless the person paused it.
 func AttachedPlanSpecVersion(request AttachPlanRequest, version int, at time.Time) core.SpecVersion {
 	spec := core.SpecVersion{
 		TaskID: request.TaskID, Version: version, Content: request.Plan,
@@ -338,7 +366,29 @@ func AttachedPlanSpecVersion(request AttachPlanRequest, version int, at time.Tim
 		commit := request.BaseCommit
 		spec.BaseCommit = &commit
 	}
+	if request.ReviewSeats != nil {
+		seats := *request.ReviewSeats
+		spec.ReviewSeats = &seats
+	}
+	if !request.Pause {
+		spec.Approved, spec.ApprovedAt = true, at
+	}
 	return spec
+}
+
+// AttachedPlanApproval is the approve intervention of a plan attached as
+// ready, recorded under the person who attached it.
+func AttachedPlanApproval(spec core.SpecVersion, actor Actor) core.Intervention {
+	return core.Intervention{
+		TaskID: spec.TaskID, ActorID: actor.ID, ActorRole: actor.Role, Action: core.InterventionApprove,
+		ReasonCode: core.AttachedPlanApprovalReasonCode, At: spec.CreatedAt,
+	}
+}
+
+// AttachedPlanApprovalEvents are the intervention and spec.version_approved
+// events of a plan attached as ready.
+func AttachedPlanApprovalEvents(intervention core.Intervention, spec core.SpecVersion) []core.Event {
+	return []core.Event{InterventionEvent(intervention), IntakePlanApprovedEvent(spec)}
 }
 
 // AttachedPlanVersionCreatedEvent is the spec.version_created event of an
@@ -347,7 +397,7 @@ func AttachedPlanVersionCreatedEvent(spec core.SpecVersion, request AttachPlanRe
 	return core.Event{TaskID: spec.TaskID, Kind: "spec.version_created", At: spec.CreatedAt,
 		ActorID: request.Actor.ID, ActorRole: request.Actor.Role,
 		Payload: core.JSONPayload(map[string]any{"version": spec.Version, "acceptance_count": spec.AcceptanceCount, "origin": spec.Origin,
-			"reason": request.Reason, "request_id": request.RequestID})}
+			"reason": request.Reason, "request_id": request.RequestID, "ready": !request.Pause, "review_seats": spec.ReviewSeats})}
 }
 
 // ChangeTaskPlanState is the /policy plan_state branch of
@@ -415,11 +465,15 @@ func (m *memory) applyPlanStateEffectsLocked(ctx context.Context, task core.Task
 	if command := effects.TaskCommand(); command != nil {
 		return m.applyTaskCommandLocked(ctx, task.ID, *command)
 	}
-	if move := effects.MoveEvent(task.ID); move != nil {
+	move := effects.MoveEvent(task.ID)
+	if move != nil {
 		task.PlanState = effects.To
 		m.tasks[task.ID] = task
 		m.appendEventLocked(ctx, *move)
-		if err := m.applyPlanRiskMoveLocked(ctx, task, effects.From, effects.Cause, false, time.Now().UTC()); err != nil {
+	}
+	// A replacement that keeps the state still replaces the rated version.
+	if move != nil || effects.Recorded {
+		if err := m.applyPlanRiskMoveLocked(ctx, task, effects.From, effects.Cause, effects.Recorded, time.Now().UTC()); err != nil {
 			return core.Task{}, err
 		}
 	}
@@ -462,7 +516,7 @@ func (m *memory) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLe
 			orders = append(orders, order)
 		}
 	}
-	effects, err := PlanAttachStalePlan(task, orders, task.PlanState == core.PlanCompleted && m.taskStaleLocked(task))
+	effects, err := PlanAttachPlan(task, orders, !request.Pause)
 	if err != nil {
 		return AttachPlanResult{}, err
 	}
@@ -482,6 +536,18 @@ func (m *memory) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLe
 	spec := AttachedPlanSpecVersion(request, version, now)
 	staged.specs[task.ID] = append(staged.specs[task.ID], spec)
 	staged.appendEventLocked(actCtx, AttachedPlanVersionCreatedEvent(spec, request))
+	if spec.Approved {
+		intervention := AttachedPlanApproval(spec, request.Actor)
+		staged.nextReviewID++
+		intervention.ID = staged.nextReviewID
+		if staged.interventions == nil {
+			staged.interventions = map[string][]core.Intervention{}
+		}
+		staged.interventions[task.ID] = append(staged.interventions[task.ID], intervention)
+		for _, event := range AttachedPlanApprovalEvents(intervention, spec) {
+			staged.appendEventLocked(actCtx, event)
+		}
+	}
 	if task, err = staged.applyPlanStateEffectsLocked(actCtx, task, effects); err != nil {
 		return AttachPlanResult{}, err
 	}

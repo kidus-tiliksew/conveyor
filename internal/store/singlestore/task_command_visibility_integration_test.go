@@ -582,7 +582,7 @@ func (c visibilityCase) issue(ctx context.Context, st *Store, id string, cmd tas
 		return err
 	}
 	_, err := taskops.ExecuteSetupChange(ctx, st, id, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: id, RequestID: core.NewTaskID(), Reason: "attach operator plan", Plan: visibilityPlan})
+		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true, TaskID: id, RequestID: core.NewTaskID(), Reason: "attach operator plan", Plan: visibilityPlan})
 	})
 	return err
 }

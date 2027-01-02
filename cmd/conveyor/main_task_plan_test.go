@@ -98,6 +98,8 @@ func TestTaskNewPlanFlagsMapToIntakeFields(t *testing.T) {
 		{"plan base and approval", "", []string{"--plan-file", planPath, "--plan-base", commit, "--approve-plan"},
 			map[string]any{"plan": cliPlan, "plan_base_commit": commit, "plan_approved": true}},
 		{"merge gate", "", []string{"--merge-approval", "on"}, map[string]any{"merge_approval": true}},
+		{"paused plan with seats", "", []string{"--plan-file", planPath, "--pause-plan", "--review-seats", "3"},
+			map[string]any{"plan": cliPlan, "pause_plan": true, "plan_review_seats": float64(3)}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -111,7 +113,7 @@ func TestTaskNewPlanFlagsMapToIntakeFields(t *testing.T) {
 				t.Fatalf("requests = %+v", requests)
 			}
 			body := requests[0].Body
-			for _, field := range []string{"plan_state", "plan", "plan_base_commit", "plan_approved", "merge_approval", "spec_approval"} {
+			for _, field := range []string{"plan_state", "plan", "plan_base_commit", "plan_approved", "pause_plan", "plan_review_seats", "merge_approval", "spec_approval"} {
 				want, wanted := test.want[field]
 				got, sent := body[field]
 				if wanted != sent {
@@ -132,6 +134,10 @@ func TestTaskNewPlanFlagRefusalsSendNothing(t *testing.T) {
 	for name, args := range map[string][]string{
 		"plan base without file":     {"--plan-base", "0123456789abcdef0123456789abcdef01234567"},
 		"approve without file":       {"--approve-plan"},
+		"pause without file":         {"--pause-plan"},
+		"seats without file":         {"--review-seats", "2"},
+		"approve and pause":          {"--plan-file", planPath, "--approve-plan", "--pause-plan"},
+		"zero seats":                 {"--plan-file", planPath, "--review-seats", "0"},
 		"plan state with file":       {"--plan-state", "needed", "--plan-file", planPath},
 		"unknown plan state":         {"--plan-state", "not_required"},
 		"retired spec approval flag": {"--spec-approval", "on"},
@@ -191,13 +197,17 @@ func TestTaskAttachPlanPostsPlan(t *testing.T) {
 		stdin string
 		args  []string
 		base  bool
+		pause bool
+		seats any
 	}{
-		"file":        {"", []string{"--plan-file", planPath}, false},
-		"stdin":       {cliPlan, []string{"--plan-file", "-"}, false},
-		"with commit": {"", []string{"--plan-file", planPath, "--plan-base", commit}, true},
+		"file":            {"", []string{"--plan-file", planPath}, false, false, nil},
+		"stdin":           {cliPlan, []string{"--plan-file", "-"}, false, false, nil},
+		"with commit":     {"", []string{"--plan-file", planPath, "--plan-base", commit}, true, false, nil},
+		"paused":          {"", []string{"--plan-file", planPath, "--pause-plan"}, false, true, nil},
+		"with seat count": {"", []string{"--plan-file", planPath, "--review-seats", "2"}, false, false, float64(2)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			capture := planCaptureServer(t, http.StatusOK, map[string]any{"request_id": "req-attach", "plan_version": 2})
+			capture := planCaptureServer(t, http.StatusOK, map[string]any{"request_id": "req-attach", "plan_version": 2, "task": map[string]any{"plan_state": "completed"}})
 			output, err := runTaskRoot(t, test.stdin, append([]string{"task", "attach-plan", "task-1", "--reason", "operator plan"}, test.args...)...)
 			if err != nil {
 				t.Fatalf("attach-plan: %v\n%s", err, output)
@@ -214,7 +224,13 @@ func TestTaskAttachPlanPostsPlan(t *testing.T) {
 			if _, sent := body["base_commit"]; sent != test.base || (test.base && body["base_commit"] != commit) {
 				t.Fatalf("base_commit sent=%t body=%#v", sent, body)
 			}
-			if !strings.Contains(output, "req-attach") || !strings.Contains(output, "version 2") {
+			if _, sent := body["pause_plan"]; sent != test.pause {
+				t.Fatalf("pause_plan sent=%t body=%#v", sent, body)
+			}
+			if seats, sent := body["review_seats"]; sent != (test.seats != nil) || (sent && seats != test.seats) {
+				t.Fatalf("review_seats = %#v body=%#v", seats, body)
+			}
+			if !strings.Contains(output, "req-attach") || !strings.Contains(output, "version 2") || !strings.Contains(output, "plan state is completed") {
 				t.Fatalf("output = %q", output)
 			}
 		})
@@ -228,6 +244,7 @@ func TestTaskPlanCommandsRefuseInvalidInputAndSurfaceRefusals(t *testing.T) {
 	for name, args := range map[string][]string{
 		"plan-state value":    {"task", "plan-state", "task-1", "awaiting_approval", "--reason", "r"},
 		"attach without file": {"task", "attach-plan", "task-1", "--reason", "r"},
+		"attach zero seats":   {"task", "attach-plan", "task-1", "--reason", "r", "--plan-file", planPath, "--review-seats", "0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			capture := planCaptureServer(t, http.StatusOK, map[string]string{"request_id": "x"})
@@ -290,7 +307,7 @@ func TestTaskPlanCommandsRefuseInvalidInputAndSurfaceRefusals(t *testing.T) {
 func TestPlanActAtomicReasonHelp(t *testing.T) {
 	for command, usage := range map[string]string{
 		"plan-state":  "plan-state <task-id> needed|not-required --reason <text>",
-		"attach-plan": "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>]",
+		"attach-plan": "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>] [--pause-plan] [--review-seats <n>]",
 	} {
 		output, err := runTaskRoot(t, "", "task", command, "--help")
 		if err != nil {

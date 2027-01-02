@@ -133,16 +133,21 @@ for the workspace default.
 
 A task can also be filed with an execution plan. The plan must pass the same
 content rules as a plan a plan work order submits, and an invalid plan is
-refused with nothing recorded. A valid plan becomes plan version 1 and the
-task starts at plan awaiting approval (AC-2.2). A request that files a plan
+refused with nothing recorded. A valid plan becomes plan version 1. When the
+filer may decide gates (`operate_gates`) and the request names no work-order
+claim, the task starts ready at planning completed in every decision mode,
+and Conveyor records the filer's plan approval (AC-2.8). A filer without that
+permission, a request that asks for a pause with `pause_plan: true` or
+`plan_approved: false`, and a request tied to a work-order claim start the
+task at plan awaiting approval (AC-2.9). A request that files a plan
 states no plan state, because the plan sets it, and a `spec_approval` of
 `false` with a plan is refused (AC-2.6). The request may name
 the commit the plan was read against, which must be a full commit ID (AC-2.5).
-Only a REST request can approve the plan it files: when it states the plan
-approved, Conveyor records a plan approval under the filer's credential, which
-needs `operate_gates`, and the task starts at planning completed (AC-2.3). MCP
-`create_task` never approves a plan, so a plan an agent session files waits
-for a person (AC-2.4; DEC-125(6)).
+A REST request can also state the plan approved, which needs
+`operate_gates` and is refused for a request tied to a work-order claim. MCP
+`create_task` refuses `plan_approved` and follows the same default and
+`pause_plan` rule. A retry compares the choice the request stated, not the
+filer's permission at the time of the retry.
 
 **After intake.** Only these acts move a task's plan state (REQ-3):
 
@@ -160,12 +165,19 @@ for a person (AC-2.4; DEC-125(6)).
   required reason. Conveyor records the old and new state, opens or cancels
   the task's plan work order to match, and keeps every earlier plan version
   readable (AC-3.1).
-- An operator attaches an execution plan to a task at no plan required or
-  planning needed, with a required reason. It becomes the next plan version,
-  the task moves to plan awaiting approval, and any open plan work order is
-  cancelled (AC-3.2).
+- A person who may decide gates attaches or replaces an execution plan, with
+  a required reason, in any plan state. It becomes the next plan version and
+  starts ready at planning completed, with the person's plan approval
+  recorded, and the task goes on to implementation. With a pause requested it
+  waits at the plan approval gate instead. Any open plan work order and any
+  unclaimed implementation work order are cancelled. An optional review seat
+  count is a minimum for the version and never lowers the reviews the risk
+  tier requires (AC-3.8). The act is refused on a closed or merged task and
+  once any implement, verify, or review work order of the task has been
+  claimed, even after that claim ended (AC-3.7).
 
-Both operator acts need `operate_gates` and are refused while an
+Both operator acts need `operate_gates`. A request from a work-order session
+is refused (AC-3.10). Changing the plan state is refused while an
 implementation work order of the task is claimed. A request with a blank or
 missing reason is refused. An act that is refused or fails changes nothing. A
 change to the workspace default never moves an existing task's plan state
@@ -180,8 +192,9 @@ its recorded commit or a statement that none was recorded, and the time of
 the approval (REQ-4, AC-4.1).
 
 The CLI commands are `conveyor task new` with `--plan-state`, `--plan-file`,
-`--plan-base`, and `--approve-plan`; `conveyor task plan-state`; and
-`conveyor task attach-plan`. Their flags are in the [CLI reference](cli.md#task).
+`--plan-base`, `--approve-plan`, `--pause-plan`, and `--review-seats`;
+`conveyor task plan-state`; and `conveyor task attach-plan` with
+`--pause-plan` and `--review-seats`. MCP offers `attach_task_plan`. Their flags are in the [CLI reference](cli.md#task).
 On the dashboard, the plan section of task detail offers the same two
 operator acts, Change plan state and Attach plan, to members with
 `operate_gates`.

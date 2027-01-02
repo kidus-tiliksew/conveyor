@@ -337,7 +337,8 @@ func taskCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "task", Short: "Create and inspect tasks"}
 
 	var title, repo, base, body, crateID, branch, mergeGate, planState, planFile, planBase string
-	var approvePlan, consolidation bool
+	var approvePlan, pausePlan, consolidation bool
+	var planReviewSeats int
 	var dependsOn []string
 	newCmd := &cobra.Command{
 		Use:   "new",
@@ -354,7 +355,7 @@ func taskCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			plan, err := resolveTaskIntakePlan(cmd.Flags(), planState, planFile, planBase, approvePlan, cmd.InOrStdin())
+			plan, err := resolveTaskIntakePlan(cmd.Flags(), planState, planFile, planBase, planChoice{Approve: approvePlan, Pause: pausePlan, ReviewSeats: planReviewSeats}, cmd.InOrStdin())
 			if err != nil {
 				return err
 			}
@@ -391,6 +392,8 @@ func taskCmd() *cobra.Command {
 	newCmd.Flags().StringVar(&planFile, "plan-file", "", "file holding an execution plan to file with the task, or - for standard input")
 	newCmd.Flags().StringVar(&planBase, "plan-base", "", "full commit ID the filed plan was read against (requires --plan-file)")
 	newCmd.Flags().BoolVar(&approvePlan, "approve-plan", false, "approve the filed plan as you file it (requires --plan-file and operate_gates)")
+	newCmd.Flags().BoolVar(&pausePlan, "pause-plan", false, "keep the filed plan waiting for approval; without it, a plan you may approve starts ready (requires --plan-file)")
+	newCmd.Flags().IntVar(&planReviewSeats, "review-seats", 0, "minimum number of reviewers for the filed plan (requires --plan-file)")
 	newCmd.Flags().StringVar(&mergeGate, "merge-approval", "default", "merge approval override: default, on, or off")
 	newCmd.Flags().StringSliceVar(&dependsOn, "depends-on", nil, "open task ID that must merge first (repeatable)")
 

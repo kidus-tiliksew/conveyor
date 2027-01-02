@@ -1473,6 +1473,11 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "task is not at a human gate", http.StatusConflict)
 		return
 	}
+	// Only a person outside a work-order claim decides a plan approval gate.
+	if task.GateKind == core.GateKindPlanApproval && requestClaimMarker(r) != "" {
+		writePlanActError(w, r, planClaimRefusal("approve a plan"))
+		return
+	}
 	_, planRevisionGate, err := dispatch.PendingPlanRevisionGate(r.Context(), s.Store, id)
 	if err != nil {
 		writeStoreFailure(w, r, err)
@@ -1881,6 +1886,9 @@ type createTaskReq struct {
 	// branch holds the branch and consolidation fields (req-crates AC-7.8;
 	// req-task-branch-assignment AC-2.13).
 	branch intakeBranchInput
+	// claimMarker names the header, query, body field, or tool argument that
+	// ties the request to a work-order claim, or is empty.
+	claimMarker string
 
 	Body            string               `json:"body"`
 	Repo            string               `json:"repo"`
@@ -1921,6 +1929,7 @@ func (req *createTaskReq) UnmarshalJSON(data []byte) error {
 	req.title = decodeIntakeTitleField(fields)
 	req.plan = decodeIntakePlanFields(fields)
 	req.branch = decodeIntakeBranchFields(fields)
+	req.claimMarker = fieldsClaimMarker(fields)
 	return nil
 }
 
@@ -1933,6 +1942,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBoundedJSON(w, r, taskCreateBodyLimit, &req); err != nil {
 		writeBodyDecodeError(w, err)
 		return
+	}
+	if marker := requestClaimMarker(r); marker != "" {
+		req.claimMarker = marker
 	}
 	result, err := s.createTaskRecord(r.Context(), req, "", "api")
 	if err != nil {
@@ -1991,6 +2003,9 @@ func (s *Server) createTaskWithAttachments(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		req.attachments = append(req.attachments, upload)
+	}
+	if marker := requestClaimMarker(r); marker != "" {
+		req.claimMarker = marker
 	}
 	result, err := s.createTaskRecord(r.Context(), req, r.FormValue("idempotency_key"), "api")
 	if err != nil {

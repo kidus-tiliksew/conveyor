@@ -48,7 +48,7 @@ func setupPlanApprovalTask(t *testing.T, st store.Store, ctx context.Context, po
 		t.Fatal(err)
 	}
 	_, err := taskops.ExecuteSetupChange(ctx, st, task.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true,
 			TaskID:    task.ID,
 			RequestID: core.NewTaskID(),
 			Reason:    "attach plan",
@@ -543,7 +543,7 @@ func redirectAndAttachReplacementPlan(ctx context.Context, st store.Store, taskI
 		return err
 	}
 	_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true,
 			TaskID:    taskID,
 			RequestID: core.NewTaskID(),
 			Reason:    "replacement plan",

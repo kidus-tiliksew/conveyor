@@ -29,7 +29,7 @@ func TestSubmitPlanSerializesWithAnOperatorAttach(t *testing.T) {
 			close(held)
 			<-release
 			_, err := taskops.ExecuteSetupChange(locked, env.st, env.taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-				return env.st.AttachTaskPlanCommand(locked, lease, store.AttachPlanRequest{TaskID: env.taskID, RequestID: "attach-during-submit", Reason: "operator plan", Plan: planSeatsMarkdown})
+				return env.st.AttachTaskPlanCommand(locked, lease, store.AttachPlanRequest{Pause: true, TaskID: env.taskID, RequestID: "attach-during-submit", Reason: "operator plan", Plan: planSeatsMarkdown})
 			})
 			return err
 		})

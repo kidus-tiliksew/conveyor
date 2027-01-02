@@ -89,10 +89,26 @@ type IntakePlan struct {
 	Content    string
 	BaseCommit string
 	Approved   bool
+	// Intent is what the filer asked for: approval, a pause, or neither.
+	// Neither starts the plan ready only for a person who may decide gates
+	// outside a work-order claim.
+	Intent IntakePlanIntent
 	// ReviewSeats is the plan's optional review seat count. Nil plans no
 	// count (req-task-plan-state AC-2.7; req-review-gates-evidence REQ-2).
 	ReviewSeats *int
 }
+
+// IntakePlanIntent is the approval choice a filer stated with an intake plan.
+type IntakePlanIntent string
+
+const (
+	// IntakePlanIntentDefault states no choice.
+	IntakePlanIntentDefault IntakePlanIntent = "default"
+	// IntakePlanIntentPause asks the plan to wait for approval.
+	IntakePlanIntentPause IntakePlanIntent = "pause"
+	// IntakePlanIntentApprove asks the plan to start approved.
+	IntakePlanIntentApprove IntakePlanIntent = "approve"
+)
 
 // IntakePlanVersion is the plan version an intake plan becomes.
 const IntakePlanVersion = 1
@@ -100,6 +116,10 @@ const IntakePlanVersion = 1
 // IntakePlanApprovalReasonCode is the reason code of the approve intervention
 // recorded for a plan its filer approved at intake.
 const IntakePlanApprovalReasonCode = "intake-plan-approved"
+
+// AttachedPlanApprovalReasonCode is the reason code of the approve
+// intervention that a plan attached as ready records.
+const AttachedPlanApprovalReasonCode = "attached-plan-approved"
 
 // CratePlanApprovalReasonCode is the reason code of the approve intervention
 // that a batch plan approval of a crate records on each member

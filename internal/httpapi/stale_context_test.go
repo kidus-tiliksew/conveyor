@@ -209,7 +209,7 @@ func TestStaleContextPlanActsAndRemedies(t *testing.T) {
 	for _, tc := range []struct {
 		task   string
 		attach bool
-	}{{"stale-done", true}, {"clean-done", false}} {
+	}{{"stale-done", true}, {"clean-done", true}} {
 		for _, path := range []string{"/v1/tasks/" + tc.task, "/v1/tasks/" + tc.task + "/activity", "/v1/tasks/" + tc.task + "/activity?view=bounded"} {
 			response := planActsRequest(t, handler, http.MethodGet, path, "")
 			var read struct {

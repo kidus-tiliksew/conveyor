@@ -552,6 +552,7 @@ func RunAll(t *testing.T, factory Factory) {
 		RunPlanRiskOrderConformance(t, factory.fresh(t, nil))
 	})
 	run("PlanStateActs", func(t *testing.T) { RunPlanStateActConformance(t, factory.fresh(t, nil)) })
+	run("PlanAttachReady", func(t *testing.T) { RunPlanAttachReadyConformance(t, factory.fresh(t, nil)) })
 	run("LifecycleCorrections", func(t *testing.T) { runLifecycleCorrections(t, factory) })
 	run("LifecycleRules", func(t *testing.T) { RunLifecycleRules(t, factory.fresh(t, nil)) })
 	run("TaskApprovals", func(t *testing.T) {

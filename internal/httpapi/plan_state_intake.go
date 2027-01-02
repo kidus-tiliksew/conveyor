@@ -27,7 +27,10 @@ const (
 
 // intakePlanFieldNames are the intake plan fields of component-plan-state's
 // public surfaces, in the order a refusal names them.
-var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved", planReviewSeatsField, reviewSeatsField}
+var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved", pausePlanField, planReviewSeatsField, reviewSeatsField}
+
+// pausePlanField asks a supplied plan to wait for approval.
+const pausePlanField = "pause_plan"
 
 const (
 	// planReviewSeatsField names the plan's review seat count at intake, and
@@ -48,6 +51,8 @@ type intakePlanInput struct {
 	Plan           *string
 	PlanBaseCommit *string
 	PlanApproved   *bool
+	// PausePlan true asks the plan to wait at plan approval.
+	PausePlan *bool
 	// ReviewSeats is the one count plan_review_seats and its alias
 	// review_seats state (req-task-plan-state AC-2.7).
 	ReviewSeats *int
@@ -56,7 +61,7 @@ type intakePlanInput struct {
 
 // supplied reports whether the request carried any intake plan field.
 func (p intakePlanInput) supplied() bool {
-	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.ReviewSeats != nil || p.typeErr != ""
+	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.PausePlan != nil || p.ReviewSeats != nil || p.typeErr != ""
 }
 
 // decodeIntakePlanFields reads the plan fields from a task request object.
@@ -93,13 +98,17 @@ func decodeIntakePlanFields(fields map[string]json.RawMessage) intakePlanInput {
 			default:
 				input.PlanBaseCommit = value
 			}
-		case "plan_approved":
+		case "plan_approved", pausePlanField:
 			var value *bool
 			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
-				input.recordTypeErr("plan_approved must be a boolean")
+				input.recordTypeErr(field + " must be a boolean")
 				continue
 			}
-			input.PlanApproved = value
+			if field == pausePlanField {
+				input.PausePlan = value
+			} else {
+				input.PlanApproved = value
+			}
 		}
 	}
 	for _, name := range []string{planReviewSeatsField, reviewSeatsField} {
@@ -172,6 +181,9 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 		if input.PlanApproved != nil {
 			return request, nil, planIntakeError("plan_approved requires plan")
 		}
+		if input.PausePlan != nil {
+			return request, nil, planIntakeError("%s requires plan", pausePlanField)
+		}
 		if input.ReviewSeats != nil {
 			return request, nil, planIntakeError("%s requires plan", planReviewSeatsField)
 		}
@@ -196,9 +208,27 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 		}
 		plan.BaseCommit = *input.PlanBaseCommit
 	}
+	// plan_approved false is an explicit pause and true an explicit approval
+	// request; pause_plan must not contradict either.
+	plan.Intent = core.IntakePlanIntentDefault
 	if input.PlanApproved != nil {
-		plan.Approved = *input.PlanApproved
+		plan.Intent = core.IntakePlanIntentPause
+		if *input.PlanApproved {
+			plan.Intent = core.IntakePlanIntentApprove
+		}
 	}
+	if input.PausePlan != nil {
+		pause := *input.PausePlan
+		switch {
+		case pause && plan.Intent == core.IntakePlanIntentApprove:
+			return request, nil, planIntakeError("%s true disagrees with plan_approved true; send only one", pausePlanField)
+		case !pause && plan.Intent == core.IntakePlanIntentPause:
+			return request, nil, planIntakeError("%s false disagrees with plan_approved false; send only one", pausePlanField)
+		case pause:
+			plan.Intent = core.IntakePlanIntentPause
+		}
+	}
+	plan.Approved = plan.Intent == core.IntakePlanIntentApprove
 	if input.ReviewSeats != nil {
 		seats := *input.ReviewSeats
 		plan.ReviewSeats = &seats
@@ -247,6 +277,25 @@ func (s *Server) authorizeIntakePlanApproval(ctx context.Context) error {
 	if !ok || credential.Kind != core.CredentialUser {
 		return &taskCreateError{Status: http.StatusForbidden, Code: planApprovalForbidden, Message: "plan_approved true requires a person's credential holding operate_gates"}
 	}
+	allowed, err := s.mayDecideGates(ctx)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return &taskCreateError{Status: http.StatusForbidden, Code: planApprovalForbidden, Message: "plan_approved true requires the operate_gates capability"}
+	}
+	return nil
+}
+
+// mayDecideGates reports whether the request's person holds operate_gates,
+// from the live binding the route admitted. A missing permission answers
+// false, and only a failed lookup answers an error, so a filer without the
+// permission gets a waiting plan rather than a failure.
+func (s *Server) mayDecideGates(ctx context.Context) (bool, error) {
+	credential, ok := store.CredentialFromContext(ctx)
+	if !ok || credential.Kind != core.CredentialUser {
+		return false, nil
+	}
 	allowed := true
 	var err error
 	if workspaceID, scoped := store.WorkspaceFromContext(ctx); scoped && s.Workspaces != nil {
@@ -264,12 +313,9 @@ func (s *Server) authorizeIntakePlanApproval(ctx context.Context) error {
 	}
 	if err != nil {
 		log.Printf("httpapi: authorize intake plan approval: request_id=%q error=%q", loggedHTTPContextRequestID(ctx), redactedErrorLogText(err))
-		return err
+		return false, err
 	}
-	if !allowed {
-		return &taskCreateError{Status: http.StatusForbidden, Code: planApprovalForbidden, Message: "plan_approved true requires the operate_gates capability"}
-	}
-	return nil
+	return allowed, nil
 }
 
 // sameIntakePlan compares a keyed retry's plan fields with the values the
@@ -296,7 +342,15 @@ func sameIntakePlan(req createTaskReq, intake taskIntakeRecord) bool {
 	if intake.PlanVersion.BaseCommit != nil {
 		baseCommit = *intake.PlanVersion.BaseCommit
 	}
-	return intake.PlanVersion.Content == plan.Content && baseCommit == plan.BaseCommit &&
-		sameSeatCount(intake.PlanVersion.ReviewSeats, plan.ReviewSeats) &&
-		intake.PlanState == store.ResolveIntakePlanState(resolved, "")
+	if intake.PlanVersion.Content != plan.Content || baseCommit != plan.BaseCommit || !sameSeatCount(intake.PlanVersion.ReviewSeats, plan.ReviewSeats) {
+		return false
+	}
+	// A task filed since the choice was recorded compares the choice itself,
+	// because an omitted choice resolved from the filer's permission then,
+	// which may have changed since. An older task compares the state, as an
+	// omitted choice always waited then.
+	if intake.PlanIntent != "" {
+		return intake.PlanIntent == plan.Intent
+	}
+	return intake.PlanState == store.ResolveIntakePlanState(resolved, "")
 }

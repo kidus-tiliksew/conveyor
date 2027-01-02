@@ -338,7 +338,7 @@ func runStaleContextConcurrentClaims(t *testing.T, x Fixture) {
 
 // runStaleContextPlanReplacement proves that a person's replacement plan
 // clears stale context in the attach itself, and that a task whose approved
-// plan is not stale still refuses an attach.
+// plan is not stale takes a replacement too.
 func runStaleContextPlanReplacement(t *testing.T, x Fixture) {
 	st, ctx := x.Backend, x.Context
 	design := claimPinDesign(t, x, "stale-plan")
@@ -358,9 +358,7 @@ func runStaleContextPlanReplacement(t *testing.T, x Fixture) {
 		return err
 	}
 	clean := newTask()
-	if err := attach(clean, "stale-plan-clean-"+clean.ID); err == nil {
-		t.Fatal("a task with an approved plan that is not stale took a plan")
-	}
+	requireOK(t, attach(clean, "stale-plan-clean-"+clean.ID))
 	stale := newTask()
 	claimPinPropose(t, x, design, 2)
 	claimPinConfirm(t, x, design, 2)

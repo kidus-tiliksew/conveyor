@@ -282,8 +282,9 @@ func TestRESTIntakeResolvesThePlanState(t *testing.T) {
 		{"agreeing spec_approval and plan_state", "needed", map[string]any{"spec_approval": false, "plan_state": "not_required"}, core.PlanNotRequired},
 		{"level L1", "needed", map[string]any{"level": "L1"}, core.PlanNotRequired},
 		{"level L2", "not_required", map[string]any{"level": "L2"}, core.PlanNeeded},
-		{"a plan ignores the level", "not_required", map[string]any{"plan": intakeTestPlan, "level": "L0"}, core.PlanAwaitingApproval},
-		{"a plan with spec_approval true", "not_required", map[string]any{"plan": intakeTestPlan, "spec_approval": true}, core.PlanAwaitingApproval},
+		{"a plan ignores the level", "not_required", map[string]any{"plan": intakeTestPlan, "level": "L0"}, core.PlanCompleted},
+		{"a plan with spec_approval true", "not_required", map[string]any{"plan": intakeTestPlan, "spec_approval": true}, core.PlanCompleted},
+		{"a paused plan ignores the level", "not_required", map[string]any{"plan": intakeTestPlan, "level": "L0", "pause_plan": true}, core.PlanAwaitingApproval},
 	} {
 		f.cfgMu.Lock()
 		copied := *f.cfg
@@ -299,7 +300,7 @@ func TestRESTIntakeResolvesThePlanState(t *testing.T) {
 			t.Fatalf("%s: stored=%q err=%v", test.name, stored.PlanState, err)
 		}
 	}
-	plain := f.postTaskJSON(t, token, intakeFields(map[string]any{"plan": intakeTestPlan, "plan_base_commit": intakeTestCommit}))
+	plain := f.postTaskJSON(t, token, intakeFields(map[string]any{"plan": intakeTestPlan, "plan_base_commit": intakeTestCommit, "pause_plan": true}))
 	plan, found, err := f.store.GetLatestSpecVersion(store.WithWorkspace(t.Context(), "alpha"), plain.task.ID)
 	if err != nil || !found || plan.Version != 1 || plan.Origin != core.PlanOriginIntake || plan.Approved || plan.BaseCommit == nil || *plan.BaseCommit != intakeTestCommit {
 		t.Fatalf("intake plan=%+v found=%t err=%v", plan, found, err)
@@ -433,7 +434,7 @@ func TestMCPCreateTaskPlanArguments(t *testing.T) {
 	if stated.errText != "" || stated.task.PlanState != core.PlanNotRequired {
 		t.Fatalf("plan_state: err=%q task=%+v", stated.errText, stated.task)
 	}
-	planned := f.callMCP(t, token, "create_task", intakeArgs("mcp-plan", map[string]any{"plan": intakeTestPlan, "plan_base_commit": intakeTestCommit}))
+	planned := f.callMCP(t, token, "create_task", intakeArgs("mcp-plan", map[string]any{"plan": intakeTestPlan, "plan_base_commit": intakeTestCommit, "pause_plan": true}))
 	if planned.errText != "" || planned.task.PlanState != core.PlanAwaitingApproval {
 		t.Fatalf("plan: err=%q task=%+v", planned.errText, planned.task)
 	}
@@ -449,7 +450,7 @@ func TestMCPCreateTaskPlanArguments(t *testing.T) {
 	for _, value := range []any{true, false, nil} {
 		for _, key := range []string{"mcp-approved-fresh", "mcp-plan"} {
 			tasks, titles, notified := f.taskCount(t), f.titles.Load(), f.notified.Load()
-			result := f.callMCP(t, token, "create_task", intakeArgs(key, map[string]any{"plan": intakeTestPlan, "plan_approved": value}))
+			result := f.callMCP(t, token, "create_task", intakeArgs(key, map[string]any{"plan": intakeTestPlan, "plan_approved": value, "pause_plan": true}))
 			if !strings.HasPrefix(result.errText, invalidGateOverride+": ") || !strings.Contains(result.errText, "plan_approved") {
 				t.Fatalf("plan_approved %v key %s: err=%q", value, key, result.errText)
 			}
@@ -459,7 +460,7 @@ func TestMCPCreateTaskPlanArguments(t *testing.T) {
 	// The refused key holds no idempotency record: its first accepted call
 	// creates a task.
 	fresh := f.callMCP(t, token, "create_task", intakeArgs("mcp-approved-fresh", map[string]any{"plan": intakeTestPlan}))
-	if fresh.errText != "" || !fresh.created || fresh.task.PlanState != core.PlanAwaitingApproval {
+	if fresh.errText != "" || !fresh.created || fresh.task.PlanState != core.PlanCompleted {
 		t.Fatalf("fresh key: err=%q created=%t task=%+v", fresh.errText, fresh.created, fresh.task)
 	}
 

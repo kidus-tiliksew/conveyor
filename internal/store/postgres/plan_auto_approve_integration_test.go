@@ -66,7 +66,7 @@ func TestPlanAutoApproveAndWakeupPostgresIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
-			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{Pause: true,
 				TaskID:    taskID,
 				RequestID: core.NewTaskID(),
 				Reason:    "attach plan",

@@ -1909,8 +1909,8 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				return err
 			}
 		}
-		if planMove != nil || command.PlanVersion != nil {
-			if err := s.applyPlanRiskMoveTx(ctx, tx, id, before.PlanState, command.PlanState.Cause, command.PlanVersion != nil, time.Now().UTC()); err != nil {
+		if recorded := store.CommandRecordsPlan(command); planMove != nil || recorded {
+			if err := s.applyPlanRiskMoveTx(ctx, tx, id, before.PlanState, command.PlanState.Cause, recorded, time.Now().UTC()); err != nil {
 				return err
 			}
 		}

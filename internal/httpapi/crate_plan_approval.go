@@ -31,6 +31,11 @@ type cratePlanApprovalResponse struct {
 // at the first failure. The crate only selects the tasks, and no crate field
 // changes (req-task-plan-state AC-3.6; req-risk-based-review AC-4.8).
 func (s *Server) approveCratePlans(w http.ResponseWriter, r *http.Request) {
+	// Only a person outside a work-order claim approves plans.
+	if requestClaimMarker(r) != "" {
+		writePlanActError(w, r, planClaimRefusal("approve a plan"))
+		return
+	}
 	backend, ok := s.crateStore(w)
 	if !ok {
 		return

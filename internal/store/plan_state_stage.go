@@ -63,6 +63,8 @@ func (m *memory) publishPlanActLocked(ctx context.Context, staged *memory) {
 	m.events, m.nextEventID, m.lineage, m.taskActivity = staged.events, staged.nextEventID, staged.lineage, staged.taskActivity
 	m.setupChanges = staged.setupChanges
 	m.staleContext = staged.staleContext
+	// An attached ready plan records its approval intervention.
+	m.interventions, m.nextReviewID = staged.interventions, staged.nextReviewID
 	for _, event := range appended {
 		NoteCommittedTaskEvent(ctx, event)
 	}
